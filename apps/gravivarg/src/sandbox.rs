@@ -1,10 +1,14 @@
-//! A tiny deterministic sandbox so the binary has something alive to show and hash while the
-//! real game content is built: a spinner, a player moved by the arrow keys / WASD (via the
-//! deterministic `input.State`) that clanks when it hits the arena edge, and a listener.
-//! Uses only finished engine pieces (core components, input, audio emitters).
-use gv_audio::{Emitter, Listener};
+//! Game-side additions to the start scene (`core:/scenes/sandbox.scene.json`, the mechanical
+//! showcase: gear train, slider-crank, loose parts, camera, lights, listener, motor script).
+//! The scene is data; this plugin only adds what data cannot express yet:
+//! - a player marker moved by the arrow keys / WASD (via the deterministic `input.State`) in
+//!   front of the machine, which clanks when it reaches the edge of its area (input demo);
+//! - render settings for a centimetre-scale bench (backdrop close behind the parts);
+//! - `sandbox.Spinner` (rotates any entity at `speed`; available to scenes and agents).
+use gv_audio::Emitter;
 use gv_core::{App, Component, Deserialize, JsonSchema, Plugin, Serialize, Signal, Stage, Time, Transform2D, json};
 use gv_engine::InputState;
+use gv_render::Visual;
 use std::collections::BTreeMap;
 
 /// Rotates the entity at `speed` rad/s.
@@ -18,8 +22,8 @@ impl Component for Spinner {
     const NAME: &'static str = "sandbox.Spinner";
 }
 
-/// Moved by arrow keys / WASD inside the arena; sends `bump` signals at the edges and `jump`
-/// on space.
+/// Moved by arrow keys / WASD inside `[-bounds, bounds]`; sends `bump` signals at the edges and
+/// `jump` on space.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Player {
@@ -37,26 +41,37 @@ pub struct SandboxPlugin {
     pub mode: &'static str,
 }
 
+/// Startup (before the start scene loads): the player marker and render settings. The scene
+/// brings the machine, camera, lights and the `audio.Listener`.
 fn setup(app: &mut App) {
+    if app.api.info("render.settings").is_some() {
+        // The parts are centimetres: keep the backdrop (and the shadows on it) 4 cm behind the
+        // frame plate instead of 60 cm, with a 5 cm grid. Runtime settings: not simulation state.
+        if let Err(e) = app.call("render.settings", json!({"backdrop_z": -0.04, "grid_spacing": 0.05})) {
+            log::warn!(target: "sandbox", "render.settings: {e}");
+        }
+    }
     if !app.world.find_by_name("player").is_empty() {
         return; // a scene already provided one
     }
-    let s = app.world.spawn_named("spinner");
-    app.world.insert(s, Transform2D { pos: [0.0, 1.5], rot: 0.0 });
-    app.world.insert(s, Spinner { speed: 1.2 });
-
+    // A small red marker in front of the machine (z = 3 cm), 12 cm/s, in a 44 x 40 cm area.
     let p = app.world.spawn_named("player");
-    app.world.insert(p, Transform2D { pos: [0.0, -1.0], rot: 0.0 });
-    app.world.insert(p, Player { speed: 3.0, bounds: [8.0, 4.0] });
+    app.world.insert(p, Transform2D { pos: [-0.2, 0.19], rot: 0.0 });
+    app.world.insert(p, Player { speed: 0.12, bounds: [0.22, 0.2] });
+    app.world.insert(
+        p,
+        Visual {
+            mesh: "builtin:/prim/sphere?r=0.006&seg=24".into(),
+            material: "pm/plastic?tint=#c8382c".into(),
+            z: 0.03,
+            ..Default::default()
+        },
+    );
     let sounds = BTreeMap::from([
         ("bump".to_string(), "synth:clank?freq=420&decay=0.25".to_string()),
         ("jump".to_string(), "synth:ratchet?clicks=4&rate=30".to_string()),
     ]);
-    app.world.insert(p, Emitter { sounds, volume_from: Some("/impulse".into()), volume_scale: 0.4, spatial: true, ..Default::default() });
-
-    let ears = app.world.spawn_named("ears");
-    app.world.insert(ears, Transform2D::default());
-    app.world.insert(ears, Listener::default());
+    app.world.insert(p, Emitter { sounds, volume_from: Some("/impulse".into()), volume_scale: 3.0, spatial: true, ..Default::default() });
 }
 
 fn spin(app: &mut App) {
@@ -98,7 +113,7 @@ fn move_player(app: &mut App) {
             app.send_event(Signal { entity: e, name: "bump".into(), data: json!({"impulse": p.speed}) });
         }
         if jump {
-            app.send_event(Signal { entity: e, name: "jump".into(), data: json!({"impulse": 2.5}) });
+            app.send_event(Signal { entity: e, name: "jump".into(), data: json!({"impulse": 0.1}) });
         }
     }
 }
