@@ -9,7 +9,7 @@ use crate::{
 use gv_core::{App, Entity, Signal, Time, Transform2D, World, json};
 use rapier2d::prelude as rp;
 use rapier2d::prelude::{Pose, Rotation, Vector};
-use std::{borrow::Cow, f32::consts::PI, sync::Mutex};
+use std::{borrow::Cow, collections::BTreeMap, f32::consts::PI, sync::Mutex};
 
 const TAU: f32 = 2.0 * PI;
 
@@ -49,60 +49,84 @@ fn body_candidates(world: &World) -> Vec<Entity> {
 /// Idempotent: running it twice without component changes does nothing.
 pub fn sync_world(world: &mut World) {
     let ents = body_candidates(world);
-    for &e in &ents {
-        if !world.has::<Transform2D>(e) {
-            world.insert(e, Transform2D::default());
-        }
+    let missing: Vec<Entity> = {
+        let tfs = world.store::<Transform2D>();
+        ents.iter().filter(|e| !tfs.contains(**e)).copied().collect()
+    };
+    for e in missing {
+        // A removed transform comes back at the body's current pose (not a teleport to the origin).
+        let pose = world.resource::<PhysicsState>().bodies.get(&e).map(|b| b.pose).unwrap_or_default();
+        world.insert(e, pose);
     }
     let world: &World = world;
     let mut st_ref = world.resource_mut::<PhysicsState>();
     let st = &mut *st_ref;
-
-    // Bodies whose entity died or lost all physics components.
-    let gone: Vec<Entity> = st.bodies.keys().filter(|e| ents.binary_search(e).is_err()).copied().collect();
-    for e in gone {
-        remove_body_entry(st, e);
-    }
-
     {
+        let PhysicsState { world: pw, bodies, removed, .. } = &mut *st;
+        let mut cx = Ctx { pw, removed };
+
+        // Bodies whose entity died or lost all physics components (merge of two sorted lists).
+        let mut i = 0;
+        bodies.retain(|e, entry| {
+            while i < ents.len() && ents[i] < *e {
+                i += 1;
+            }
+            let keep = i < ents.len() && ents[i] == *e;
+            if !keep {
+                remove_body(&mut cx, *e, entry);
+            }
+            keep
+        });
+
         let rbs = world.store::<RigidBody>();
         let cols = world.store::<Collider>();
         let masses = world.store::<MassProps>();
         let vels = world.store::<Velocity>();
         let mut tfs = world.store_mut::<Transform2D>();
+        // Merge-join: `bodies` keys are now a sorted subset of the sorted `ents`.
+        let mut created = Vec::new();
+        let mut existing = bodies.iter_mut().peekable();
         for &e in &ents {
             let rb = rbs.get(e);
             let col = cols.get(e);
             let mass = masses.get(e);
             let vel = vels.get(e).copied();
+            let entry = existing.next_if(|(k, _)| **k == e).map(|(_, v)| v);
             let Some(tf) = tfs.get_mut(e) else { continue };
-            if !st.bodies.contains_key(&e) {
-                if !finite_tf(tf) {
-                    log::error!(target: "physics", "entity {e}: core.Transform2D is not finite ({tf:?}); reset to the origin");
-                    *tf = Transform2D::default();
+            match entry {
+                Some(entry) => update_body(&mut cx, world, e, entry, rb, col, mass, tf, vel),
+                None => {
+                    if !finite_tf(tf) {
+                        log::error!(target: "physics", "entity {e}: core.Transform2D is not finite ({tf:?}); reset to the origin");
+                        *tf = Transform2D::default();
+                    }
+                    created.push((e, create_body(&mut cx, world, e, rb, col, mass, *tf, vel)));
                 }
-                create_body(st, world, e, rb, col, mass, *tf, vel);
-            } else {
-                update_body(st, world, e, rb, col, mass, tf, vel);
             }
         }
+        drop(existing);
+        bodies.extend(created);
     }
     sync_joints(st, world);
 }
 
-fn remove_body_entry(st: &mut PhysicsState, e: Entity) {
-    if let Some(entry) = st.bodies.remove(&e) {
-        if let Some(ch) = entry.collider {
-            st.removed.insert(ch.into_raw_parts(), e);
-        }
-        st.world.remove_body(entry.body);
-        st.stale = true;
+/// The parts of [`PhysicsState`] the per-body sync mutates (disjoint from `bodies`, so entries are
+/// updated in place).
+struct Ctx<'a> {
+    pw: &'a mut rp::PhysicsWorld,
+    removed: &'a mut BTreeMap<(u32, u32), Entity>,
+}
+
+fn remove_body(cx: &mut Ctx, e: Entity, entry: &BodyEntry) {
+    if let Some(ch) = entry.collider {
+        cx.removed.insert(ch.into_raw_parts(), e);
     }
+    cx.pw.remove_body(entry.body);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn create_body(
-    st: &mut PhysicsState,
+    cx: &mut Ctx,
     world: &World,
     e: Entity,
     rb: Option<&RigidBody>,
@@ -110,7 +134,7 @@ fn create_body(
     mass: Option<&MassProps>,
     tf: Transform2D,
     vel: Option<Velocity>,
-) {
+) -> BodyEntry {
     let spec = rb_or_fixed(rb);
     let mut b = rp::RigidBodyBuilder::new(body_type(spec.kind))
         .pose(pose_of(&tf))
@@ -126,34 +150,33 @@ fn create_body(
     if let (Some(v), false) = (vel, spec.kind == BodyKind::Fixed) {
         b = b.linvel(v2(v.linvel)).angvel(v.angvel);
     }
-    let h = st.world.insert_body(b);
-    let angle = st.world.bodies[h].rotation().angle();
+    let h = cx.pw.insert_body(b);
+    let angle = cx.pw.bodies[h].rotation().angle();
     let mut entry =
         BodyEntry { body: h, collider: None, rb: rb.cloned(), col: None, col_state: ColState::None, mass: None, pose: tf, angle, vel };
-    let changed = sync_collider(st, world, e, &mut entry, col, mass);
+    let changed = sync_collider(cx, world, e, &mut entry, col, mass);
     if changed || mass.is_some() {
-        apply_mass(st, &mut entry, mass);
+        apply_mass(cx, &mut entry, mass);
     }
-    st.bodies.insert(e, entry);
-    st.stale = true;
+    entry
 }
 
 #[allow(clippy::too_many_arguments)]
 fn update_body(
-    st: &mut PhysicsState,
+    cx: &mut Ctx,
     world: &World,
     e: Entity,
+    entry: &mut BodyEntry,
     rb: Option<&RigidBody>,
     col: Option<&Collider>,
     mass: Option<&MassProps>,
     tf: &mut Transform2D,
     vel: Option<Velocity>,
 ) {
-    let Some(mut entry) = st.bodies.remove(&e) else { return };
     // RigidBody fields.
     if entry.rb.as_ref() != rb {
         let (old, new) = (rb_or_fixed(entry.rb.as_ref()), rb_or_fixed(rb));
-        apply_rb_changes(&mut st.world.bodies[entry.body], &old, &new);
+        apply_rb_changes(&mut cx.pw.bodies[entry.body], &old, &new);
         entry.rb = rb.cloned();
     }
     // Collider (shape/material) and mass.
@@ -163,9 +186,9 @@ fn update_body(
         (ColState::Error(_), Some(c)) => matches!(c.shape, Shape::Asset { .. }),
         _ => false,
     };
-    let shape_changed = if entry.col.as_ref() != col || retry { sync_collider(st, world, e, &mut entry, col, mass) } else { false };
+    let shape_changed = if entry.col.as_ref() != col || retry { sync_collider(cx, world, e, entry, col, mass) } else { false };
     if shape_changed || entry.mass.as_ref() != mass {
-        apply_mass(st, &mut entry, mass);
+        apply_mass(cx, entry, mass);
     }
     // External write of core.Transform2D = teleport.
     if *tf != entry.pose {
@@ -174,7 +197,7 @@ fn update_body(
             *tf = entry.pose;
         } else {
             let pose = pose_of(tf);
-            let body = &mut st.world.bodies[entry.body];
+            let body = &mut cx.pw.bodies[entry.body];
             if body.body_type() == rp::RigidBodyType::KinematicPositionBased {
                 body.set_next_kinematic_position(pose);
             } else {
@@ -182,13 +205,12 @@ fn update_body(
             }
             entry.pose = *tf;
             entry.angle = pose.rotation.angle();
-            st.stale = true;
         }
     }
     // External write of physics.Velocity.
     match (vel, entry.vel) {
         (Some(v), prev) if Some(v) != prev => {
-            let body = &mut st.world.bodies[entry.body];
+            let body = &mut cx.pw.bodies[entry.body];
             if !body.is_fixed() {
                 body.set_linvel(v2(v.linvel), true);
                 body.set_angvel(v.angvel, true);
@@ -198,7 +220,6 @@ fn update_body(
         (None, Some(_)) => entry.vel = None,
         _ => {}
     }
-    st.bodies.insert(e, entry);
 }
 
 fn apply_rb_changes(b: &mut rp::RigidBody, old: &RigidBody, new: &RigidBody) {
@@ -235,18 +256,11 @@ fn apply_rb_changes(b: &mut rp::RigidBody, old: &RigidBody, new: &RigidBody) {
 
 /// Bring the entity's rapier collider in line with `col`. Returns true when the collider was
 /// created, rebuilt or removed (mass properties must be recomputed).
-fn sync_collider(
-    st: &mut PhysicsState,
-    world: &World,
-    e: Entity,
-    entry: &mut BodyEntry,
-    col: Option<&Collider>,
-    mass: Option<&MassProps>,
-) -> bool {
+fn sync_collider(cx: &mut Ctx, world: &World, e: Entity, entry: &mut BodyEntry, col: Option<&Collider>, mass: Option<&MassProps>) -> bool {
     let Some(c) = col else {
         let had = entry.collider.take();
         if let Some(ch) = had {
-            remove_collider(st, ch, e);
+            remove_collider(cx, ch, e);
         }
         entry.col = None;
         entry.col_state = ColState::None;
@@ -260,10 +274,9 @@ fn sync_collider(
     entry.col = Some(c.clone());
     if !rebuild {
         if let Some(ch) = entry.collider
-            && let Some(co) = st.world.colliders.get_mut(ch)
+            && let Some(co) = cx.pw.colliders.get_mut(ch)
         {
             shapes::apply_collider_fields(co, c, mass);
-            st.stale = true;
             return true;
         }
         return false;
@@ -271,19 +284,18 @@ fn sync_collider(
     match shapes::build_shape(world, &c.shape) {
         Built::Ready(shape) => {
             if let Some(ch) = entry.collider.take() {
-                remove_collider(st, ch, e);
+                remove_collider(cx, ch, e);
             }
             let b = shapes::collider_builder(c, shape, mass, e.to_bits());
-            let ch = st.world.insert_collider(b, Some(entry.body));
+            let ch = cx.pw.insert_collider(b, Some(entry.body));
             entry.collider = Some(ch);
             entry.col_state = ColState::Ready;
-            st.stale = true;
             true
         }
         Built::Pending(msg) => {
             let had = entry.collider.take();
             if let Some(ch) = had {
-                remove_collider(st, ch, e);
+                remove_collider(cx, ch, e);
             }
             if !matches!(entry.col_state, ColState::Pending(_)) {
                 log::debug!(target: "physics", "entity {e}: {msg}");
@@ -294,7 +306,7 @@ fn sync_collider(
         Built::Error(msg) => {
             let had = entry.collider.take();
             if let Some(ch) = had {
-                remove_collider(st, ch, e);
+                remove_collider(cx, ch, e);
             }
             if spec_changed || entry.col_state != ColState::Error(msg.clone()) {
                 log::warn!(target: "physics", "entity {e}: physics.Collider not built: {msg} (fix the component; physics.body shows the error)");
@@ -305,17 +317,16 @@ fn sync_collider(
     }
 }
 
-fn remove_collider(st: &mut PhysicsState, ch: rp::ColliderHandle, e: Entity) {
-    st.removed.insert(ch.into_raw_parts(), e);
-    st.world.remove_collider(ch);
-    st.stale = true;
+fn remove_collider(cx: &mut Ctx, ch: rp::ColliderHandle, e: Entity) {
+    cx.removed.insert(ch.into_raw_parts(), e);
+    cx.pw.remove_collider(ch);
 }
 
 /// Apply (or clear) MassProps and recompute the body's mass from its collider.
-fn apply_mass(st: &mut PhysicsState, entry: &mut BodyEntry, mass: Option<&MassProps>) {
-    let unit = entry.collider.and_then(|ch| st.world.colliders.get(ch)).map(shapes::unit_mass_properties);
+fn apply_mass(cx: &mut Ctx, entry: &mut BodyEntry, mass: Option<&MassProps>) {
+    let unit = entry.collider.and_then(|ch| cx.pw.colliders.get(ch)).map(shapes::unit_mass_properties);
     if let (Some(ch), Some(c)) = (entry.collider, entry.col.as_ref())
-        && let Some(co) = st.world.colliders.get_mut(ch)
+        && let Some(co) = cx.pw.colliders.get_mut(ch)
     {
         co.set_density(shapes::effective_density(c, mass));
     }
@@ -323,7 +334,7 @@ fn apply_mass(st: &mut PhysicsState, entry: &mut BodyEntry, mass: Option<&MassPr
         Some(m) => shapes::mass_properties(m, unit),
         None => rp::MassProperties::default(),
     };
-    let rapier2d::prelude::PhysicsWorld { bodies, colliders, .. } = &mut st.world;
+    let rp::PhysicsWorld { bodies, colliders, .. } = &mut *cx.pw;
     let body = &mut bodies[entry.body];
     body.set_additional_mass_properties(props, true);
     body.recompute_mass_properties_from_colliders(colliders);
@@ -595,7 +606,6 @@ pub fn step(app: &mut App) {
         let sigs = make_signals(&st, raw, |e| app.world.is_alive(e));
         let q: Vec<Entity> = st.world.quarantine().bodies().iter().filter_map(|h| st.entity_of_body(*h)).collect();
         st.removed.clear();
-        st.stale = false;
         let counts =
             (st.world.bodies.len(), st.world.colliders.len(), st.world.impulse_joints.len(), st.world.islands.active_bodies().count());
         (sigs, q, counts)

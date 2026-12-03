@@ -113,6 +113,16 @@ pub(crate) fn groups(c: &Collider) -> InteractionGroups {
     InteractionGroups::new(Group::from_bits_retain(c.layer), Group::from_bits_retain(c.mask), InteractionTestMode::And)
 }
 
+/// Body-type pairs a collider interacts with. Sensors also detect kinematic bodies against fixed
+/// ones (a kinematic character entering a fixed trigger zone), which rapier skips by default.
+pub(crate) fn collision_types(c: &Collider) -> ActiveCollisionTypes {
+    if c.sensor {
+        ActiveCollisionTypes::default() | ActiveCollisionTypes::KINEMATIC_FIXED | ActiveCollisionTypes::KINEMATIC_KINEMATIC
+    } else {
+        ActiveCollisionTypes::default()
+    }
+}
+
 /// Effective collider density: 0 when MassProps(replace) owns the body's mass.
 pub(crate) fn effective_density(c: &Collider, mass: Option<&MassProps>) -> f32 {
     match mass {
@@ -135,6 +145,7 @@ pub(crate) fn collider_builder(c: &Collider, shape: SharedShape, mass: Option<&M
         .sensor(c.sensor)
         .collision_groups(groups(c))
         .active_events(if c.signals { ActiveEvents::COLLISION_EVENTS } else { ActiveEvents::empty() })
+        .active_collision_types(collision_types(c))
         .user_data(entity_bits as u128)
 }
 
@@ -147,6 +158,7 @@ pub(crate) fn apply_collider_fields(co: &mut rapier2d::prelude::Collider, c: &Co
     co.set_sensor(c.sensor);
     co.set_collision_groups(groups(c));
     co.set_active_events(if c.signals { ActiveEvents::COLLISION_EVENTS } else { ActiveEvents::empty() });
+    co.set_active_collision_types(collision_types(c));
 }
 
 /// Additional (rapier) mass properties for a MassProps component. `unit` = the collider's mass

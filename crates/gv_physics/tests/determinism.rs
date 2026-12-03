@@ -21,7 +21,7 @@ fn golden_state_hash_matches_across_platforms() {
     eprintln!("golden hash = {h} (signals: {}, signal hash {:016x})", log.count, log.hash);
     assert_eq!(h, GOLDEN, "state hash changed: determinism broken or the demo/physics changed (update GOLDEN only if intended)");
 }
-const GOLDEN: &str = "11400643d9d9c3f7";
+const GOLDEN: &str = "81d78cd813b25792";
 
 /// Two independent runs in one process agree (no hidden global state, HashMap order, time...).
 #[test]

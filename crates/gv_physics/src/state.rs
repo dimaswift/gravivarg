@@ -73,9 +73,6 @@ pub struct PhysicsState {
     pub(crate) joints: BTreeMap<Entity, JointEntry>,
     /// Colliders removed since the last step (their Stopped events arrive during the next step).
     pub(crate) removed: BTreeMap<(u32, u32), Entity>,
-    /// Bodies/colliders were created, moved or reshaped since the last step: the broad-phase BVH
-    /// is out of date, so queries scan all colliders instead.
-    pub(crate) stale: bool,
     /// Physics steps executed in this world.
     pub(crate) steps: u64,
     /// Set when the snapshot could not be decoded (other rapier version): rebuilt from components.
@@ -89,7 +86,6 @@ impl Default for PhysicsState {
             bodies: BTreeMap::new(),
             joints: BTreeMap::new(),
             removed: BTreeMap::new(),
-            stale: false,
             steps: 0,
             rebuilt: false,
         }
@@ -161,7 +157,6 @@ struct PayloadRef<'a> {
     bodies: &'a BTreeMap<Entity, BodyEntry>,
     joints: &'a BTreeMap<Entity, JointEntry>,
     removed: &'a BTreeMap<(u32, u32), Entity>,
-    stale: bool,
     steps: u64,
 }
 
@@ -171,7 +166,6 @@ struct Payload {
     bodies: BTreeMap<Entity, BodyEntry>,
     joints: BTreeMap<Entity, JointEntry>,
     removed: BTreeMap<(u32, u32), Entity>,
-    stale: bool,
     steps: u64,
 }
 
@@ -200,7 +194,6 @@ impl PhysicsState {
             bodies: &self.bodies,
             joints: &self.joints,
             removed: &self.removed,
-            stale: self.stale,
             steps: self.steps,
         })
     }
@@ -216,15 +209,7 @@ impl PhysicsState {
             return Ok(s);
         }
         let p: Payload = postcard::from_bytes(payload).map_err(|e| format!("corrupt physics.World payload: {e}"))?;
-        Ok(PhysicsState {
-            world: p.world,
-            bodies: p.bodies,
-            joints: p.joints,
-            removed: p.removed,
-            stale: p.stale,
-            steps: p.steps,
-            rebuilt: false,
-        })
+        Ok(PhysicsState { world: p.world, bodies: p.bodies, joints: p.joints, removed: p.removed, steps: p.steps, rebuilt: false })
     }
 }
 
