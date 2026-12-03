@@ -244,7 +244,8 @@ pub fn resolve(cands: &[Candidate], config: &BTreeMap<String, bool>, engine: &Ve
         s.hint = Some(h);
     };
 
-    // 1. broken manifests, folder/id mismatch
+    // 1. broken manifests, folder/archive name vs id mismatch (an archive must not be able to
+    //    impersonate another package under an unrelated file name)
     for (i, c) in cands.iter().enumerate() {
         match &c.manifest {
             Err(e) => fail(&mut st[i], e.clone(), format!("fix {}/package.toml (schema: docs/systems/assets.md)", c.location)),
@@ -252,6 +253,11 @@ pub fn resolve(cands: &[Candidate], config: &BTreeMap<String, bool>, engine: &Ve
                 &mut st[i],
                 format!("folder '{}' contains package id '{}'", c.name, m.package.id),
                 "rename the folder or the [package] id so they match".into(),
+            ),
+            Ok(m) if c.archive && m.package.id != c.name => fail(
+                &mut st[i],
+                format!("archive '{}.gvpk' contains package id '{}'", c.name, m.package.id),
+                format!("rename the archive to '{}.gvpk' (an archive is named after the package it contains)", m.package.id),
             ),
             _ => {}
         }
@@ -269,8 +275,14 @@ pub fn resolve(cands: &[Candidate], config: &BTreeMap<String, bool>, engine: &Ve
         }
         let winner = last[&st[i].id];
         if winner != i {
+            let parent = |l: &str| l.rsplit_once('/').map_or(String::new(), |(p, _)| p.to_string());
+            let why = if parent(&st[i].location) == parent(&st[winner].location) {
+                "same id in the same root; archives are scanned after folders"
+            } else {
+                "same id in a later root"
+            };
             st[i].state = PackageState::Shadowed;
-            st[i].hint = Some(format!("replaced by {} (same id in a later root)", st[winner].location));
+            st[i].hint = Some(format!("replaced by {} ({why})", st[winner].location));
         }
     }
     // 3. enabled flags + engine requirement

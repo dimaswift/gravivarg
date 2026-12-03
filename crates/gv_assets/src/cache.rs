@@ -227,6 +227,10 @@ pub struct Assets {
     next_io: IoId,
     next_seq: u64,
     clock: Cell<u64>,
+    /// `clock` at the previous eviction pass: entries used after it are in use (not evicted).
+    evict_mark: u64,
+    /// The in-use set alone exceeds the memory budget (warned once until it fits again).
+    over_budget_warned: bool,
     stats: AssetStats,
     last_hot_check: f64,
     engine: Version,
@@ -259,6 +263,8 @@ impl Assets {
             next_io: 1,
             next_seq: 0,
             clock: Cell::new(0),
+            evict_mark: 0,
+            over_budget_warned: false,
             stats: AssetStats::default(),
             last_hot_check: now(),
             engine: Version::parse(gv_core::ENGINE_VERSION).unwrap_or(Version::new(0, 0, 0)),
@@ -460,7 +466,20 @@ impl Assets {
                         Some(old) => old.location != r.location || old.range != r.range || old.hash != r.hash,
                         None => true,
                     };
-                    if e.state == LoadState::Ready && changed && !e.reloading {
+                    let moved = e.resolved.is_some() && changed;
+                    if moved && let Some(io) = e.io.take() {
+                        // A load or reload is in flight against the old provider: its bytes must
+                        // not land. Cancel it and read again from the new resolution.
+                        log::info!(target: "assets", "'{}' now resolves to {} (packages changed); restarting its load", e.path, r.canonical);
+                        if self.inflight.remove(&io).is_some() {
+                            self.io.cancel(io);
+                        }
+                        self.decodes.retain(|d| d.io != io);
+                        if e.state == LoadState::Loading {
+                            e.state = LoadState::Queued;
+                        }
+                        self.queue.insert((Reverse(e.priority), e.seq, id));
+                    } else if e.state == LoadState::Ready && changed && !e.reloading {
                         log::info!(target: "assets", "'{}' now resolves to {} (packages changed); reloading", e.path, r.canonical);
                         if sync && e.priority == Priority::Critical {
                             load_sync.push(id);
@@ -481,6 +500,22 @@ impl Assets {
                     }
                 }
                 Err(err) => {
+                    // Whatever is in flight reads a file that no longer resolves: drop it.
+                    if let Some(io) = e.io.take() {
+                        if self.inflight.remove(&io).is_some() {
+                            self.io.cancel(io);
+                        }
+                        self.decodes.retain(|d| d.io != io);
+                        if e.state == LoadState::Loading {
+                            // First load: re-queue; pump_queue fails it with the resolve error.
+                            e.state = LoadState::Queued;
+                            self.queue.insert((Reverse(e.priority), e.seq, id));
+                        }
+                    }
+                    if e.reloading {
+                        e.reloading = false;
+                        self.queue.remove(&(Reverse(e.priority), e.seq, id));
+                    }
                     if matches!(e.state, LoadState::Ready) {
                         log::warn!(target: "assets", "'{}' no longer resolves after remount: {}", e.path, err.message);
                         e.state = LoadState::Failed(err.message.clone());
@@ -801,8 +836,30 @@ impl Assets {
         let ids: Vec<AssetId> = self.entries.keys().copied().collect();
         for id in ids {
             let e = self.entries.get_mut(&id).expect("listed");
-            let failed = matches!(e.state, LoadState::Failed(_));
-            if e.memory || !(e.state == LoadState::Ready || failed) || e.reloading {
+            if !e.memory && matches!(e.state, LoadState::Failed(_)) {
+                // Failed loads are retried when forced, when the path resolves differently (or at
+                // all) now, or when the file changed since it failed.
+                let retry = force
+                    || match self.vfs.resolve(&e.req) {
+                        Err(_) => false,
+                        Ok(r) => {
+                            e.resolved.as_ref().is_none_or(|o| o.location != r.location || o.range != r.range || o.hash != r.hash)
+                                || (r.range.is_none() && sync && self.io.stamp(&r.location) != e.stamp)
+                        }
+                    };
+                if retry {
+                    if sync && e.priority == Priority::Critical {
+                        load_sync.push(id); // simulation files: now, between ticks
+                    } else {
+                        e.state = LoadState::Queued;
+                        e.started = now();
+                        self.queue.insert((Reverse(e.priority), e.seq, id));
+                    }
+                    n += 1;
+                }
+                continue;
+            }
+            if e.memory || e.state != LoadState::Ready || e.reloading {
                 if e.reloading {
                     n += 1;
                 }
@@ -815,11 +872,6 @@ impl Assets {
             if force || changed {
                 if sync && e.priority == Priority::Critical {
                     load_sync.push(id); // simulation files: now, between ticks
-                } else if failed {
-                    // retry a failed load whose file changed (or every one with force)
-                    e.state = LoadState::Queued;
-                    e.started = now();
-                    self.queue.insert((Reverse(e.priority), e.seq, id));
                 } else {
                     Self::start_reload_entry(&mut self.queue, e);
                 }
@@ -873,13 +925,68 @@ impl Assets {
         Ok(id)
     }
 
+    /// Control plane, sync backends: re-read `path` now if its loose file changed on disk since
+    /// it was loaded (also the package-qualified entry it resolves to). Works with hot reload
+    /// off (release native, wasm/node), so an agent's edit is seen by the next `scene.load`,
+    /// `assets.request {wait}` or `script.reload`. A broken edit keeps the previous data and
+    /// records the error, like hot reload. Never call it inside a tick (file timing is not
+    /// deterministic). Returns how many entries were re-read.
+    pub fn refresh_if_changed(&mut self, path: &str) -> usize {
+        let Ok(p) = AssetPath::parse(path) else { return 0 };
+        let mut ids = vec![p.id()];
+        if let Ok(r) = self.vfs.resolve(&p)
+            && r.canonical.id() != p.id()
+        {
+            ids.push(r.canonical.id());
+        }
+        ids.into_iter().filter(|&id| self.reread_if_changed(id)).count()
+    }
+
+    fn reread_if_changed(&mut self, id: AssetId) -> bool {
+        let Some(e) = self.entries.get(&id) else { return false };
+        if !self.io.is_sync() || e.memory || e.state != LoadState::Ready {
+            return false;
+        }
+        let Some(r) = e.resolved.clone() else { return false };
+        if r.range.is_some() {
+            return false;
+        }
+        let stamp = self.io.stamp(&r.location);
+        if stamp.is_none() || stamp == e.stamp {
+            return false;
+        }
+        let kind = e.kind;
+        log::info!(target: "assets", "{} changed on disk; re-reading", e.path);
+        let result = match self.io.read_now(&r.location, None) {
+            Ok(bytes) => {
+                self.stats.bytes_read_total += bytes.len() as u64;
+                decode_guarded(kind, bytes)
+            }
+            Err(err) => Err(err.to_string()),
+        };
+        let e = self.entries.get_mut(&id).expect("checked");
+        if let Some(io) = e.io.take()
+            && self.inflight.remove(&io).is_some()
+        {
+            self.io.cancel(io);
+        }
+        self.queue.remove(&(Reverse(e.priority), e.seq, id));
+        self.decodes.retain(|d| d.id != id);
+        e.reloading = true;
+        e.started = now();
+        self.finish(id, result, stamp);
+        true
+    }
+
     /// Resolve through the VFS. On sync backends, a loose file created after mounting is picked
     /// up (added to its package's file table) so agents can write a file and load it at once.
+    /// Only files the mount walk would list qualify: no hidden ('.') segment, no symlink on the
+    /// way (it could point outside the package folder), a regular file at the end.
     pub fn resolve_fresh(&mut self, p: &AssetPath) -> Result<Resolved, AssetError> {
         match self.vfs.resolve(p) {
             Ok(r) => Ok(r),
             Err(e) => {
-                if self.io.is_sync() {
+                if self.io.is_sync() && crate::io::visible_rel_path(&p.path) {
                     let candidates: Vec<usize> = if p.package.is_empty() {
                         (0..self.vfs.mounts.len()).rev().collect()
                     } else {
@@ -887,14 +994,11 @@ impl Assets {
                     };
                     for mi in candidates {
                         let m = &self.vfs.mounts[mi];
-                        if let vfs::MountSource::Dir { path } = &m.source {
-                            let loc = format!("{path}{}", p.path);
-                            if let Some(st) = self.io.stamp(&loc) {
-                                self.vfs.mounts[mi]
-                                    .files
-                                    .insert(p.path.clone(), vfs::FileEntry { size: st.size, stamp: Some(st), pak: None });
-                                return self.vfs.resolve(p).map_err(Into::into);
-                            }
+                        if let vfs::MountSource::Dir { path } = &m.source
+                            && let Some(st) = crate::io::fs_plain_file(path, &p.path)
+                        {
+                            self.vfs.mounts[mi].files.insert(p.path.clone(), vfs::FileEntry { size: st.size, stamp: Some(st), pak: None });
+                            return self.vfs.resolve(p).map_err(Into::into);
                         }
                     }
                 }
@@ -1225,9 +1329,15 @@ impl Assets {
                     e.error = Some(msg);
                     e.data = None;
                     e.size = 0;
-                    // the stamp of the broken file: hot reload / `assets.reload {}` retry only
-                    // when it changes
+                    // Remember which version failed: hot reload and `assets.reload {}` retry
+                    // once the file changes.
                     e.stamp = stamp.or(e.resolved.as_ref().and_then(|r| r.stamp));
+                    if e.hint.is_none() {
+                        e.hint = Some(format!(
+                            "fix the file, then assets.reload {{\"path\": \"{}\"}} (hot reload and assets.reload {{}} also retry it once the file changes)",
+                            e.path
+                        ));
+                    }
                 }
             }
         }
@@ -1333,15 +1443,29 @@ impl Assets {
         n
     }
 
+    /// LRU eviction down to `memory_budget`. Entries used (requested, read or finished loading)
+    /// since the previous pass are in use and never evicted: a consumer touching more data than
+    /// the budget every frame would otherwise reload it forever (and an asset larger than the
+    /// budget would vanish in the poll that loaded it).
     fn evict(&mut self) {
+        let mark = self.evict_mark;
+        self.evict_mark = self.clock.get();
         let mut used = self.bytes_cached();
         if used <= self.config.memory_budget {
+            self.over_budget_warned = false;
             return;
         }
         let mut cands: Vec<(u64, AssetId, usize)> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.state == LoadState::Ready && !e.pinned && !e.memory && !e.reloading && e.priority != Priority::Critical)
+            .filter(|(_, e)| {
+                e.state == LoadState::Ready
+                    && !e.pinned
+                    && !e.memory
+                    && !e.reloading
+                    && e.priority != Priority::Critical
+                    && e.last_used.get() <= mark
+            })
             .map(|(id, e)| (e.last_used.get(), *id, e.size))
             .collect();
         cands.sort();
@@ -1355,8 +1479,11 @@ impl Assets {
                 self.stats.evictions += 1;
             }
         }
-        if used > self.config.memory_budget {
-            log::debug!(target: "assets", "memory budget exceeded by pinned/critical assets ({used} > {})", self.config.memory_budget);
+        if used > self.config.memory_budget && !self.over_budget_warned {
+            self.over_budget_warned = true;
+            log::warn!(target: "assets",
+                "memory budget exceeded by assets in use (pinned, critical or used since the last frame): {used} > {} bytes; raise AssetsConfig::memory_budget",
+                self.config.memory_budget);
         }
     }
 
@@ -1408,14 +1535,38 @@ impl Assets {
             }
         };
         let loc = format!("{dir}{}", p.path);
+        // Stay inside the package folder: no hidden segments, never through a symlinked folder
+        // (checked before and after creating the missing folders).
+        let outside = |e: String| {
+            AssetError::new(
+                format!("cannot write '{path}': {e}"),
+                "write to a plain (non-hidden, non-symlinked) path inside the package folder",
+            )
+        };
+        crate::io::fs_check_write_target(&dir, &p.path).map_err(outside)?;
         let target = std::path::Path::new(&loc);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| AssetError::new(format!("create {}: {e}", parent.display()), "check permissions"))?;
         }
+        crate::io::fs_check_write_target(&dir, &p.path).map_err(outside)?;
         let tmp = format!("{loc}.tmp-{}", std::process::id());
-        std::fs::write(&tmp, bytes).map_err(|e| AssetError::new(format!("write {tmp}: {e}"), "check permissions / disk space"))?;
-        std::fs::rename(&tmp, &loc).map_err(|e| AssetError::new(format!("rename {tmp} -> {loc}: {e}"), "check permissions"))?;
+        let write_tmp = || -> std::io::Result<()> {
+            use std::io::Write;
+            // A stale temp file (or a link planted at its name) is removed, never written
+            // through: create_new refuses anything that exists.
+            let _ = std::fs::remove_file(&tmp);
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            f.write_all(bytes)
+        };
+        if let Err(e) = write_tmp() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(AssetError::new(format!("write {tmp}: {e}"), "check permissions / disk space"));
+        }
+        std::fs::rename(&tmp, &loc).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            AssetError::new(format!("rename {tmp} -> {loc}: {e}"), "check permissions")
+        })?;
         let stamp = self.io.stamp(&loc);
         self.vfs.mounts[mi].files.insert(p.path.clone(), vfs::FileEntry { size: bytes.len() as u64, stamp, pak: None });
         // Refresh cached copies (pkg-qualified form, and the stack form if this package provides

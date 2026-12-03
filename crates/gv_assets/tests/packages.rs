@@ -180,6 +180,44 @@ fn gvpk_archive_mounts_like_a_folder() {
     assert_eq!(read_str(&app, "/data/hello.txt"), "hello from the folder");
 }
 
+/// A header-only archive announcing a huge index must fail its mount quickly, without sizing a
+/// buffer from the header (assets-3: 4 GiB allocations natively, a 'capacity overflow' panic on
+/// wasm32). Both through the default backend and the blocking sync backend.
+#[test]
+fn gvpk_hostile_index_lengths_fail_fast() {
+    let root = tmp_dir("gvpk_hostile");
+    let header = |index_offset: u64, index_len: u64| {
+        let mut b = Vec::new();
+        b.extend(gvpk::GVPK_MAGIC);
+        b.extend(gvpk::GVPK_VERSION.to_le_bytes());
+        b.extend(index_offset.to_le_bytes());
+        b.extend(index_len.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b
+    };
+    std::fs::write(root.join("huge.gvpk"), header(32, 0xFFFF_FFFF)).unwrap();
+    std::fs::write(root.join("four_gib.gvpk"), header(32, 1 << 32)).unwrap();
+    std::fs::write(root.join("past_end.gvpk"), header(32, 1 << 20)).unwrap();
+    std::fs::write(root.join("wraps.gvpk"), header(u64::MAX - 4, 64)).unwrap();
+    package(&root, "fine", "1.0.0", "");
+    for backend in ["default", "sync"] {
+        let t0 = std::time::Instant::now();
+        let mut app = match backend {
+            "sync" => app_with_backend(vec![root.clone()], Box::new(gv_assets::io::SyncBackend::default())),
+            _ => app_with(vec![root.clone()]),
+        };
+        settle(&mut app);
+        let p = statuses(&mut app);
+        assert_eq!(p["load_order"], json!(["fine@1.0.0"]), "{backend}: {p:#}");
+        for id in ["huge", "four_gib", "past_end", "wraps"] {
+            let e = status(&p, id)["error"].as_str().unwrap_or_else(|| panic!("{backend}: {id} mounted: {p:#}"));
+            assert!(e.contains("gvpk") || e.contains("beyond the end"), "{backend}: {id}: {e}");
+        }
+        assert!(status(&p, "huge")["error"].as_str().unwrap().contains("limit"), "{p:#}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{backend}: mount took {:?}", t0.elapsed());
+    }
+}
+
 #[test]
 fn repo_packages_core_and_test_mod() {
     let mut app = app_with(vec![repo_packages()]);
@@ -201,4 +239,139 @@ fn repo_packages_core_and_test_mod() {
     let names: Vec<&str> = scenes["scenes"].as_array().unwrap().iter().map(|s| s["path"].as_str().unwrap()).collect();
     assert_eq!(names, ["/scenes/mod_demo.scene.json", "/scenes/sandbox.scene.json"]);
     assert!(app.call("assets.stats", json!({})).unwrap()["packages_loaded"] == 2);
+}
+
+/// assets-5: files the mount walk hides (dotfiles, hidden folders, symlinks) stay hidden when a
+/// path is resolved after mounting (`assets.request`, `assets.info`), and `scene.save` never
+/// writes through a symlinked folder or into a hidden one.
+#[test]
+fn hidden_and_symlinked_files_stay_out_of_packages() {
+    let root = tmp_dir("hidden_files");
+    let d = package(&root, "game", "1.0.0", "");
+    let mut app = app_with_backend(vec![root.clone()], Box::new(gv_assets::io::SyncBackend::new()));
+    settle(&mut app);
+    // Created after mounting: plain files are picked up, hidden ones are not.
+    write(&d, ".env", "SECRET=1");
+    write(&d, ".git/config", "secret");
+    write(&d, "late/new.txt", "fresh");
+    assert_eq!(read_str(&app, "/late/new.txt"), "fresh");
+    let hidden = |app: &mut gv_core::App, path: &str| {
+        let e = app.call("assets.request", json!({"path": path, "wait": true})).unwrap_err();
+        assert_eq!(e.code, codes::NOT_FOUND, "{path}: {e:?}");
+        let info = app.call("assets.info", json!({"path": path})).unwrap();
+        assert!(info["resolution"]["error"].is_string(), "{path}: {info:#}");
+        assert!(info.get("text_preview").is_none_or(Value::is_null), "{path} leaked: {info:#}");
+    };
+    for path in ["/.env", "game:/.env", "/.git/config"] {
+        hidden(&mut app, path);
+    }
+    let e = app.call("scene.save", json!({"path": "game:/.hidden/x.scene.json"})).unwrap_err();
+    assert!(e.message.contains("hidden"), "{e:?}");
+    assert!(!d.join(".hidden").exists());
+
+    #[cfg(unix)]
+    {
+        let outside = tmp_dir("hidden_files_outside");
+        write(&outside, "secret.txt", "OUTSIDE");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), d.join("notes.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, d.join("linkdir")).unwrap();
+        for path in ["/notes.txt", "game:/notes.txt", "/linkdir/secret.txt"] {
+            hidden(&mut app, path);
+        }
+        let e = app.call("scene.save", json!({"path": "game:/linkdir/escaped.scene.json"})).unwrap_err();
+        assert!(e.message.contains("symlink"), "{e:?}");
+        assert!(!outside.join("escaped.scene.json").exists(), "wrote outside the package");
+        let e = app.call("scene.save", json!({"path": "game:/linkdir/sub/escaped.scene.json"})).unwrap_err();
+        assert!(e.message.contains("symlink"), "{e:?}");
+        assert!(!outside.join("sub").exists(), "created a folder outside the package");
+        // A plain path still saves.
+        app.call("scene.save", json!({"path": "game:/scenes/ok.scene.json"})).unwrap();
+        assert!(d.join("scenes/ok.scene.json").is_file());
+    }
+}
+
+/// assets-6: an archive whose manifest id differs from its file name fails (it cannot replace
+/// another package under an unrelated name), and same-root shadowing says why.
+#[test]
+fn archives_cannot_impersonate_other_packages() {
+    let src = tmp_dir("spoof_src");
+    let spoof = package(&src, "game", "9.9.9", "");
+    write(&spoof, "data/who.txt", "from_spoofed_archive");
+    let root = tmp_dir("spoof_root");
+    let g = package(&root, "game", "1.0.0", "");
+    write(&g, "data/who.txt", "from_folder");
+    std::fs::write(root.join("zzz_unrelated_mod.gvpk"), gvpk::pack_dir(&spoof).unwrap()).unwrap();
+    let mut app = app_with(vec![root.clone()]);
+    let p = statuses(&mut app);
+    assert_eq!(p["load_order"], json!(["game@1.0.0"]), "{p:#}");
+    let spoofed = p["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["location"].as_str().unwrap().ends_with("zzz_unrelated_mod.gvpk"))
+        .unwrap_or_else(|| panic!("{p:#}"));
+    assert_eq!(spoofed["state"], "failed", "{p:#}");
+    assert!(spoofed["error"].as_str().unwrap().contains("archive 'zzz_unrelated_mod.gvpk' contains package id 'game'"), "{p:#}");
+    assert!(spoofed["hint"].as_str().unwrap().contains("rename the archive to 'game.gvpk'"), "{p:#}");
+    assert_eq!(read_str(&app, "/data/who.txt"), "from_folder");
+
+    // A correctly named archive with the same id in the same root shadows the folder, and the
+    // hint says why (not "a later root").
+    std::fs::remove_file(root.join("zzz_unrelated_mod.gvpk")).unwrap();
+    std::fs::write(root.join("game.gvpk"), gvpk::pack_dir(&spoof).unwrap()).unwrap();
+    let mut app = app_with(vec![root.clone()]);
+    let p = statuses(&mut app);
+    assert_eq!(p["load_order"], json!(["game@9.9.9"]), "{p:#}");
+    let folder = p["packages"].as_array().unwrap().iter().find(|s| s["state"] == "shadowed").unwrap_or_else(|| panic!("{p:#}"));
+    assert!(folder["hint"].as_str().unwrap().contains("same root"), "{p:#}");
+}
+
+/// assets-10: a bare "/x" override declared by a package below the topmost provider of "/x" does
+/// not beat that provider (load order wins, as for "pkg:/x" rules), and `assets.list` /
+/// `scene.list` report the package `assets.info` resolves to.
+#[test]
+fn bare_overrides_respect_load_order_and_listings_agree_with_info() {
+    let root = tmp_dir("override_order");
+    let g = package(&root, "game", "1.0.0", "");
+    write(&g, "data/x.txt", "from_game");
+    write(&g, "data/y.txt", "y_from_game");
+    let a = package(
+        &root,
+        "amod",
+        "1.0.0",
+        "load_after = [\"game\"]\n[overrides]\n\"/data/x.txt\" = \"data/x_a.txt\"\n\"/data/y.txt\" = \"data/y_a.txt\"\n",
+    );
+    write(&a, "data/x_a.txt", "from_amod_override");
+    write(&a, "data/y_a.txt", "y_from_amod_override");
+    let b = package(&root, "bmod", "1.0.0", "load_after = [\"amod\"]\n");
+    write(&b, "data/x.txt", "from_bmod");
+    let mut app = app_with(vec![root.clone()]);
+    let p = statuses(&mut app);
+    assert_eq!(p["load_order"], json!(["game@1.0.0", "amod@1.0.0", "bmod@1.0.0"]), "{p:#}");
+    assert_eq!(read_str(&app, "/data/x.txt"), "from_bmod", "bmod is above the package that declared the rule");
+    assert_eq!(read_str(&app, "/data/y.txt"), "y_from_amod_override", "the rule still beats lower packages");
+
+    let rows = app.call("assets.list", json!({"prefix": "/data/"})).unwrap();
+    let rows = rows["items"].as_array().cloned().unwrap_or_else(|| panic!("{rows:#}"));
+    for row in &rows {
+        let info = app.call("assets.info", json!({"path": row["path"]})).unwrap();
+        assert_eq!(row["package"], info["resolution"]["package"], "list and info agree: {row:#} vs {info:#}");
+    }
+    let y = rows.iter().find(|r| r["path"] == "/data/y.txt").unwrap();
+    assert_eq!(y["package"], "amod");
+    assert_eq!(y["redirected_to"], "amod:/data/y_a.txt");
+    assert_eq!(y["overrides"], json!(["game"]));
+    let x = rows.iter().find(|r| r["path"] == "/data/x.txt").unwrap();
+    assert_eq!(x["package"], "bmod");
+    assert!(x.get("redirected_to").is_none(), "{x:#}");
+
+    // The repo's test_mod: a "core:/x" rule shows up in scene.list too.
+    let mut app = app_with(vec![repo_packages()]);
+    app.call("assets.enable_package", json!({"id": "test_mod"})).unwrap();
+    let l = app.call("scene.list", json!({})).unwrap();
+    let pair = l["prefabs"].as_array().unwrap().iter().find(|p| p["path"] == "/prefabs/pair.prefab.json").unwrap();
+    assert_eq!(pair["package"], "test_mod", "{pair:#}");
+    assert_eq!(pair["redirected_to"], "test_mod:/prefabs/long_pair.prefab.json");
+    let l = app.call("scene.list", json!({"prefix": "core:/prefabs/pair"})).unwrap();
+    assert_eq!(l["prefabs"][0]["redirected_to"], "test_mod:/prefabs/long_pair.prefab.json", "{l:#}");
 }

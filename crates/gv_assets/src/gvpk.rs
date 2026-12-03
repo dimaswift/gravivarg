@@ -22,6 +22,9 @@ use std::collections::BTreeMap;
 pub const GVPK_MAGIC: &[u8; 4] = b"GVPK";
 pub const GVPK_VERSION: u32 = 1;
 pub const HEADER_LEN: u64 = 32;
+/// Largest index a header may announce (≈ 1.3 M entries of 48 bytes). The index is read into
+/// memory at mount, so a corrupt or hostile header must not be able to ask for gigabytes.
+pub const MAX_INDEX_LEN: u64 = 64 << 20;
 
 /// Fixed-size archive header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,8 +73,14 @@ impl GvpkHeader {
                 h.version
             ));
         }
-        if h.index_offset < HEADER_LEN || h.index_len > (1 << 32) {
+        if h.index_offset < HEADER_LEN || h.index_offset.checked_add(h.index_len).is_none() {
             return Err("gvpk: corrupt header (index out of range)".into());
+        }
+        if h.index_len > MAX_INDEX_LEN {
+            return Err(format!(
+                "gvpk: corrupt header (index of {} bytes exceeds the {MAX_INDEX_LEN}-byte limit); re-pack the archive",
+                h.index_len
+            ));
         }
         Ok(h)
     }

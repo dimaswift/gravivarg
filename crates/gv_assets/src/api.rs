@@ -191,6 +191,9 @@ pub(crate) fn register(app: &mut App) {
                         if !f.shadows.is_empty() {
                             row["overrides"] = json!(f.shadows);
                         }
+                        if let Some(to) = &f.redirected_to {
+                            row["redirected_to"] = json!(to);
+                        }
                         if let Some(i) = info {
                             row["generation"] = json!(i.generation);
                         }
@@ -264,6 +267,11 @@ pub(crate) fn register(app: &mut App) {
             parse_path(&p.path)?;
             let mut a = assets_mut(app)?;
             let id = if p.wait {
+                if app.running_stage().is_none() {
+                    // Control plane: a file edited on disk since it was loaded is re-read (also
+                    // with hot reload off); inside a stage the cached data stays (determinism).
+                    a.refresh_if_changed(&p.path);
+                }
                 a.request(&p.path, p.priority).map_err(ApiError::invalid)?;
                 a.load_now(&p.path).map_err(asset_err)?
             } else {

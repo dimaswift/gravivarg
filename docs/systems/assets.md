@@ -44,14 +44,20 @@ Unknown keys are rejected, with an error that names the key.
 
 **Version requirements** follow Cargo syntax: `*`, `=1.2.3`, `>1`, `>=1.2`, `<2`, `<=1.2.3`,
 `~1.2` and `^1.2`. A bare `1.2` means `^1.2`. A comma means AND, as in `>=1.0, <2`.
+Versions order by semver precedence: a pre-release sorts below its release (`0.2.0-dev <
+0.2.0`, so `>=0.2` and `^0.2` reject it) and `+build` is ignored. Unlike Cargo, a pre-release
+is not restricted to comparators naming its own triple: `>=0.1` and `*` accept `0.2.0-dev`, so a
+`-dev` engine still loads packages written for older engines.
 
 **Resolution** (`package::resolve`) is deterministic. It depends only on the root order and on
 the order in which packages are discovered (sorted by name inside each root). The steps are:
 
-1. Packages are scanned. A broken `package.toml`, or an `id` that differs from the folder name,
-   makes that package **failed**.
-2. When the same id appears in more than one root, the later root wins. The earlier package is
-   marked **shadowed**.
+1. Packages are scanned. A broken `package.toml`, or an `id` that differs from the folder name
+   or the archive's file name (`<id>.gvpk`), makes that package **failed**. An archive can
+   therefore not replace another package under an unrelated file name.
+2. When the same id appears more than once, the later one wins: a later root, or within one
+   root the archive (archives are scanned after folders). The other is marked **shadowed**, and
+   its hint says which case applied.
 3. The `enabled` flag comes from the config (`AssetsConfig::packages` or
    `assets.enable_package`), falling back to the manifest. A disabled package is **disabled**.
    A package that does not meet the engine requirement is **failed**.
@@ -74,7 +80,12 @@ the start scene and the main scripts.
   so a mod that ships `/prefabs/marker.prefab.json` replaces core's copy (an implicit
   override).
 - `[overrides]` adds explicit redirects. A rule keyed on `"core:/x"` also applies to `"/x"`
-  whenever core is the topmost provider of `/x`. Rules can chain up to 8 hops, and loops are cut.
+  whenever core is the topmost provider of `/x`. A rule keyed on a bare `"/x"` applies unless a
+  package loaded *after* the rule's author ships `/x` itself: load order wins for both kinds of
+  rule. Rules can chain up to 8 hops, and loops are cut.
+- `assets.list` and `scene.list` report the package that actually serves each path (the same
+  answer as `assets.info`). A redirected path also has `redirected_to` (the served
+  package-qualified file), and the providers it hides are in `overrides`.
 - `assets.info {path}` shows how a path resolves: the canonical path, the providing package and
   its version, the source (`dir` or `archive`), the location and byte range, the overrides
   applied, and every package that provides the path.
@@ -90,7 +101,7 @@ All reads go through `io::IoBackend`. A request is submitted, and its completion
 |---|---|---|
 | `ThreadPoolBackend` (`"threads"`) | native default | `clamp(cores-1, 1, 4)` workers read the file **and decode it** off the main thread, then return results over a channel. |
 | `SyncBackend` (`"sync"`) | wasm default, tests | Reads inside `poll` on the main thread. Works with MEMFS, NODERAWFS and preloaded files. |
-| `web_fetch_backend(base_url)` (`"web_fetch"`) | browser, opt in | `fetch()` with `Range` requests and `AbortController` through `js/gv_io.js`. Completions are queued by JS and drained by `poll`. Decoding runs in `poll` under the decode budget. |
+| `web_fetch_backend(base_url)` (`"web_fetch"`) | browser, opt in | `fetch()` with `Range` requests and `AbortController` through `js/gv_io.js`. Completions are queued by JS and drained by `poll`. Decoding runs in `poll` under the decode budget. Locations are percent-encoded (`io::web_url`), so `#`, `?`, `%` and spaces in file names stay part of the path; an empty range (an empty archive entry) completes without a request. |
 
 **Browser build.** Enable the fetch backend in the browser build like this:
 
@@ -138,7 +149,10 @@ server.
   and at least one decode always runs.
 - **Memory budget.** Once more than `memory_budget` bytes (256 MiB) of decoded data are cached,
   `poll` evicts the least recently used ready assets that are not pinned and not Critical.
-  `generation(id)` survives eviction.
+  Assets used since the previous poll (requested, read through `data`/`bytes`/`mesh`..., or just
+  loaded) are in use and are not evicted, so a working set larger than the budget does not
+  reload every frame; a one-time warning says to raise the budget instead. `generation(id)`
+  survives eviction.
 - **Cancellation.** `cancel(id)` and `assets.cancel` drop a queued or in-flight load, or drop
   cached data.
 - **Generations.** A counter is bumped every time an asset's data is replaced, by a load,
@@ -152,13 +166,31 @@ server.
   visible until the new data is decoded. Then the generation is bumped and the change is
   logged. A broken edit keeps the previous version and reports the error in `assets.info`.
   `assets.reload {}` rescans the packages too, and `assets.reload {path}` reloads Critical files
-  synchronously on sync backends. **Determinism:** the watcher sees an edit at a wall-clock
-  moment, so the tick it lands on depends on timing; that is why the engine keeps it off for
-  hashed, scripted and agent runs. Explicit reloads land exactly between the calls.
+  synchronously on sync backends. A load that *failed* (corrupt file, decode error) is retried
+  by the sweep and by `assets.reload {}` once its file changes or resolves differently
+  (`force: true` retries every failed load); its hint says so. **Determinism:** the watcher sees
+  an edit at a wall-clock moment, so the tick it lands on depends on timing; that is why the
+  engine keeps it off for hashed, scripted and agent runs. Explicit reloads land exactly between
+  the calls.
+- **Edits without hot reload.** With hot reload off (release native, wasm/node, agent runs),
+  control-plane reads still see a file edited on disk since it was cached: `scene.load`/
+  `scene.spawn` outside ticks, `assets.request {wait: true}` and `script.reload` call
+  `refresh_if_changed(path)`, which compares the stamp and re-reads synchronously (sync backends;
+  a broken edit keeps the old data, like hot reload). Inside a tick the cached data is used
+  unchanged (determinism). `load_now` and the IO workers take the stamp before reading, so an
+  edit that lands during a read is seen by the next check.
+- **Remounts.** After a remount every cached entry is re-resolved. A load or reload in flight
+  against a provider that is no longer the resolution is cancelled and restarted from the new
+  one (e.g. a mod enabled and disabled again before its override finished loading); one that no
+  longer resolves fails. A failed load that now resolves differently is retried.
 - **In-memory assets.** `insert_bytes`, `insert_mesh`, `insert_collider` and `insert_part` hold
   procedural or test data. These assets are never evicted or reloaded.
 - `write_file("pkg:/path", bytes)` writes atomically (temp file + rename) into a folder package.
-  `scene.save` uses it. The file table and any cached copy are refreshed at once.
+  `scene.save` uses it. The file table and any cached copy are refreshed at once. It refuses
+  hidden ('.'-prefixed) segments and never writes through a symlinked folder.
+- **Files created after mounting** are picked up on sync backends (`resolve_fresh`), but only
+  when the mount walk would have listed them: no hidden segment, no symlink anywhere below the
+  package folder, a regular file at the end. A link inside a mod cannot expose files outside it.
 
 ## Loading gate
 
@@ -229,7 +261,13 @@ Decoders never panic on bad input; `decode_guarded` turns a panic into an error 
   without a material gets `pm/default`.
 - Helper nodes and meshes named `col.*`, `collider_*` or `ref_*` are skipped.
 - External buffers and sparse accessors are rejected.
-- All math is plain f64, so the output is bit-identical natively and in wasm.
+- All math is plain f64, so the output is bit-identical natively and in wasm. JSON integers
+  (indices, counts, offsets, strides) above `u32::MAX` are rejected with the same error on both
+  platforms; they are never truncated to wasm32's 32-bit `usize`.
+- Output is capped, counting every instance of a mesh that several nodes reference:
+  `glb::MAX_VERTICES` (4 Mi), `glb::MAX_INDICES` (12 Mi) and `glb::MAX_WORK` (32 Mi accessor
+  elements read). A small file that instances one mesh thousands of times fails with
+  "decoded mesh would exceed ..." instead of allocating gigabytes.
 
 ## GVPK archives
 
@@ -250,7 +288,9 @@ The layout is designed for HTTP Range access:
 - Reading in memory: `GvpkArchive::from_bytes(..).get(path)`.
 
 A corrupt archive fails its package with an error that names the problem, such as a hash
-mismatch.
+mismatch. The header's `index_len` is capped at `gvpk::MAX_INDEX_LEN` (64 MiB), and every range
+read is checked against the real file length before a buffer is allocated, so a damaged or
+hostile header cannot size a multi-GiB read (or panic on wasm32).
 
 ## Scenes and prefabs (`scene` module)
 
@@ -324,6 +364,13 @@ mismatch.
   - `resources: ["physics.Settings", ...]` adds those resources' full JSON values to the
     scene's `"resources"` (entity ids in them become `"@name"` too). Opaque or unknown names are
     errors (with `similar`).
+  - with `with`, every live entity the saved ones reference is saved too, transitively
+    (`include_referenced`, default true when `with` is given; e.g. the bodies of saved
+    `physics.Joint`s), so the file has no raw ids;
+  - references that still point outside the saved set (opted out, or already dead) are
+    written as raw ids, which would bind to whatever entity has that id when loaded. The reply
+    lists them as `dangling: [{entity, name, component | resource, pointer, id, alive}]` plus a
+    `warnings` line, also for `dry_run`.
   
   The file is written into a **folder** package (`"core:/scenes/x.scene.json"`; native or sync
   backends only). `dry_run: true` returns the JSON and works everywhere. Saving and then loading
@@ -342,9 +389,10 @@ mismatch.
 | `assets.stats {}` | read | counters: states, bytes cached vs budget, in flight, decode ms, evictions, hot reloads |
 | `assets.enable_package {id, enabled?}` | mutates, control-only | enable or disable a package and remount (refused inside a stage) |
 | `scene.load {path, clear?}` | mutates | instantiate a scene (entities, prefab instances, resource patches) |
-| `scene.save {path, with?, exclude?, resources?, dry_run?}` | mutates | write entities (and chosen resources) as a scene into a package folder |
+| `scene.save {path, with?, exclude?, resources?, dry_run?, include_referenced?}` | mutates | write entities (and chosen resources) as a scene into a package folder; reports `dangling` raw-id references |
 | `scene.spawn {prefab, at?, name?, vars?}` | mutates | instantiate a prefab; returns `root` and every entity |
-| `scene.list {prefix?}` | read | scenes, prefabs (with overrides), start scene, pending loads, recently failed loads (`failed_loads`: path, error, hint) |
+| `scene.list {prefix?}` | read | scenes, prefabs (serving package, overrides, `redirected_to`), start scene, pending loads, recently failed loads (`failed_loads`: path, error, hint) |
+| `scene.prefab_info {prefab}` | read | a prefab's doc, vars (defaults; `null` = required), anchors, components and child entities; for a cooked part (`<pkg>:/parts/<stem>.part.json`) also its mass, anchors and design `parameters` (gear `N` teeth, `module`, pitch radius `rp`, ...). The part is omitted inside ticks (it may be a file created after mounting, which is not preloaded) |
 
 All parameter structs use `deny_unknown_fields`. Every error carries `data.hint`, and
 `data.similar` where it helps.
@@ -461,7 +509,9 @@ Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --noc
   - A saved resource is written whole and loaded as a merge patch: every field is set, but map
     entries the target has and the saved value lacks survive (a merge patch cannot say
     "replace"). Structs with fixed fields round-trip exactly.
-  - References are detected as strings shaped like an `Entity` (`"<n>v<g>"`).
+  - References are detected as strings shaped like an `Entity` (`"<n>v<g>"`). Loading does
+    not reject raw ids: a label such as `"3v3"` is indistinguishable from one, so the save
+    side reports them (`dangling`) instead.
 - **The world fallback for `"@name"` must be unique.** Multiple entities with the same name are
   an error, not a guess.
 - **Two decode paths on native.** The thread pool decodes off the main thread, so the decode

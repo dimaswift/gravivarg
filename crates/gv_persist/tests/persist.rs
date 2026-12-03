@@ -1,7 +1,7 @@
 //! gv_persist integration tests. Run natively (`cargo test -p gv_persist`) and under node
 //! (`cargo wtest -p gv_persist`, NODERAWFS): the golden hash must match on both.
 use gv_core::{App, Component, JsonSchema, Rng, Stage, Transform2D, codes, json};
-use gv_persist::{DirStorage, MemoryStorage, Persist, PersistPlugin, Storage, format};
+use gv_persist::{DirStorage, MemoryStorage, Persist, PersistPlugin, Storage, StorageError, StoredFile, format};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -145,8 +145,10 @@ fn list_info_delete_and_errors() {
         assert_eq!(e.code, codes::INVALID_PARAMS, "{bad:?}");
         assert!(e.data["hint"].is_string());
     }
-    let e = app.call("save.write", json!({"name": "autosave"})).unwrap_err();
-    assert!(e.message.contains("reserved"), "{e:?}");
+    for reserved in ["autosave", "AutoSave-1"] {
+        let e = app.call("save.write", json!({"name": reserved})).unwrap_err();
+        assert!(e.message.contains("reserved"), "{e:?}");
+    }
     let e = app.call("save.write", json!({"name": "x", "thumbnail": "aGVsbG8="})).unwrap_err();
     assert!(e.message.contains("PNG"), "{e:?}");
     let e = app.call("save.write", json!({"name": "x", "lable": "typo"})).unwrap_err();
@@ -190,6 +192,7 @@ fn dir_backend_persists_across_sessions() {
     let h = app.state_hash_hex();
     let r = app.call("save.write", json!({"name": "slot1"})).unwrap();
     assert!(r["location"].as_str().unwrap().ends_with("saves/slot1.gvsave"), "{r:#}");
+    assert_eq!((r["persistent"].clone(), r["durable"].clone()), (json!(true), json!(true)), "{r:#}");
     app.call("settings.set", json!({"key": "audio.master_volume", "value": 0.25})).unwrap();
 
     let file = dir.join("saves/slot1.gvsave");
@@ -205,7 +208,9 @@ fn dir_backend_persists_across_sessions() {
     app2.world.register::<Spin>("test spin");
     app2.add_plugin(plugin());
     let l = app2.call("save.list", json!({})).unwrap();
-    assert_eq!(l["storage"], if cfg!(target_os = "emscripten") { "idbfs" } else { "dir" });
+    assert_eq!(l["storage"], "dir", "native, and wasm under node (host disk)");
+    assert_eq!(l["persistent"], true);
+    assert_eq!(l["flushed"], true);
     assert_eq!(l["saves"][0]["name"], "slot1");
     app2.call("save.load", json!({"name": "slot1"})).unwrap();
     assert_eq!(app2.state_hash_hex(), h);
@@ -227,7 +232,7 @@ fn saves_inside_ticks_are_queued_and_loads_refused() {
     });
     frames(&mut app, 4);
     assert!(app.call("save.info", json!({"name": "from_tick"})).is_err(), "not written yet");
-    frames(&mut app, 1); // tick 4 runs the system, then the Frame stage writes the save
+    frames(&mut app, 1); // tick 4 runs the system; the save is written right after that tick
     let r = results.borrow();
     assert_eq!(r[0].as_ref().unwrap()["queued"], true);
     let e = r[1].as_ref().unwrap_err();
@@ -240,6 +245,162 @@ fn saves_inside_ticks_are_queued_and_loads_refused() {
     assert_eq!(i["header"]["tick"], 5, "snapshot taken after the tick completed");
     assert_eq!(i["header"]["state_hash"], h);
     assert_eq!(i["header"]["label"], "scripted");
+}
+
+/// A save requested inside a tick holds that tick's state even when many ticks run without a
+/// Frame stage in between (`sim.step {ticks: N}`, headless batches).
+#[test]
+fn tick_saves_are_written_at_the_end_of_their_tick() {
+    let (mut app, _) = mem_app();
+    app.add_system(Stage::Tick, "test.saver", 200, |app| {
+        if app.world.tick == 4 {
+            app.call("save.write", json!({"name": "q", "label": "checkpoint"})).unwrap();
+            app.call("save.autosave", json!({"now": true})).unwrap();
+        }
+    });
+    app.step(5);
+    let h5 = app.state_hash_hex();
+    app.step(95); // no Frame stage at all
+    let i = app.call("save.info", json!({"name": "q"})).unwrap();
+    assert_eq!(i["header"]["tick"], 5, "the state right after the requesting tick, not tick 100");
+    assert_eq!(i["header"]["state_hash"], h5);
+    let a = app.call("save.info", json!({"name": "autosave"})).unwrap();
+    assert_eq!(a["header"]["tick"], 5);
+    assert_eq!(a["header"]["label"], "autosave at tick 5");
+    assert_eq!(app.call("save.list", json!({})).unwrap()["queued"], json!([]));
+    // Errors that can be known when asking are returned to the caller inside the tick too.
+    let mut app2 = mem_app().0;
+    let errs: Rc<RefCell<Vec<gv_core::ApiError>>> = Rc::default();
+    let out = errs.clone();
+    app2.add_system(Stage::Tick, "test.saver", 200, move |app| {
+        if app.world.tick == 1 {
+            out.borrow_mut().push(app.call("save.write", json!({"name": "q", "label": "x".repeat(2000)})).unwrap_err());
+        }
+    });
+    app2.step(3);
+    assert_eq!(errs.borrow()[0].code, codes::INVALID_PARAMS);
+}
+
+/// Labels and thumbnails the reader would refuse are refused by the writer, before the
+/// previous save of that name is replaced.
+#[test]
+fn oversized_labels_and_thumbnails_are_refused() {
+    let (mut app, _) = mem_app();
+    app.step(3);
+    app.call("save.write", json!({"name": "big", "label": "first"})).unwrap();
+    let e = app.call("save.write", json!({"name": "big", "label": "x".repeat(format::MAX_LABEL_LEN + 1)})).unwrap_err();
+    assert_eq!(e.code, codes::INVALID_PARAMS, "{e:?}");
+    assert!(e.data["hint"].is_string());
+    app.call("save.write", json!({"name": "ok", "label": "é".repeat(format::MAX_LABEL_LEN)})).unwrap();
+    // A renderer-provided thumbnail over the limit is dropped (with a warning), not saved.
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(format::MAX_THUMBNAIL_LEN + 1, 7);
+    gv_persist::set_thumbnail(&app, Some(png));
+    app.call("save.write", json!({"name": "thumb"})).unwrap();
+    assert_eq!(app.call("save.info", json!({"name": "thumb"})).unwrap()["thumbnail_bytes"], 0);
+    // The Rust API checks the same limits.
+    let mut req = gv_persist::SaveRequest::new("rust");
+    req.thumbnail = Some(vec![0x89; 10]);
+    assert_eq!(gv_persist::write_save(&mut app, req).unwrap_err().code, codes::INVALID_PARAMS, "not a PNG");
+    let req = gv_persist::SaveRequest::new("rust").label(&"x".repeat(format::MAX_LABEL_LEN + 1));
+    assert_eq!(gv_persist::write_save(&mut app, req).unwrap_err().code, codes::INVALID_PARAMS);
+    // Every save that was written loads.
+    for name in ["big", "ok", "thumb"] {
+        app.call("save.load", json!({"name": name})).unwrap();
+    }
+    let r = app.call("save.load", json!({"name": "big"})).unwrap();
+    assert_eq!(r["label"], "first", "the good save was not replaced");
+}
+
+/// Names that differ only in case are one file on macOS/Windows and two in memory/IndexedDB:
+/// every backend refuses the case variant, and loads need the exact name.
+#[test]
+fn case_variant_save_names_are_refused_on_every_backend() {
+    let dir = tmp_dir("case_names");
+    let backends: Vec<Box<dyn Storage>> = vec![Box::new(MemoryStorage::new()), Box::new(DirStorage::new(&dir))];
+    for storage in backends {
+        let mut app = demo_app(storage, PersistPlugin::default());
+        app.step(2);
+        app.call("save.write", json!({"name": "slot", "label": "first"})).unwrap();
+        let e = app.call("save.write", json!({"name": "Slot", "label": "second"})).unwrap_err();
+        assert_eq!(e.code, codes::INVALID_PARAMS, "{e:?}");
+        assert_eq!(e.data["existing"], "slot");
+        assert!(e.data["hint"].as_str().unwrap().contains("\"slot\""), "{e:?}");
+        let e = app.call("save.load", json!({"name": "SLOT"})).unwrap_err();
+        assert_eq!(e.code, codes::NOT_FOUND, "{e:?}");
+        assert_eq!(e.data["similar"], json!(["slot"]));
+        let e = app.call("save.delete", json!({"name": "SLOT"})).unwrap_err();
+        assert_eq!(e.code, codes::NOT_FOUND, "{e:?}");
+        let l = app.call("save.list", json!({})).unwrap();
+        assert_eq!(l["saves"].as_array().unwrap().len(), 1);
+        assert_eq!(l["saves"][0]["header"]["label"], "first");
+        app.call("save.write", json!({"name": "slot", "label": "again"})).unwrap();
+    }
+}
+
+/// Memory storage whose writes can be made to fail (disk full, quota).
+#[derive(Clone)]
+struct Flaky {
+    inner: MemoryStorage,
+    fail: Rc<std::cell::Cell<bool>>,
+}
+impl Storage for Flaky {
+    fn name(&self) -> &'static str {
+        "flaky"
+    }
+    fn location(&self) -> String {
+        "flaky".into()
+    }
+    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.read(key)
+    }
+    fn write(&mut self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        if self.fail.get() {
+            return Err(StorageError::new("disk full", "free some space"));
+        }
+        self.inner.write(key, bytes)
+    }
+    fn delete(&mut self, key: &str) -> Result<bool, StorageError> {
+        self.inner.delete(key)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<bool, StorageError> {
+        self.inner.rename(from, to)
+    }
+    fn list(&self, dir: &str) -> Result<Vec<StoredFile>, StorageError> {
+        self.inner.list(dir)
+    }
+}
+
+#[test]
+fn failed_autosave_keeps_the_existing_slots() {
+    let flaky = Flaky { inner: MemoryStorage::new(), fail: Rc::default() };
+    let mut app = demo_app(Box::new(flaky.clone()), PersistPlugin { autosave_keep: 3, ..PersistPlugin::default() });
+    for _ in 0..3 {
+        app.step(10);
+        app.call("save.autosave", json!({"now": true})).unwrap();
+    }
+    let ticks = |app: &mut App| -> Vec<(String, u64)> {
+        let l = app.call("save.list", json!({})).unwrap();
+        let mut v: Vec<(String, u64)> = l["saves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["name"].as_str().unwrap().to_string(), s["header"]["tick"].as_u64().unwrap()))
+            .collect();
+        v.sort();
+        v
+    };
+    let before = ticks(&mut app);
+    assert_eq!(before, [("autosave".into(), 30), ("autosave-1".into(), 20), ("autosave-2".into(), 10)]);
+    flaky.fail.set(true);
+    app.step(10);
+    let e = app.call("save.autosave", json!({"now": true})).unwrap_err();
+    assert!(e.message.contains("disk full"), "{e:?}");
+    assert_eq!(ticks(&mut app), before, "nothing rotated, nothing lost");
+    assert!(flaky.inner.list("saves").unwrap().iter().all(|f| f.key.ends_with(".gvsave")), "no staging leftovers");
+    flaky.fail.set(false);
+    app.call("save.autosave", json!({"now": true})).unwrap();
+    assert_eq!(ticks(&mut app), [("autosave".into(), 40), ("autosave-1".into(), 30), ("autosave-2".into(), 20)]);
 }
 
 #[test]
@@ -332,6 +493,23 @@ fn missing_and_mismatched_packages_warn_and_keep_orphans() {
     let r = d.call("save.load", json!({"name": "modded"})).unwrap();
     assert_eq!(r["version_mismatches"], json!([["core", "1.0.0", "2.0.0"]]), "{r:#}");
     assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("v1.0.0 when saved")));
+
+    // The mod is not in any package root: enabling it cannot work; say how to add the folder.
+    let root3 = tmp_dir("mods_core_only");
+    packages(&root3, "1.0.0");
+    std::fs::remove_dir_all(root3.join("modx")).unwrap();
+    let mut e = modded_app(&root3, false, &storage);
+    let r = e.call("save.load", json!({"name": "modded"})).unwrap();
+    let w = r["warnings"][0].as_str().unwrap();
+    assert!(w.contains("not in any package root") && w.contains("--packages") && !w.contains("enable_package"), "{w}");
+
+    // The mod is there but broken: say so instead of suggesting to enable it.
+    std::fs::create_dir_all(root3.join("modx")).unwrap();
+    std::fs::write(root3.join("modx/package.toml"), "[package\nid = ").unwrap();
+    let mut f = modded_app(&root3, true, &storage);
+    let r = f.call("save.load", json!({"name": "modded"})).unwrap();
+    let w = r["warnings"][0].as_str().unwrap();
+    assert!(w.contains("failed to load") && w.contains("assets.packages"), "{w}");
 }
 
 #[test]
@@ -388,17 +566,34 @@ fn golden_save_restore_hash_matches_across_platforms() {
 const GOLDEN: &str = "f39d211660c0acfe";
 
 /// The browser backend's code path under node: IDBFS is skipped (NODERAWFS host dir), the
-/// readiness protocol and flushes still run.
+/// readiness protocol, write bookkeeping and flushes still run.
 #[cfg(target_os = "emscripten")]
 #[test]
 fn idbfs_storage_under_node() {
     let dir = tmp_dir("idbfs");
-    let mut s = gv_persist::default_storage(Some(dir.clone()));
+    let mut s = gv_persist::storage::IdbfsStorage::new(&dir);
     assert_eq!(s.name(), "idbfs");
     assert!(s.ready());
     s.write("saves/a.gvsave", b"x").unwrap();
     s.flush().unwrap();
     assert!(s.take_warnings().is_empty());
+    assert!(s.flushed());
+    assert!(!s.persistent(), "no IndexedDB under node");
     assert_eq!(s.list("saves").unwrap().len(), 1);
     assert_eq!(std::fs::read(dir.join("saves/a.gvsave")).unwrap(), b"x", "host file via NODERAWFS");
+}
+
+/// Under node the default storage is the host disk (like the native binary), not an in-memory
+/// "/gravivarg" that vanishes at exit.
+#[cfg(target_os = "emscripten")]
+#[test]
+fn default_storage_under_node_is_the_host_disk() {
+    let dir = tmp_dir("node_default");
+    let mut s = gv_persist::default_storage(Some(dir.clone()));
+    assert_eq!(s.name(), "dir");
+    assert!(s.persistent() && s.flushed());
+    assert!(s.take_warnings().is_empty());
+    s.write("saves/a.gvsave", b"y").unwrap();
+    assert_eq!(std::fs::read(dir.join("saves/a.gvsave")).unwrap(), b"y");
+    assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| e.file_name() != ".gv_host_probe"), "probe removed");
 }

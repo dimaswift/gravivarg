@@ -306,6 +306,23 @@ pub(crate) fn register(app: &mut App) {
             if let Some(src) = &p.src {
                 check_src(src)?;
             }
+            // Re-read script files edited on disk first, so this works with file watching off
+            // (release native, wasm/node) too.
+            let srcs: Vec<String> = match &p.src {
+                Some(src) => vec![src.clone()],
+                None => {
+                    let mut v: Vec<String> = app.world.store::<Script>().iter().map(|(_, s)| s.src.clone()).collect();
+                    v.extend(app.world.resource::<Mods>().mods.iter().map(|m| m.src.clone()));
+                    v.sort();
+                    v.dedup();
+                    v
+                }
+            };
+            if let Some(mut a) = app.world.runtime_mut::<gv_assets::Assets>() {
+                for src in &srcs {
+                    a.refresh_if_changed(src);
+                }
+            }
             let seq_before = app.world.runtime::<ScriptDiag>().map_or(0, |d| d.next_seq);
             let ok = with_vm(app, |app, vm| runtime::refresh(app, vm, p.src.as_deref(), p.src.is_none())).ok_or_else(vm_busy)?;
             let d = app.world.runtime::<ScriptDiag>();

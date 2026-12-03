@@ -1,11 +1,14 @@
 //! Storage backends: one small key/value-file trait, three implementations.
 //!
-//! - [`DirStorage`] (native): files under a data directory; atomic writes (temp file + fsync +
-//!   rename), so a crash never leaves a half-written save.
-//! - [`IdbfsStorage`] (emscripten): a [`DirStorage`] on an IDBFS mount. Startup populates the
-//!   mount from IndexedDB asynchronously (`ready()` is false until then); writes are flushed with
-//!   `FS.syncfs(false)` once per frame. Needs `-lidbfs.js` at link time; without it, or under node
-//!   (tests use NODERAWFS host directories), it falls back to the plain file system with a warning.
+//! - [`DirStorage`] (native, and wasm under node): files under a data directory; atomic writes
+//!   (unique temp file + fsync + rename), so a crash never leaves a half-written save and two
+//!   engines sharing the directory never write into each other's temp file.
+//! - [`IdbfsStorage`] (browser): a [`DirStorage`] on an IDBFS mount. Startup populates the mount
+//!   from IndexedDB asynchronously (`ready()` is false until then); every write starts an
+//!   `FS.syncfs(false)` right away (re-armed while one is running), `pagehide` and
+//!   `visibilitychange` to hidden sync too, and `flushed()` says when IndexedDB has everything.
+//!   Needs `-lidbfs.js` at link time; without it the saves only last until the page closes
+//!   (`persistent()` is false, with a warning).
 //! - [`MemoryStorage`]: in-process map (tests, tools). Clones share the same map.
 //!
 //! Keys are `/`-separated relative paths (`"saves/slot1.gvsave"`, `"settings.json"`), validated by
@@ -82,6 +85,15 @@ pub trait Storage {
     fn flush(&mut self) -> Result<(), StorageError> {
         Ok(())
     }
+    /// Whether data survives the process / page (false: memory only).
+    fn persistent(&self) -> bool {
+        true
+    }
+    /// Whether every completed write has reached durable storage. Native writes are durable when
+    /// they return; the browser syncs to IndexedDB asynchronously after the write.
+    fn flushed(&self) -> bool {
+        true
+    }
     /// Problems reported asynchronously since the last call (failed browser flushes).
     fn take_warnings(&mut self) -> Vec<String> {
         Vec::new()
@@ -115,6 +127,9 @@ impl Storage for MemoryStorage {
     }
     fn location(&self) -> String {
         "memory".into()
+    }
+    fn persistent(&self) -> bool {
+        false
     }
     fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(self.files.borrow().get(key).map(|(b, _)| b.clone()))
@@ -154,10 +169,15 @@ impl Storage for MemoryStorage {
 /// Files under a root directory (created on first write).
 pub struct DirStorage {
     root: PathBuf,
+    /// Why this directory is not on a durable disk (wasm under node without a host mount).
+    volatile: Option<String>,
+    warned: bool,
 }
+/// Makes temp file names unique within the process (the pid makes them unique across engines).
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 impl DirStorage {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        DirStorage { root: root.into() }
+        DirStorage { root: root.into(), volatile: None, warned: false }
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -202,11 +222,21 @@ impl Storage for DirStorage {
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir).map_err(|e| StorageError::io("create directory", dir, e))?;
         }
-        let tmp = p.with_extension(format!("{}.tmp", p.extension().and_then(|e| e.to_str()).unwrap_or("")));
-        let mut f = std::fs::File::create(&tmp).map_err(|e| StorageError::io("create", &tmp, e))?;
-        f.write_all(bytes).map_err(|e| StorageError::io("write", &tmp, e))?;
-        f.sync_all().map_err(|e| StorageError::io("sync", &tmp, e))?;
+        // A temp name of our own (pid + counter, created exclusively): two engines writing the
+        // same key never truncate or rename each other's temp file; the last rename wins whole.
+        let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = p.file_name().map_or_else(|| "file".into(), |f| f.to_string_lossy().into_owned());
+        let tmp = p.with_file_name(format!("{file}.{}.{n}.tmp", std::process::id()));
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| StorageError::io("create", &tmp, e))?;
+        let r = f
+            .write_all(bytes)
+            .map_err(|e| StorageError::io("write", &tmp, e))
+            .and_then(|()| f.sync_all().map_err(|e| StorageError::io("sync", &tmp, e)));
         drop(f);
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         std::fs::rename(&tmp, &p).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             StorageError::io("rename into", &p, e)
@@ -247,6 +277,18 @@ impl Storage for DirStorage {
         }
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
+    }
+    fn persistent(&self) -> bool {
+        self.volatile.is_none()
+    }
+    fn take_warnings(&mut self) -> Vec<String> {
+        match &self.volatile {
+            Some(w) if !self.warned => {
+                self.warned = true;
+                vec![w.clone()]
+            }
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -301,11 +343,12 @@ mod idbfs {
     /// Browser persistence: [`DirStorage`] on an IDBFS mount, flushed with `FS.syncfs`.
     ///
     /// State lives in `globalThis.__gv_persist` (JS): `ready` = 0 populating, 1 ready (IDBFS),
-    /// 2 ready (no IDBFS: node or not linked), -1 failed; `flushing`, `error`.
+    /// 2 ready (no IDBFS: node or not linked), -1 failed; `error`. Durability: `gen` counts
+    /// completed writes, `synced` is the last `gen` IndexedDB has; `sync()` starts an
+    /// `FS.syncfs(false)` unless one is running (then `again` re-arms it from the callback).
     pub struct IdbfsStorage {
         dir: DirStorage,
         state: i32,
-        dirty: bool,
         warned: bool,
     }
 
@@ -317,19 +360,43 @@ mod idbfs {
             let d = dir.display().to_string().replace('\\', "/").replace('"', "");
             run(&format!(
                 r#"(function(){{try{{
-  var g = globalThis.__gv_persist || (globalThis.__gv_persist = {{mounts: {{}}, ready: 0, flushing: 0, error: ""}});
+  var g = globalThis.__gv_persist || (globalThis.__gv_persist = {{mounts: {{}}, ready: 0, flushing: 0, error: "", gen: 0, synced: 0, again: 0}});
   if (g.mounts["{d}"]) return;
   g.mounts["{d}"] = true;
   var node = (typeof ENVIRONMENT_IS_NODE != "undefined") && ENVIRONMENT_IS_NODE;
   var idb = (typeof FS != "undefined") && FS.filesystems && FS.filesystems.IDBFS;
   if (node || !idb) {{ g.ready = 2; g.error = node ? "" : "IDBFS not linked (-lidbfs.js): saves last until the page is closed"; return; }}
+  g.sync = function () {{
+    if (g.ready !== 1) return;
+    if (g.flushing) {{ g.again = 1; return; }}
+    if (g.synced >= g.gen) return;
+    var target = g.gen;
+    g.flushing = 1; g.again = 0;
+    try {{
+      FS.syncfs(false, function (err) {{
+        g.flushing = 0;
+        if (err) {{ g.flush_error = "IndexedDB write failed: " + err; return; }}
+        if (target > g.synced) g.synced = target;
+        if (g.again || g.synced < g.gen) g.sync();
+      }});
+    }} catch (e) {{ g.flushing = 0; g.flush_error = String(e); }}
+  }};
+  if (typeof addEventListener == "function") addEventListener("pagehide", function () {{ g.sync(); }});
+  if (typeof document != "undefined") document.addEventListener("visibilitychange", function () {{ if (document.visibilityState == "hidden") g.sync(); }});
   try {{ FS.mkdirTree("{d}"); }} catch (e) {{}}
   FS.mount(idb, {{}}, "{d}");
   g.ready = 0;
-  FS.syncfs(true, function (err) {{ if (err) {{ g.ready = -1; g.error = "IndexedDB load failed: " + err; }} else {{ g.ready = 1; }} }});
+  FS.syncfs(true, function (err) {{ if (err) {{ g.ready = -1; g.error = "IndexedDB load failed: " + err; }} else {{ g.ready = 1; g.sync(); }} }});
 }}catch(e){{ var g2 = globalThis.__gv_persist || (globalThis.__gv_persist = {{}}); g2.ready = -1; g2.error = String(e); }}}})()"#
             ));
-            IdbfsStorage { dir: DirStorage::new(dir), state: 0, dirty: false, warned: false }
+            IdbfsStorage { dir: DirStorage::new(dir), state: 0, warned: false }
+        }
+        /// A write completed: count it and start syncing to IndexedDB now (not at the end of the
+        /// frame: the page may be closed or hidden before that).
+        fn wrote(&self) {
+            if self.state == 1 {
+                run("(function(){var g = globalThis.__gv_persist; if (g) { g.gen = (g.gen | 0) + 1; if (g.sync) g.sync(); }})()");
+            }
         }
         fn not_ready(&self) -> StorageError {
             StorageError::new("browser storage is still loading saved data from IndexedDB", "retry after the next frame")
@@ -379,19 +446,23 @@ mod idbfs {
         fn write(&mut self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
             self.check()?;
             self.dir.write(key, bytes)?;
-            self.dirty = true;
+            self.wrote();
             Ok(())
         }
         fn delete(&mut self, key: &str) -> Result<bool, StorageError> {
             self.check()?;
             let r = self.dir.delete(key)?;
-            self.dirty |= r;
+            if r {
+                self.wrote();
+            }
             Ok(r)
         }
         fn rename(&mut self, from: &str, to: &str) -> Result<bool, StorageError> {
             self.check()?;
             let r = self.dir.rename(from, to)?;
-            self.dirty |= r;
+            if r {
+                self.wrote();
+            }
             Ok(r)
         }
         fn list(&self, dir: &str) -> Result<Vec<StoredFile>, StorageError> {
@@ -401,45 +472,82 @@ mod idbfs {
             self.dir.list(dir)
         }
         fn flush(&mut self) -> Result<(), StorageError> {
-            if self.state == 2 {
-                self.dirty = false; // no IDBFS (node / not linked): nothing to sync
-                return Ok(());
+            // Writes start their own sync; this retries after a failed one (once per frame).
+            if self.state == 1 {
+                run("(function(){var g = globalThis.__gv_persist; if (g && g.sync) g.sync();})()");
             }
-            if !self.dirty || self.state != 1 {
-                return Ok(());
-            }
-            // One syncfs at a time; a write during a flush is picked up by the next one.
-            if run_int("(globalThis.__gv_persist && globalThis.__gv_persist.flushing) | 0") != 0 {
-                return Ok(());
-            }
-            self.dirty = false;
-            run(r#"(function(){try{var g = globalThis.__gv_persist; g.flushing = 1;
-  FS.syncfs(false, function (err) { g.flushing = 0; if (err) { g.flush_error = "IndexedDB write failed: " + err; } });
-}catch(e){ var g2 = globalThis.__gv_persist; if (g2) { g2.flushing = 0; g2.flush_error = String(e); } }})()"#);
             Ok(())
+        }
+        fn persistent(&self) -> bool {
+            self.state == 1
+        }
+        fn flushed(&self) -> bool {
+            self.state != 1 || run_int("(function(){var g = globalThis.__gv_persist; return (g && g.synced >= g.gen) ? 1 : 0;})()") == 1
         }
         fn take_warnings(&mut self) -> Vec<String> {
             let has = run_int("(globalThis.__gv_persist && globalThis.__gv_persist.flush_error) ? 1 : 0");
             if has == 0 {
                 return Vec::new();
             }
-            self.dirty = true; // retry next frame
+            let e = js_string("String(globalThis.__gv_persist.flush_error)");
             run("globalThis.__gv_persist.flush_error = undefined;");
-            vec!["browser storage flush (FS.syncfs) failed; will retry".into()]
+            vec![format!("browser storage flush (FS.syncfs) failed, retrying every frame: {e}")]
         }
     }
 
-    fn js_error() -> String {
-        let Ok(c) = CString::new("(globalThis.__gv_persist && globalThis.__gv_persist.error) || ''") else { return String::new() };
+    /// True when this wasm build runs under node (tests, `node gravivarg.js`).
+    pub(super) fn is_node() -> bool {
+        run_int("((typeof ENVIRONMENT_IS_NODE != 'undefined') && ENVIRONMENT_IS_NODE) ? 1 : 0") == 1
+    }
+
+    /// `process.env[name]` under node (emscripten's own environment does not include it).
+    pub(super) fn node_env(name: &str) -> Option<String> {
+        let n = serde_json::to_string(name).ok()?;
+        Some(js_string(&format!("(typeof process != 'undefined' && process.env && process.env[{n}]) || ''"))).filter(|s| !s.is_empty())
+    }
+
+    /// Under node, make `dir` live on the host disk: it is when the emscripten FS shows the host
+    /// there (NODERAWFS test binaries, or the engine's NODEFS mount of the working directory);
+    /// otherwise mount it with NODEFS. Returns false if it stays in memory (MEMFS).
+    pub(super) fn node_host_dir(dir: &Path) -> bool {
+        let visible = |dir: &Path| {
+            let probe = dir.join(".gv_host_probe");
+            if std::fs::create_dir_all(dir).is_err() || std::fs::write(&probe, b"1").is_err() {
+                return false;
+            }
+            let Ok(js_path) = serde_json::to_string(&probe.display().to_string()) else { return false };
+            let r =
+                run_int(&format!("(function(){{try{{return require('fs').existsSync({js_path}) ? 1 : 0;}}catch(e){{return 0;}}}})()")) == 1;
+            let _ = std::fs::remove_file(&probe);
+            r
+        };
+        if visible(dir) {
+            return true;
+        }
+        let Ok(js_dir) = serde_json::to_string(&dir.display().to_string()) else { return false };
+        let mounted = run_int(&format!(
+            "(function(){{try{{if (typeof NODEFS == 'undefined') return 0; var p = {js_dir}; require('fs').mkdirSync(p, {{recursive: true}}); try {{ FS.mkdirTree(p); }} catch (e) {{}} FS.mount(NODEFS, {{root: p}}, p); return 1;}}catch(e){{return 0;}}}})()"
+        )) == 1;
+        mounted && visible(dir)
+    }
+
+    fn js_string(script: &str) -> String {
+        let Ok(c) = CString::new(script) else { return String::new() };
         let p = unsafe { emscripten_run_script_string(c.as_ptr()) };
         if p.is_null() {
             return String::new();
         }
         unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
     }
+
+    fn js_error() -> String {
+        js_string("(globalThis.__gv_persist && globalThis.__gv_persist.error) || ''")
+    }
 }
 
-/// The platform default: [`DirStorage`] natively, [`IdbfsStorage`] in the browser.
+/// The platform default: [`DirStorage`] natively and in wasm under node (on the host disk, like
+/// the native binary: `$GV_DATA_DIR` or `.gravivarg/` in the working directory), [`IdbfsStorage`]
+/// in the browser.
 pub fn default_storage(data_dir: Option<PathBuf>) -> Box<dyn Storage> {
     #[cfg(not(target_os = "emscripten"))]
     {
@@ -447,6 +555,21 @@ pub fn default_storage(data_dir: Option<PathBuf>) -> Box<dyn Storage> {
     }
     #[cfg(target_os = "emscripten")]
     {
+        if idbfs::is_node() {
+            let dir = data_dir
+                .or_else(|| std::env::var_os("GV_DATA_DIR").filter(|d| !d.is_empty()).map(PathBuf::from))
+                .or_else(|| idbfs::node_env("GV_DATA_DIR").map(PathBuf::from))
+                .unwrap_or_else(default_data_dir);
+            let dir = if dir.is_absolute() { dir } else { std::env::current_dir().map(|c| c.join(&dir)).unwrap_or(dir) };
+            let mut d = DirStorage::new(&dir);
+            if !idbfs::node_host_dir(&dir) {
+                d.volatile = Some(format!(
+                    "saves are kept in memory only: {} is not on the host disk under node (set GV_DATA_DIR to a host directory)",
+                    dir.display()
+                ));
+            }
+            return Box::new(d);
+        }
         Box::new(IdbfsStorage::new(data_dir.unwrap_or_else(|| PathBuf::from("/gravivarg"))))
     }
 }
@@ -483,6 +606,33 @@ mod tests {
         exercise(&mut m);
         let shared = m.clone();
         assert!(shared.read("saves/c.gvsave").unwrap().is_some(), "clones share data");
+    }
+
+    /// Two engines (here: threads with their own DirStorage) writing the same key at once: every
+    /// write succeeds and the file is always one of the two bodies, never a mix.
+    #[cfg(not(target_os = "emscripten"))]
+    #[test]
+    fn dir_storage_concurrent_writers() {
+        let root = std::env::temp_dir().join(format!("gv_persist_concurrent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let writers: Vec<_> = (*b"ab")
+            .into_iter()
+            .map(|c| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    let mut d = DirStorage::new(&root);
+                    let body = vec![c; 256 << 10];
+                    (0..40).filter(|_| d.write("saves/x.gvsave", &body).is_err()).count()
+                })
+            })
+            .collect();
+        let failures: usize = writers.into_iter().map(|t| t.join().unwrap()).sum();
+        assert_eq!(failures, 0, "no spurious write failures");
+        let b = std::fs::read(root.join("saves/x.gvsave")).unwrap();
+        assert!(b.len() == 256 << 10 && (b.iter().all(|&x| x == b'a') || b.iter().all(|&x| x == b'b')));
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("saves")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(leftovers.len(), 1, "no temp files left: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

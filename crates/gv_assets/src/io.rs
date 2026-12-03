@@ -13,7 +13,11 @@
 use crate::decode::{AssetData, DecodeKind};
 use gv_core::snapshot::fnv1a;
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, fmt, path::Path};
+use std::{
+    collections::VecDeque,
+    fmt,
+    path::{Path, PathBuf},
+};
 
 pub type IoId = u64;
 
@@ -188,6 +192,60 @@ pub fn fs_stamp(location: &str) -> Option<FileStamp> {
     std::fs::metadata(location).ok().filter(|m| m.is_file()).map(|m| meta_stamp(&m))
 }
 
+/// Whether every segment of a package-relative path (`"/a/b.txt"`) is one the mount walk lists:
+/// none empty, none starting with '.' (hidden files and folders are never package content).
+pub fn visible_rel_path(rel: &str) -> bool {
+    rel.trim_start_matches('/').split('/').all(|s| !s.is_empty() && !s.starts_with('.'))
+}
+
+/// Stamp of `dir` + `rel` only if [`walk_files`] would list it: visible segments, no symlinked
+/// component below `dir` (links could point outside the package folder) and a regular file at
+/// the end. Picks up files created after mounting without widening what a package exposes.
+pub fn fs_plain_file(dir: &str, rel: &str) -> Option<FileStamp> {
+    if !visible_rel_path(rel) {
+        return None;
+    }
+    let segs: Vec<&str> = rel.trim_start_matches('/').split('/').collect();
+    let mut cur = PathBuf::from(dir);
+    for (i, s) in segs.iter().enumerate() {
+        cur.push(s);
+        let m = std::fs::symlink_metadata(&cur).ok()?;
+        let last = i + 1 == segs.len();
+        if m.file_type().is_symlink() || (last && !m.is_file()) || (!last && !m.is_dir()) {
+            return None;
+        }
+        if last {
+            return Some(meta_stamp(&m));
+        }
+    }
+    None
+}
+
+/// Check that writing `dir` + `rel` stays inside `dir`: visible segments, and no folder on the
+/// way that already exists is a symlink (or not a folder). Missing folders are fine (they get
+/// created as real folders). Returns a message naming the offending component.
+pub fn fs_check_write_target(dir: &str, rel: &str) -> Result<(), String> {
+    if !visible_rel_path(rel) {
+        return Err(format!("'{rel}' has a hidden ('.'-prefixed) or empty segment"));
+    }
+    let segs: Vec<&str> = rel.trim_start_matches('/').split('/').collect();
+    let mut cur = PathBuf::from(dir);
+    for (i, s) in segs.iter().enumerate() {
+        cur.push(s);
+        let last = i + 1 == segs.len();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() && !last => {
+                return Err(format!("{} is a symlink (writes never follow links out of the package folder)", cur.display()));
+            }
+            Ok(m) if !last && !m.is_dir() => return Err(format!("{} is not a folder", cur.display())),
+            Ok(m) if last && m.is_dir() => return Err(format!("{} is a folder", cur.display())),
+            Ok(_) => {}
+            Err(_) => return Ok(()), // the rest does not exist yet
+        }
+    }
+    Ok(())
+}
+
 /// Walk a package root: folders containing `package.toml` and `*.gvpk` files.
 pub fn fs_list_root(root: &str) -> Result<RootListing, String> {
     let rd = std::fs::read_dir(root).map_err(|e| format!("package root '{root}' cannot be read: {e}"))?;
@@ -235,10 +293,25 @@ pub fn fs_read(location: &str, range: Option<(u64, u64)>, expect_hash: Option<u6
     let mut buf = Vec::new();
     let r = match range {
         None => f.read_to_end(&mut buf).map(|_| ()),
-        Some((o, l)) => f.seek(SeekFrom::Start(o)).and_then(|_| {
-            buf.resize(l as usize, 0);
-            f.read_exact(&mut buf)
-        }),
+        Some((o, l)) => {
+            // The range comes from archive headers/indices: check it against the real file
+            // length before allocating anything (a corrupt header must not size a 4 GiB buffer,
+            // and `as usize` would wrap on wasm32).
+            let file_len = f.metadata().map_err(|e| IoError::Other(format!("stat {location}: {e}")))?.len();
+            let end = o.checked_add(l).filter(|&e| e <= file_len);
+            if end.is_none() || usize::try_from(l).is_err() {
+                return Err(IoError::Other(format!(
+                    "read {location}: range {o}+{l} lies beyond the end of the {file_len}-byte file (truncated or corrupt archive; re-pack it)"
+                )));
+            }
+            f.seek(SeekFrom::Start(o)).and_then(|_| (&mut f).take(l).read_to_end(&mut buf)).and_then(|n| {
+                if n as u64 == l {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"))
+                }
+            })
+        }
     };
     r.map_err(|e| IoError::Other(format!("read {location}: {e}")))?;
     check_hash(location, &buf, expect_hash)?;
@@ -450,6 +523,26 @@ pub fn default_backend() -> Box<dyn IoBackend> {
 #[cfg(target_os = "emscripten")]
 pub use web::web_fetch_backend;
 
+/// URL the fetch backend requests for `location` (a file-system style path such as
+/// `"packages/game/data/a#b.txt"`): every byte outside the URL-unreserved set and `/` is
+/// percent-encoded, so `#`, `?`, `%` and spaces in file names reach the server as part of the
+/// path instead of starting a fragment or query (or being decoded into another name). A
+/// location that already is a URL (`"https://..."`) is used verbatim; `base` is prefixed as is.
+pub fn web_url(base: &str, location: &str) -> String {
+    if location.contains("://") {
+        return location.to_string();
+    }
+    let mut enc = String::with_capacity(location.len());
+    for &b in location.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            enc.push(b as char);
+        } else {
+            enc.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if base.is_empty() { enc } else { format!("{}/{}", base.trim_end_matches('/'), enc.trim_start_matches('/')) }
+}
+
 /// Browser async IO via `js/gv_io.js` (fetch + HTTP Range + AbortController). Opt-in: only
 /// binaries that call [`web_fetch_backend`] import the JS functions, so they must link
 /// `--js-library=<repo>/crates/gv_assets/js/gv_io.js`. Under node the JS library reads through
@@ -512,12 +605,15 @@ mod web {
             "web_fetch"
         }
         fn submit(&mut self, id: IoId, req: IoRequest) {
-            let url = if self.base.is_empty() || req.location.contains("://") {
-                req.location.clone()
-            } else {
-                format!("{}/{}", self.base.trim_end_matches('/'), req.location.trim_start_matches('/'))
-            };
+            let url = web_url(&self.base, &req.location);
             let (off, len) = match req.range {
+                // An empty range (an empty archive entry) needs no request at all; HTTP cannot
+                // express it ("bytes=O-(O-1)" is invalid and answered with 416).
+                Some((_, 0)) => {
+                    self.pending.insert(id, req);
+                    DONE.with(|d| d.borrow_mut().push(Done { id, status: 0, bytes: Vec::new() }));
+                    return;
+                }
                 Some((o, l)) => (o as f64, l as f64),
                 None => (0.0, -1.0),
             };
@@ -555,5 +651,21 @@ mod web {
         fn default_max_in_flight(&self) -> usize {
             6
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// assets-16 / security-12: file names with URL-special characters are encoded into the path.
+    #[test]
+    fn web_urls_percent_encode_file_names() {
+        assert_eq!(web_url("", "packages/game/data/a.txt"), "packages/game/data/a.txt");
+        assert_eq!(web_url("", "packages/game/a#b?c%d e.txt"), "packages/game/a%23b%3Fc%25d%20e.txt");
+        assert_eq!(web_url("", "p/caf\u{e9}.txt"), "p/caf%C3%A9.txt");
+        assert_eq!(web_url("https://cdn.example/x/", "/packages/a b.txt"), "https://cdn.example/x/packages/a%20b.txt");
+        assert_eq!(web_url("base", "https://other/a b"), "https://other/a b", "absolute URLs are used verbatim");
+        assert_eq!(web_url("", "/abs/index.json"), "/abs/index.json");
     }
 }

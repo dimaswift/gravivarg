@@ -126,6 +126,94 @@ fn glb_decode_solidcraft_conventions() {
     assert!(glb::decode_glb(&big).is_err());
 }
 
+/// `verts` positions in one accessor, one mesh of `prims` primitives that all use it, and a root
+/// node listing the mesh node `copies` times (a DAG: every reference is decoded again).
+fn glb_bomb(verts: usize, prims: usize, copies: usize) -> Vec<u8> {
+    let mut bin = Vec::new();
+    for i in 0..verts {
+        for v in [(i % 100) as f32, (i / 100) as f32, 0.0f32] {
+            bin.extend(v.to_le_bytes());
+        }
+    }
+    let primitives: Vec<Value> = (0..prims).map(|_| json!({"attributes": {"POSITION": 0}})).collect();
+    let g = json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "root", "children": vec![1; copies]}, {"name": "m", "mesh": 0}],
+        "meshes": [{"primitives": primitives}],
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": bin.len()}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": verts, "type": "VEC3"}]
+    });
+    glb::encode_glb(&g, &bin)
+}
+
+/// assets-4: instancing one mesh many times must not expand a small file into gigabytes; the
+/// decode fails quickly with an actionable error instead.
+#[test]
+fn glb_instancing_bomb_is_capped() {
+    // Fine: 30 instances of 10 x 300 vertices.
+    let m = glb::decode_glb(&glb_bomb(300, 10, 30)).unwrap();
+    assert_eq!(m.vertices.len(), 300 * 10 * 30);
+    // A 36 KB file asking for 3000 x 10 x 10_000 = 300 M vertices.
+    let bomb = glb_bomb(3000, 10, 10_000);
+    assert!(bomb.len() < 64 * 1024);
+    let e = glb::decode_glb(&bomb).unwrap_err();
+    assert!(e.contains("would exceed 4194304 vertices"), "{e}");
+    // Reads that emit nothing (zero indices) are bounded too.
+    let mut bin = Vec::new();
+    for i in 0..3000 {
+        for v in [i as f32, 0.0f32, 0.0] {
+            bin.extend(v.to_le_bytes());
+        }
+    }
+    let primitives: Vec<Value> = (0..10).map(|_| json!({"attributes": {"POSITION": 0}, "indices": 1})).collect();
+    let g = json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "root", "children": vec![1; 50_000]}, {"name": "m", "mesh": 0}],
+        "meshes": [{"primitives": primitives}],
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [{"buffer": 0, "byteLength": bin.len()}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3000, "type": "VEC3"},
+            {"bufferView": 0, "componentType": 5125, "count": 0, "type": "SCALAR"}
+        ]
+    });
+    let e = glb::decode_glb(&glb::encode_glb(&g, &bin)).unwrap_err();
+    assert!(e.contains("accessor elements"), "{e}");
+}
+
+/// gap3-9: integers above u32::MAX are rejected identically natively and on wasm32 (where
+/// `as usize` used to wrap 2^32+3 to 3 and load a different mesh), and a huge chunk length is
+/// an error, not an overflow panic.
+#[test]
+fn glb_oversized_integers_fail_the_same_everywhere() {
+    let good = solidcraft_like_glb();
+    assert!(glb::decode_glb(&good).is_ok());
+    let json_len = u32::from_le_bytes(good[12..16].try_into().unwrap()) as usize;
+    let bin_len = u32::from_le_bytes(good[20 + json_len..24 + json_len].try_into().unwrap()) as usize;
+    let bin = &good[28 + json_len..28 + json_len + bin_len];
+    let edit = |pointer: &str, v: u64| {
+        let mut g: Value = serde_json::from_slice(&good[20..20 + json_len]).unwrap();
+        *g.pointer_mut(pointer).unwrap_or_else(|| panic!("{pointer}")) = json!(v);
+        glb::encode_glb(&g, bin)
+    };
+    let cases = [
+        (edit("/accessors/0/count", (1 << 32) + 3), "accessor 0 count 4294967299 is too large"),
+        (edit("/bufferViews/0/byteOffset", 1 << 32), "bufferView 0 byteOffset 4294967296 is too large"),
+        (edit("/meshes/0/primitives/0/attributes/POSITION", 1 << 32), "accessor index 4294967296 is too large"),
+        (edit("/nodes/1/mesh", 1 << 32), "mesh 4294967296 does not exist"),
+        (edit("/nodes/0/children/0", (1 << 32) + 1), "node 4294967297 does not exist"),
+    ];
+    for (bytes, want) in cases {
+        let e = glb::decode_glb(&bytes).unwrap_err();
+        assert!(e.contains(want), "want '{want}', got '{e}'");
+    }
+    // A chunk length near u32::MAX (overflowed `o + 8 + len` on wasm32).
+    let mut b = good.clone();
+    b[12..16].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+    assert_eq!(glb::decode_glb(&b).unwrap_err(), "glb: chunk extends past end of file");
+}
+
 #[test]
 fn decoders_through_the_cache() {
     let root = tmp_dir("decoders");
@@ -300,8 +388,12 @@ fn cancellation_and_lru_eviction() {
     a.pin(pinned, true);
     let ids: Vec<_> = (1..6).map(|n| a.request(&format!("/blob{n}.bin"), Priority::Normal).unwrap()).collect();
     a.poll();
-    // 6000 bytes loaded, budget 3500: least recently used unpinned ones go first.
+    // Loaded in this poll = in use: nothing is evicted yet (assets-17).
     let state = |a: &Assets| ids.iter().map(|&i| a.state(i) == LoadState::Ready).collect::<Vec<_>>();
+    assert_eq!(a.bytes_cached(), 6000);
+    assert_eq!(state(&a), [true; 5]);
+    a.poll();
+    // 6000 bytes loaded, budget 3500, none used since: least recently used unpinned ones go first.
     assert_eq!(a.bytes_cached(), 3000);
     assert_eq!(a.state(pinned), LoadState::Ready, "pinned survives");
     assert_eq!(state(&a), [false, false, false, true, true], "blob1..3 (oldest) evicted");

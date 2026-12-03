@@ -52,50 +52,80 @@ The header is plain JSON, so `save.list` reads only the preamble and the header
 every length against the file size, and the snapshot hash. A truncated or flipped byte produces a
 clear error and never a panic.
 
+The writer enforces the reader's limits (`SaveFile::try_encode`): a header over 1 MiB or a
+thumbnail over 4 MiB is refused with `INVALID_PARAMS` before any file is touched, and labels are
+limited to 1024 characters (`MAX_LABEL_LEN`). So a save that was written can always be loaded,
+and a refused write never replaces the previous save of that name. `set_thumbnail` drops images
+over the limit with a warning.
+
 ## Storage backends (`storage.rs`)
 
 `trait Storage` uses keys such as `saves/slot1.gvsave` and `settings.json`. Its methods are
-`read`, `read_prefix`, `write` (atomic), `delete`, `rename`, `list(dir)`, `flush`, `ready` and
-`take_warnings`.
+`read`, `read_prefix`, `write` (atomic), `delete`, `rename`, `list(dir)`, `flush`, `ready`,
+`take_warnings`, `persistent` (data outlives the process or page) and `flushed` (every completed
+write is on durable storage).
 
 | backend | used for | notes |
 |---|---|---|
-| `DirStorage` | native default | Writes a temp file in the same directory, calls `sync_all`, then renames it over the target, so a crash leaves either the old or the new file, never half of one. `list` skips dotfiles and temp files. |
-| `IdbfsStorage` | emscripten default | A `DirStorage` on an IDBFS mount (`/gravivarg`). Loads with `FS.syncfs(true)`, during which `ready()` is false. Flushes with `FS.syncfs(false)` at most once per frame, and only when there are writes. |
-| `MemoryStorage` | tests, tools | A shared `Rc<RefCell<BTreeMap>>`. Clones see the same files, so a test can "restart" the app and keep its storage. |
+| `DirStorage` | native default; wasm under node | Writes a temp file of its own in the same directory (`<file>.<pid>.<n>.tmp`, created exclusively), calls `sync_all`, then renames it over the target, so a crash leaves either the old or the new file, never half of one, and two engines sharing a data directory never write into each other's temp file (the last rename wins, whole). `list` skips dotfiles and temp files. |
+| `IdbfsStorage` | browser default | A `DirStorage` on an IDBFS mount (`/gravivarg`). Loads with `FS.syncfs(true)`, during which `ready()` is false. See **Browser durability** below. |
+| `MemoryStorage` | tests, tools | A shared `Rc<RefCell<BTreeMap>>`. Clones see the same files, so a test can "restart" the app and keep its storage. `persistent` is false. |
 
 **Data directory** (`default_data_dir`):
 
 1. `$GV_DATA_DIR`
-2. otherwise `.gravivarg/` in the working directory, for debug builds and for wasm
+2. otherwise `.gravivarg/` in the working directory, for debug builds and for wasm under node
 3. otherwise the per-user directory: `~/Library/Application Support/gravivarg` on macOS, or
    `$XDG_DATA_HOME/gravivarg` (default `~/.local/share/gravivarg`) elsewhere
 
-`PersistPlugin::data_dir` overrides this. `save.list` reports the backend and its location.
+`PersistPlugin::data_dir` overrides this. `save.list` reports the backend, its location,
+`persistent` and `flushed`.
+
+**wasm under node** (`node gravivarg.js`, `engine_launch node`, `cargo wtest`) uses a
+`DirStorage` on the host disk, like the native binary: `$GV_DATA_DIR` (also read from node's
+`process.env`) or `.gravivarg/` in the working directory. A probe file checks that the
+directory really is on the host (NODERAWFS test binaries, or the engine's NODEFS mount of the
+working directory); otherwise it is mounted with NODEFS. If that fails too, the saves stay in
+memory: `persistent` is false and a warning is logged once.
 
 **Browser build.** Link with `-lidbfs.js` and keep `FS` reachable from `emscripten_run_script`:
 no Closure-compiled FS, and `DYNAMIC_EXECUTION` must stay enabled.
 
-If IDBFS is not linked, or under node, the storage falls back to the plain emscripten FS: MEMFS,
-or the host disk with NODERAWFS. In a browser without IDBFS the fallback is logged once. While
-IndexedDB is loading, save
-calls return `BAD_STATE` with the hint "retry after the next frame". If IndexedDB fails, the
-error is reported and the storage keeps working in memory.
+If IDBFS is not linked, the storage falls back to MEMFS (`persistent: false`) and logs this once.
+While IndexedDB is loading, save calls return `BAD_STATE` with the hint "retry after the next
+frame". If IndexedDB fails, the error is reported and the storage keeps working in memory.
+
+**Browser durability.** A write lands in the IDBFS mount (memory) and returns; IndexedDB gets
+it asynchronously. To keep that window short and observable:
+
+- every write, rename and delete counts a generation (`gen`) and starts `FS.syncfs(false)` right
+  away, not at the end of the frame. While a sync runs, another is re-armed from its callback,
+  so no write waits for a later frame (a hidden tab runs no frames);
+- `pagehide` and `visibilitychange` to hidden also start a sync (best effort: the browser
+  usually lets the IndexedDB transaction finish);
+- `save.write` replies `durable: false` in the browser (natively `true`: the file was fsynced),
+  and `save.list` reports `flushed: true` once IndexedDB has every completed write. An agent
+  that reloads the page right after saving should poll `save.list` until `flushed` is true;
+- a failed sync is logged and retried every frame.
 
 ## API
 
 | method | flags | summary |
 |---|---|---|
-| `save.write {name, label?, thumbnail?}` | mutates | Write a save: header + snapshot (+ a base64 PNG thumbnail, or the last `set_thumbnail`). Called from a tick (scripts), it is **queued** and written at the end of the frame; the reply has `queued: true`. `autosave*` names are reserved. |
+| `save.write {name, label?, thumbnail?}` | mutates | Write a save: header + snapshot (+ a base64 PNG thumbnail, or the last `set_thumbnail`). The reply includes `persistent` and `durable`. Called from a tick (scripts), it is **queued** and written at the end of that tick; the reply has `queued: true`. `autosave*` names are reserved; labels are at most 1024 characters. |
 | `save.load {name}` | mutates, control-only | Restore a save. Returns the tick, the hash, `missing_packages`, `version_mismatches`, `added_packages`, `orphans`, `warnings` and `ms`. |
-| `save.list {}` | read | Saves, newest first (name, kind, label, tick, time, bytes, packages, entities, has_thumbnail), plus the backend, its location, queued saves, the autosave policy and stats. |
+| `save.list {}` | read | Saves, newest first (name, kind, label, tick, time, bytes, packages, entities, has_thumbnail), plus the backend, its location, `persistent`, `flushed`, queued saves, the autosave policy and stats. |
 | `save.info {name, thumbnail?}` | read | One save's header. `thumbnail: true` adds the PNG as base64. |
 | `save.delete {name}` | mutates | Delete a slot. `NOT_FOUND` lists the existing saves. |
-| `save.autosave {every_ticks?, keep?, now?}` | mutates | Get or set the autosave policy. `now: true` writes an autosave immediately, or queues it when called inside a tick. |
+| `save.autosave {every_ticks?, keep?, now?}` | mutates | Get or set the autosave policy. `now: true` writes an autosave immediately, or at the end of the tick when called inside one. |
 | `settings.get {key?}` | read | The whole settings object, or one dotted key such as `audio.master_volume`. |
 | `settings.set {key, value}` | mutates | Set a dotted key (`null` removes it), write `settings.json` atomically, and return the old value. |
 
-Names are 1 to 64 characters from `[A-Za-z0-9_-]`. Every parameter struct uses
+Names are 1 to 64 characters from `[A-Za-z0-9_-]`. Names that differ only in letter case are
+one file on macOS and Windows but two in memory and IndexedDB, so every backend behaves the
+same way: writing `Slot` while `slot` exists is refused (`INVALID_PARAMS`, `data.existing`,
+hint: use `"slot"`), and `save.load`, `save.info` and `save.delete` need the exact name
+(`NOT_FOUND` with `similar: ["slot"]`). Every parameter struct uses
 `deny_unknown_fields`, and every error has a hint. Examples: an unknown save lists the existing
 ones, a bad name shows the allowed characters, and `save.load` inside a tick says to call it from
 the control plane.
@@ -121,8 +151,10 @@ Rust API for the engine and tools:
 4. Warn about:
    - an engine version mismatch;
    - each **missing package**, naming its orphaned component columns (for example
-     `test_mod.Marker`) and how to fix it with `assets.enable_package {"id": ..}` followed by
-     loading again;
+     `test_mod.Marker`) and how to fix it, which depends on its state in `assets.packages`:
+     disabled → `assets.enable_package {"id": ..}` and load again; failed → its error, fix it
+     and load again; not in any package root → add its folder with `--packages` /
+     `GV_PACKAGES` and relaunch (gv-mcp: `engine_launch` args);
    - each **version mismatch**;
    - each **added package**;
    - a state hash after restore that differs from the header.
@@ -135,13 +167,17 @@ Limitation: gv_core drops unknown *resources* on restore (see Known limits).
 
 ## Stages and ordering
 
-- **Snapshots are taken only between ticks.** `save.write` from a PreTick, Tick or PostTick
-  system (a script) is queued, and the `persist.frame` system (Frame stage, order 900) writes it
-  after the tick. During Frame or outside any stage, the save is written immediately.
+- **Snapshots are taken only between ticks.** `save.write` (and `save.autosave {now}`) from a
+  PreTick, Tick or PostTick system (a script) is checked right away (name, label, case variant:
+  errors go back to the caller) and queued, and `App::defer` writes it at the end of that tick,
+  after PostTick and before the next tick. The save holds exactly that tick's state, however the
+  ticks are batched (`sim.step {ticks: 100}` without frames included). While the browser storage
+  is still loading, queued saves wait for `persist.frame`. During Frame or outside any stage,
+  the save is written immediately.
 - `persist.frame` also:
   - checks the autosave timer (`tick >= last + every_ticks`), with ticks counted from plugin
     build or the last load;
-  - writes autosaves;
+  - writes autosaves (and saves still queued because the storage was loading);
   - logs storage warnings;
   - calls `Storage::flush`.
 - **`save.load` is control-plane only.** Restoring inside a stage would tear the running tick
@@ -149,11 +185,14 @@ Limitation: gv_core drops unknown *resources* on restore (see Known limits).
   with `BAD_STATE` and a hint inside any stage. A game shell that wants scripted loads should
   queue them and call `load_save` between frames (see integration notes).
 - **Autosave rotation.**
-  1. Rename `autosave-(keep-2)` to `autosave-(keep-1)`, and so on down to `autosave` →
+  1. Write the new autosave to the staging key `saves/autosave.gvsave.new` (not listed).
+  2. Rename `autosave-(keep-2)` to `autosave-(keep-1)`, and so on down to `autosave` →
      `autosave-1`.
-  2. Write the new `autosave`.
-  
-  Each rename is atomic, the oldest slot falls off, and `keep` defaults to 3.
+  3. Rename the staging key to `autosave`.
+
+  Each rename is atomic, the oldest slot falls off, and `keep` defaults to 3. A failed write
+  (disk full, browser quota) leaves every existing slot untouched, so "continue" still finds the
+  previous autosave.
 
 ## Settings
 
@@ -170,8 +209,9 @@ Settings are never part of snapshots and never affect the simulation hash.
 - The snapshot bytes are gv_core's own, and the save format only wraps them. A save restores
   exactly: `snapshot.hash` after `save.load` equals the hash at `save.write`, and continuing N ticks
   gives the same hash as an uninterrupted run.
-- Nothing in gv_persist runs inside the simulation stages. Autosaves and queued saves are
-  written in Frame, so they never change the tick order.
+- Nothing in gv_persist runs inside the simulation stages. Saves requested in a tick are
+  written between ticks (`App::defer`) and autosaves in Frame; they read the world but never
+  change it, so they never change the tick order or the hash.
 - Golden test: `tests/persist.rs::golden_save_restore_hash_matches_across_platforms` runs a
   demo world for 60 ticks, saves, runs 25 more, loads the save, then runs 30 ticks. It gets
   `f39d211660c0acfe` both natively and under `cargo wtest`, and the same value on a second run.
@@ -203,22 +243,31 @@ Reproduce with `cargo test -p gv_persist --release --test perf -- --ignored --no
     - an exact save/load round trip, comparing hashes and continuing ticks;
     - list, info and delete, including error hints;
     - a dir backend that persists across app instances;
-    - saves inside ticks being queued, and `save.load` being refused inside a stage;
-    - autosave rotation;
+    - saves inside ticks being queued and written at the end of their tick (also without any
+      Frame stage), and `save.load` being refused inside a stage;
+    - labels and thumbnails over the reader's limits refused before the old save is replaced;
+    - case-variant names refused on the memory and dir backends alike;
+    - autosave rotation, and a failed autosave (a storage whose writes fail) keeping every slot;
     - missing and mismatched packages giving warnings, with mod components kept as orphans and
-      written back by the next save;
+      written back by the next save; the advice for disabled, broken and undiscovered packages;
     - `settings.get`/`settings.set`, including the corrupt-file recovery;
     - the golden hash.
+- `dir_storage_concurrent_writers` (native unit test): two `DirStorage`s writing the same key
+  from two threads never fail and never leave a mixed file.
 - `idbfs_storage_under_node` (wasm only) runs `IdbfsStorage` under node. The mount script detects
   node and uses the host disk instead of IDBFS, so the test covers the readiness protocol,
   writes, listing and the flush call, and checks that the file reached the host directory.
+- `default_storage_under_node_is_the_host_disk` (wasm only): under node the default backend is
+  `dir`, persistent, on the host disk.
   `build.rs` links the
   test binaries with `-sNODERAWFS=1`, so the dir backend uses the real host disk under node.
 
 ## Known limits
 
-- **The real IndexedDB path is untested.** Mounting IDBFS and calling `FS.syncfs` have not been
-  executed; under node the backend skips IDBFS. It needs one run in a browser.
+- **The real IndexedDB path has no automated test.** Under node the backend skips IDBFS; the
+  durability protocol (`gen`/`synced`, immediate sync, `pagehide`) is only exercised in a
+  browser. A browser check belongs in `web/smoke.mjs`: `save.write`, poll `save.list` until
+  `flushed`, reload, and expect the save.
 - **Scripts cannot call `save.load` directly** (it is control-only). The proposed fix is a
   load-request hook in the engine shell; see the integration notes.
 - **Unknown resources are dropped by gv_core on restore**, so a mod's *resources*, unlike its

@@ -104,12 +104,17 @@ pub struct ResolveError {
 pub struct VfsFile {
     /// Stack path (`"/scenes/a.scene.json"`).
     pub path: String,
-    /// Package that provides it (topmost).
+    /// Package that serves it: the topmost provider, or the target of an explicit override
+    /// (the same answer as `resolve` / `assets.info`).
     pub package: String,
     pub size: u64,
-    /// Lower packages that also have this path (overridden by `package`).
+    /// Other packages that also have this path and are not served (lower in the stack, or the
+    /// topmost one when an explicit override redirects the path).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shadows: Vec<String>,
+    /// Package-qualified file actually served when an explicit `[overrides]` rule applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirected_to: Option<String>,
 }
 
 /// Mounted packages + override rules. Replaced wholesale on (re)mount.
@@ -140,13 +145,22 @@ impl Vfs {
         let mut cur = p.clone();
         let mut via = Vec::new();
         for _ in 0..8 {
-            // An override of "pkg:/x" also applies to "/x" when pkg is its topmost provider.
             let mut rule = self.overrides.get(&cur.to_string());
-            if rule.is_none()
-                && cur.package.is_empty()
-                && let Some(m) = self.mounts.iter().rev().find(|m| m.files.contains_key(&cur.path))
-            {
-                rule = self.overrides.get(&format!("{}:{}", m.id, cur.path));
+            if cur.package.is_empty() {
+                let top = self.mounts.iter().rposition(|m| m.files.contains_key(&cur.path));
+                // Load order wins for bare "/x" rules too: a rule declared by a package below
+                // the topmost provider of "/x" does not beat that package's own file.
+                if let (Some(r), Some(t)) = (rule, top)
+                    && self.mount_index(&r.by).is_some_and(|by| by < t)
+                {
+                    rule = None;
+                }
+                // An override of "pkg:/x" also applies to "/x" when pkg is its topmost provider.
+                if rule.is_none()
+                    && let Some(t) = top
+                {
+                    rule = self.overrides.get(&format!("{}:{}", self.mounts[t].id, cur.path));
+                }
             }
             match rule {
                 Some(rule) if !via.iter().any(|v: &String| v.starts_with(&format!("{} ->", rule.to))) => {
@@ -232,7 +246,17 @@ impl Vfs {
                     m.files
                         .iter()
                         .filter(|(p, _)| p.starts_with(&want))
-                        .map(|(p, f)| VfsFile { path: format!("{pkg}:{p}"), package: pkg.to_string(), size: f.size, shadows: vec![] })
+                        .map(|(p, f)| {
+                            let mut v = VfsFile {
+                                path: format!("{pkg}:{p}"),
+                                package: pkg.to_string(),
+                                size: f.size,
+                                shadows: vec![],
+                                redirected_to: None,
+                            };
+                            self.apply_overrides(&mut v);
+                            v
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -250,12 +274,34 @@ impl Vfs {
                         v.size = f.size;
                     }
                     None => {
-                        out.insert(p, VfsFile { path: p.clone(), package: m.id.clone(), size: f.size, shadows: vec![] });
+                        out.insert(
+                            p,
+                            VfsFile { path: p.clone(), package: m.id.clone(), size: f.size, shadows: vec![], redirected_to: None },
+                        );
                     }
                 }
             }
         }
-        out.into_values().collect()
+        let mut files: Vec<VfsFile> = out.into_values().collect();
+        for v in &mut files {
+            self.apply_overrides(v);
+        }
+        files
+    }
+
+    /// Report what `resolve` serves for a listed path when an explicit override redirects it.
+    fn apply_overrides(&self, v: &mut VfsFile) {
+        let Ok(p) = AssetPath::parse(&v.path) else { return };
+        let Ok(r) = self.resolve(&p) else { return };
+        if r.via.is_empty() {
+            return;
+        }
+        if v.package != r.canonical.package && !v.shadows.contains(&v.package) {
+            v.shadows.push(std::mem::take(&mut v.package));
+        }
+        v.package = r.canonical.package.clone();
+        v.size = r.size;
+        v.redirected_to = Some(r.canonical.to_string());
     }
 
     /// `(id, version)` of loaded packages in load order (save headers, `engine.info`).

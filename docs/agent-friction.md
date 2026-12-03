@@ -51,7 +51,8 @@ that fixed it.
 
 6. **Node engines cannot see environment variables.** Under emscripten `std::env` does not reach
    `process.env`, so `GV_CONTROL_TOKEN`, `GV_DATA_DIR`, `GV_SEED`… are ignored; gv-mcp has to
-   pass the token in argv (hence the redaction above) and saves under node cannot be redirected.
+   pass the token in argv (hence the redaction above). (gv_persist now reads `GV_DATA_DIR`
+   from `process.env` itself under node and saves to the host disk; see persistence.md.)
    Proposal: in gravivarg's web `main`, copy `GV_*` from `process.env` when running under node,
    as `crates/gv_control/examples/echo_engine.rs` already does for the control variables.
 7. **`engine.mode.args` echoes `--control-token=<token>`.** gv-mcp now redacts it, but any other

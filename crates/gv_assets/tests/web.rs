@@ -63,3 +63,38 @@ fn web_fetch_backend_mounts_and_loads_through_poll() {
     assert!(matches!(a.state(again), LoadState::Failed(m) if m.contains("not found")), "{:?}", a.state(again));
     assert_eq!(again, AssetPath::parse("/data/blob.bin").unwrap().id());
 }
+
+/// assets-16 / security-12 / gap3-10: file names with '#', '?', '%' and spaces load through the
+/// fetch backend (the URL is percent-encoded, the node branch decodes it), and an empty archive
+/// entry completes without a (browser-invalid) zero-length Range request.
+#[test]
+fn web_fetch_special_names_and_empty_entries() {
+    let root = tmp_dir("web_names");
+    let d = package(&root, "game", "1.0.0", "");
+    write(&d, "data/a#b%c d?.txt", "special");
+    write(&d, "data/a.txt", "plain a");
+    let src = tmp_dir("web_names_src");
+    let pk = package(&src, "packed", "1.0.0", "");
+    write(&pk, "data/empty.bin", "");
+    write(&pk, "data/full.bin", "x");
+    std::fs::write(root.join("packed.gvpk"), gvpk::pack_dir(&pk).unwrap()).unwrap();
+    std::fs::write(root.join("index.json"), gv_assets::io::build_root_index(&root).unwrap()).unwrap();
+
+    let mut app = app_with_backend(vec![root.clone()], web_fetch_backend(""));
+    settle(&mut app);
+    let mut a = app.world.runtime_mut::<Assets>().unwrap();
+    let special = a.request("/data/a#b%c d?.txt", Priority::Normal).unwrap();
+    let empty = a.request("packed:/data/empty.bin", Priority::Normal).unwrap();
+    let full = a.request("packed:/data/full.bin", Priority::Normal).unwrap();
+    for _ in 0..100 {
+        a.poll();
+        if a.is_idle() {
+            break;
+        }
+    }
+    assert_eq!(a.state(special), LoadState::Ready, "{:?}", a.state(special));
+    assert_eq!(&*a.bytes(special).unwrap(), b"special");
+    assert_eq!(a.state(empty), LoadState::Ready, "{:?}", a.state(empty));
+    assert!(a.bytes(empty).unwrap().is_empty());
+    assert_eq!(&*a.bytes(full).unwrap(), b"x");
+}

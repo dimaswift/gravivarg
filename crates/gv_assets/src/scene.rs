@@ -123,6 +123,10 @@ fn file_err(path: &str, what: &str, e: impl std::fmt::Display) -> ApiError {
 /// reports it instead of holding the loading gate forever.
 fn fetch(app: &App, path: &str, in_tick: bool) -> Result<Option<Arc<[u8]>>, ApiError> {
     let mut a = assets_mut(app)?;
+    if !in_tick {
+        // Control plane: pick up an edit on disk even with hot reload off (no-op in the browser).
+        a.refresh_if_changed(path);
+    }
     if let Some(b) = a.ready_bytes(path) {
         return Ok(Some(b));
     }
@@ -760,8 +764,45 @@ fn looks_like_entity(s: &str) -> bool {
 /// `exclude`: components to leave out; `resources`: resource NAMEs to include (their full JSON
 /// value, applied as a merge patch when the scene is loaded). Entity references become
 /// `"@name"`; referenced entities without a unique name get one (`"<name>_<index>"` or
-/// `"entity_<index>"`).
+/// `"entity_<index>"`). References to entities outside the saved set stay raw ids; see
+/// [`capture_scene_checked`] to pull them in or get them reported.
 pub fn capture_scene(app: &App, with: &[String], exclude: &[String], resources: &[String]) -> Result<SceneFile, ApiError> {
+    capture_scene_checked(app, with, exclude, resources, false).map(|(scene, _)| scene)
+}
+
+/// A reference that `scene.save` could not turn into `"@name"`: it points at an entity outside
+/// the saved set (or a dead one), so the file keeps the raw id, which binds to whatever entity
+/// has that id when the scene is loaded.
+#[derive(Clone, Debug, Serialize)]
+pub struct DanglingRef {
+    /// Saved entity (its id in the live world) holding the reference; absent for resources.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    /// Its name in the file, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Component NAME holding the reference (or the resource NAME).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// JSON pointer inside the component / resource value.
+    pub pointer: String,
+    /// The referenced id as written.
+    pub id: String,
+    /// Whether that entity exists in the live world (false: the reference was already dead).
+    pub alive: bool,
+}
+
+/// [`capture_scene`] that can also save every live entity the saved ones reference
+/// (`include_referenced`, transitively), and reports the references that stay raw ids.
+pub fn capture_scene_checked(
+    app: &App,
+    with: &[String],
+    exclude: &[String],
+    resources: &[String],
+    include_referenced: bool,
+) -> Result<(SceneFile, Vec<DanglingRef>), ApiError> {
     let with_s: Vec<&str> = with.iter().map(String::as_str).collect();
     for n in with.iter().chain(exclude) {
         if app.world.registry().info(n).is_none() {
@@ -789,8 +830,36 @@ pub fn capture_scene(app: &App, with: &[String], exclude: &[String], resources: 
     }
     let mut ents: Vec<Entity> = if with.is_empty() { app.world.entities().collect() } else { app.world.query_names(&with_s, &[])? };
     ents.sort(); // index order: saved files are stable and reload with the same relative order
+    // Every entity-id string in a JSON value.
+    fn ids_in(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) if looks_like_entity(s) => out.push(s.clone()),
+            Value::Array(a) => a.iter().for_each(|x| ids_in(x, out)),
+            Value::Object(o) => o.values().for_each(|x| ids_in(x, out)),
+            _ => {}
+        }
+    }
+    let mut in_set: std::collections::BTreeSet<Entity> = ents.iter().copied().collect();
+    let mut pull = |refs: Vec<String>, ents: &mut Vec<Entity>| {
+        for r in refs {
+            if let Ok(t) = r.parse::<Entity>()
+                && app.world.is_alive(t)
+                && in_set.insert(t)
+            {
+                ents.push(t);
+            }
+        }
+    };
+    if include_referenced {
+        let mut refs = Vec::new();
+        res_values.values().for_each(|v| ids_in(v, &mut refs));
+        pull(refs, &mut ents);
+    }
     let mut comps: Vec<(Entity, Option<String>, Map<String, Value>)> = Vec::new();
-    for &e in &ents {
+    let mut i = 0;
+    while i < ents.len() {
+        let e = ents[i];
+        i += 1;
         let name = app.world.get::<Name>(e).map(|n| n.0.clone());
         let mut m = match app.world.entity_json(e, None)? {
             Value::Object(m) => m,
@@ -800,8 +869,16 @@ pub fn capture_scene(app: &App, with: &[String], exclude: &[String], resources: 
         for x in exclude {
             m.remove(x);
         }
+        if include_referenced {
+            // Pull live referenced entities into the file (transitively), so references become
+            // "@name" instead of raw ids.
+            let mut refs = Vec::new();
+            m.values().for_each(|v| ids_in(v, &mut refs));
+            pull(refs, &mut ents);
+        }
         comps.push((e, name, m));
     }
+    comps.sort_by_key(|(e, _, _)| *e);
     // which saved entities are referenced?
     let ids: BTreeMap<String, usize> = comps.iter().enumerate().map(|(i, (e, _, _))| (e.to_string(), i)).collect();
     let mut referenced = vec![false; comps.len()];
@@ -860,34 +937,55 @@ pub fn capture_scene(app: &App, with: &[String], exclude: &[String], resources: 
             _ => {}
         }
     }
+    // Entity-id strings left after rewriting, with their JSON pointers.
+    fn raw_ids(v: &Value, ptr: &str, out: &mut Vec<(String, String)>) {
+        match v {
+            Value::String(s) if looks_like_entity(s) => out.push((ptr.to_string(), s.clone())),
+            Value::Array(a) => a.iter().enumerate().for_each(|(k, x)| raw_ids(x, &format!("{ptr}/{k}"), out)),
+            Value::Object(o) => o.iter().for_each(|(k, x)| raw_ids(x, &format!("{ptr}/{}", k.replace('~', "~0").replace('/', "~1")), out)),
+            _ => {}
+        }
+    }
+    let alive = |id: &str| id.parse::<Entity>().is_ok_and(|t| app.world.is_alive(t));
+    let mut dangling = Vec::new();
     let mut out = SceneFile { format: Some("gv-scene/1".into()), doc: None, resources: Map::new(), entities: Vec::new() };
     for (n, mut v) in res_values {
         rewrite(&mut v, &ids, &names);
+        let mut raw = Vec::new();
+        raw_ids(&v, "", &mut raw);
+        for (pointer, id) in raw {
+            let alive = alive(&id);
+            dangling.push(DanglingRef { entity: None, name: None, component: None, resource: Some(n.clone()), pointer, id, alive });
+        }
         out.resources.insert(n, v);
     }
     for (i, (e, _, mut m)) in comps.into_iter().enumerate() {
         for v in m.values_mut() {
             rewrite(v, &ids, &names);
         }
-        let dangling = m.values().any(|v| {
-            let mut found = false;
-            fn any_ent(v: &Value, f: &mut bool) {
-                match v {
-                    Value::String(s) if looks_like_entity(s) => *f = true,
-                    Value::Array(a) => a.iter().for_each(|x| any_ent(x, f)),
-                    Value::Object(o) => o.values().for_each(|x| any_ent(x, f)),
-                    _ => {}
-                }
+        let before = dangling.len();
+        for (c, v) in &m {
+            let mut raw = Vec::new();
+            raw_ids(v, "", &mut raw);
+            for (pointer, id) in raw {
+                let alive = alive(&id);
+                dangling.push(DanglingRef {
+                    entity: Some(e.to_string()),
+                    name: names[i].clone(),
+                    component: Some(c.clone()),
+                    resource: None,
+                    pointer,
+                    id,
+                    alive,
+                });
             }
-            any_ent(v, &mut found);
-            found
-        });
-        if dangling {
+        }
+        if dangling.len() > before {
             log::warn!(target: "assets", "scene.save: entity {e} references entities outside the saved set; ids kept verbatim");
         }
         out.entities.push(SceneEntity { name: names[i].clone(), prefab: None, vars: Map::new(), components: m });
     }
-    Ok(out)
+    Ok((out, dangling))
 }
 
 // ------------------------------------------------------------------------------------------ API
@@ -921,6 +1019,10 @@ pub struct SaveParams {
     /// Return the scene JSON without writing (works everywhere, including the browser).
     #[serde(default)]
     pub dry_run: bool,
+    /// Also save every live entity the saved ones reference (transitively, e.g. the bodies of a
+    /// `physics.Joint`), so references are written as "@name" instead of raw ids that would bind
+    /// to unrelated entities when loaded elsewhere. Default: true when `with` is given.
+    pub include_referenced: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -935,6 +1037,76 @@ pub struct SpawnParams {
     /// Values for the prefab's declared {{vars}}.
     #[serde(default)]
     pub vars: Map<String, Value>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrefabInfoParams {
+    /// Prefab file, e.g. "/prefabs/parts/spur_gear_z12.prefab.json".
+    pub prefab: String,
+}
+
+/// `scene.prefab_info`: what an agent needs to use a prefab without reading files: its doc,
+/// declared vars (defaults; `null` = required), anchors, contents, and (outside ticks) for a
+/// cooked part the design parameters it was cooked with (`<package>:/parts/<stem>.part.json`,
+/// e.g. gear module, tooth count and pitch radius).
+fn prefab_info(app: &App, path: &str) -> Result<Value, ApiError> {
+    let tick = in_tick(app);
+    let Some(bytes) = fetch(app, path, tick)? else {
+        return Err(ApiError::bad_state(format!("prefab {path} is still loading"))
+            .hint("it was requested with priority critical; call scene.prefab_info again after the next frame"));
+    };
+    let pf: PrefabFile = serde_json::from_slice(&bytes).map_err(|e| file_err(path, "not a valid prefab", e))?;
+    let mut a = assets_mut(app)?;
+    let canon = canonical(&a, path).unwrap_or_else(|| path.to_string());
+    let required: Vec<&String> = pf.vars.iter().filter(|(_, v)| v.is_null()).map(|(k, _)| k).collect();
+    let children: Vec<Value> = pf
+        .entities
+        .iter()
+        .map(|e| json!({"name": e.name, "prefab": e.prefab, "components": e.components.keys().collect::<Vec<_>>()}))
+        .collect();
+    let mut out = json!({
+        "prefab": canon,
+        "doc": pf.doc,
+        "vars": pf.vars,
+        "required_vars": required,
+        "name": pf.name,
+        "anchors": pf.anchors,
+        "components": pf.components.keys().collect::<Vec<_>>(),
+        "entities": children,
+    });
+    // The cooked part next to it: "<pkg>:/prefabs/.../<stem>.prefab.json" -> "<pkg>:/parts/<stem>.part.json".
+    // Control plane only: part files are not preloaded, so inside a tick their presence would
+    // depend on IO history (not deterministic).
+    if tick {
+        return Ok(out);
+    }
+    let Ok(cp) = AssetPath::parse(&canon) else { return Ok(out) };
+    let stem = cp.path.rsplit('/').next().unwrap_or("").trim_end_matches(".prefab.json").to_string();
+    let part_path = format!("{}:/parts/{stem}.part.json", cp.package);
+    let Ok(pp) = AssetPath::parse(&part_path) else { return Ok(out) };
+    if cp.package.is_empty() || a.vfs().resolve(&pp).is_err() {
+        return Ok(out);
+    }
+    let id = pp.id();
+    // Read it now (sync backends) or start loading it (browser).
+    if a.part(id).is_none() && a.load_now(&part_path).is_err() {
+        let _ = a.request(&part_path, crate::Priority::Normal);
+    }
+    out["part"] = match a.part(id) {
+        Some(d) => json!({
+            "path": part_path,
+            "name": d.name,
+            "mass": d.mass,
+            "inertia": d.inertia,
+            "center_of_mass": d.center_of_mass,
+            "anchors": d.anchors,
+            "design": d.source.get("design"),
+            "parameters": d.source.get("parameters"),
+        }),
+        None => json!({"path": part_path, "pending": true, "hint": "loading; call scene.prefab_info again after the next frame"}),
+    };
+    Ok(out)
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
@@ -1009,15 +1181,42 @@ pub(crate) fn register(app: &mut App) {
                     ApiError::invalid(format!("'{}' must end with .scene.json", p.path)).hint("e.g. core:/scenes/my_level.scene.json")
                 );
             }
-            let scene = capture_scene(app, &p.with, &p.exclude, &p.resources)?;
+            let include = p.include_referenced.unwrap_or(!p.with.is_empty());
+            let (scene, dangling) = capture_scene_checked(app, &p.with, &p.exclude, &p.resources, include)?;
             let text = serde_json::to_string_pretty(&scene).map_err(|e| ApiError::internal(e.to_string()))? + "\n";
             let count = scene.entities.len();
-            if p.dry_run {
-                return Ok(json!({"path": p.path, "entities": count, "written": false, "scene": scene}));
+            let mut out = if p.dry_run {
+                json!({"path": p.path, "entities": count, "written": false, "scene": scene})
+            } else {
+                let loc = assets_mut(app)?.write_file(&p.path, text.as_bytes()).map_err(asset_err)?;
+                json!({"path": p.path, "entities": count, "written": true, "file": loc, "bytes": text.len()})
+            };
+            if !dangling.is_empty() {
+                let dead = dangling.iter().filter(|d| !d.alive).count();
+                let mut w = format!(
+                    "{} reference(s) point at entities outside the saved set and were written as raw ids, which bind to whatever entity has that id when the scene is loaded",
+                    dangling.len()
+                );
+                if dead > 0 {
+                    w.push_str(&format!(" ({dead} already pointed at dead entities)"));
+                }
+                if !include {
+                    w.push_str("; pass include_referenced: true to save the referenced entities too");
+                }
+                out["dangling"] = json!(dangling);
+                out["warnings"] = json!([w]);
             }
-            let loc = assets_mut(app)?.write_file(&p.path, text.as_bytes()).map_err(asset_err)?;
-            Ok(json!({"path": p.path, "entities": count, "written": true, "file": loc, "bytes": text.len()}))
+            Ok(out)
         },
+    );
+    api.add(
+        "scene.prefab_info",
+        spec(
+            "scene",
+            "A prefab's doc, vars (defaults; null = required), anchors and contents, plus a cooked part's design parameters (gear module, teeth, pitch radius...)",
+        )
+        .example(json!({"prefab": "/prefabs/parts/spur_gear_z12.prefab.json"})),
+        |app, p: PrefabInfoParams| prefab_info(app, &p.prefab),
     );
     api.add(
         "scene.list",
@@ -1029,7 +1228,13 @@ pub(crate) fn register(app: &mut App) {
                 files
                     .iter()
                     .filter(|f| f.path.ends_with(suffix))
-                    .map(|f| json!({"path": f.path, "package": f.package, "overrides": f.shadows}))
+                    .map(|f| {
+                        let mut row = json!({"path": f.path, "package": f.package, "overrides": f.shadows});
+                        if let Some(to) = &f.redirected_to {
+                            row["redirected_to"] = json!(to);
+                        }
+                        row
+                    })
                     .collect()
             };
             let scenes = pick(".scene.json");
