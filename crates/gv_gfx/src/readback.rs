@@ -32,6 +32,16 @@ fn check(img: sg::Image) -> Result<(u32, u32), String> {
     Ok((sg::query_image_width(img) as u32, sg::query_image_height(img) as u32))
 }
 
+/// A zeroed pixel buffer, or an error instead of an allocation abort (the wasm heap is at most
+/// 2 GB and never shrinks).
+fn alloc_pixels(w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let len = w as usize * h as usize * 4;
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| format!("readback: out of memory for a {w}x{h} image ({} MiB)", len >> 20))?;
+    v.resize(len, 0);
+    Ok(v)
+}
+
 #[cfg(target_os = "macos")]
 pub fn read_rgba8(img: sg::Image) -> Result<Image, String> {
     use objc2::runtime::ProtocolObject;
@@ -81,8 +91,9 @@ pub fn read_rgba8(img: sg::Image) -> Result<Image, String> {
         return Err(format!("readback: command buffer failed: {:?}", cb.error()));
     }
     let len = bpr * h as usize;
+    let mut rgba = alloc_pixels(w, h)?;
     // SAFETY: shared-storage buffer of exactly `len` bytes, GPU work completed.
-    let rgba = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr() as *const u8, len) }.to_vec();
+    rgba.copy_from_slice(unsafe { std::slice::from_raw_parts(buf.contents().as_ptr() as *const u8, len) });
     Ok(Image { width: w, height: h, rgba })
 }
 
@@ -116,7 +127,7 @@ pub fn read_rgba8(img: sg::Image) -> Result<Image, String> {
     if tex == 0 {
         return Err("readback: image has no GL texture".into());
     }
-    let mut out = Image { width: w, height: h, rgba: vec![0u8; (w * h * 4) as usize] };
+    let mut out = Image { width: w, height: h, rgba: alloc_pixels(w, h)? };
     let mut fbo = 0u32;
     // SAFETY: plain GL calls on the current context; state is restored via reset_state_cache.
     let status = unsafe {

@@ -495,3 +495,26 @@ fn loading_gate_and_wait_ready() {
     assert_eq!(done[0].0, now);
     assert_eq!(call(&mut e.app, "sim.step", json!({"ticks": 2}))["ticks_run"], 2);
 }
+
+/// render-3: fast headless mode never renders per frame, but queued `render.screenshot`
+/// requests are still rendered and answered (they used to wait for the 120 s timeout).
+#[cfg(target_os = "macos")]
+#[test]
+fn fast_headless_mode_answers_screenshots() {
+    let args: Vec<String> = ["--mode=headless", "--audio=off", "--packages=", "--ticks=1000"].map(String::from).to_vec();
+    let cfg = EngineConfig::from_args_and_env(&args, &|_| None).unwrap();
+    assert!(cfg.fast());
+    let mut e = Engine::new(cfg, |app| {
+        app.add_plugin(TestGame);
+    });
+    e.start_headless_gpu();
+    assert!(e.gfx.is_some(), "headless Metal");
+    let h = e.app.handle_json(r#"{"jsonrpc":"2.0","id":1,"method":"render.screenshot","params":{"width":64,"height":48}}"#);
+    assert!(h.response.is_none(), "{:?}", h.response);
+    assert_eq!(e.frame(0.016), Step::Continue);
+    e.render_headless();
+    let done = e.app.api.take_completed();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].1.as_ref().unwrap()["width"], 64);
+    assert_eq!(e.finish(exit::OK), exit::OK);
+}

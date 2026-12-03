@@ -240,6 +240,159 @@ fn mesh_generation_bump_reuploads_and_sizes_are_validated() {
     });
 }
 
+fn shot(app: &mut App, id: u32, params: serde_json::Value) {
+    let h = app.handle_json(&json!({"jsonrpc": "2.0", "id": id, "method": "render.screenshot", "params": params}).to_string());
+    assert!(h.response.is_none(), "queued: {:?}", h.response);
+}
+
+/// render-3: a failed main render still completes the queued screenshots (they render at their
+/// own size) and reports why in renderer.error until a render succeeds.
+#[test]
+fn failed_main_render_still_completes_screenshots() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        gv_render::demo::spawn_showcase(&mut app);
+        gfx.attach(&mut app);
+        app.update(0.0);
+        shot(&mut app, 1, json!({"width": 96, "height": 64}));
+        let e = gfx.render_offscreen(&mut app, 9000, 720).unwrap_err();
+        assert!(e.contains("out of range"), "{e}");
+        let done = app.api.take_completed();
+        assert_eq!(done.len(), 1, "the screenshot is not left waiting");
+        assert_eq!(done[0].1.as_ref().unwrap()["width"], 96);
+        let s = app.call("render.stats", json!({})).unwrap();
+        assert!(s["renderer"]["error"].as_str().unwrap().contains("out of range"), "{s}");
+        gfx.render_offscreen(&mut app, 64, 48).unwrap();
+        let s = app.call("render.stats", json!({})).unwrap();
+        assert!(s["renderer"]["error"].is_null(), "{s}");
+    });
+}
+
+/// render-9: a large screenshot's render target is released after use instead of pinning GPU
+/// memory for the session; small ones (and the main target) are kept.
+#[test]
+fn large_screenshot_targets_are_released() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        gv_render::demo::spawn_showcase(&mut app);
+        gfx.attach(&mut app);
+        app.update(0.0);
+        gfx.render_offscreen(&mut app, 64, 64).unwrap();
+        let bytes = |app: &mut App| app.call("render.stats", json!({})).unwrap()["renderer"]["gpu_target_bytes"].as_u64().unwrap();
+        let main = bytes(&mut app);
+        assert_eq!(main, 64 * 64 * (8 * 4 + 4), "4x MSAA colour + depth + resolve");
+        let path = root().join("../../target/golden-out/large_shot_test.png").display().to_string();
+        shot(&mut app, 1, json!({"width": 2048, "height": 2048, "include_data": false, "path": path}));
+        gfx.fulfil_screenshots(&mut app);
+        assert_eq!(app.api.take_completed()[0].1.as_ref().unwrap()["width"], 2048);
+        assert_eq!(bytes(&mut app), main, "the 2048² target is gone");
+        shot(&mut app, 2, json!({"width": 320, "height": 200}));
+        gfx.fulfil_screenshots(&mut app);
+        assert!(app.api.take_completed()[0].1.is_ok());
+        assert_eq!(bytes(&mut app), main + 320 * 200 * 36, "small screenshot targets are kept");
+        // a screenshot at the main size reuses the main target
+        shot(&mut app, 3, json!({"width": 64, "height": 64}));
+        gfx.fulfil_screenshots(&mut app);
+        assert!(app.api.take_completed()[0].1.is_ok());
+        assert_eq!(bytes(&mut app), main + 320 * 200 * 36);
+    });
+}
+
+/// render-8: meshes whose upload failed because the buffer pool was full are retried once
+/// buffers free up, instead of staying invisible for the session.
+#[test]
+fn meshes_that_failed_for_lack_of_buffers_are_retried() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        // 2100 distinct meshes need 4200 buffers: more than the pool (4096) holds
+        let mut es = Vec::new();
+        for i in 0..2100 {
+            let e = app.world.spawn_named("b");
+            app.world.insert(e, Transform2D { pos: [(i % 50) as f32 * 0.1, (i / 50) as f32 * 0.1], rot: 0.0 });
+            app.world.insert(e, vis(&format!("builtin:/prim/box?w=0.05&h=0.05&d=0.{:04}", 100 + i), "pm/plastic"));
+            es.push(e);
+        }
+        app.update(0.0);
+        gfx.render_offscreen(&mut app, 64, 64).unwrap();
+        let st = |app: &mut App| app.call("render.stats", json!({})).unwrap()["renderer"].clone();
+        let s = st(&mut app);
+        let failed = s["gpu_failed_transient"].as_u64().unwrap();
+        assert!(failed > 0, "the pool ran out: {s}");
+        assert_eq!(s["gpu_meshes"].as_u64().unwrap() + failed, 2100);
+        // keep the last 100 (uploaded last, so they include the failed ones)
+        for e in es.drain(..2000) {
+            app.world.despawn(e);
+        }
+        app.update(0.0);
+        for _ in 0..62 {
+            gfx.render_offscreen(&mut app, 64, 64).unwrap();
+        }
+        let s = st(&mut app);
+        assert_eq!(s["gpu_failed_meshes"], 0, "{s}");
+        assert_eq!(s["gpu_meshes"], 100, "idle meshes were evicted to make room: {s}");
+    });
+}
+
+/// render-10: per-frame stream buffers shrink back after a burst of debug lines.
+#[test]
+fn stream_buffers_shrink_after_a_burst() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        let line = json!({"a": [0, 0, 0], "b": [1, 1, 0]});
+        let lines: Vec<_> = (0..100_000).map(|_| line.clone()).collect();
+        for _ in 0..2 {
+            app.call("render.draw", json!({"lines": lines, "seconds": 0})).unwrap();
+        }
+        app.update(0.0);
+        gfx.render_offscreen(&mut app, 16, 16).unwrap();
+        let stream = |app: &mut App| app.call("render.stats", json!({})).unwrap()["renderer"]["gpu_stream_bytes"].as_u64().unwrap();
+        assert!(stream(&mut app) >= 200_000 * 2 * 7 * 4, "{}", stream(&mut app));
+        app.update(0.0);
+        // the burst's 600-frame window ends with it in; the next window uses next to nothing
+        for _ in 0..1200 {
+            gfx.render_offscreen(&mut app, 16, 16).unwrap();
+        }
+        assert!(stream(&mut app) <= 2 * 64 * 1024, "{}", stream(&mut app));
+    });
+}
+
+/// gap3-4: while the GPU context is lost nothing renders and screenshots fail with a specific
+/// error; when it is restored the renderer rebuilds sokol and draws the same picture again.
+#[test]
+fn context_loss_and_restore() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        gv_render::demo::spawn_showcase(&mut app);
+        gfx.attach(&mut app);
+        app.update(0.0);
+        let before = gfx.render_offscreen(&mut app, 160, 120).unwrap();
+        shot(&mut app, 1, json!({"width": 64, "height": 64}));
+        gfx.set_context_lost_override(Some(true));
+        assert!(gfx.render_offscreen(&mut app, 160, 120).unwrap_err().contains("context lost"));
+        assert!(gfx.context_lost());
+        let done = app.api.take_completed();
+        let e = done[0].1.as_ref().unwrap_err();
+        assert!(e.message.contains("context") && e.data["hint"].as_str().unwrap().contains("reload"), "{e:?}");
+        let s = app.call("render.stats", json!({})).unwrap();
+        assert_eq!((s["renderer"]["context_lost"].as_bool(), s["renderer"]["context_losses"].as_u64()), (Some(true), Some(1)));
+        // new requests are refused at once
+        let h = app.handle_json(r#"{"jsonrpc":"2.0","id":2,"method":"render.screenshot","params":{}}"#);
+        assert!(h.response.unwrap().contains("context"));
+        // restored: sokol and the renderer are rebuilt, meshes re-uploaded
+        gfx.set_context_lost_override(Some(false));
+        let after = gfx.render_offscreen(&mut app, 160, 120).unwrap();
+        assert!(!gfx.context_lost() && gfx.is_ready());
+        assert_eq!(before, after, "the rebuilt renderer draws the same picture");
+        let s = app.call("render.stats", json!({})).unwrap();
+        assert_eq!(s["renderer"]["context_lost"], false);
+        assert!(s["renderer"]["error"].is_null() && s["renderer"]["gpu_meshes"].as_u64().unwrap() > 0, "{s}");
+        shot(&mut app, 3, json!({"width": 64, "height": 64}));
+        gfx.fulfil_screenshots(&mut app);
+        assert!(app.api.take_completed()[0].1.is_ok());
+        gfx.set_context_lost_override(None);
+    });
+}
+
 #[test]
 fn renders_without_render_plugin() {
     with_gfx(|gfx| {

@@ -442,13 +442,17 @@ impl Engine {
         Step::Continue
     }
 
-    /// Headless with a GPU: render offscreen (per frame in real-time mode).
+    /// Headless with a GPU: render offscreen (per frame in real-time mode). Queued
+    /// `render.screenshot` requests are completed every frame either way.
     pub fn render_headless(&mut self) {
+        let Some(g) = self.gfx.as_mut() else { return };
         if !self.render_each_frame {
+            // fast mode, or the per-frame render failed: screenshots still render on demand
+            g.fulfil_screenshots(&mut self.app);
             return;
         }
-        if let Some(g) = self.gfx.as_mut()
-            && let Err(e) = g.render_offscreen(&mut self.app, self.cfg.width, self.cfg.height)
+        if let Err(e) = g.render_offscreen(&mut self.app, self.cfg.width, self.cfg.height)
+            && !g.context_lost()
         {
             log::warn!(target: "engine", "headless render failed ({e}); not rendering every frame any more");
             self.render_each_frame = false;

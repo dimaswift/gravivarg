@@ -42,20 +42,42 @@ struct GpuMesh {
     last_used: u64,
 }
 
-/// A `write_transient` vertex buffer that grows on demand.
+/// Smallest stream buffer, and the window (frames) after which a stream that used less than a
+/// quarter of its capacity is shrunk back.
+const STREAM_MIN_BYTES: usize = 64 * 1024;
+const STREAM_SHRINK_FRAMES: u32 = 600;
+
+/// A `write_transient` vertex buffer that grows on demand and shrinks again after
+/// [`STREAM_SHRINK_FRAMES`] frames of using less than a quarter of it.
 struct Stream {
     buf: sg::Buffer,
     cap: usize,
     label: &'static std::ffi::CStr,
+    /// Largest write in the current window, and frames in it.
+    peak: usize,
+    window: u32,
 }
 
 impl Stream {
     fn new(label: &'static std::ffi::CStr) -> Stream {
-        Stream { buf: sg::Buffer::new(), cap: 0, label }
+        Stream { buf: sg::Buffer::new(), cap: 0, label, peak: 0, window: 0 }
     }
-    /// Write this frame's data (must happen before the buffer is first bound this frame).
+    /// Write this frame's data (must happen before the buffer is first bound this frame). Called
+    /// once per frame, also with no data, so an oversized buffer is released eventually.
     fn write<T: Copy>(&mut self, data: &[T]) -> Option<sg::Buffer> {
         let bytes = std::mem::size_of_val(data);
+        self.peak = self.peak.max(bytes);
+        self.window += 1;
+        if self.window >= STREAM_SHRINK_FRAMES {
+            if self.cap > STREAM_MIN_BYTES && self.peak * 4 < self.cap {
+                // a burst (e.g. a million render.draw lines) is over: give the memory back
+                sg::destroy_buffer(self.buf);
+                self.buf = sg::Buffer::new();
+                self.cap = 0;
+            }
+            self.peak = 0;
+            self.window = 0;
+        }
         if bytes == 0 {
             return None;
         }
@@ -63,7 +85,7 @@ impl Stream {
             if self.buf.id != 0 {
                 sg::destroy_buffer(self.buf);
             }
-            let cap = bytes.next_power_of_two().max(64 * 1024);
+            let cap = bytes.next_power_of_two().max(STREAM_MIN_BYTES);
             self.buf = sg::make_buffer(&sg::BufferDesc {
                 size: cap,
                 usage: sg::BufferUsage { vertex_buffer: true, write_transient: true, ..Default::default() },
@@ -89,6 +111,40 @@ impl Stream {
         }
         *self = Stream::new(self.label);
     }
+}
+
+/// Vertex + index buffers of a mesh, or None when sokol could not allocate them (both freed).
+fn make_mesh_buffers(data: &gv_assets::MeshData) -> Option<(sg::Buffer, sg::Buffer)> {
+    let vbuf = sg::make_buffer(&sg::BufferDesc {
+        usage: sg::BufferUsage { vertex_buffer: true, ..Default::default() },
+        data: sg::slice_as_range(&data.vertices),
+        label: c"gv.mesh.vb".as_ptr(),
+        ..Default::default()
+    });
+    let ibuf = sg::make_buffer(&sg::BufferDesc {
+        usage: sg::BufferUsage { index_buffer: true, ..Default::default() },
+        data: sg::slice_as_range(&data.indices),
+        label: c"gv.mesh.ib".as_ptr(),
+        ..Default::default()
+    });
+    if sg::query_buffer_state(vbuf) != sg::ResourceState::Valid || sg::query_buffer_state(ibuf) != sg::ResourceState::Valid {
+        sg::destroy_buffer(vbuf);
+        sg::destroy_buffer(ibuf);
+        return None;
+    }
+    Some((vbuf, ibuf))
+}
+
+/// GPU memory and cache state of a [`Renderer`] (reported in `RendererStatus`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub meshes: usize,
+    pub mesh_bytes: usize,
+    /// Meshes whose upload failed: `transient` ones (pool/memory exhaustion) are retried.
+    pub failed: usize,
+    pub failed_transient: usize,
+    /// Bytes of the instance and debug-line stream buffers.
+    pub stream_bytes: usize,
 }
 
 struct ShadowMap {
@@ -171,6 +227,11 @@ impl Offscreen {
     fn format(&self) -> TargetFormat {
         TargetFormat { color: sg::PixelFormat::Rgba8, depth: sg::PixelFormat::Depth, samples: self.samples }
     }
+    /// Approximate GPU memory: 4-byte colour and depth per sample, plus the resolve image.
+    pub fn bytes(&self) -> usize {
+        let px = self.width.max(0) as usize * self.height.max(0) as usize;
+        px * 8 * self.samples.max(1) as usize + if self.resolve.is_some() { px * 4 } else { 0 }
+    }
     fn destroy(&self) {
         sg::destroy_view(self.color_att);
         sg::destroy_view(self.depth_att);
@@ -205,6 +266,15 @@ struct ShadowSetup {
     texel_world: f32,
 }
 
+/// A mesh that could not be uploaded. Permanent failures (an empty mesh) are never retried;
+/// transient ones (buffer pool or GPU memory exhausted) are retried after
+/// [`FAILED_RETRY_FRAMES`] frames, or as soon as eviction frees GPU buffers.
+struct FailedMesh {
+    frame: u64,
+    transient: bool,
+}
+const FAILED_RETRY_FRAMES: u64 = 60;
+
 pub struct Renderer {
     pub backend: sg::Backend,
     zero_to_one: bool,
@@ -215,7 +285,7 @@ pub struct Renderer {
     shd_lines: sg::Shader,
     pips: HashMap<(PipKind, TargetFormat), sg::Pipeline>,
     meshes: HashMap<(AssetId, u64), GpuMesh>,
-    failed_meshes: HashMap<(AssetId, u64), String>,
+    failed_meshes: HashMap<(AssetId, u64), FailedMesh>,
     inst: Stream,
     lines: Stream,
     shadow: Option<ShadowMap>,
@@ -299,6 +369,17 @@ impl Renderer {
 
     pub fn mesh_stats(&self) -> (usize, usize) {
         (self.meshes.len(), self.meshes.values().map(|m| m.bytes).sum())
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        let (meshes, mesh_bytes) = self.mesh_stats();
+        CacheStats {
+            meshes,
+            mesh_bytes,
+            failed: self.failed_meshes.len(),
+            failed_transient: self.failed_meshes.values().filter(|f| f.transient).count(),
+            stream_bytes: self.inst.cap + self.lines.cap,
+        }
     }
 
     pub fn destroy(&mut self) {
@@ -432,45 +513,43 @@ impl Renderer {
     /// Upload (or reuse) the GPU buffers of every mesh in the frame; None for unusable meshes.
     fn upload_meshes(&mut self, frame: &RenderFrame) -> Vec<Option<(sg::Buffer, sg::Buffer)>> {
         let now = self.frame_no;
+        // mark everything this frame draws first, so freeing idle meshes never drops one of them
+        for m in &frame.meshes {
+            if let Some(g) = self.meshes.get_mut(&(m.id, m.generation)) {
+                g.last_used = now;
+            }
+        }
         let mut out = Vec::with_capacity(frame.meshes.len());
         for m in &frame.meshes {
             let key = (m.id, m.generation);
-            if let Some(g) = self.meshes.get_mut(&key) {
-                g.last_used = now;
+            if let Some(g) = self.meshes.get(&key) {
                 out.push(Some((g.vbuf, g.ibuf)));
                 continue;
             }
-            if self.failed_meshes.contains_key(&key) {
-                out.push(None);
-                continue;
+            if let Some(f) = self.failed_meshes.get(&key) {
+                if !f.transient || now.saturating_sub(f.frame) < FAILED_RETRY_FRAMES {
+                    out.push(None);
+                    continue;
+                }
+                self.failed_meshes.remove(&key);
             }
             let data = &m.data;
             if data.vertices.is_empty() || data.indices.is_empty() {
-                self.failed_meshes.insert(key, "empty mesh".into());
+                self.failed_meshes.insert(key, FailedMesh { frame: now, transient: false });
                 out.push(None);
                 continue;
             }
-            let vbuf = sg::make_buffer(&sg::BufferDesc {
-                usage: sg::BufferUsage { vertex_buffer: true, ..Default::default() },
-                data: sg::slice_as_range(&data.vertices),
-                label: c"gv.mesh.vb".as_ptr(),
-                ..Default::default()
-            });
-            let ibuf = sg::make_buffer(&sg::BufferDesc {
-                usage: sg::BufferUsage { index_buffer: true, ..Default::default() },
-                data: sg::slice_as_range(&data.indices),
-                label: c"gv.mesh.ib".as_ptr(),
-                ..Default::default()
-            });
-            if sg::query_buffer_state(vbuf) != sg::ResourceState::Valid || sg::query_buffer_state(ibuf) != sg::ResourceState::Valid {
-                sg::destroy_buffer(vbuf);
-                sg::destroy_buffer(ibuf);
-                let msg = format!("GPU buffer allocation failed for {} (buffer pool exhausted?)", m.path);
-                log::error!("gv_gfx: {msg}");
-                self.failed_meshes.insert(key, msg);
+            let mut bufs = make_mesh_buffers(data);
+            if bufs.is_none() && self.evict_idle(now) > 0 {
+                // the pool (or GPU memory) was full of meshes nobody draws now: retry once
+                bufs = make_mesh_buffers(data);
+            }
+            let Some((vbuf, ibuf)) = bufs else {
+                log::error!("gv_gfx: GPU buffer allocation failed for {} (buffer pool exhausted?); retrying later", m.path);
+                self.failed_meshes.insert(key, FailedMesh { frame: now, transient: true });
                 out.push(None);
                 continue;
-            }
+            };
             let bytes = std::mem::size_of_val(data.vertices.as_slice()) + std::mem::size_of_val(data.indices.as_slice());
             self.meshes.insert(key, GpuMesh { vbuf, ibuf, bytes, last_used: now });
             out.push(Some((vbuf, ibuf)));
@@ -478,15 +557,31 @@ impl Renderer {
         out
     }
 
+    /// Destroy every GPU mesh not used in frame `now`; returns how many.
+    fn evict_idle(&mut self, now: u64) -> usize {
+        let idle: Vec<_> = self.meshes.iter().filter(|(_, m)| m.last_used < now).map(|(k, _)| *k).collect();
+        for k in &idle {
+            if let Some(m) = self.meshes.remove(k) {
+                sg::destroy_buffer(m.vbuf);
+                sg::destroy_buffer(m.ibuf);
+            }
+        }
+        idle.len()
+    }
+
     fn evict_meshes(&mut self) {
         let now = self.frame_no;
         let stale: Vec<_> =
             self.meshes.iter().filter(|(_, m)| now.saturating_sub(m.last_used) > MESH_EVICT_FRAMES).map(|(k, _)| *k).collect();
-        for k in stale {
-            if let Some(m) = self.meshes.remove(&k) {
+        for k in &stale {
+            if let Some(m) = self.meshes.remove(k) {
                 sg::destroy_buffer(m.vbuf);
                 sg::destroy_buffer(m.ibuf);
             }
+        }
+        if !stale.is_empty() {
+            // buffers were freed: meshes that failed for lack of them may fit now
+            self.failed_meshes.retain(|_, f| !f.transient);
         }
         if self.failed_meshes.len() > 1024 {
             self.failed_meshes.clear();
