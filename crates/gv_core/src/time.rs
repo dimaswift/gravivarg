@@ -16,6 +16,19 @@ impl Default for Time {
 }
 impl Resource for Time {
     const NAME: &'static str = "core.Time";
+    fn check_invariants(&self) -> Result<(), String> {
+        check_dt(self.dt)
+    }
+}
+
+/// The fixed step must be finite and within (0, 0.1] seconds (shared by `sim.set` and every
+/// write of `core.Time`).
+pub fn check_dt(dt: f32) -> Result<(), String> {
+    if dt.is_finite() && dt > 0.0 && dt <= 0.1 {
+        Ok(())
+    } else {
+        Err(format!("dt must be within (0, 0.1] seconds (e.g. 0.016667 for 60 Hz; seconds, not milliseconds), got {dt}"))
+    }
 }
 
 /// PCG32 (XSH-RR). Deterministic on every platform; the only allowed randomness in simulation.
@@ -32,6 +45,16 @@ impl Default for Rng {
 }
 impl Resource for Rng {
     const NAME: &'static str = "core.Rng";
+    fn check_invariants(&self) -> Result<(), String> {
+        if self.inc % 2 == 1 {
+            Ok(())
+        } else {
+            Err(format!(
+                "core.Rng.inc must be odd (PCG32 stream), got {}; use sim.seed {{seed}} to reseed instead of writing the state",
+                self.inc
+            ))
+        }
+    }
 }
 impl Rng {
     pub fn seeded(seed: u64) -> Self {
@@ -56,14 +79,20 @@ impl Rng {
     pub fn range_f32(&mut self, lo: f32, hi: f32) -> f32 {
         lo + (hi - lo) * self.next_f32()
     }
-    /// Uniform integer in [0, n). `n` must be > 0.
+    /// Uniform integer in [0, n); 0 when `n` is 0.
     pub fn below(&mut self, n: u32) -> u32 {
-        // Lemire's nearly-divisionless method, deterministic.
+        if n == 0 {
+            return 0;
+        }
+        // Lemire's nearly-divisionless method, deterministic. A valid generator rejects with
+        // probability < 1/2 per draw; the cap only bounds a degenerate state (never an endless loop).
         let mut m = self.next_u32() as u64 * n as u64;
         if (m as u32) < n {
             let t = n.wrapping_neg() % n;
-            while (m as u32) < t {
+            let mut tries = 0;
+            while (m as u32) < t && tries < 64 {
                 m = self.next_u32() as u64 * n as u64;
+                tries += 1;
             }
         }
         (m >> 32) as u32

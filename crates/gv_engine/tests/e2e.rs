@@ -5,12 +5,12 @@ use gv_core::{App, Component, Deserialize, JsonSchema, Plugin, Serialize, Stage,
 use gv_engine::{Engine, EngineConfig, InputState, RunMode, Step, exit};
 
 /// `--mode=nogpu --ticks=300` with [`TestGame`] and no input.
-const GOLDEN_RUN_HASH: &str = "af461a43f38f3cc6";
+const GOLDEN_RUN_HASH: &str = "1c448dd7001d3d7e";
 /// The scripted input session of `golden_input_record_and_replay`.
-const GOLDEN_INPUT_HASH: &str = "cd91afaf305b4331";
+const GOLDEN_INPUT_HASH: &str = "6f1789eafc0de013";
 /// The session of `golden_camera_follow_input_record_and_replay` (mouse through a perspective camera
 /// that follows the mover: libm tan, native == wasm).
-const GOLDEN_CAMERA_INPUT_HASH: &str = "1f3cdaff8e3c12fa";
+const GOLDEN_CAMERA_INPUT_HASH: &str = "eb12d2dbdd3d96b6";
 
 /// Moves with the arrow keys, follows the mouse while the left button is held, counts jumps.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]

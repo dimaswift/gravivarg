@@ -59,6 +59,12 @@ struct System {
     f: SystemFn,
 }
 
+impl System {
+    fn info(&self) -> SystemInfo {
+        SystemInfo { name: self.name.clone(), stage: self.stage, order: self.order }
+    }
+}
+
 #[derive(serde::Serialize, Clone, Debug)]
 pub struct SystemInfo {
     pub name: String,
@@ -87,6 +93,10 @@ pub struct App {
     pub last_panic: Option<String>,
     /// Commands queued with [`App::defer`] while a stage was running.
     deferred: Vec<Deferred>,
+    /// One clear function per registered event type ([`App::add_event`]).
+    pub(crate) event_clears: Vec<fn(&World)>,
+    /// [`App::systems`] as of the last schedule change (readable while a stage runs).
+    system_infos: Vec<SystemInfo>,
 }
 
 impl Default for App {
@@ -113,6 +123,8 @@ impl App {
             read_only_calls: Cell::new(0),
             last_panic: None,
             deferred: Vec::new(),
+            event_clears: Vec::new(),
+            system_infos: Vec::new(),
         };
         crate::components::register(&mut app.world);
         app.world
@@ -155,9 +167,17 @@ impl App {
     }
     fn sort_systems(&mut self) {
         self.systems.sort_by_key(|s| (s.stage, s.order, s.seq));
+        self.system_infos = self.systems.iter().map(System::info).collect();
     }
+    /// Systems in run order, including those added while a stage runs (they join after it).
+    /// Works from inside a stage too (e.g. a script calling `app.systems`).
     pub fn systems(&self) -> Vec<SystemInfo> {
-        self.systems.iter().map(|s| SystemInfo { name: s.name.clone(), stage: s.stage, order: s.order }).collect()
+        let mut v = self.system_infos.clone();
+        if !self.pending_systems.is_empty() {
+            v.extend(self.pending_systems.iter().map(System::info));
+            v.sort_by_key(|s| (s.stage, s.order)); // stable: registration order within ties
+        }
+        v
     }
 
     /// Run one stage's systems in order. Panics in simulation stages pause the sim and are
@@ -259,6 +279,8 @@ impl App {
         self.run_stage(Stage::PreTick);
         self.run_stage(Stage::Tick);
         self.run_stage(Stage::PostTick);
+        // Events are tick-local even when a panic stopped PostTick before its clear systems.
+        self.clear_all_events();
         self.world.tick += 1;
         crate::log::set_tick(self.world.tick);
         self.flush_deferred();
@@ -340,6 +362,9 @@ impl App {
     /// Fraction of a tick accumulated but not yet simulated (for render interpolation).
     pub fn alpha(&self) -> f32 {
         let dt = self.world.resource::<Time>().dt as f64;
+        if dt.is_nan() || dt <= 0.0 {
+            return 0.0;
+        }
         (self.control.accumulator / dt).clamp(0.0, 1.0) as f32
     }
 
@@ -351,13 +376,23 @@ impl App {
     /// Replace simulation state with a snapshot, then run `PostRestore` systems and the
     /// prefetchers, so the loading gates cover whatever the restored state references before
     /// anything can tick it.
+    /// A refused snapshot changes nothing. [`crate::World::restore_notes`] says what the restore
+    /// had to do beyond a plain load.
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), crate::ReflectError> {
-        self.world.restore_postcard(bytes)?;
+        let w = self.world.decode_postcard(bytes)?;
+        self.restore_decoded(w);
+        Ok(())
+    }
+
+    /// [`App::restore`] for a world already decoded (and validated) by
+    /// [`crate::World::decode_postcard`] or [`crate::World::decode_json`].
+    pub fn restore_decoded(&mut self, w: crate::World) {
+        self.world.adopt_state(w);
+        self.clear_all_events(); // nothing from before the restore leaks into the restored state
         crate::log::set_tick(self.world.tick);
         self.control.accumulator = 0.0;
         self.run_stage(Stage::PostRestore);
         self.prefetch();
-        Ok(())
     }
 
     pub fn state_hash(&self) -> u64 {

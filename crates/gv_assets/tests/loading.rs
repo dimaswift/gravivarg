@@ -434,6 +434,9 @@ fn api_errors_and_queries() {
     assert!(e.data["hint"].is_string(), "{e:?}");
     let cache = app.call("assets.list", json!({"source": "cache"})).unwrap();
     assert_eq!(cache["items"][0]["path"], "game:/a.txt");
+    // u64 params: the same answer natively and in wasm (usize is 32-bit there).
+    let big = app.call("assets.list", json!({"source": "cache", "limit": 4294967296u64, "offset": 4294967296u64})).unwrap();
+    assert_eq!(big["items"].as_array().unwrap().len(), 0, "{big}");
     let s = app.call("assets.stats", json!({})).unwrap();
     assert_eq!(s["ready"], 1);
     let c = app.call("assets.cancel", json!({"path": "game:/a.txt"})).unwrap();

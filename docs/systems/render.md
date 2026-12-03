@@ -298,7 +298,7 @@ renderer is meant to show. It is a working machine built from cooked SolidCraft 
 
 - Only `render.Visual`, `render.Camera` and `render.Light` are simulation state. They are
   serialized and hashed like every component.
-  - The golden state hash of a fixed render scene is `fdbe19c49f1df951`. It is identical on
+  - The golden state hash of a fixed render scene is `d6e3ac191fab0481`. It is identical on
     native and wasm32-emscripten (`golden_state_hash_of_render_components`).
 - Extraction never writes components. Settings, debug toggles, camera matrices, interpolation
   and everything on the GPU are runtime-only and cannot change the simulation.

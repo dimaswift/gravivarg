@@ -302,7 +302,7 @@ impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity with
   limit, a convex_parts washer with a hole that one ball falls THROUGH while another rests on it,
   a captive ball inside a falling closed ring, a sensor, a kinematic pusher, plus scripted
   despawns, a teleport, a joint break, a gravity change, an impulse and a motor reversal) for 360
-  ticks; the state hash (components + rapier world + folded signal log) is `b70fcba87c49c168`
+  ticks; the state hash (components + rapier world + folded signal log) is `b40921e594103860`
   natively and under wasm/node.
 
 ## Showcase
@@ -372,8 +372,8 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 
 | command | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
-| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `a16903a7f99f28d2` | `826979fa9368724c` |
-| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `a16903a7f99f28d2` | `826979fa9368724c` |
+| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `32091451b7453ddb` | `06bf11eee9525853` |
+| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `32091451b7453ddb` | `06bf11eee9525853` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change. They
 are recorded here, not asserted by a test; the engine e2e goldens use no packages.
@@ -440,12 +440,14 @@ unrelated calls, one decoded copy per asset.
 - Only the integration parameters listed in `physics.Settings` are exposed; contact softness,
   prediction distance and the other tolerances follow `length_unit` (rapier's normalized
   defaults).
-- A compact JSON import (`physics.World` = `"<opaque>"`) rebuilds the world from components:
-  bodies keep their pose, but only bodies with a `physics.Velocity` component keep their velocity
-  (the others restart at rest); contacts, joint warm-start, sleeping state and a non-default
-  gravity are lost (see Integration). A world written by another rapier version / format is
-  rebuilt the same way (gravity kept); `physics.stats.rebuild` and log warnings report it, but
-  `save.load`'s LoadReport and the `snapshot.load`/`snapshot.import` replies do not mention it yet.
+- A compact JSON import (`physics.World` = `"<opaque>"`) keeps the importing engine's world only
+  when it is exactly the exported one (the image's `opaque` hash); otherwise `physics.World`
+  starts from Default and is rebuilt from components: bodies keep their pose, but only bodies
+  with a `physics.Velocity` component keep their velocity (the others restart at rest);
+  contacts, joint warm-start, sleeping state and a non-default gravity are lost. A world written
+  by another rapier version / format is rebuilt the same way (gravity kept). Both are reported in
+  the restore `notes` (`snapshot.load`/`snapshot.import` replies, `save.load`'s LoadReport), in
+  `physics.stats.rebuild` and as log warnings.
 - `max_force` cannot be reset to "unlimited" through `physics.joint_motor` (write the component).
 
 ## Integration (other subsystems)
@@ -458,6 +460,6 @@ unrelated calls, one decoded copy per asset.
 - gv_script: contact/sensor signals arrive at PostTick; scripts may call any `physics.*` method
   (all are scriptable); mutating ones apply immediately, and queries see every component edit
   made earlier in the tick.
-- gv_core (proposal): `World::restore_json` drops opaque resources marked `"<opaque>"`, resetting
-  `physics.World` to its default (gravity included). Keeping the current value of a resource whose
-  JSON is `"<opaque>"` (instead of the default) would make compact imports keep gravity.
+- gv_core: a compact JSON import resets an `"<opaque>"` resource to its default (gravity
+  included) unless the importing engine holds exactly the exported value; `post_restore` adds a
+  restore note (`World::note_restore`) whenever bodies are rebuilt from components.

@@ -176,7 +176,7 @@ The echo_engine example adds `test.echo`, `test.later` (deferred), `test.spam`,
   `snapshot.save`, 30 ticks, an INVALID_PARAMS call (error shape checked), a failing atomic batch
   (`rolled_back` checked), `snapshot.load`, a deferred call completed by the next frame, and a
   hashed 90-tick step. The hub path must equal the same calls made directly, and the final hash
-  must equal `tests/golden/control_session.hash` (`f4ca748b35880150`). Native and
+  must equal `tests/golden/control_session.hash` (`da1720bf012d4827`). Native and
   `cargo wtest` (wasm under node) give the same value. To regenerate it, run
   `cargo xtask golden --update` (`GV_UPDATE_GOLDEN=1`, native only).
 - The echo engine gives the same hash natively, under node and in headless Chrome. For example,

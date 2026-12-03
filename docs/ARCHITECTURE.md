@@ -118,12 +118,22 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
   `rpc.discover` and `rpc.batch`: about 120 methods in the full engine (`rpc.discover` is
   authoritative).
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `deferred` (reply arrives
-  frames later, e.g. `render.screenshot`).
-- Errors are structured (`code`, `message`, `data.hint`, `data.similar`, `data.params_schema`):
-  an agent can always tell what to do next. Unknown names get "did you mean".
-- `rpc.batch {calls, stop_on_error, atomic}` — `atomic` snapshots first and restores on failure.
+  frames later, e.g. `render.screenshot`), `no_rollback` (effects a restore cannot undo: files,
+  the input queue, settings, mounted packages, quitting; e.g. `save.write`, `input.press`). The
+  discover summary shows the last three only when set.
+- Errors are structured (`code`, `message`, `data.hint`, `data.similar`): an agent can always
+  tell what to do next. Unknown names get "did you mean". A params error names the field
+  (`data.field`) with only its schema (`data.field_schema`); an unknown field gets `similar` and
+  the whole `data.params_schema`. A NOT_FOUND for a dead entity id suggests the live entity with
+  the same index.
+- `rpc.batch {calls, stop_on_error, atomic}` (typed like every method). Nested batches and
+  deferred methods are refused before anything runs, and so are `no_rollback` methods in an
+  atomic batch. `atomic` snapshots first; if a call fails it restores the world and puts back
+  sim control (paused, timescale, max_ticks_per_update), `last_panic` and the snapshot slots
+  (`rolled_back: true`). Render and audio settings are presentation and are not rolled back.
 - Discovery is summary-first (one line per method); `rpc.discover {group}` / `{method}` gives
-  full schemas; `world.schemas` gives component schemas.
+  full schemas (`{group:"rpc"}`: the built-ins); unknown names and keys are errors with
+  `similar`; `world.schemas` gives component schemas.
 
 Built-in groups (gv_core): `engine.info`, `app.systems`, `sim.status|pause|resume|step|
 step_until|set|seed`, `world.stats|schemas|resource|set_resource|query`, `entity.spawn|despawn|
@@ -160,10 +170,23 @@ component's `vars` (serialized), never in upvalues, so snapshots stay exact. Hot
 - `App::snapshot()` → postcard bytes of the whole sim state (tick, allocator incl. free list,
   every column by NAME, every resource). `restore` + same inputs ⇒ identical continuation;
   re-snapshot ⇒ identical bytes. Tested natively and under wasm with a golden hash.
-- Columns of unregistered components (a mod that is not loaded) are kept as **orphans** and
-  written back verbatim; registering the component later adopts them.
+- Columns and resources of unregistered types (a mod that is not loaded) are kept as **orphans**
+  and written back verbatim (postcard and JSON images alike); registering the type later adopts
+  them, dropping rows of entities despawned meanwhile.
+- Snapshots are untrusted input: decoding builds a detached world and validates the allocator,
+  the tick (≤ 2^53), every row's entity (alive, unique, in range), each type's
+  `check_invariants`, full consumption of every part and, in format 2, a per-column/resource
+  **layout fingerprint** (canonical schema + field order). A refused image changes nothing and
+  names the failing part (`INVALID_PARAMS`, `data.part/name/row/entity`). postcard is
+  positional: adding, removing, reordering or retyping a field changes the layout, and
+  `#[serde(default)]` does not make old binary data readable; re-export old data as JSON with
+  the build that wrote it. Restores report what they had to do beyond a plain load in `notes`
+  (`World::restore_notes`; plugins add theirs with `World::note_restore`).
 - JSON export/import of the same image for agents (`snapshot.export`), structural diffs
-  (`snapshot.diff`), in-memory slots for experiments (`snapshot.save/load`).
+  (`snapshot.diff`: `identical` means equal state hashes, both given as `hash_a/hash_b`;
+  besides entities, fields and resources it reports allocator differences, which decide later
+  entity ids, and differing orphan data; every list is capped at `max_changes` with totals and
+  `truncated`), in-memory slots for experiments (`snapshot.save/load`).
 - Save games (gv_persist): header (engine + package versions, tick, hash, thumbnail, label) +
   snapshot; storage = `$GV_DATA_DIR`, else `.gravivarg/` in the working dir for debug builds
   (the app data dir for release), IDBFS in the browser (flushed with `syncfs`).

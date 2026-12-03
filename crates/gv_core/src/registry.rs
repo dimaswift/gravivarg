@@ -4,20 +4,43 @@
 use crate::store::{DynStore, ErasedStore, Store};
 use schemars::{JsonSchema, Schema};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{any::TypeId, collections::BTreeMap, sync::Arc};
+use serde_json::Value;
+use std::{
+    any::TypeId,
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 /// A component: plain data + serde + schemars. `NAME` is the stable identifier.
+///
+/// Layout contract: binary snapshots (postcard) are positional, so adding, removing, reordering
+/// or retyping a field — or inserting an enum variant — changes the layout, and
+/// `#[serde(default)]` does NOT make old binary data readable (it only helps JSON). Every
+/// snapshot records a schema fingerprint per column; a load whose fingerprint differs from this
+/// build's is refused with an error naming the column instead of being misdecoded.
 pub trait Component: Serialize + DeserializeOwned + JsonSchema + 'static {
     const NAME: &'static str;
+    /// Invariants serde cannot express (ranges, odd numbers...). Checked on every reflected write
+    /// (`entity.spawn/set/patch`, Lua, scenes) and on every row loaded from a snapshot. Return a
+    /// message saying what is wrong and what to do instead. Default: no extra checks.
+    fn check_invariants(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Singleton simulation data (physics state, RNG, fixed dt...). Serialized with snapshots and
-/// hashed. `Default` is used when a snapshot predates the resource.
+/// hashed. `Default` is used when a snapshot predates the resource. Same layout contract as
+/// [`Component`].
 pub trait Resource: Serialize + DeserializeOwned + JsonSchema + Default + 'static {
     const NAME: &'static str;
     /// `false` for large opaque state (e.g. the rapier world) that must not be dumped as JSON by
     /// `world.resource`; expose it through dedicated API methods instead.
     const INSPECT: bool = true;
+    /// Invariants serde cannot express. Checked by `world.set_resource`, scene resource patches,
+    /// snapshot import/restore and save loads. Default: no extra checks.
+    fn check_invariants(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -27,17 +50,26 @@ pub struct ComponentInfo {
     pub doc: Arc<str>,
     pub(crate) schema: Arc<dyn Fn() -> Schema + Send + Sync>,
     pub(crate) new_store: Arc<dyn Fn() -> Box<dyn ErasedStore> + Send + Sync>,
+    pub(crate) layout: Option<fn() -> u64>,
+    pub(crate) fingerprint: Arc<OnceLock<Option<u64>>>,
 }
 
 impl ComponentInfo {
     pub fn schema(&self) -> Schema {
         (self.schema)()
     }
+    /// Layout fingerprint written next to the column in binary snapshots (see
+    /// [`type_fingerprint`]). `None` for runtime-defined (Lua) components: their binary column
+    /// stores JSON text, which is self-describing.
+    pub fn schema_fingerprint(&self) -> Option<u64> {
+        *self.fingerprint.get_or_init(|| self.layout.map(|f| f()))
+    }
 }
 
 pub(crate) type ResSer = fn(&dyn std::any::Any) -> &dyn erased_serde::Serialize;
 pub(crate) type ResDe = fn(&mut dyn erased_serde::Deserializer) -> Result<Box<dyn std::any::Any>, erased_serde::Error>;
 pub(crate) type ResDefault = fn() -> Box<dyn std::any::Any>;
+pub(crate) type ResCheck = fn(&dyn std::any::Any) -> Result<(), String>;
 
 #[derive(Clone)]
 pub struct ResourceInfo {
@@ -48,12 +80,140 @@ pub struct ResourceInfo {
     pub(crate) ser: ResSer,
     pub(crate) de: ResDe,
     pub(crate) default: ResDefault,
+    pub(crate) check: ResCheck,
     pub(crate) schema: Arc<dyn Fn() -> Schema + Send + Sync>,
+    pub(crate) layout: fn() -> u64,
+    pub(crate) fingerprint: Arc<OnceLock<u64>>,
 }
 
 impl ResourceInfo {
     pub fn schema(&self) -> Schema {
         (self.schema)()
+    }
+    /// Layout fingerprint written next to the resource in binary snapshots (see [`type_fingerprint`]).
+    pub fn schema_fingerprint(&self) -> u64 {
+        *self.fingerprint.get_or_init(self.layout)
+    }
+}
+
+/// Stable 64-bit fingerprint of `T`'s binary (postcard) layout: its canonical JSON schema (see
+/// [`schema_fingerprint`]) plus the trace of `Deserialize` requests a positional format sees,
+/// which adds the field order and nesting the schema loses. Doc-comment edits and Rust type
+/// renames do not change it; added, removed, reordered, renamed or retyped fields and enum
+/// variants do. Identical on every platform.
+pub fn type_fingerprint<T: DeserializeOwned + JsonSchema>() -> u64 {
+    let schema = schemars::SchemaGenerator::default().into_root_schema_for::<T>();
+    let root = schema.as_value();
+    let mut out = Vec::new();
+    canon_schema(root, root, &mut Vec::new(), &mut out);
+    out.push(b'|');
+    out.extend(crate::layout::trace::<T>().as_bytes());
+    crate::snapshot::fnv1a(&out)
+}
+
+/// Stable 64-bit fingerprint of a JSON schema with documentation keywords removed
+/// (`description`, `title`, `default`, `examples`...), object keys sorted and `$ref`s inlined.
+pub fn schema_fingerprint(schema: &Schema) -> u64 {
+    let root = schema.as_value();
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    canon_schema(root, root, &mut stack, &mut out);
+    crate::snapshot::fnv1a(&out)
+}
+
+/// Schema keywords that do not describe the data layout.
+const DOC_KEYWORDS: &[&str] =
+    &["$schema", "$id", "$comment", "title", "description", "default", "examples", "deprecated", "readOnly", "writeOnly"];
+
+fn canon_schema<'a>(v: &'a Value, root: &'a Value, stack: &mut Vec<&'a str>, out: &mut Vec<u8>) {
+    match v {
+        Value::Object(m) => {
+            if let Some(r) = m.get("$ref").and_then(Value::as_str) {
+                let name = r.rsplit('/').next().unwrap_or(r);
+                if let Some(pos) = stack.iter().position(|s| *s == name) {
+                    out.extend(format!("{{rec:{}}}", stack.len() - pos).as_bytes());
+                    return;
+                }
+                let def = root.get("$defs").and_then(|d| d.get(name)).or_else(|| root.get("definitions").and_then(|d| d.get(name)));
+                if let Some(def) = def {
+                    stack.push(name);
+                    canon_schema(def, root, stack, out);
+                    stack.pop();
+                    return;
+                }
+            }
+            let mut keys: Vec<&String> =
+                m.keys().filter(|k| !DOC_KEYWORDS.contains(&k.as_str()) && *k != "$defs" && *k != "definitions").collect();
+            keys.sort();
+            out.push(b'{');
+            for k in keys {
+                canon_plain(&Value::String(k.clone()), out);
+                out.push(b':');
+                let x = &m[k];
+                match k.as_str() {
+                    // name → schema maps
+                    "properties" | "patternProperties" | "dependentSchemas" => match x {
+                        Value::Object(props) => {
+                            let mut names: Vec<&String> = props.keys().collect();
+                            names.sort();
+                            out.push(b'{');
+                            for n in names {
+                                canon_plain(&Value::String(n.clone()), out);
+                                out.push(b':');
+                                canon_schema(&props[n], root, stack, out);
+                                out.push(b',');
+                            }
+                            out.push(b'}');
+                        }
+                        other => canon_plain(other, out),
+                    },
+                    // plain data
+                    "enum" | "const" | "required" | "type" | "format" => canon_plain(x, out),
+                    // subschemas (single or arrays of them)
+                    _ => match x {
+                        Value::Array(items) => {
+                            out.push(b'[');
+                            for i in items {
+                                canon_schema(i, root, stack, out);
+                                out.push(b',');
+                            }
+                            out.push(b']');
+                        }
+                        other => canon_schema(other, root, stack, out),
+                    },
+                }
+                out.push(b',');
+            }
+            out.push(b'}');
+        }
+        other => canon_plain(other, out),
+    }
+}
+
+/// Canonical JSON of plain data: sorted object keys, arrays in order.
+fn canon_plain(v: &Value, out: &mut Vec<u8>) {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            out.push(b'{');
+            for k in keys {
+                canon_plain(&Value::String(k.clone()), out);
+                out.push(b':');
+                canon_plain(&m[k], out);
+                out.push(b',');
+            }
+            out.push(b'}');
+        }
+        Value::Array(a) => {
+            out.push(b'[');
+            for x in a {
+                canon_plain(x, out);
+                out.push(b',');
+            }
+            out.push(b']');
+        }
+        other => out.extend(other.to_string().as_bytes()),
     }
 }
 
@@ -76,6 +236,9 @@ fn res_de<R: Resource>(d: &mut dyn erased_serde::Deserializer) -> Result<Box<dyn
 }
 fn res_default<R: Resource>() -> Box<dyn std::any::Any> {
     Box::new(R::default())
+}
+fn res_check<R: Resource>(a: &dyn std::any::Any) -> Result<(), String> {
+    a.downcast_ref::<R>().map_or(Ok(()), R::check_invariants)
 }
 
 /// Result of a registration: the dense index, and whether it was newly added.
@@ -107,6 +270,8 @@ impl Registry {
             doc: doc.into(),
             schema: Arc::new(|| schemars::SchemaGenerator::default().into_root_schema_for::<T>()),
             new_store: Arc::new(|| Box::new(Store::<T>::default()) as Box<dyn ErasedStore>),
+            layout: Some(type_fingerprint::<T>),
+            fingerprint: Arc::default(),
         });
         self.by_name.insert(T::NAME.into(), index);
         self.by_type.insert(TypeId::of::<T>(), index);
@@ -129,6 +294,8 @@ impl Registry {
             doc: doc.into(),
             schema: Arc::new(move || schema.clone()),
             new_store: Arc::new(|| Box::new(DynStore::default()) as Box<dyn ErasedStore>),
+            layout: None,
+            fingerprint: Arc::default(),
         });
         self.by_name.insert(name.into(), index);
         Ok(Registered { index, new: true })
@@ -148,7 +315,10 @@ impl Registry {
             ser: res_ser::<R>,
             de: res_de::<R>,
             default: res_default::<R>,
+            check: res_check::<R>,
             schema: Arc::new(|| schemars::SchemaGenerator::default().into_root_schema_for::<R>()),
+            layout: type_fingerprint::<R>,
+            fingerprint: Arc::default(),
         });
         self.res_by_name.insert(R::NAME, index);
         Registered { index, new: true }
@@ -173,47 +343,91 @@ impl Registry {
         similar(name, self.names())
     }
 
-    /// `{ "<name>": { "doc", "rust_type", "schema" } }` for agent discovery.
-    pub fn schemas_json(&self, filter: Option<&[String]>) -> serde_json::Value {
+    /// `{ "<name>": { "doc", "schema" } }` for agent discovery; `debug` adds `rust_type` (an
+    /// implementation detail, never a stable identifier).
+    pub fn schemas_json(&self, filter: Option<&[String]>, debug: bool) -> serde_json::Value {
         let mut out = serde_json::Map::new();
         for (name, &i) in &self.by_name {
             if filter.is_some_and(|f| !f.iter().any(|n| n == &**name)) {
                 continue;
             }
             let c = &self.components[i];
-            out.insert(
-                name.to_string(),
-                serde_json::json!({ "doc": &*c.doc, "rust_type": c.rust_type.map(|t| t.1), "schema": (c.schema)() }),
-            );
+            let mut v = serde_json::json!({ "doc": &*c.doc, "schema": (c.schema)() });
+            if debug {
+                v["rust_type"] = serde_json::json!(c.rust_type.map(|t| t.1));
+            }
+            out.insert(name.to_string(), v);
         }
         serde_json::Value::Object(out)
     }
 }
 
-/// Simple "did you mean" ranking: shared prefix/substring first, then edit distance.
+/// "Did you mean" candidates for `needle`, best first (at most 5). Case-insensitive. A candidate
+/// matches when it is a typo away (optimal-string-alignment distance, so a swapped letter counts
+/// once, of at most a third of the shorter name and at least 1), when one name contains the other
+/// (for names of 3+ characters), or, weakest, when both end in the same `.verb` (`phys.step` →
+/// `sim.step`). Unrelated names are not suggested.
 pub fn similar<'a>(needle: &str, candidates: impl Iterator<Item = &'a str>) -> Vec<String> {
     let n = needle.to_ascii_lowercase();
-    let mut scored: Vec<(usize, &str)> = candidates
-        .map(|c| {
+    let verb = n.rsplit_once('.').map(|(_, v)| v).filter(|v| !v.is_empty());
+    let mut scored: Vec<(u8, usize, usize, &str)> = candidates
+        .filter_map(|c| {
             let cl = c.to_ascii_lowercase();
-            let d = if cl.contains(&n) || n.contains(&cl) { 0 } else { levenshtein(&n, &cl) };
-            (d, c)
+            let shorter = n.chars().count().min(cl.chars().count());
+            let d = osa_distance(&n, &cl);
+            let class = if d <= (shorter / 3).max(1) {
+                0
+            } else if shorter >= 3 && (cl.contains(&n) || n.contains(&cl)) {
+                1
+            } else if verb.is_some() && cl.rsplit_once('.').map(|(_, v)| v) == verb {
+                2
+            } else {
+                return None;
+            };
+            Some((class, d, n.len().abs_diff(cl.len()), c))
         })
-        .filter(|(d, c)| *d <= (needle.len().max(c.len()) / 2).max(2))
         .collect();
     scored.sort();
-    scored.into_iter().take(5).map(|(_, c)| c.to_string()).collect()
+    scored.dedup_by(|a, b| a.3 == b.3);
+    scored.into_iter().take(5).map(|s| s.3.to_string()).collect()
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+/// Optimal string alignment distance: Levenshtein plus adjacent transpositions.
+fn osa_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut cur = vec![i + 1; b.len() + 1];
-        for (j, cb) in b.iter().enumerate() {
-            cur[j + 1] = (prev[j] + usize::from(ca != *cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
-        }
-        prev = cur;
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
     }
-    prev[b.len()]
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = v;
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::similar;
+
+    #[test]
+    fn similar_suggests_typos_not_unrelated_names() {
+        let s = |n: &str, c: &[&str]| similar(n, c.iter().copied());
+        assert_eq!(s("spcae", &["space", "shift", "escape"]), vec!["space"]);
+        assert!(s("agentmod", &["test_mod"]).is_empty(), "{:?}", s("agentmod", &["test_mod"]));
+        assert_eq!(s("Velocity", &["test.Velocity", "core.Name"]), vec!["test.Velocity"]);
+        assert_eq!(s("entity.spwn", &["entity.spawn", "entity.get", "sim.step"])[0], "entity.spawn");
+        assert_eq!(s("phys.step", &["sim.step", "physics.stats"]), vec!["sim.step"]);
+        assert!(s("ab", &["xy", "cd"]).is_empty());
+    }
 }

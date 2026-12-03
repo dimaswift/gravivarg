@@ -66,7 +66,11 @@ impl schemars::JsonSchema for Entity {
 
 /// Generational index allocator. LIFO free list. Fully serialized so restored worlds hand out
 /// exactly the same ids as the original run would have.
+///
+/// Invariants (checked by [`Allocator::validate`] whenever a snapshot is decoded): `generations`
+/// and `alive` have the same length, and `free` lists every dead index exactly once.
 #[derive(Default, Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Allocator {
     generations: Vec<u32>,
     alive: Vec<bool>,
@@ -89,6 +93,11 @@ impl Allocator {
         let i = e.index as usize;
         i < self.alive.len() && self.alive[i] && self.generations[i] == e.generation
     }
+    /// The live entity with this index, whatever its generation.
+    pub fn live_at(&self, index: u32) -> Option<Entity> {
+        let i = index as usize;
+        (*self.alive.get(i)?).then(|| Entity { index, generation: self.generations[i] })
+    }
     pub fn free(&mut self, e: Entity) -> bool {
         if !self.is_alive(e) {
             return false;
@@ -99,8 +108,81 @@ impl Allocator {
         self.free.push(e.index);
         true
     }
+    /// Undo the most recent [`Allocator::alloc`] that returned `e`: the allocator returns to
+    /// exactly its previous state (a fresh slot is popped; a reused one goes back on the free
+    /// list with its generation unchanged). Returns false if `e` is not alive.
+    pub fn unalloc(&mut self, e: Entity) -> bool {
+        if !self.is_alive(e) {
+            return false;
+        }
+        let i = e.index as usize;
+        if e.generation == 0 && i + 1 == self.generations.len() {
+            // Freshly pushed (a reused slot always has generation >= 1).
+            self.generations.pop();
+            self.alive.pop();
+        } else {
+            self.alive[i] = false;
+            self.free.push(e.index);
+        }
+        true
+    }
     pub fn live_count(&self) -> usize {
-        self.alive.len() - self.free.len()
+        self.alive.len().saturating_sub(self.free.len())
+    }
+    /// Number of index slots ever handed out (live + free). Every entity index is below it.
+    pub fn len(&self) -> usize {
+        self.generations.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.generations.is_empty()
+    }
+    /// The id the next [`Allocator::alloc`] returns.
+    pub fn peek(&self) -> Entity {
+        match self.free.last() {
+            Some(&index) => Entity { index, generation: self.generations.get(index as usize).copied().unwrap_or(0) },
+            None => Entity { index: self.generations.len() as u32, generation: 0 },
+        }
+    }
+    /// Dead slots waiting for reuse.
+    pub fn free_count(&self) -> usize {
+        self.free.len()
+    }
+    /// Current generation of a slot (None past [`Allocator::len`]).
+    pub fn generation(&self, index: u32) -> Option<u32> {
+        self.generations.get(index as usize).copied()
+    }
+    /// Check the invariants an allocator decoded from a snapshot must hold (it decides every
+    /// future entity id, so a corrupt one would alias live entities or panic later).
+    pub fn validate(&self) -> Result<(), String> {
+        let len = self.generations.len();
+        if self.alive.len() != len {
+            return Err(format!("alloc.generations has {len} entries but alloc.alive has {}; they must be equally long", self.alive.len()));
+        }
+        if len > u32::MAX as usize {
+            return Err(format!("alloc has {len} entity slots; at most {} are possible", u32::MAX));
+        }
+        let mut listed = vec![false; len];
+        for (k, &i) in self.free.iter().enumerate() {
+            let iu = i as usize;
+            if iu >= len {
+                return Err(format!("alloc.free[{k}] = {i} is outside the {len} entity slots"));
+            }
+            if self.alive[iu] {
+                return Err(format!("alloc.free[{k}] = {i} is a live entity (alloc.alive[{i}] = true)"));
+            }
+            if listed[iu] {
+                return Err(format!("alloc.free lists index {i} twice"));
+            }
+            listed[iu] = true;
+        }
+        let dead = self.alive.iter().filter(|a| !**a).count();
+        if dead != self.free.len() {
+            return Err(format!(
+                "alloc has {dead} dead entity slots but alloc.free lists {}; every dead index must be in alloc.free exactly once",
+                self.free.len()
+            ));
+        }
+        Ok(())
     }
     /// Live entities in index order (deterministic).
     pub fn iter_alive(&self) -> impl Iterator<Item = Entity> + '_ {

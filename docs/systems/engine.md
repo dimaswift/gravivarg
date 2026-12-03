@@ -195,14 +195,14 @@ keys they are written `"mouse_left"` and so on.
 | Method | Flags | Params | Notes |
 |---|---|---|---|
 | `input.state` | | – | `{state, pending, dropped, camera, recording {name, start_tick, ticks}, replaying {name, start_tick, ticks}, saved}`; `dropped` = events the full queue dropped since start; `camera` = the entity whose view maps the mouse (null: the 10 m ortho fallback) |
-| `input.press` | mutates | `key`, `ticks?` (1..100000) | Applied at the next tick. With `ticks`, the key releases itself after exactly N ticks. BAD_STATE when the input queue is full (step between batches). |
-| `input.release` | mutates | `key` or `all: true` | Always accepted, even when the queue is full. |
-| `input.set_mouse` | mutates | at most one of `screen [0..1]` / `world [m]`, plus `buttons?` and `wheel?` | At least one field is required. `buttons` replaces the set of held buttons as they will be once the already-queued input applies, so `{buttons:["left"]}` then `{buttons:[]}` before one tick is a click (pressed and released that tick, not held); a button held by a timed `input.press` stays held. `world` is converted through the active camera now; behind the camera / far off-screen is an error. BAD_STATE when the input queue is full. |
-| `input.record` | | `action: start\|stop`, `name?` (default `last`), `include?` | `stop` saves the recording under its name and returns `{saved: {name, start_tick, ticks, frames}, recording}`. `recording` is the full object if `include` is set, else null. Recordings are runtime data: they outlive `restore` but are not part of snapshots. |
-| `input.replay` | mutates | `name` or `recording` (inline object), or `stop: true` | Starts at the next tick and returns `end_tick`. Live input is refused while a replay runs. An inline recording must have `ticks` ≤ 32768, increasing frame offsets below `ticks` and `version` ≤ 1. |
+| `input.press` | mutates, no_rollback | `key`, `ticks?` (1..100000) | Applied at the next tick. With `ticks`, the key releases itself after exactly N ticks. BAD_STATE when the input queue is full (step between batches). |
+| `input.release` | mutates, no_rollback | `key` or `all: true` | Always accepted, even when the queue is full. |
+| `input.set_mouse` | mutates, no_rollback | at most one of `screen [0..1]` / `world [m]`, plus `buttons?` and `wheel?` | At least one field is required. `buttons` replaces the set of held buttons as they will be once the already-queued input applies, so `{buttons:["left"]}` then `{buttons:[]}` before one tick is a click (pressed and released that tick, not held); a button held by a timed `input.press` stays held. `world` is converted through the active camera now; behind the camera / far off-screen is an error. BAD_STATE when the input queue is full. |
+| `input.record` | no_rollback | `action: start\|stop`, `name?` (default `last`), `include?` | `stop` saves the recording under its name and returns `{saved: {name, start_tick, ticks, frames}, recording}`. `recording` is the full object if `include` is set, else null. Recordings are runtime data: they outlive `restore` but are not part of snapshots. |
+| `input.replay` | mutates, no_rollback | `name` or `recording` (inline object), or `stop: true` | Starts at the next tick and returns `end_tick`. Live input is refused while a replay runs. An inline recording must have `ticks` ≤ 32768, increasing frame offsets below `ticks` and `version` ≤ 1. |
 | `engine.mode` | | – | `{mode, platform, gpu, fast, ticks_target, tick, paused, timescale, loading, loading_gates, hot_reload, window, audio, page_visible, panic, args}`; `loading` = total pending over all gates, `loading_gates` = `{gate: n}` for the gates that hold; `page_visible` = false in a hidden browser tab; `panic` = `"unwind"` (panics are caught: `last_panic`, PANIC 1005) or `"abort"` (release web builds, `web-size` profile: a panic kills the instance) |
 | `engine.wait_ready` | control-only, deferred | `timeout_s` (default 60, (0, 3600]) | Runs the prefetchers, then replies `{ready: true, tick, paused, entities, waited_ms}` once the content is booted and every loading gate is open (at once if nothing loads); after `timeout_s`, BAD_STATE with `data.loading`. gv-mcp's `engine_launch` calls it, so a launched engine is ready to step. Failed loads (a corrupt collider, a missing script) are not "loading": they show up as errors on what uses them. |
-| `engine.quit` | control-only | `code` (default 0, 0..=125) | The process exits after this frame with `code`. |
+| `engine.quit` | control-only, no_rollback | `code` (default 0, 0..=125) | The process exits after this frame with `code`. |
 
 Every params struct uses `deny_unknown_fields`. Every error carries a `hint`, and unknown keys
 or buttons add `similar` suggestions. Recording is capped at 32 768 ticks, about 9 minutes.
@@ -232,15 +232,15 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
   states verbatim (world positions included).
   - `golden_input_record_and_replay` checks that an API-driven session gives the same hash
     when re-run from a snapshot, when replayed by name, and when replayed inline in a fresh
-    engine. Golden `GOLDEN_INPUT_HASH = cd91afaf305b4331`.
+    engine. Golden `GOLDEN_INPUT_HASH = 6f1789eafc0de013`.
   - `golden_camera_follow_input_record_and_replay` does the same with the mouse mapped through a
     perspective camera that follows the entity the mouse drives (a feedback loop through the
     mapping), a touch, a timed key, a viewport change mid-session and `set_mouse {world}`; the
     named replay runs with a different viewport and still matches. Golden
-    `GOLDEN_CAMERA_INPUT_HASH = 1f3cdaff8e3c12fa`.
+    `GOLDEN_CAMERA_INPUT_HASH = eb12d2dbdd3d96b6`.
 - **Fast mode** ticks with the fixed `dt` only. The batch size and the control pump between
   batches do not change results.
-  - Golden `GOLDEN_RUN_HASH = af461a43f38f3cc6` (nogpu, 300 ticks, seed 42).
+  - Golden `GOLDEN_RUN_HASH = 1c448dd7001d3d7e` (nogpu, 300 ticks, seed 42).
   - All three golden hashes are identical natively and under wasm/node
     (`cargo wtest -p gv_engine`).
 - **Real-time mode** turns `real_dt` into a whole number of fixed ticks through the accumulator.
@@ -277,7 +277,7 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
     boot), and asynchronous IO; plus the `[scripts] main` mod's `on_load` at tick 0 and a
     corrupt collider that opens the gate with collider status `error`. Natively and under node.
 - **Sandbox:** `gravivarg --mode=nogpu --ticks=600 --print-hash` gives
-  `{"tick":600,"hash":"a16903a7f99f28d2"}` natively, under node, and in Chrome (packages
+  `{"tick":600,"hash":"32091451b7453ddb"}` natively, under node, and in Chrome (packages
   fetched over HTTP). 1200 ticks and the showcase's physical checks: physics.md "Showcase".
 
 ## Web shell (`web/`)
@@ -332,7 +332,7 @@ that cooked meshes load over HTTP and render with WebGL2. `cargo xtask web` does
 cargo xtask web                                                          # build + dist/web
 node web/smoke.mjs                                                       # windowed: start scene loaded
 node web/smoke.mjs --scene=web/smoke/parts.scene.json                    # cooked parts (screenshot)
-node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"a16903a7f99f28d2"'
+node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"32091451b7453ddb"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
 ```

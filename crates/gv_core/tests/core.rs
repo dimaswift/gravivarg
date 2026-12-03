@@ -105,7 +105,7 @@ fn golden_state_hash_matches_across_platforms() {
     eprintln!("golden hash = {h}");
     assert_eq!(h, GOLDEN, "state hash changed: determinism broken or demo changed");
 }
-const GOLDEN: &str = "65ad99aae483cfc8";
+const GOLDEN: &str = "c35665f08d244551";
 
 #[test]
 fn json_export_import_roundtrip_is_exact() {
@@ -619,4 +619,621 @@ fn control_plane_changes_and_restores_are_prefetched_before_ticks() {
     fresh.call("sim.step", json!({"ticks": 1})).unwrap();
     app.call("sim.step", json!({"ticks": 1})).unwrap();
     assert_eq!(fresh.state_hash_hex(), app.state_hash_hex(), "restored into a fresh app and continued");
+}
+
+// ------------------------------------------------------------------------------ snapshot hardening
+
+/// Raw postcard shape of a format-2 snapshot, to craft corrupt/foreign images in tests.
+type RawParts = std::collections::BTreeMap<String, (Option<u64>, Vec<u8>)>;
+type RawSnap = (u32, u64, (Vec<u32>, Vec<bool>, Vec<u32>), RawParts, RawParts);
+
+fn raw(bytes: &[u8]) -> RawSnap {
+    postcard::from_bytes(bytes).expect("format-2 snapshot")
+}
+fn unraw(s: &RawSnap) -> Vec<u8> {
+    postcard::to_stdvec(s).unwrap()
+}
+
+/// Expect a refused import/restore with INVALID_PARAMS naming `part`, and no state change.
+fn assert_refused(app: &mut App, params: Value, part: &str) -> gv_core::ApiError {
+    let h = app.state_hash_hex();
+    let e = app.call("snapshot.import", params).expect_err("corrupt image must be refused");
+    assert_eq!(e.code, codes::INVALID_PARAMS, "{e}");
+    assert_eq!(e.data["part"], part, "{e} {}", e.data);
+    assert!(e.hint_text().is_some(), "{e}");
+    assert_eq!(app.state_hash_hex(), h, "a refused image must not change anything");
+    e
+}
+
+/// core-1, gap2-2: corrupt allocators, ticks, rows and huge entity indices are refused by name
+/// (no aliasing, no panics, no 12 GB sparse arrays), through JSON and postcard alike.
+#[test]
+fn corrupt_snapshots_are_refused_without_changing_state() {
+    let mut app = demo_app();
+    app.step(10);
+    let good = app.call("snapshot.export", json!({"format": "json"})).unwrap();
+    let import = |v: &Value| json!({"format": "json", "data": v});
+
+    let mut j = good.clone();
+    j["alloc"]["alive"].as_array_mut().unwrap().pop();
+    assert_refused(&mut app, import(&j), "alloc");
+    let mut j = good.clone();
+    let live = j["alloc"]["alive"].as_array().unwrap().iter().position(|a| a == true).unwrap();
+    j["alloc"]["free"].as_array_mut().unwrap().push(json!(live));
+    assert_refused(&mut app, import(&j), "alloc");
+    let mut j = good.clone();
+    j["tick"] = json!(1u64 << 60);
+    assert_refused(&mut app, import(&j), "tick");
+    let mut j = good.clone();
+    j["components"]["test.Velocity"].as_array_mut().unwrap().push(json!(["3000000000v0", {"v": [0.0, 0.0]}]));
+    let e = assert_refused(&mut app, import(&j), "column");
+    assert_eq!(e.data["name"], "test.Velocity");
+    let mut j = good.clone();
+    let first = j["components"]["test.Velocity"][0].clone();
+    j["components"]["test.Velocity"].as_array_mut().unwrap().push(first);
+    assert_refused(&mut app, import(&j), "column");
+    let mut j = good.clone();
+    j["extra"] = json!(1);
+    assert_refused(&mut app, import(&j), "envelope");
+
+    // Postcard: a row whose entity index is 3e9 used to resize the sparse array to 12 GB.
+    let bytes = app.snapshot().unwrap();
+    let mut s = raw(&bytes);
+    let col: Vec<(u64, (f32, f32))> = vec![(3_000_000_000, (0.0, 0.0))];
+    s.3.get_mut("test.Velocity").unwrap().1 = postcard::to_stdvec(&col).unwrap();
+    let b64 = |b: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b);
+    let e = assert_refused(&mut app, json!({"format": "postcard", "data": b64(&unraw(&s))}), "column");
+    assert_eq!(e.data["row"], 0);
+    // Leftover bytes after the last row mean another layout wrote the column.
+    let mut s = raw(&bytes);
+    s.3.get_mut("test.Velocity").unwrap().1.push(0);
+    assert_refused(&mut app, json!({"format": "postcard", "data": b64(&unraw(&s))}), "column");
+    // A truncated envelope or a corrupt allocator: refused too, App::restore included.
+    assert!(app.restore(&bytes[..bytes.len() - 3]).is_err());
+    let mut s = raw(&bytes);
+    s.2.2.push(0);
+    assert!(app.restore(&unraw(&s)).is_err());
+    assert_eq!(app.snapshot().unwrap(), bytes);
+}
+
+/// gap2-1: postcard is positional; a column written with another layout of the type (reordered,
+/// removed field) is refused by name instead of being silently misdecoded.
+#[test]
+fn layout_changes_are_refused_by_name() {
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct HeatV1 {
+        temp: f32,
+        limit: f32,
+    }
+    impl Component for HeatV1 {
+        const NAME: &'static str = "mod.Heat";
+    }
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct HeatReordered {
+        limit: f32,
+        temp: f32,
+    }
+    impl Component for HeatReordered {
+        const NAME: &'static str = "mod.Heat";
+    }
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct HeatRemoved {
+        temp: f32,
+    }
+    impl Component for HeatRemoved {
+        const NAME: &'static str = "mod.Heat";
+    }
+    let mut a = demo_app();
+    a.world.register::<HeatV1>("heat");
+    let e = a.world.find_by_name("b1")[0];
+    a.world.insert(e, HeatV1 { temp: 20.0, limit: 90.0 });
+    let bytes = a.snapshot().unwrap();
+
+    let mut b = demo_app();
+    b.world.register::<HeatReordered>("heat");
+    let h = b.state_hash_hex();
+    let err = b.restore(&bytes).expect_err("reordered fields must not misdecode");
+    assert!(err.to_string().contains("mod.Heat") && err.to_string().contains("different layout"), "{err}");
+    assert_eq!(b.state_hash_hex(), h);
+
+    let mut c = demo_app();
+    c.world.register::<HeatRemoved>("heat");
+    assert!(c.restore(&bytes).is_err(), "a removed field must not misdecode");
+
+    // Unchanged layout (doc edits do not matter) loads fine.
+    let mut d = demo_app();
+    d.world.register::<HeatV1>("heat, with a better doc");
+    d.restore(&bytes).unwrap();
+    assert_eq!(d.world.get_cloned::<HeatV1>(e), Some(HeatV1 { temp: 20.0, limit: 90.0 }));
+
+    // An orphan column with another layout is not adopted later: kept and reported instead.
+    let mut f = demo_app();
+    f.restore(&bytes).unwrap();
+    f.world.register::<HeatReordered>("heat");
+    assert_eq!(f.world.orphan_names(), vec!["mod.Heat".to_string()]);
+    assert!(f.world.restore_notes().iter().any(|n| n.contains("mod.Heat")), "{:?}", f.world.restore_notes());
+}
+
+/// core-7, gap2-6: rows a mod left behind for entities despawned while it was not loaded are
+/// dropped (and reported) on adoption, not attached to dead or reused entities.
+#[test]
+fn orphan_rows_of_despawned_entities_do_not_become_ghosts() {
+    let mut with_mod = demo_app();
+    with_mod.world.register::<Fuel>("fuel");
+    let e = with_mod.world.find_by_name("b1")[0];
+    with_mod.world.insert(e, Fuel(7.5));
+    let bytes = with_mod.snapshot().unwrap();
+
+    let mut without = demo_app();
+    without.restore(&bytes).unwrap();
+    without.call("entity.despawn", json!({"entity": e})).unwrap();
+    let reused = without.world.spawn();
+    assert_eq!(reused.index, e.index, "the index is reused with a new generation");
+    let saved = without.snapshot().unwrap();
+
+    let mut later = demo_app();
+    later.world.register::<Fuel>("fuel");
+    let r = later
+        .call(
+            "snapshot.import",
+            json!({"format": "postcard", "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &saved)}),
+        )
+        .unwrap();
+    assert!(r["notes"].to_string().contains("mod.Fuel"), "{r}");
+    assert!(!later.world.has::<Fuel>(reused), "no ghost component on the reused entity");
+    assert_eq!(later.world.store::<Fuel>().len(), 0);
+    later.world.insert(reused, Fuel(1.0)); // used to trip the stale-row debug assertion
+    assert_eq!(later.world.get_cloned::<Fuel>(reused), Some(Fuel(1.0)));
+}
+
+/// core-6, gap2-7, gap2-15: unloaded-mod columns and resources survive JSON export → import, and
+/// JSON-sourced orphans are adopted once the type is registered (binary loads included).
+#[test]
+fn orphans_survive_json_round_trips_and_are_adopted() {
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct ModState {
+        level: u32,
+    }
+    impl gv_core::Resource for ModState {
+        const NAME: &'static str = "mod.State";
+    }
+    let mut with_mod = demo_app();
+    with_mod.world.register::<Fuel>("fuel");
+    with_mod.world.register_resource::<ModState>("mod state");
+    let e = with_mod.world.find_by_name("b2")[0];
+    with_mod.world.insert(e, Fuel(3.25));
+    with_mod.world.resource_mut::<ModState>().level = 9;
+    let bytes = with_mod.snapshot().unwrap();
+
+    // binary orphans → JSON export → JSON import → binary → adopted
+    let mut without = demo_app();
+    without.restore(&bytes).unwrap();
+    let j = without.call("snapshot.export", json!({"format": "json"})).unwrap();
+    assert!(j["orphan_columns"]["mod.Fuel"].is_object(), "{}", j["orphan_columns"]);
+    assert!(j["orphan_resources"]["mod.State"].is_object());
+    let mut other = demo_app();
+    other.call("snapshot.import", json!({"format": "json", "data": j})).unwrap();
+    assert_eq!(other.world.orphan_names(), vec!["mod.Fuel".to_string()]);
+    assert_eq!(other.world.orphan_resource_names(), vec!["mod.State".to_string()]);
+    assert_eq!(other.snapshot().unwrap(), bytes, "orphans written back verbatim");
+
+    // JSON-sourced orphans (exported where the mod was loaded, imported where it is not)...
+    let j = with_mod.call("snapshot.export", json!({"format": "json"})).unwrap();
+    let mut json_orphans = demo_app();
+    json_orphans.call("snapshot.import", json!({"format": "json", "data": j})).unwrap();
+    assert_eq!(json_orphans.world.orphan_names(), vec!["mod.Fuel".to_string()]);
+    let via_bin = json_orphans.snapshot().unwrap();
+    // ...are adopted on a binary load into a build that has the mod.
+    let mut adopt = demo_app();
+    adopt.world.register::<Fuel>("fuel");
+    adopt.world.register_resource::<ModState>("mod state");
+    adopt.restore(&via_bin).unwrap();
+    assert_eq!(adopt.world.get_cloned::<Fuel>(e), Some(Fuel(3.25)));
+    assert_eq!(adopt.world.resource::<ModState>().level, 9);
+    assert!(adopt.world.orphan_names().is_empty() && adopt.world.orphan_resource_names().is_empty());
+    assert_eq!(adopt.state_hash(), with_mod.state_hash());
+}
+
+/// agent_ux-3, gap4-4, gap2-10: a compact image ("<opaque>") imported into an engine whose opaque
+/// value differs resets it (the plugin rebuilds it) and says so, instead of grafting the
+/// importing engine's own state onto the image.
+#[test]
+fn compact_import_does_not_keep_a_foreign_opaque_resource() {
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct Blob {
+        x: u64,
+    }
+    impl gv_core::Resource for Blob {
+        const NAME: &'static str = "test.Blob";
+        const INSPECT: bool = false;
+    }
+    let mut a = demo_app();
+    a.world.register_resource::<Blob>("opaque");
+    a.world.resource_mut::<Blob>().x = 99;
+    let j = a.call("snapshot.export", json!({"format": "json"})).unwrap();
+    assert!(j["opaque"]["test.Blob"].is_string());
+
+    let mut b = demo_app();
+    b.world.register_resource::<Blob>("opaque");
+    b.world.resource_mut::<Blob>().x = 5;
+    let r = b.call("snapshot.import", json!({"format": "json", "data": j})).unwrap();
+    assert_eq!(b.world.resource::<Blob>().x, 0, "reset to Default, not b's own value");
+    assert!(r["notes"].to_string().contains("test.Blob"), "{r}");
+}
+
+/// core-14, agent_ux-9, docs_tests-12, core-3: world.set_resource (and Lua, scenes, imports)
+/// enforce the same invariants as sim.set / sim.seed: no dt of 0, negative, milliseconds or
+/// non-finite, and no core.Rng state that makes Rng::below loop forever.
+#[test]
+fn resource_writes_cannot_break_time_or_rng() {
+    let mut app = demo_app();
+    let h = app.state_hash_hex();
+    for dt in [json!(0.0), json!(-0.01), json!(16.6), json!(1e30)] {
+        let e = app.call("world.set_resource", json!({"name": "core.Time", "pointer": "/dt", "value": dt})).unwrap_err();
+        assert_eq!(e.code, codes::INVALID_PARAMS, "{e}");
+        assert!(e.message.contains("milliseconds") && e.hint_text().is_some(), "{e}");
+    }
+    let e = app.call("world.set_resource", json!({"name": "core.Rng", "value": {"state": 0, "inc": 0}})).unwrap_err();
+    assert_eq!(e.code, codes::INVALID_PARAMS, "{e}");
+    assert!(e.message.contains("sim.seed"), "{e}");
+    assert_eq!(app.state_hash_hex(), h, "refused writes change nothing");
+    // The same checks guard snapshot imports.
+    let mut j = app.call("snapshot.export", json!({"format": "json"})).unwrap();
+    j["resources"]["core.Time"]["dt"] = json!(0.0);
+    assert_eq!(err_code(app.call("snapshot.import", json!({"format": "json", "data": j}))), codes::INVALID_PARAMS);
+    // sim.set is all-or-nothing and says what it expects.
+    let e = app.call("sim.set", json!({"timescale": 2.0, "dt": 16.0})).unwrap_err();
+    assert!(e.message.contains("milliseconds"), "{e}");
+    assert_eq!(app.control.timescale, 1.0);
+    // Valid writes still work; a degenerate generator can no longer hang below().
+    app.call("world.set_resource", json!({"name": "core.Time", "pointer": "/dt", "value": 0.008})).unwrap();
+    let mut rng = Rng::seeded(1);
+    assert_eq!(rng.below(0), 0);
+    let mut stuck: Rng = serde_json::from_value(json!({"state": 0, "inc": 0})).unwrap();
+    let _ = stuck.below(7); // terminates (bounded rejection loop)
+    assert!(app.alpha().is_finite());
+}
+
+/// core-5, X-friction-1: sim.step_until is bounded and refuses conditions it can never meet up
+/// front (typo'd op, dead entity, unknown component, non-numeric bound) instead of running every
+/// tick; an unmet run reports the last value it saw.
+#[test]
+fn step_until_refuses_impossible_conditions_and_is_bounded() {
+    let mut app = demo_app();
+    let e = app.world.find_by_name("b0")[0];
+    let until =
+        |op: &str, value: Value| json!({"entity": e, "component": "core.Transform2D", "pointer": "/pos/0", "op": op, "value": value});
+    let call = |app: &mut App, p: Value| app.call("sim.step_until", p);
+
+    let r = call(&mut app, json!({"until": until("ge", json!(0.5)), "max_ticks": 1u64 << 40}));
+    assert_eq!(err_code(r), codes::INVALID_PARAMS);
+    let r = call(&mut app, json!({"until": until("below", json!(0.5))}));
+    assert_eq!(err_code(r), codes::INVALID_PARAMS, "a typo'd op is a params error");
+    let r = call(&mut app, json!({"until": until("lt", json!("x"))}));
+    assert_eq!(err_code(r), codes::INVALID_PARAMS);
+    let mut dead = until("ge", json!(0.5));
+    dead["entity"] = json!("999v1");
+    let e404 = call(&mut app, json!({"until": dead})).unwrap_err();
+    assert_eq!(e404.code, codes::NOT_FOUND);
+    assert!(e404.hint_text().unwrap().contains("entity.find"), "{e404}");
+    let mut typo = until("ge", json!(0.5));
+    typo["component"] = json!("core.Transfrom2D");
+    assert_eq!(err_code(call(&mut app, json!({"until": typo}))), codes::INVALID_PARAMS);
+    assert_eq!(app.world.tick, 0, "nothing ran");
+
+    let r = call(&mut app, json!({"until": until("lt", json!(-100.0)), "max_ticks": 5})).unwrap();
+    assert_eq!(r["met"], false);
+    assert_eq!(r["ticks_run"], 5);
+    assert!(r["last_value"].is_number(), "{r}");
+}
+
+/// core-11: a stale last_panic (e.g. after recovering with snapshot.load) does not stop
+/// sim.step_until after one tick; a new panic still does, with a hint.
+#[test]
+fn step_until_ignores_a_stale_panic_but_stops_on_a_new_one() {
+    let mut app = demo_app();
+    app.add_system(Stage::Tick, "test.bomb", 0, |app| {
+        if app.world.tick == 2 || app.world.tick == 40 {
+            panic!("boom");
+        }
+    });
+    app.call("snapshot.save", json!({"slot": "s"})).unwrap();
+    app.call("sim.step", json!({"ticks": 5})).unwrap();
+    assert!(app.last_panic.is_some());
+    app.call("snapshot.load", json!({"slot": "s"})).unwrap();
+    app.world.tick = 3; // past the first bomb; last_panic is still set
+    let e = app.world.find_by_name("b0")[0];
+    let r = app
+        .call("sim.step_until", json!({"until": {"entity": e, "component": "core.Transform2D", "pointer": "/pos/0", "op": "ge", "value": 1.5}, "max_ticks": 1000}))
+        .unwrap();
+    assert!(r["ticks_run"].as_u64().unwrap() > 1, "{r}");
+    assert_eq!(r["met"], false, "the new panic at tick 40 stops it: {r}");
+    assert_eq!(r["stopped"], "panic");
+    assert!(r["hint"].is_string());
+}
+
+/// core-16, agent_ux-7, core-12: failed all-or-nothing calls leave the state hash (allocator
+/// included) and later entity ids untouched; entity.remove validates before removing.
+#[test]
+fn failed_spawn_and_remove_change_nothing() {
+    let mut app = demo_app();
+    let h = app.state_hash_hex();
+    let bad = json!({"name": "x", "components": {"core.Transform2D": {"pos": [0, 0]}, "test.Velocity": {"v": "fast"}}});
+    assert_eq!(err_code(app.call("entity.spawn", bad.clone())), codes::INVALID_PARAMS);
+    assert_eq!(app.state_hash_hex(), h, "fresh slot popped exactly");
+    // A reused (free-list) slot is put back exactly too.
+    let victim = app.world.find_by_name("b4")[0];
+    app.call("entity.despawn", json!({"entity": victim})).unwrap();
+    let h = app.state_hash_hex();
+    assert_eq!(err_code(app.call("entity.spawn", bad)), codes::INVALID_PARAMS);
+    assert_eq!(app.state_hash_hex(), h, "reused slot returned to the free list");
+    let next = app.call("entity.spawn", json!({"name": "y"})).unwrap();
+    assert_eq!(next["entity"], json!(format!("{}v{}", victim.index, victim.generation + 1)), "ids did not shift");
+
+    let e = app.world.find_by_name("b3")[0];
+    let h = app.state_hash_hex();
+    let r = app.call("entity.remove", json!({"entity": e, "components": ["test.Velocity", "core.Transfrom2D"]}));
+    assert_eq!(err_code(r), codes::INVALID_PARAMS);
+    assert_eq!(app.state_hash_hex(), h, "no partial removal behind an error");
+    assert!(app.world.has::<Velocity>(e));
+}
+
+/// core-13: a panic in PostTick (before the clear systems) and a restore never let events leak
+/// into another tick.
+#[test]
+fn events_do_not_survive_a_panicking_post_tick_or_a_restore() {
+    struct Ping;
+    let mut app = demo_app();
+    app.add_event::<Ping>();
+    app.add_system(Stage::Tick, "test.send", 0, |app| app.send_event(Ping));
+    app.add_system(Stage::PostTick, "test.bomb", 5, |app| {
+        if app.world.tick == 1 {
+            panic!("boom in PostTick");
+        }
+    });
+    app.step(3);
+    assert!(app.last_panic.is_some());
+    assert!(app.events::<Ping>().is_empty(), "cleared even though PostTick stopped early");
+    let snap = app.snapshot().unwrap();
+    app.send_event(Ping); // from the control plane, between ticks
+    app.restore(&snap).unwrap();
+    assert!(app.events::<Ping>().is_empty(), "a restore drops in-flight events");
+}
+
+/// core-17: app.systems works from inside a stage (a script calling gv.call during a tick).
+#[test]
+fn app_systems_is_complete_inside_a_stage() {
+    let mut app = demo_app();
+    let seen = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let s2 = seen.clone();
+    app.add_system(Stage::Tick, "test.ask", 0, move |app| {
+        let r = app.call("app.systems", json!({})).unwrap();
+        s2.set(r.as_array().unwrap().len());
+    });
+    let outside = app.call("app.systems", json!({})).unwrap().as_array().unwrap().len();
+    app.step(1);
+    assert!(outside > 0);
+    assert_eq!(seen.get(), outside, "the same list inside a stage");
+}
+
+type Counter = std::rc::Rc<std::cell::Cell<u32>>;
+
+/// An app with a no_rollback method (counts its effects), a deferred one, and a count of
+/// PostRestore runs.
+fn batch_app() -> (App, Counter, Counter) {
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct NoParams {}
+    let mut app = demo_app();
+    let written = Counter::default();
+    let w = written.clone();
+    app.api.add("test.write_file", gv_core::spec("test", "An effect outside the world").mutates().no_rollback(), move |_, _: NoParams| {
+        w.set(w.get() + 1);
+        Ok(json!({}))
+    });
+    app.api.add_deferred("test.later", gv_core::spec("test", "Replies later"), |_, _: NoParams, _| Ok(()));
+    let restores = Counter::default();
+    let r = restores.clone();
+    app.add_system(Stage::PostRestore, "test.count_restores", 0, move |_| r.set(r.get() + 1));
+    (app, written, restores)
+}
+
+/// core-8, docs_tests-4, core-9: rpc.batch params are typed, and a batch it cannot run (nested,
+/// deferred, or an atomic batch with a method a rollback cannot undo) is refused before anything
+/// runs.
+#[test]
+fn rpc_batch_refuses_up_front_what_it_cannot_run_or_undo() {
+    let (mut app, written, _) = batch_app();
+    let h = app.state_hash();
+    let spawn = json!({"method": "entity.spawn", "params": {"name": "probe"}});
+    let refused = |app: &mut App, p: Value| app.call("rpc.batch", p).expect_err("refused");
+
+    let e = refused(&mut app, json!({"atomic": true, "calls": [spawn, {"method": "rpc.batch", "params": {"calls": []}}]}));
+    assert_eq!((e.code, e.data["index"].clone()), (codes::INVALID_PARAMS, json!(1)), "{e:?}");
+    assert!(e.hint_text().unwrap().contains("nothing was run"), "{e:?}");
+    let e = refused(&mut app, json!({"calls": [spawn, {"method": "test.later"}]}));
+    assert_eq!((e.code, e.data["index"].clone()), (codes::BAD_STATE, json!(1)), "{e:?}");
+    let e = refused(&mut app, json!({"atomic": true, "calls": [spawn, {"method": "test.write_file"}]}));
+    assert_eq!((e.code, e.data["method"].clone()), (codes::INVALID_PARAMS, json!("test.write_file")), "{e:?}");
+    assert!(e.message.contains("rollback cannot undo"), "{e:?}");
+
+    // Typos and wrong types are errors, not silently non-atomic batches.
+    let e = refused(&mut app, json!({"atomc": true, "calls": [spawn]}));
+    assert_eq!((e.code, e.data["field"].clone()), (codes::INVALID_PARAMS, json!("atomc")), "{e:?}");
+    assert_eq!(e.data["similar"], json!(["atomic"]), "{e:?}");
+    let e = refused(&mut app, json!({"atomic": "true", "calls": [spawn]}));
+    assert_eq!(e.data["field"], "atomic", "{e:?}");
+    let e = refused(&mut app, json!({"calls": [{"method": "entity.spawn", "parms": {}}]}));
+    assert_eq!(e.code, codes::INVALID_PARAMS, "{e:?}");
+
+    assert_eq!(written.get(), 0);
+    assert!(app.world.find_by_name("probe").is_empty(), "no call ran");
+    assert_eq!(app.state_hash(), h);
+
+    // Outside an atomic batch the method runs; unknown methods stay per-call failures.
+    let r =
+        app.call("rpc.batch", json!({"stop_on_error": false, "calls": [{"method": "test.write_file"}, {"method": "nope.nope"}]})).unwrap();
+    assert_eq!((written.get(), r["failed"].clone()), (1, json!(1)), "{r}");
+}
+
+/// core-10, docs_tests-1: an atomic rollback also undoes sim control, last_panic and snapshot
+/// slots; a batch whose first call fails does not even restore (PostRestore does not run).
+#[test]
+fn atomic_rollback_undoes_control_state_and_slots() {
+    let (mut app, _, restores) = batch_app();
+    app.call("snapshot.save", json!({"slot": "keep"})).unwrap();
+    let slots = app.call("snapshot.list", json!({})).unwrap();
+    app.last_panic = Some("an earlier panic".into());
+    let (paused, timescale, max_ticks) = (app.control.paused, app.control.timescale, app.control.max_ticks_per_update);
+    let h = app.state_hash();
+    let r = app
+        .call(
+            "rpc.batch",
+            json!({"atomic": true, "calls": [
+                {"method": "sim.set", "params": {"timescale": 0.0, "max_ticks_per_update": 1}},
+                {"method": "sim.resume"},
+                {"method": "sim.pause"},
+                {"method": "snapshot.delete", "params": {"slot": "keep"}},
+                {"method": "snapshot.save", "params": {"slot": "new"}},
+                {"method": "sim.step", "params": {"ticks": 3}},
+                {"method": "entity.get", "params": {"entity": "999v0"}}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!((r["failed"].clone(), r["rolled_back"].clone()), (json!(1), json!(true)), "{r}");
+    assert_eq!(app.state_hash(), h);
+    assert_eq!((app.control.paused, app.control.timescale, app.control.max_ticks_per_update), (paused, timescale, max_ticks));
+    assert_eq!(app.last_panic.as_deref(), Some("an earlier panic"));
+    assert_eq!(app.call("snapshot.list", json!({})).unwrap(), slots, "slot 'keep' is back, 'new' is gone");
+    assert_eq!(restores.get(), 1);
+
+    let r = app.call("rpc.batch", json!({"atomic": true, "calls": [{"method": "entity.get", "params": {"entity": "999v0"}}]})).unwrap();
+    assert_eq!(r["rolled_back"], true);
+    assert_eq!(restores.get(), 1, "nothing ran, so nothing was restored");
+}
+
+/// X-friction-3, core-9: the discover summary shows the exceptional flags; unknown names and
+/// keys are errors with suggestions; the built-ins have schemas too.
+#[test]
+fn discover_flags_errors_and_builtins() {
+    let (mut app, _, _) = batch_app();
+    let d = app.call("rpc.discover", json!({})).unwrap();
+    let entry = |name: &str| d["methods"].as_array().unwrap().iter().find(|m| m["name"] == name).cloned().unwrap();
+    assert_eq!(entry("sim.step")["control_only"], true);
+    assert_eq!(entry("test.later")["deferred"], true);
+    assert_eq!(entry("test.write_file")["no_rollback"], true);
+    let get = entry("entity.get");
+    assert!(get.get("control_only").is_none() && get.get("deferred").is_none() && get.get("no_rollback").is_none(), "{get}");
+    assert!(d["groups"].as_array().unwrap().iter().any(|g| g == "rpc"));
+
+    let e = app.call("rpc.discover", json!({"method": "entity.spawm"})).unwrap_err();
+    assert_eq!(e.code, codes::METHOD_NOT_FOUND);
+    assert!(e.data["similar"].as_array().unwrap().iter().any(|s| s == "entity.spawn"), "{e:?}");
+    let e = app.call("rpc.discover", json!({"group": "entty"})).unwrap_err();
+    assert_eq!((e.code, e.data["similar"].clone()), (codes::INVALID_PARAMS, json!(["entity"])), "{e:?}");
+    let e = app.call("rpc.discover", json!({"grup": "entity"})).unwrap_err();
+    assert_eq!((e.code, e.data["field"].clone()), (codes::INVALID_PARAMS, json!("grup")), "{e:?}");
+
+    let b = app.call("rpc.discover", json!({"method": "rpc.batch"})).unwrap();
+    assert!(b["methods"][0]["params"]["properties"]["atomic"]["description"].is_string(), "{b}");
+    let rpc = app.call("rpc.discover", json!({"group": "rpc"})).unwrap();
+    assert_eq!(rpc["methods"].as_array().unwrap().len(), 2);
+}
+
+/// X-friction-5: a wrong or missing field is named with only its own schema (plus the
+/// definitions it refers to); an unknown field keeps the full schema and gets suggestions.
+#[test]
+fn param_errors_name_the_field() {
+    let mut app = demo_app();
+    let e = app.call("sim.step", json!({"ticks": "many"})).unwrap_err();
+    assert_eq!((e.code, e.data["field"].clone()), (codes::INVALID_PARAMS, json!("ticks")), "{e:?}");
+    assert!(e.data["field_schema"].is_object() && e.data.get("params_schema").is_none(), "{e:?}");
+
+    let e = app.call("sim.step", json!({"tiks": 3})).unwrap_err();
+    assert_eq!((e.data["field"].clone(), e.data["similar"].clone()), (json!("tiks"), json!(["ticks"])), "{e:?}");
+
+    let e = app.call("entity.get", json!({})).unwrap_err();
+    assert_eq!(e.data["field"], "entity", "{e:?}");
+
+    let bad_op = json!({"until": {"entity": "0v0", "component": "core.Transform2D", "pointer": "/pos/0", "op": "below", "value": 1}});
+    let e = app.call("sim.step_until", bad_op).unwrap_err();
+    assert_eq!(e.data["field"], "until", "{e:?}");
+    assert!(e.data["field_schema"]["$defs"].is_object(), "the field's schema stands alone: {e:?}");
+    assert!(e.hint_text().unwrap().contains("rpc.discover {\"method\":\"sim.step_until\"}"), "{e:?}");
+}
+
+/// X-friction-2: a NOT_FOUND for a dead id suggests the live entity with the same index.
+#[test]
+fn not_found_entity_errors_suggest_the_live_id() {
+    let mut app = demo_app();
+    let old = app.call("entity.spawn", json!({"name": "a"})).unwrap()["entity"].clone();
+    app.call("entity.despawn", json!({"entity": old})).unwrap();
+    let new = app.call("entity.spawn", json!({"name": "a"})).unwrap()["entity"].clone();
+    assert_ne!(old, new);
+    let e = app.call("entity.get", json!({"entity": old})).unwrap_err();
+    assert_eq!((e.code, e.data["similar"].clone()), (codes::NOT_FOUND, json!([new])), "{e:?}");
+    assert!(e.hint_text().unwrap().contains("entity.find"), "{e:?}");
+    let e = app.call("entity.get", json!({"entity": "99999v0"})).unwrap_err();
+    assert!(e.data.get("similar").is_none(), "{e:?}");
+}
+
+/// core-15: snapshot.diff is `identical` only when the hashes are; it reports allocator and
+/// orphan differences that the JSON image does not show.
+#[test]
+fn snapshot_diff_sees_the_allocator_and_orphans() {
+    let mut app = demo_app();
+    app.call("snapshot.save", json!({"slot": "a"})).unwrap();
+    let e = app.call("entity.spawn", json!({"name": "tmp"})).unwrap()["entity"].clone();
+    app.call("entity.despawn", json!({"entity": e})).unwrap();
+    app.call("snapshot.save", json!({"slot": "b"})).unwrap();
+    let d = app.call("snapshot.diff", json!({"a": "a", "b": "b"})).unwrap();
+    assert_eq!((d["identical"].clone(), d["change_count"].clone(), d["spawned_count"].clone()), (json!(false), json!(0), json!(0)), "{d}");
+    assert_ne!(d["hash_a"], d["hash_b"]);
+    assert_eq!(d["allocator"]["next_spawn_a"], e, "{d}");
+    assert_ne!(d["allocator"]["next_spawn_b"], e, "{d}");
+    let same = app.call("snapshot.diff", json!({"a": "b", "b": "current"})).unwrap();
+    assert_eq!((same["identical"].clone(), same.get("allocator")), (json!(true), None), "{same}");
+
+    // Orphan data (a component this build does not have) that differs.
+    let mut with_mod = demo_app();
+    with_mod.world.register::<Fuel>("fuel");
+    let b1 = with_mod.world.find_by_name("b1")[0];
+    with_mod.world.insert(b1, Fuel(1.0));
+    let one = with_mod.snapshot().unwrap();
+    with_mod.world.insert(b1, Fuel(2.0));
+    let two = with_mod.snapshot().unwrap();
+    let mut without = demo_app();
+    without.restore(&one).unwrap();
+    without.call("snapshot.save", json!({"slot": "one"})).unwrap();
+    without.restore(&two).unwrap();
+    let d = without.call("snapshot.diff", json!({"a": "one", "b": "current"})).unwrap();
+    assert_eq!((d["identical"].clone(), d["orphan_columns"].clone()), (json!(false), json!(["mod.Fuel"])), "{d}");
+}
+
+/// agent_ux-13: entity lists are bounded by max_changes, with totals and `truncated`.
+#[test]
+fn snapshot_diff_bounds_entity_lists() {
+    let mut app = demo_app();
+    app.call("snapshot.save", json!({"slot": "pre"})).unwrap();
+    for i in 0..30 {
+        app.call("entity.spawn", json!({"name": format!("n{i}")})).unwrap();
+    }
+    let d = app.call("snapshot.diff", json!({"a": "pre", "b": "current", "max_changes": 5})).unwrap();
+    assert_eq!((d["spawned"].as_array().unwrap().len(), d["spawned_count"].clone()), (5, json!(30)), "{d}");
+    assert_eq!(d["truncated"], true);
+    let back = app.call("snapshot.diff", json!({"a": "current", "b": "pre", "max_changes": 5})).unwrap();
+    assert_eq!((back["despawned"].as_array().unwrap().len(), back["despawned_count"].clone()), (5, json!(30)), "{back}");
+}
+
+/// gap3-11: integer params are u64 everywhere, so a huge limit/offset behaves the same natively
+/// and in wasm (usize is 32-bit there).
+#[test]
+fn huge_integer_params_work_on_every_platform() {
+    let mut app = demo_app();
+    let r = app.call("world.query", json!({"limit": 4294967296u64})).unwrap();
+    assert_eq!(r["entities"].as_array().unwrap().len(), 10);
+    let r = app.call("world.query", json!({"offset": 4294967296u64})).unwrap();
+    assert_eq!((r["entities"].as_array().unwrap().len(), r["offset"].clone()), (0, json!(4294967296u64)));
+    app.call("log.tail", json!({"limit": 9999999999u64})).unwrap();
+    app.call("snapshot.diff", json!({"max_changes": 9999999999u64})).unwrap();
 }

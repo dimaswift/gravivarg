@@ -28,14 +28,14 @@ pub struct ListParams {
     pub source: String,
     /// Max items (default 200, max 5000).
     #[serde(default = "default_limit")]
-    pub limit: usize,
+    pub limit: u64,
     #[serde(default)]
-    pub offset: usize,
+    pub offset: u64,
 }
 fn files() -> String {
     "files".into()
 }
-fn default_limit() -> usize {
+fn default_limit() -> u64 {
     200
 }
 
@@ -211,7 +211,8 @@ pub(crate) fn register(app: &mut App) {
                 other => return Err(ApiError::invalid(format!("unknown source '{other}'")).hint("use \"files\" or \"cache\"")),
             }
             let total = rows.len();
-            let items: Vec<Value> = rows.into_iter().skip(p.offset).take(p.limit.min(5000)).collect();
+            let items: Vec<Value> =
+                rows.into_iter().skip(usize::try_from(p.offset).unwrap_or(usize::MAX)).take(p.limit.min(5000) as usize).collect();
             Ok(json!({"total": total, "offset": p.offset, "items": items}))
         },
     );
@@ -309,6 +310,7 @@ pub(crate) fn register(app: &mut App) {
         "assets.reload",
         spec("assets", "Reload one asset, or rescan packages and reload changed files (force=true: all)")
             .mutates()
+            .no_rollback()
             .example(json!({"path": "core:/prefabs/marker.prefab.json"})),
         |app, p: ReloadParams| {
             let mut a = assets_mut(app)?;
@@ -339,6 +341,7 @@ pub(crate) fn register(app: &mut App) {
         "assets.enable_package",
         spec("assets", "Enable or disable a package (remounts; assets that resolve differently are reloaded)")
             .mutates()
+            .no_rollback()
             .control_only()
             .example(json!({"id": "test_mod", "enabled": true})),
         |app, p: EnableParams| {

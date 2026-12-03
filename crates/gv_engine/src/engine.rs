@@ -157,7 +157,7 @@ impl Plugin for EnginePlugin {
         );
         app.api.add(
             "engine.quit",
-            spec("engine", "Quit the engine after this frame (process exit code)").control_only().example(json!({"code": 0})),
+            spec("engine", "Quit the engine after this frame (process exit code)").control_only().no_rollback().example(json!({"code": 0})),
             |app, p: QuitParams| {
                 if !(0..=exit::MAX_QUIT).contains(&p.code) {
                     return Err(ApiError::invalid(format!("code {} is outside 0..={}", p.code, exit::MAX_QUIT)).hint(

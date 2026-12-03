@@ -423,7 +423,7 @@ All parameter structs use `deny_unknown_fields`. Every error carries `data.hint`
   without float formatting round trips.
 - Golden test: `tests/scenes.rs::golden_scene_state_hash_matches_across_platforms`. A scene with
   nested prefabs, merge patches and rotated placements, followed by 10 ticks, gives
-  `e53979676a93ae4a` both natively and under `cargo wtest`.
+  `10996ac7401e143a` both natively and under `cargo wtest`.
 
 ## Performance
 

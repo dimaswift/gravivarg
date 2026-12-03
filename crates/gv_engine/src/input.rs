@@ -90,6 +90,8 @@ pub struct InputState {
     /// Viewport size in pixels [width, height] (window framebuffer, offscreen or
     /// --width/--height size) when this tick's world positions were computed; its aspect ratio
     /// is part of the screen → world mapping.
+    // `default` only helps JSON images: binary snapshots written before this field existed are
+    // refused by layout fingerprint (postcard is positional), not read with a default.
     #[serde(default)]
     pub viewport: [f32; 2],
 }
@@ -782,6 +784,7 @@ fn register_api(app: &mut App) {
         "input.press",
         spec("input", "Press a key or mouse button at the next tick (optionally for N ticks)")
             .mutates()
+            .no_rollback()
             .example(json!({"key": "space", "ticks": 10})),
         |app, p: PressParams| {
             not_while_replaying(app)?;
@@ -805,7 +808,7 @@ fn register_api(app: &mut App) {
     );
     app.api.add(
         "input.release",
-        spec("input", "Release a key / mouse button (or all) at the next tick").mutates().example(json!({"key": "space"})),
+        spec("input", "Release a key / mouse button (or all) at the next tick").mutates().no_rollback().example(json!({"key": "space"})),
         |app, p: ReleaseParams| {
             not_while_replaying(app)?;
             match (p.key, p.all) {
@@ -828,6 +831,7 @@ fn register_api(app: &mut App) {
         "input.set_mouse",
         spec("input", "Move the mouse (screen 0..1 or world metres), set held buttons, scroll")
             .mutates()
+            .no_rollback()
             .example(json!({"world": [1.5, 2.0], "buttons": ["left"]})),
         |app, p: SetMouseParams| {
             not_while_replaying(app)?;
@@ -907,6 +911,7 @@ fn register_api(app: &mut App) {
     app.api.add(
         "input.record",
         spec("input", "Start/stop recording per-tick input states (replay with input.replay)")
+            .no_rollback()
             .example(json!({"action": "start", "name": "jump"})),
         |app, p: RecordParams| {
             let name = p.name.unwrap_or_else(|| "last".into());
@@ -937,7 +942,10 @@ fn register_api(app: &mut App) {
     );
     app.api.add(
         "input.replay",
-        spec("input", "Replay a recording from the next tick (live input ignored meanwhile)").mutates().example(json!({"name": "jump"})),
+        spec("input", "Replay a recording from the next tick (live input ignored meanwhile)")
+            .mutates()
+            .no_rollback()
+            .example(json!({"name": "jump"})),
         |app, p: ReplayParams| {
             let tick = app.world.tick;
             let mut rec = app.world.runtime_or_default::<Recorder>();
