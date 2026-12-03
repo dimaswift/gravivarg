@@ -34,7 +34,8 @@ Then discover once (no args: one line per method; {group} or {method}: params sc
 Lua: call script.eval {code} runs Luau now; scripts reach the same methods through gv.call(method, params).
 Prefer batch for several reads/writes: one round trip at one frame boundary; atomic:true rolls back on failure.
 The simulation is fixed-step and deterministic: advance paused engines with step {ticks, hash:true}; equal \
-hashes mean identical state.
+hashes mean identical state. When a tick starts loading content, step waits for it and runs the rest \
+(waited_for_loading); call sim.step stops there instead (stopped:\"loading\": engine.wait_ready, then step on).
 Inspect: world.stats, world.query {with, include, limit}, entity.get, perf.stats, sim.status.
 Edit safely: snapshot.save {slot} before risky changes, snapshot.load {slot} to undo.
 screenshot returns a small PNG (default 320x180) and saves the full image under .gravivarg/shots/.
@@ -321,6 +322,71 @@ fn shape_logs(mut v: Value, as_json: bool) -> Value {
     v
 }
 
+/// Loading waits one `step` call makes at most (each follows at least one tick, and all of them
+/// share the call's `timeout_s`).
+pub const MAX_LOADING_WAITS: usize = 100;
+
+/// `sim.step {ticks}` that rides through content loads. The engine ends a batch at a tick that
+/// started a simulation-critical load (`stopped: "loading"`, `ticks_run < ticks`) and refuses to
+/// step while one is pending (BAD_STATE with `data.loading`), so results never depend on IO
+/// timing. The tool then calls `engine.wait_ready` and steps the remaining ticks: the same ticks
+/// run as with one uninterrupted call, and the reply says where it waited
+/// (`waited_for_loading: [{tick, waited_ms, loading}]`). `ticks_run` and `wall_ms` cover the whole
+/// call. Engines without `engine.wait_ready` get the engine's partial reply unchanged.
+async fn step_through_loading(bridge: &Bridge, id: &str, ticks: u64, hash: bool, timeout: Duration) -> Result<Value, Value> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let left_time = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    let (mut left, mut ran, mut wall_ms) = (ticks, 0u64, 0.0f64);
+    let mut waits: Vec<Value> = Vec::new();
+    // Progress so far, for errors that end the call after some ticks ran.
+    let progress = |e: Value, ran: u64, waits: &[Value]| -> Value {
+        if ran == 0 && waits.is_empty() { e } else { with(with(e, "ticks_run_before", json!(ran)), "waited_for_loading", json!(waits)) }
+    };
+    loop {
+        let r = bridge.call(Some(id), "sim.step", json!({"ticks": left, "hash": hash}), left_time()).await;
+        // (the tick it stopped at, what is loading, what to return when the engine cannot wait)
+        let (stopped_at, loading, as_is) = match r {
+            Ok((_, mut v)) => {
+                let n = v["ticks_run"].as_u64().unwrap_or(0).min(left);
+                ran += n;
+                left -= n;
+                wall_ms += v["wall_ms"].as_f64().unwrap_or(0.0);
+                if !waits.is_empty() {
+                    v["ticks_run"] = json!(ran);
+                    v["wall_ms"] = json!((wall_ms * 100.0).round() / 100.0);
+                    v["waited_for_loading"] = json!(waits);
+                }
+                if v["stopped"] != "loading" || left == 0 {
+                    return Ok(v);
+                }
+                if waits.len() >= MAX_LOADING_WAITS {
+                    v["hint"] = json!(format!(
+                        "content kept loading ({MAX_LOADING_WAITS} waits in one call); step again for the remaining {left} ticks"
+                    ));
+                    return Ok(v);
+                }
+                (v["tick"].clone(), v["loading"].clone(), Ok(v))
+            }
+            // Refused up front: a load is pending (a spawn or restore just before, or the
+            // engine is still booting its content). Wait for it like for a mid-batch load.
+            Err(e) if e["code"] == codes::BAD_STATE && e["data"]["loading"].is_object() && waits.len() < MAX_LOADING_WAITS => {
+                (Value::Null, e["data"]["loading"].clone(), Err(progress(e, ran, &waits)))
+            }
+            Err(e) => return Err(progress(e, ran, &waits)),
+        };
+        let wait = json!({"timeout_s": left_time().as_secs_f64().clamp(0.1, 3600.0)});
+        match bridge.call(Some(id), "engine.wait_ready", wait, left_time() + Duration::from_secs(2)).await {
+            Ok((_, w)) => {
+                let tick = if stopped_at.is_null() { w["tick"].clone() } else { stopped_at };
+                waits.push(json!({"tick": tick, "waited_ms": w["waited_ms"], "loading": loading}));
+            }
+            // An engine without content gates (no engine.wait_ready): what it said, unchanged.
+            Err(e) if e["code"] == codes::METHOD_NOT_FOUND => return as_is,
+            Err(e) => return Err(progress(e, ran, &waits)),
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------- server
 
 #[derive(Clone)]
@@ -574,7 +640,7 @@ impl GvMcp {
     }
 
     #[tool(
-        description = "Advance the simulation by N fixed ticks right now (works while paused; deterministic). hash:true returns the state hash for determinism checks. Returns sim.status after the step.",
+        description = "Advance the simulation by N fixed ticks right now (works while paused; deterministic). When a tick starts loading content, waits for it (engine.wait_ready) and runs the remaining ticks; the reply lists those waits in waited_for_loading. hash:true returns the state hash for determinism checks. Returns sim.status after the step.",
         annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
     )]
     async fn step(&self, Parameters(p): Parameters<StepParams>) -> Result<CallToolResult, McpError> {
@@ -594,12 +660,11 @@ impl GvMcp {
             Ok(t) => t,
             Err(e) => return fail(e),
         };
-        let r = self.bridge.call(Some(&id), "sim.step", json!({"ticks": ticks, "hash": p.hash}), timeout).await;
-        noted(reply(r.map(|(_, v)| v)), note)
+        noted(reply(step_through_loading(&self.bridge, &id, ticks, p.hash, timeout).await), note)
     }
 
     #[tool(
-        description = "Capture the engine's current frame as a PNG (image content plus a JSON caption with tick and the saved file path under .gravivarg/shots/). Keep it small (default 320x180).",
+        description = "Capture the engine's current frame as a PNG (image content plus a JSON caption with tick and the saved file path under .gravivarg/shots/). Keep it small (default 320x180). Big shots (PNG over the engine's 8 MiB inline limit) travel through that file on native engines; the image shown is downscaled to 1024 a side.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn screenshot(&self, Parameters(p): Parameters<ScreenshotParams>) -> Result<CallToolResult, McpError> {
@@ -615,8 +680,45 @@ impl GvMcp {
             Ok(t) => t,
             Err(e) => return fail(e),
         };
-        let v = match self.bridge.call(Some(&id), "render.screenshot", json!({"width": w, "height": h}), timeout).await {
+        // The engine inlines at most 8 MiB of PNG. A native engine writes a bigger one to a
+        // file gv-mcp names (asked up front when the size can be over, or after a refusal).
+        let native = self.bridge.engine_target(&id).as_deref() == Some("native");
+        let deadline = tokio::time::Instant::now() + timeout;
+        let shot_params = |file: &Option<std::path::PathBuf>| match file {
+            Some(f) => json!({"width": w, "height": h, "path": f.display().to_string(), "include_data": false}),
+            None => json!({"width": w, "height": h}),
+        };
+        let mut file = None;
+        if native && shots::may_exceed_inline(w, h) {
+            file = match shots::incoming_path(&self.bridge.state, &id) {
+                Ok(f) => Some(f),
+                Err(e) => return noted(fail(e), note),
+            };
+        }
+        let mut r = self.bridge.call(Some(&id), "render.screenshot", shot_params(&file), timeout).await;
+        if let Err(e) = &r
+            && file.is_none()
+            && native
+            && e["code"] == codes::BAD_STATE
+            && e["data"]["bytes"].is_u64()
+        {
+            file = match shots::incoming_path(&self.bridge.state, &id) {
+                Ok(f) => Some(f),
+                Err(e) => return noted(fail(e), note),
+            };
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now()).max(Duration::from_secs(1));
+            r = self.bridge.call(Some(&id), "render.screenshot", shot_params(&file), left).await;
+        }
+        if let (Err(_), Some(f)) = (&r, &file) {
+            let _ = std::fs::remove_file(f);
+        }
+        let v = match r {
             Ok((_, v)) => v,
+            Err(e) if e["code"] == codes::BAD_STATE && e["data"]["bytes"].is_u64() => {
+                let hint =
+                    "a browser engine cannot write files, and this PNG is over the 8 MiB it returns inline: request a smaller width/height";
+                return noted(fail(with(e, "tool_hint", json!(hint))), note);
+            }
             // The engine's hint speaks of run modes; say how to get a rendering engine from here.
             Err(e) if e["code"] == codes::UNSUPPORTED || e["code"] == codes::METHOD_NOT_FOUND => {
                 return noted(
@@ -636,7 +738,10 @@ impl GvMcp {
         // thread that also serves the engines' WebSockets.
         let (state, root, engine) = (self.bridge.state.clone(), self.bridge.root.clone(), id.clone());
         let done = tokio::task::spawn_blocking(move || -> Result<(Value, String), Value> {
-            let shot = shots::from_reply(v, (w, h))?;
+            let shot = match &file {
+                Some(f) => shots::from_file(f, v, (w, h))?,
+                None => shots::from_reply(v, (w, h))?,
+            };
             let saved = shots::save(&shot, &state, &engine)?;
             let (png, iw, ih) = shots::inline(&shot, shots::MAX_INLINE);
             let caption = shots::caption(&shot, &saved, &root, (iw, ih), &engine);

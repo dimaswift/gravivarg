@@ -17,6 +17,18 @@ pub struct Shot {
     pub height: u32,
     /// The reply without the image bytes (tick, camera, ...).
     pub meta: Value,
+    /// The file the engine wrote the PNG to ([`incoming_path`]); [`save`] renames it.
+    pub file: Option<PathBuf>,
+}
+
+/// The engine's inline limit (gv_render `MAX_INLINE_SCREENSHOT_BYTES`): a bigger PNG comes back
+/// only through a file (`path`), or not at all.
+pub const ENGINE_INLINE_MAX: u64 = 8 << 20;
+
+/// Whether a `w`x`h` PNG can be over [`ENGINE_INLINE_MAX`]: when its raw RGBA is (a PNG of
+/// noisy content is about that big). Smaller sizes are asked for inline first.
+pub fn may_exceed_inline(w: u32, h: u32) -> bool {
+    w as u64 * h as u64 * 4 > ENGINE_INLINE_MAX
 }
 
 /// The engine's largest screenshot side (render.screenshot takes 16..=8192).
@@ -46,12 +58,81 @@ pub fn from_reply(mut v: Value, requested: (u32, u32)) -> Result<Shot, Value> {
         }
     }
     let png = png.ok_or_else(|| bad("render.screenshot reply has no image data"))?;
+    checked(png, requested, v, None)
+}
+
+/// A PNG no larger than `requested` (nor [`MAX_SIDE`]), judged by its header.
+fn checked(png: Vec<u8>, requested: (u32, u32), meta: Value, file: Option<PathBuf>) -> Result<Shot, Value> {
     let (width, height) = dims(&png)?;
     let (rw, rh) = (requested.0.min(MAX_SIDE), requested.1.min(MAX_SIDE));
     if width > rw || height > rh {
         return Err(bad(format!("the engine sent a {width}x{height} image for a {}x{} request", requested.0, requested.1)));
     }
-    Ok(Shot { png, width, height, meta: v })
+    Ok(Shot { png, width, height, meta, file })
+}
+
+fn shots_dir(state: &Path) -> Result<PathBuf, Value> {
+    let dir = state.join("shots");
+    crate::util::private_dir(&dir)
+        .map_err(|e| err(codes::BAD_REPLY, format!("cannot create {}: {e}", dir.display()), "check that the project root is writable"))?;
+    Ok(dir)
+}
+
+/// Where the engine writes a screenshot too big to inline (render.screenshot `path`): a fresh
+/// absolute name in the private `<state>/shots/`. It is the only file [`from_file`] reads.
+pub fn incoming_path(state: &Path, engine: &str) -> Result<PathBuf, Value> {
+    let dir = shots_dir(state)?;
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    Ok(dir.join(format!(".incoming-{engine}-{}-{}.png", crate::util::unix_now(), SEQ.fetch_add(1, Ordering::Relaxed))))
+}
+
+/// The screenshot the engine wrote to `path` (from [`incoming_path`]; never a path from the
+/// reply, which could name any file): a regular file (not a symlink) of bounded size holding a
+/// PNG no larger than `requested`. `reply` supplies the metadata (tick, backend, ...). The file
+/// is removed when it does not pass.
+pub fn from_file(path: &Path, reply: Value, requested: (u32, u32)) -> Result<Shot, Value> {
+    let mut meta = if reply.is_object() { reply } else { json!({}) };
+    if let Some(m) = meta.as_object_mut() {
+        for key in ["data", "png_base64", "png", "image", "path", "data_omitted"] {
+            m.remove(key);
+        }
+    }
+    let r = read_incoming(path, requested).and_then(|png| checked(png, requested, meta, Some(path.to_path_buf())));
+    if r.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    r
+}
+
+fn read_incoming(path: &Path, (w, h): (u32, u32)) -> Result<Vec<u8>, Value> {
+    use std::io::Read as _;
+    let shown = path.display();
+    let link = std::fs::symlink_metadata(path).map_err(|e| bad(format!("the engine did not write the screenshot to {shown}: {e}")))?;
+    if !link.file_type().is_file() {
+        return Err(bad(format!("{shown} is not a regular file")));
+    }
+    // A PNG holds at most the raw pixels plus small per-row and per-block overheads.
+    let (w, h) = (w.min(MAX_SIDE) as u64, h.min(MAX_SIDE) as u64);
+    let cap = w * h * 4 + w * h / 64 + h + (1 << 20);
+    if link.len() > cap {
+        return Err(bad(format!("{shown} is {} bytes, more than a {w}x{h} PNG needs", link.len())));
+    }
+    let f = std::fs::File::open(path).map_err(|e| bad(format!("cannot read {shown}: {e}")))?;
+    #[cfg(unix)]
+    {
+        // The file opened is the one checked (not swapped for a link in between).
+        use std::os::unix::fs::MetadataExt as _;
+        let m = f.metadata().map_err(|e| bad(format!("cannot read {shown}: {e}")))?;
+        if (m.dev(), m.ino()) != (link.dev(), link.ino()) {
+            return Err(bad(format!("{shown} changed while it was read")));
+        }
+    }
+    let mut png = Vec::with_capacity(link.len() as usize);
+    f.take(cap + 1).read_to_end(&mut png).map_err(|e| bad(format!("cannot read {shown}: {e}")))?;
+    if png.len() as u64 > cap {
+        return Err(bad(format!("{shown} grew past {cap} bytes while it was read")));
+    }
+    Ok(png)
 }
 
 /// Validate the PNG signature and header; returns (width, height).
@@ -66,16 +147,23 @@ pub fn dims(png: &[u8]) -> Result<(u32, u32), Value> {
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Save under `<state>/shots/<engine>-t<tick>-<unix>-<n>.png` (private dir).
+/// Save under `<state>/shots/<engine>-t<tick>-<unix>-<n>.png` (private dir). A shot the engine
+/// wrote to a file is renamed there instead of written again.
 pub fn save(shot: &Shot, state: &Path, engine: &str) -> Result<PathBuf, Value> {
-    let dir = state.join("shots");
-    crate::util::private_dir(&dir)
-        .map_err(|e| err(codes::BAD_REPLY, format!("cannot create {}: {e}", dir.display()), "check that the project root is writable"))?;
+    let dir = shots_dir(state)?;
     let tick = shot.meta["tick"].as_u64().map_or(String::new(), |t| format!("-t{t}"));
     let name = format!("{engine}{tick}-{}-{}.png", crate::util::unix_now(), SEQ.fetch_add(1, Ordering::Relaxed));
     let path = dir.join(name);
+    if let Some(file) = &shot.file
+        && std::fs::rename(file, &path).is_ok()
+    {
+        return Ok(path);
+    }
     std::fs::write(&path, &shot.png)
         .map_err(|e| err(codes::BAD_REPLY, format!("cannot write {}: {e}", path.display()), "check disk space/permissions"))?;
+    if let Some(file) = &shot.file {
+        let _ = std::fs::remove_file(file);
+    }
     Ok(path)
 }
 
@@ -211,6 +299,47 @@ mod tests {
         let e = from_reply(json!({"path": file.display().to_string(), "tick": 1}), (320, 180)).err().unwrap();
         assert_eq!(e["code"], codes::BAD_REPLY);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn big_shots_come_from_our_own_file_only() {
+        let state = std::env::temp_dir().join(format!("gv-mcp-incoming-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        assert!(may_exceed_inline(1449, 1449) && !may_exceed_inline(1448, 1448));
+        // The engine wrote the PNG where we asked: read it, keep the reply's metadata, and
+        // save() renames that file (no second copy).
+        let p = incoming_path(&state, "e1").unwrap();
+        assert!(p.is_absolute() && p.starts_with(std::fs::canonicalize(state.join("shots")).unwrap()));
+        std::fs::write(&p, png_rgba(40, 20)).unwrap();
+        let reply = json!({"path": "/etc/passwd", "data_omitted": "x", "tick": 7, "bytes": 99});
+        let s = from_file(&p, reply, (40, 20)).unwrap();
+        assert_eq!((s.width, s.height, s.meta["tick"].as_u64()), (40, 20, Some(7)));
+        assert!(s.meta.get("path").is_none() && s.meta.get("data_omitted").is_none());
+        let saved = save(&s, &state, "e1").unwrap();
+        assert!(saved.is_file() && !p.exists());
+        assert_eq!(std::fs::read(&saved).unwrap(), s.png);
+        // Not written, not a PNG, bigger than asked, or a symlink to another file: refused (and
+        // what is there is removed).
+        let p = incoming_path(&state, "e1").unwrap();
+        assert!(from_file(&p, json!({}), (40, 20)).is_err());
+        std::fs::write(&p, b"secret text").unwrap();
+        assert!(from_file(&p, json!({}), (40, 20)).is_err());
+        assert!(!p.exists());
+        std::fs::write(&p, png_rgba(40, 20)).unwrap();
+        assert!(from_file(&p, json!({}), (20, 20)).is_err());
+        std::fs::write(&p, vec![0u8; 3 << 20]).unwrap();
+        let e = from_file(&p, json!({}), (40, 20)).err().unwrap();
+        assert!(e["message"].as_str().unwrap().contains("more than"), "{e}");
+        #[cfg(unix)]
+        {
+            let other = state.join("other.png");
+            std::fs::write(&other, png_rgba(4, 4)).unwrap();
+            std::os::unix::fs::symlink(&other, &p).unwrap();
+            let e = from_file(&p, json!({}), (40, 20)).err().unwrap();
+            assert!(e["message"].as_str().unwrap().contains("not a regular file"), "{e}");
+            assert!(other.is_file(), "the link target is left alone");
+        }
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]

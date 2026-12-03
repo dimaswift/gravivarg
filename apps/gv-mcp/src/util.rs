@@ -17,6 +17,7 @@ pub mod codes {
     /// The engine's own codes, for errors gv-mcp reports in the engine's terms.
     pub const METHOD_NOT_FOUND: i32 = -32601;
     pub const INVALID_PARAMS: i32 = -32602;
+    pub const BAD_STATE: i32 = 1002;
     pub const UNSUPPORTED: i32 = 1003;
 }
 

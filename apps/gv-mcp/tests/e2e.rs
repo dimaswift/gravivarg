@@ -122,6 +122,49 @@ struct ShotParams {
     width: u32,
     /// Height.
     height: u32,
+    /// Also write the PNG here (like the real engine; native only).
+    path: Option<String>,
+    /// Include the base64 PNG in the reply (default true).
+    #[serde(default = "yes")]
+    include_data: bool,
+}
+fn yes() -> bool {
+    true
+}
+
+/// The real engine inlines at most 8 MiB of PNG; this one refuses inline images over this many
+/// pixels the same way (BAD_STATE with `data.bytes`; with a path: `data_omitted`).
+const TEST_INLINE_MAX_PIXELS: u32 = 1_000_000;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ArmLoadParams {
+    /// The tick (world.tick while it runs) that starts a simulation-critical load; omit to
+    /// start one now (as a spawn by the control plane would).
+    at_tick: Option<u64>,
+    /// Frames the load takes.
+    frames: u32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WaitReadyParams {
+    /// Seconds (accepted, not used here).
+    #[allow(dead_code)]
+    timeout_s: Option<f64>,
+}
+
+/// A loading gate like gv_assets' "assets": a tick can start a load that frames complete.
+#[derive(Default)]
+struct TestLoad {
+    arm_at: Option<u64>,
+    frames: u32,
+    pending: usize,
+    waiters: Vec<ReplyToken>,
+}
+
+fn test_gate(app: &App) -> usize {
+    app.world.runtime::<TestLoad>().map_or(0, |l| l.pending)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -139,7 +182,7 @@ struct BigParams {
 }
 
 #[derive(Default)]
-struct Shots(Vec<(ReplyToken, u32, u32)>);
+struct Shots(Vec<(ReplyToken, ShotParams)>);
 
 struct TestRender;
 impl Plugin for TestRender {
@@ -158,13 +201,14 @@ impl Plugin for TestRender {
             if p.width > 4096 {
                 return Err(ApiError::invalid("too wide").hint("smaller"));
             }
-            app.world.runtime_mut::<Shots>().expect("shots").0.push((tok, p.width, p.height));
+            app.world.runtime_mut::<Shots>().expect("shots").0.push((tok, p));
             Ok(())
         });
         app.add_system(Stage::Frame, "test_render.complete", 0, |app| {
             let tick = app.world.tick;
             let shots = std::mem::take(&mut app.world.runtime_mut::<Shots>().expect("shots").0);
-            for (tok, w, h) in shots {
+            for (tok, p) in shots {
+                let (w, h) = (p.width, p.height);
                 let mut out = Vec::new();
                 {
                     let mut enc = png::Encoder::new(&mut out, w, h);
@@ -173,8 +217,75 @@ impl Plugin for TestRender {
                     let mut wr = enc.write_header().unwrap();
                     wr.write_image_data(&vec![128u8; (w * h * 4) as usize]).unwrap();
                 }
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&out);
-                app.api.complete(tok, Ok(json!({"png_base64": b64, "width": w, "height": h, "tick": tick})));
+                let too_big = p.include_data && w * h > TEST_INLINE_MAX_PIXELS;
+                if too_big && p.path.is_none() {
+                    let e = ApiError::bad_state(format!("the {w}x{h} PNG is over the inline limit"))
+                        .with("bytes", json!(out.len()))
+                        .hint("pass a path (native) to write the file, with include_data:false, or request a smaller size");
+                    app.api.complete(tok, Err(e));
+                    continue;
+                }
+                let mut reply = json!({"width": w, "height": h, "tick": tick, "mime": "image/png", "bytes": out.len()});
+                if let Some(path) = &p.path {
+                    std::fs::write(path, &out).unwrap();
+                    reply["path"] = json!(path);
+                }
+                if too_big {
+                    reply["data_omitted"] = json!("over the inline limit: read it from path");
+                } else if p.include_data {
+                    reply["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&out));
+                }
+                app.api.complete(tok, Ok(reply));
+            }
+        });
+
+        // A content load a tick can start (gv_assets' gate in the real engine), and the
+        // engine's deferred engine.wait_ready.
+        app.world.insert_runtime(TestLoad::default());
+        app.add_loading_gate("test", test_gate);
+        app.api.add("test.arm_load", spec("test", "Start a load at a tick (or now) that takes frames"), |app, p: ArmLoadParams| {
+            let mut l = app.world.runtime_mut::<TestLoad>().expect("load");
+            l.frames = p.frames;
+            match p.at_tick {
+                Some(t) => l.arm_at = Some(t),
+                None => l.pending = 1,
+            }
+            Ok(json!({"armed": true}))
+        });
+        app.add_system(Stage::PostTick, "test_load.arm", 0, |app| {
+            let tick = app.world.tick;
+            let mut l = app.world.runtime_mut::<TestLoad>().expect("load");
+            if l.arm_at == Some(tick) {
+                l.arm_at = None;
+                l.pending = 1;
+            }
+        });
+        app.api.add_deferred(
+            "engine.wait_ready",
+            spec("engine", "Reply once nothing loads").control_only(),
+            |app, _p: WaitReadyParams, tok| {
+                if app.loading_total() == 0 {
+                    app.api.complete(tok, Ok(json!({"ready": true, "tick": app.world.tick, "waited_ms": 0.0})));
+                } else {
+                    app.world.runtime_mut::<TestLoad>().expect("load").waiters.push(tok);
+                }
+                Ok(())
+            },
+        );
+        // The load advances only while someone waits for it, so the test sees each wait.
+        app.add_system(Stage::Frame, "test_load.progress", 1, |app| {
+            let tick = app.world.tick;
+            let mut l = app.world.runtime_mut::<TestLoad>().expect("load");
+            if l.pending > 0 && !l.waiters.is_empty() {
+                l.frames = l.frames.saturating_sub(1);
+                if l.frames == 0 {
+                    l.pending = 0;
+                }
+            }
+            let waiters = if l.pending == 0 { std::mem::take(&mut l.waiters) } else { Vec::new() };
+            drop(l);
+            for tok in waiters {
+                app.api.complete(tok, Ok(json!({"ready": true, "tick": tick, "waited_ms": 5.0})));
             }
         });
     }
@@ -477,6 +588,39 @@ fn mcp_drives_a_real_engine_end_to_end() {
     assert!(!is_err && st["tick"] == 0, "the second engine: {st}");
     let note = content.iter().filter_map(|c| c["text"].as_str()).find(|t| t.contains("\"note\"")).unwrap_or_default();
     assert!(note.contains("now go to e2") && note.contains("before: e1"), "{content:?}");
+
+    // --- step rides through content loads: a tick that starts one ends the engine's batch
+    // (stopped:"loading"); the tool waits (engine.wait_ready) and runs the rest.
+    mcp.ok("call", json!({"method": "test.arm_load", "params": {"at_tick": 3, "frames": 4}}));
+    let s = mcp.ok("step", json!({"ticks": 10, "hash": true}));
+    assert_eq!((s["tick"].as_u64(), s["ticks_run"].as_u64()), (Some(10), Some(10)), "{s}");
+    assert!(s["stopped"].is_null() && s["hash"].is_string(), "{s}");
+    let waits = s["waited_for_loading"].as_array().unwrap_or_else(|| panic!("no waited_for_loading: {s}"));
+    assert_eq!(waits.len(), 1, "{s}");
+    assert_eq!((waits[0]["tick"].as_u64(), waits[0]["loading"]["test"].as_u64()), (Some(4), Some(1)), "{s}");
+    // `call sim.step` is the engine's method as is: it stops there.
+    mcp.ok("call", json!({"method": "test.arm_load", "params": {"at_tick": 12, "frames": 2}}));
+    let raw = mcp.ok("call", json!({"method": "sim.step", "params": {"ticks": 5}}));
+    assert_eq!((raw["ticks_run"].as_u64(), raw["stopped"].as_str()), (Some(3), Some("loading")), "{raw}");
+    // That load is still pending: the engine refuses to step (BAD_STATE); the tool waits first.
+    let s = mcp.ok("step", json!({"ticks": 2}));
+    assert_eq!((s["tick"].as_u64(), s["ticks_run"].as_u64()), (Some(15), Some(2)), "{s}");
+    assert_eq!(s["waited_for_loading"].as_array().map(Vec::len), Some(1), "{s}");
+    // No load: the reply is sim.step's, without waited_for_loading.
+    let s = mcp.ok("step", json!({"ticks": 1}));
+    assert!(s["tick"] == 16 && s.get("waited_for_loading").is_none(), "{s}");
+
+    // --- big screenshots: the engine refuses inline PNGs over its limit; the tool has it
+    // write the file (under the state dir) and returns the image from there.
+    for (w, h) in [(1100, 1000), (2048, 1100)] {
+        let (is_err, caption, content) = mcp.tool("screenshot", json!({"width": w, "height": h}));
+        assert!(!is_err, "{w}x{h}: {caption}");
+        assert_eq!((caption["width"].as_u64(), caption["height"].as_u64()), (Some(w), Some(h)), "{caption}");
+        let img = content.iter().find(|c| c["type"] == "image").expect("image block");
+        assert!(base64::engine::general_purpose::STANDARD.decode(img["data"].as_str().unwrap()).unwrap().starts_with(b"\x89PNG"));
+        let saved = root.join(caption["path"].as_str().unwrap());
+        assert!(saved.starts_with(root.join(".gravivarg/shots")) && saved.is_file(), "{caption}");
+    }
     mcp.ok("engine_stop", json!({"engine": "e2"}));
     stop2.store(true, Ordering::Release);
     let _ = eng2.join();

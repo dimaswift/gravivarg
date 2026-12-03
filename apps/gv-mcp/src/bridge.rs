@@ -85,7 +85,14 @@ pub enum EngineState {
     Failed,
     /// Stopped by engine_stop.
     Stopped,
+    /// The engine aborted: its page closed the link with [`CLOSE_ABORTED`] (a wasm abort or
+    /// trap). It will not answer again; its process (Chrome) may still run until engine_stop.
+    Crashed,
 }
+
+/// WebSocket close code the web shell (web/index.html) sends on every socket of a page whose
+/// wasm aborted or trapped, with the abort message as the reason.
+pub const CLOSE_ABORTED: u16 = 4011;
 
 impl EngineState {
     pub fn name(self) -> &'static str {
@@ -96,6 +103,7 @@ impl EngineState {
             EngineState::Exited => "exited",
             EngineState::Failed => "failed",
             EngineState::Stopped => "stopped",
+            EngineState::Crashed => "crashed",
         }
     }
 }
@@ -340,10 +348,16 @@ impl Bridge {
             let _ = sink.close().await;
         });
         let mut reason = String::from("engine disconnected");
+        let mut crash = None;
         while let Some(msg) = source.next().await {
             match msg {
                 Ok(Message::Text(t)) => self.on_message(&id, seq, t.as_str()),
-                Ok(Message::Close(_)) => break,
+                Ok(Message::Close(frame)) => {
+                    if let Some(f) = frame.filter(|f| u16::from(f.code) == CLOSE_ABORTED) {
+                        crash = Some(clip(f.reason.as_str(), 200));
+                    }
+                    break;
+                }
                 Err(e) => {
                     reason = read_end_reason(&e);
                     break;
@@ -352,7 +366,10 @@ impl Bridge {
             }
         }
         writer.abort();
-        self.detach(&id, seq, &reason);
+        match crash {
+            Some(why) => self.crashed(&id, seq, &why),
+            None => self.detach(&id, seq, &reason),
+        }
     }
 
     /// Record a refused handshake without its content: any web page can open a WebSocket to
@@ -427,6 +444,26 @@ impl Bridge {
         self.touch();
     }
 
+    /// The engine's page aborted ([`CLOSE_ABORTED`]): unlike a disconnect it is not coming back.
+    /// Its pending calls fail with the abort message, `engine_list` shows `crashed` and `exit`,
+    /// and a `crashed` event `{code, reason}` is recorded.
+    fn crashed(&self, id: &str, seq: u64, why: &str) {
+        let mut s = self.lock();
+        let Some(e) = s.engines.iter_mut().find(|e| e.id == id) else { return };
+        if e.conn.as_ref().is_none_or(|c| c.seq != seq) {
+            return; // already replaced by a newer connection
+        }
+        if let Some(c) = e.conn.take() {
+            fail_pending(c, &format!("engine {id} crashed: {why}"));
+        }
+        e.state = EngineState::Crashed;
+        e.exit = Some(format!("aborted (wasm abort or trap): {why}"));
+        e.version += 1;
+        push_event(&mut s, Some(id), "crashed", json!({"code": CLOSE_ABORTED, "reason": why}));
+        drop(s);
+        self.touch();
+    }
+
     fn on_message(&self, id: &str, seq: u64, text: &str) {
         let Ok(v) = serde_json::from_str::<Value>(text) else { return };
         let mut s = self.lock();
@@ -479,6 +516,7 @@ impl Bridge {
         if let Some(id) = engine {
             return match s.engines.iter().find(|e| e.id == id) {
                 Some(e) if e.conn.is_some() => Ok(e.id.clone()),
+                Some(e) if e.state == EngineState::Crashed => Err(crashed_error(e)),
                 Some(e) => Err(with(
                     err(
                         codes::DISCONNECTED,
@@ -522,6 +560,11 @@ impl Bridge {
         }
         if let Some(e) = s.engines.iter().filter(|e| e.conn.is_some()).max_by_key(|e| e.connected_unix) {
             return Ok(e.id.clone());
+        }
+        // The agent's engine crashed and nothing else is connected: say so (not "no engine").
+        if let Some(e) = s.default.as_deref().and_then(|d| s.engines.iter().find(|e| e.id == d)).filter(|e| e.state == EngineState::Crashed)
+        {
+            return Err(crashed_error(e));
         }
         let last = s.engines.last().map(|e| json!({"id": e.id, "state": e.state.name(), "exit": e.exit}));
         if let Some(e) = s.engines.iter().rev().find(|e| e.state == EngineState::Launching) {
@@ -728,6 +771,11 @@ impl Bridge {
 
     pub fn is_connected(&self, id: &str) -> bool {
         self.lock().engines.iter().any(|e| e.id == id && e.conn.is_some())
+    }
+
+    /// The engine's build target from its hello: "native" or "web" (wasm, browser or node).
+    pub fn engine_target(&self, id: &str) -> Option<String> {
+        self.lock().engines.iter().find(|e| e.id == id).and_then(|e| e.hello["target"].as_str().map(str::to_string))
     }
 
     pub fn launch_mode(&self, id: &str) -> Option<String> {
@@ -950,6 +998,24 @@ fn timeout_error(id: &str, method: &str, rid: u64, timeout: Duration) -> Value {
          is not rendering also looks like this",
     );
     with(with(e, "request_id", json!(rid)), "method", json!(method))
+}
+
+/// DISCONNECTED for calls to an engine whose page aborted: what it said, and how to go on.
+fn crashed_error(e: &Engine) -> Value {
+    let id = &e.id;
+    with(
+        err(
+            codes::DISCONNECTED,
+            format!("engine {id} crashed: {}", e.exit.as_deref().unwrap_or("aborted")),
+            format!(
+                "the engine's wasm aborted or trapped and will not answer again; logs {{\"engine\": \"{id}\"}} shows its last \
+                 records. engine_stop {{\"engine\": \"{id}\"}}, then engine_launch a new one (web-dev builds unwind panics; \
+                 web-size release builds abort on them)"
+            ),
+        ),
+        "state",
+        json!("crashed"),
+    )
 }
 
 fn fail_pending(c: Conn, why: &str) {
@@ -1176,6 +1242,78 @@ mod tests {
         assert_eq!(ev["kind"], "late_reply");
         assert_eq!(ev["detail"]["method"], "sim.step");
         assert!(ev["detail"]["result"].as_str().unwrap().contains("6320"), "{ev}");
+    }
+
+    #[tokio::test]
+    async fn an_aborted_page_is_reported_as_crashed() {
+        // A page whose wasm aborts or traps closes its sockets with 4011 and the abort message
+        // (web/index.html): the engine is crashed (not "disconnected, may reconnect"), the call
+        // in flight and the next calls say so, and an event records it.
+        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+        // Bridge::start would set the process-wide redaction secret other tests rely on.
+        let b = Arc::new(test_bridge());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acc = b.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                tokio::spawn(acc.clone().handle_conn(s));
+            }
+        });
+        let page = |instance: &'static str| {
+            let url = format!("ws://127.0.0.1:{port}/engine?token={}", b.token);
+            async move {
+                let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let (mut ws, _) = tokio_tungstenite::client_async(url, tcp).await.unwrap();
+                let hello = json!({"jsonrpc": "2.0", "method": "engine.hello", "params": {"instance": instance, "target": "web"}});
+                ws.send(Message::text(hello.to_string())).await.unwrap();
+                ws
+            }
+        };
+        let connected = |n: usize| {
+            let b = b.clone();
+            async move {
+                b.wait_until(Duration::from_secs(5), |es| {
+                    (es.iter().filter(|e| e.state == EngineState::Connected).count() == n).then(|| es.last().unwrap().id.clone())
+                })
+                .await
+                .expect("engine connected")
+            }
+        };
+        let mut ws = page("P").await;
+        let id = connected(1).await;
+        let b2 = b.clone();
+        let in_flight = tokio::spawn(async move { b2.call(None, "sim.step", json!({"ticks": 1}), Duration::from_secs(10)).await });
+        let _request = ws.next().await.unwrap().unwrap();
+        let reason = "engine aborted: RuntimeError: unreachable";
+        ws.close(Some(CloseFrame { code: CloseCode::from(CLOSE_ABORTED), reason: reason.into() })).await.unwrap();
+        let e = in_flight.await.unwrap().unwrap_err();
+        assert_eq!(e["code"], codes::DISCONNECTED);
+        assert!(e["message"].as_str().unwrap().contains(&format!("{id} crashed: {reason}")), "{e}");
+        let list = b.list();
+        let entry = &list["engines"][0];
+        assert_eq!((entry["id"].as_str(), entry["state"].as_str()), (Some(id.as_str()), Some("crashed")), "{list}");
+        assert!(entry["exit"].as_str().unwrap().contains("unreachable"), "{list}");
+        let ev = list["recent_events"].as_array().unwrap().iter().find(|e| e["kind"] == "crashed").expect("crashed event");
+        assert_eq!((ev["detail"]["code"].as_u64(), ev["detail"]["reason"].as_str()), (Some(4011), Some(reason)), "{ev}");
+        // The next call, targeted or not, says the engine crashed and how to go on.
+        for target in [None, Some(id.as_str())] {
+            let e = b.call(target, "sim.status", json!({}), Duration::from_secs(1)).await.unwrap_err();
+            assert_eq!(e["code"], codes::DISCONNECTED, "{e}");
+            assert!(
+                e["message"].as_str().unwrap().contains("crashed") && e["data"]["hint"].as_str().unwrap().contains("engine_stop"),
+                "{e}"
+            );
+        }
+        // An ordinary close is still a disconnect (the engine may reconnect).
+        let mut ws = page("Q").await;
+        let q = connected(1).await;
+        ws.close(None).await.unwrap();
+        b.wait_until(Duration::from_secs(5), |es| {
+            es.iter().find(|e| e.id == q && e.state == EngineState::Disconnected).map(|e| e.id.clone())
+        })
+        .await
+        .expect("disconnected");
     }
 
     #[test]

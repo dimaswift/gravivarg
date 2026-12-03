@@ -82,8 +82,15 @@ The default engine:
   "Live" means connected, or launched by this bridge and still launching or reconnecting.
 - While a launched default is launching or reconnecting and another engine is connected, an
   untargeted call fails with NO_ENGINE (`data.connected` lists the others) instead of going
-  elsewhere. A default that is gone for good (stopped, exited, failed, or an attached engine that
-  disconnected) gives way to the most recently connected engine.
+  elsewhere. A default that is gone for good (stopped, exited, failed, crashed, or an attached
+  engine that disconnected) gives way to the most recently connected engine.
+- A page whose wasm aborts or traps closes its sockets with code **4011** and the abort message
+  (web/index.html). The bridge marks that engine `crashed`, not `disconnected`, because it will
+  not reconnect. `exit` is `aborted (wasm abort or trap): <message>` and a `crashed` event
+  `{code, reason}` is recorded. Calls in flight fail with DISCONNECTED
+  `engine eN crashed: <message>`. Later calls to it (with `engine`, or untargeted when no other
+  engine is connected) fail the same way, with a hint to read `logs` and to `engine_stop` and
+  relaunch. Chrome keeps running until `engine_stop`.
 - When an untargeted `call`, `batch`, `step` or `screenshot` reaches a different engine than the
   previous untargeted one, the result gets a second text block
   `{"note": "calls without engine now go to e2 (before: e1); ..."}`.
@@ -97,8 +104,8 @@ The default engine:
 | `discover` | read-only | `group`, `method`, `types: false`, `engine` | Proxies `rpc.discover`. With no args it lists one line per method plus the groups and component/resource names. `{group}` or `{method}` returns only the full method schemas (the name lists are dropped, ≈1 KB less). An unknown `method` is METHOD_NOT_FOUND and an unknown `group` INVALID_PARAMS, both with `data.similar` (where `rpc.discover` itself returns an empty list). |
 | `call` | not read-only | `method`, `params: {}`, `engine`, `timeout_s: 30` | The method's result, unchanged |
 | `batch` | not read-only | `calls: [{method, params}]`, `atomic: false`, `stop_on_error: true`, `engine`, `timeout_s: 60` | Proxies `rpc.batch` and returns `{tick, failed, rolled_back, results:[...]}`. If any call fails, the tool result is an error that still carries the full result. |
-| `step` | not read-only | `ticks: 1` (≤ 100000), `hash: false`, `engine`, `timeout_s: 120` | `sim.step` result: `sim.status` plus `ticks_run`, `wall_ms` and `hash` |
-| `screenshot` | read-only | `width: 320`, `height: 180` (each 16..=4096; the engine's minimum is 16, and bigger files go through `call render.screenshot {width, height, path, include_data:false}`, up to 8192), `engine`, `timeout_s: 30` | An MCP **image** block plus a JSON caption `{tick, width, height, path}`. Images over 1024 px are box-downscaled for the inline copy (off the bridge's thread). The full PNG is saved under `shots/`. The reply's PNG must not be larger than requested (its header is checked before anything is decoded), and a `path` in the reply is never read. On an engine that cannot render, the engine's error gains `data.tool_hint` naming `engine_launch {"mode":"headless"}`. |
+| `step` | not read-only | `ticks: 1` (≤ 100000), `hash: false`, `engine`, `timeout_s: 120` | `sim.step` result: `sim.status` plus `ticks_run`, `wall_ms` and `hash`. All `ticks` run even when content loads in between. The engine ends a batch at a tick that starts a simulation-critical load (`stopped:"loading"`), and refuses to step while one is pending (BAD_STATE with `data.loading`), so that results never depend on IO timing. The tool then calls `engine.wait_ready` and steps the remaining ticks: the same ticks run as in one uninterrupted call. The reply then has `waited_for_loading: [{tick, waited_ms, loading}]`, and `ticks_run` / `wall_ms` cover the whole call. At most 100 waits are made per call; after that the reply says how many ticks are left. An engine without `engine.wait_ready` gets its own partial reply back. `call sim.step` keeps the engine's behaviour (it stops there). |
+| `screenshot` | read-only | `width: 320`, `height: 180` (each 16..=4096; the engine's minimum is 16, and bigger files go through `call render.screenshot {width, height, path, include_data:false}`, up to 8192), `engine`, `timeout_s: 30` | An MCP **image** block plus a JSON caption `{tick, width, height, path}`. Images over 1024 px are box-downscaled for the inline copy (off the bridge's thread). The full PNG is saved under `shots/`. The engine inlines at most 8 MiB of PNG. A native engine therefore writes the PNG to a fresh `shots/.incoming-*.png` that gv-mcp names (`path`, `include_data:false`). gv-mcp asks for that up front when the raw RGBA is over 8 MiB, and otherwise after the engine's BAD_STATE refusal (`data.bytes`). It reads back only that file: it must be a regular file (not a symlink) of bounded size holding a PNG no larger than requested, and it is renamed to its final name. A browser engine cannot write files, so its refusal gets a `tool_hint` to request a smaller size. The reply's PNG must not be larger than requested (its header is checked before anything is decoded), and a `path` in the reply is never read. On an engine that cannot render, the engine's error gains `data.tool_hint` naming `engine_launch {"mode":"headless"}`. |
 | `logs` | read-only | `engine`, `after` (cursor), `level: info`, `target` (prefix), `limit: 100` (≤ 1000), `source: auto\|engine\|bridge\|stderr`, `json: false` | One line per record, `#seq tTick LEVEL target: msg`, followed by `cursor`. `auto` uses the engine's `log.tail` when connected. Otherwise it uses the bridge buffer plus the process stderr tail, which also covers build errors and panics. |
 
 Every params struct uses `deny_unknown_fields`, so a misspelt argument returns a protocol error
@@ -113,7 +120,8 @@ The instructions tell the agent:
 - to `discover` once and then use `call` / `batch`, preferring `batch` (one round trip, at one
   frame boundary);
 - that Lua runs through `call script.eval`, and scripts use the same methods via `gv.call`;
-- that the simulation is deterministic: `step {ticks, hash:true}`;
+- that the simulation is deterministic: `step {ticks, hash:true}`, and that `step` waits for
+  content loads (`waited_for_loading`) where `call sim.step` stops at them;
 - the main inspection methods;
 - to call `snapshot.save` before risky edits;
 - how screenshots are sized and saved;
@@ -187,7 +195,7 @@ that `screenshot` adds `data.tool_hint`. `discover` reports unknown names with t
 |---|---|---|
 | -32010 | NO_ENGINE | No engine is connected. The hint says to `engine_launch` or `engine_attach`. If an engine is still launching, the message says so; if the default engine is launching or reconnecting while others are connected, `data.connected` lists them. |
 | -32011 | UNKNOWN_ENGINE | No engine has that `engine` id. |
-| -32012 | DISCONNECTED | The engine went away before replying. The hint points to `logs`. When the engine sent a message over the link limit, the message says so. |
+| -32012 | DISCONNECTED | The engine went away before replying. The hint points to `logs`. When the engine sent a message over the link limit, the message says so; when its page aborted (close code 4011), the message is `engine eN crashed: <abort message>` and `data.state` is `crashed`. |
 | -32013 | TIMEOUT | No reply within `timeout_s` (`message` shows it to 0.1 s). Nothing cancels the request: it is still queued or running in the engine and will complete, so the hint says **not to resend** a mutating call (it would run twice). `data.request_id` and `data.method` name it, and its reply becomes a `late_reply` event (`{request_id, method, result\|error}`, shortened to 300 chars) in `engine_list.recent_events`. The bridge remembers the last 64 timed-out requests per connection. |
 | -32014 | LAUNCH_FAILED | The process exited or could not be spawned, or `bin` does not exist. The error includes the exit status and the log tail. |
 | -32015 | BAD_ARGS | A tool argument is out of range or not allowed: a timeout, `ticks`, the size, `--control*` in `args`, a `bin` that is not a build output, or `params` that are not an object. |
@@ -268,15 +276,17 @@ the noise, apart from that downscale (best p50 190 ms).
 ## Tests
 
 - `cargo test -p gv-mcp`:
-  - 25 unit tests: authorization rules, launch ids, token randomness, token redaction in tool
+  - 27 unit tests: authorization rules, launch ids, token randomness, token redaction in tool
     text, URL encoding, page-query building, the token in the page fragment only, `--control*`
     in any spelling, `bin` must be a build output (symlinks, mod files, node layout), the
     default pause per mode, the node command line (`parent_pid`), PNG extraction and
-    downscaling, garbage replies, a reply `path` is never read, huge PNG headers are refused,
+    downscaling, garbage replies, a reply `path` is never read, a big shot is read only from
+    gv-mcp's own regular file (not a symlink, not oversized), huge PNG headers are refused,
     the screenshot size range, log line formatting, params validation, "did you mean" names for
     `discover`, the instruction length, refused connections leave one counted event without
     their text, the message-limit reason and constant, connections never steal the default,
-    and a timed-out call's late reply;
+    a timed-out call's late reply, and a page closing with 4011 (over a real WebSocket) leaves a
+    `crashed` engine, an event, and clear errors for the call in flight and the next ones;
   - `tests/e2e.rs`, which runs the real binary over stdio with `--port 0` and a temp root. It
     drives an in-process App and Hub engine with a deferred screenshot. It covers:
     - tool schemas, and `bridge.json` mode 0600;
@@ -284,7 +294,11 @@ the noise, apart from that downscale (best p50 190 ms).
     - attach and discover;
     - call, step and snapshot determinism, and structured errors;
     - atomic batch rollback;
-    - screenshot (and the 16 px minimum);
+    - screenshot (and the 16 px minimum), and big screenshots through a file: one the engine
+      refuses inline (retried with a `path`) and one over 8 MiB raw (`path` up front);
+    - `step` through content loads: a load started mid-batch and one pending before the call
+      (a test loading gate with a deferred `engine.wait_ready`) both run all ticks and report
+      `waited_for_loading`, while `call sim.step` stops at the load;
     - a 17 MiB reply through the link, after which it still works;
     - a timed-out call: the hint says not to resend, and its `late_reply` event arrives;
     - logs (engine and bridge);

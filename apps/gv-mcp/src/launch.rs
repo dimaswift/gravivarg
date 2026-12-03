@@ -607,10 +607,11 @@ async fn wait_ready(b: &Arc<Bridge>, id: &str, timeout: Duration) -> Result<Valu
         })),
         st => {
             let tail: Vec<String> = logs.iter().flat_map(|p| util::tail_lines(p, 30)).collect();
+            let when = if st == EngineState::Crashed { "while starting" } else { "before connecting" };
             Err(with(
                 with(
                     launch_failed(
-                        format!("engine {id} {} before connecting: {}", st.name(), exit.as_deref().unwrap_or("no exit status")),
+                        format!("engine {id} {} {when}: {}", st.name(), exit.as_deref().unwrap_or("no exit status")),
                         "fix the error shown in log_tail (build error? unsupported argument?) and launch again",
                     ),
                     "log_tail",
