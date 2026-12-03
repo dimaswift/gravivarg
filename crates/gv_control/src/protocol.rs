@@ -80,16 +80,17 @@ impl ControlUrl {
     /// True for `127.0.0.1` (any 127/8), `localhost` and `[::1]`. The engine refuses to dial anything else.
     pub fn is_loopback(&self) -> bool {
         let h = self.host.to_ascii_lowercase();
-        h == "localhost" || h == "[::1]" || h.starts_with("127.")
+        h == "localhost" || h == "[::1]" || h.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
     }
 
     pub fn query(&self, key: &str) -> Option<&str> {
         self.query.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 
-    /// True if the URL asks the engine to start paused (`?paused=1|true|yes`).
+    /// True if the URL asks the engine to start paused: `/engine/<id>/paused` (what gv-mcp
+    /// uses; survives being nested in a page URL) or `?paused=1|true|yes`.
     pub fn wants_paused(&self) -> bool {
-        matches!(self.query("paused"), Some("1" | "true" | "yes" | ""))
+        self.path.split('/').skip(3).any(|seg| seg == "paused") || matches!(self.query("paused"), Some("1" | "true" | "yes" | ""))
     }
 
     /// `/engine/<id>` → `Some(id)`: the bridge-assigned launch id.
@@ -212,6 +213,12 @@ mod tests {
         assert!(ControlUrl::parse("wss://x").is_err());
         assert!(ControlUrl::parse("ws://h:notaport").is_err());
         assert!(!ControlUrl::parse("ws://example.com:80").unwrap().is_loopback());
+        assert!(!ControlUrl::parse("ws://127.0.0.1.evil.com:80").unwrap().is_loopback());
+        assert!(ControlUrl::parse("ws://127.0.0.2:80").unwrap().is_loopback());
+        let p = ControlUrl::parse("ws://127.0.0.1:5/engine/e2/paused").unwrap();
+        assert!(p.wants_paused());
+        assert_eq!(p.launch_id().as_deref(), Some("e2"));
+        assert!(!ControlUrl::parse("ws://127.0.0.1:5/engine/paused").unwrap().wants_paused(), "a launch id named 'paused' is not the flag");
     }
 
     #[test]
