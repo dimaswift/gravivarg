@@ -41,7 +41,7 @@ If the assets plugin is missing, saves still work, but their header lists no pac
 - `engine_version`
 - `packages`: `[{id, version}]` in load order
 - `tick`
-- `state_hash`: hex FNV-1a of the snapshot, the same as `sim.hash` at save time
+- `state_hash`: hex FNV-1a of the snapshot, the same as `snapshot.hash` at save time
 - `unix_time`
 - `label`
 - `kind`: `manual` or `autosave`
@@ -168,7 +168,7 @@ Settings are never part of snapshots and never affect the simulation hash.
 ## Determinism
 
 - The snapshot bytes are gv_core's own, and the save format only wraps them. A save restores
-  exactly: `sim.hash` after `save.load` equals the hash at `save.write`, and continuing N ticks
+  exactly: `snapshot.hash` after `save.load` equals the hash at `save.write`, and continuing N ticks
   gives the same hash as an uninterrupted run.
 - Nothing in gv_persist runs inside the simulation stages. Autosaves and queued saves are
   written in Frame, so they never change the tick order.

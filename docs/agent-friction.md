@@ -105,11 +105,7 @@ that fixed it.
 
 ## Open: docs outside this change
 
-16. **docs/systems/engine.md quotes old golden hashes**: `GOLDEN_INPUT_HASH = 4a928fd28cafa8ab`
-    (now `a206c6eebc412f65`), `GOLDEN_RUN_HASH = 0f786b1751d770c2` (now `4b9f833b3d5d9244`) and
-    the 600-tick nogpu hash `03dc39c41f5811cc` (now `dd49699bb1a7f796`, natively and under node).
-    It also says headless has no GPU and `--screenshot` exits 3 "until gv_gfx has a real
-    `render_offscreen`"; both work now. Proposal: update the values and the limits; better,
-    have the doc point at the constants in `crates/gv_engine/tests/e2e.rs` instead of copying them.
-17. **docs/systems/persistence.md mentions `sim.hash`**, which does not exist. The state hash
-    comes from `snapshot.hash` or `sim.step {hash:true}`. Proposal: replace the two mentions.
+16. ~~**docs/systems/engine.md quotes old golden hashes**~~ — fixed at the integration merge:
+    engine.md quotes the current e2e goldens (native == wasm) and its headless limits describe
+    the Metal offscreen path (`--screenshot` exits 3 only when no GPU is available).
+17. ~~**docs/systems/persistence.md mentions `sim.hash`**~~ — fixed: it now says `snapshot.hash`.
