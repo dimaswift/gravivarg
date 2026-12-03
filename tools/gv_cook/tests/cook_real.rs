@@ -307,5 +307,9 @@ fn unknown_mesh_material_is_invalid() {
     let why = i.reason.unwrap_or_default();
     assert_eq!(i.status, "invalid", "{why}");
     assert!(why.contains("unknown material id 'aluminium_anodised'") && why.contains("did you mean") && why.contains("cook.toml"), "{why}");
+    // `cook` has nothing to redo (the cook.toml did not change) but says so
+    let out = cook::cook(&opts).unwrap();
+    assert_eq!(out[0].status, "up_to_date", "{out:#?}");
+    assert!(out[0].warnings.iter().any(|w| w.contains("aluminium_anodised")), "{out:#?}");
     let _ = fs::remove_dir_all(&tmp);
 }

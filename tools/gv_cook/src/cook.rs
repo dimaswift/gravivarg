@@ -197,7 +197,6 @@ pub fn part_integrity(text: &str) -> PartIntegrity {
     }
 }
 
-/// `why` = how the edit shows ("it does not match its source.part_sha256").
 /// Material keys the renderer does not know (it would draw them as the magenta checker), with
 /// the renderer's own error (which suggests similar preset ids).
 pub fn unknown_materials<'a>(materials: impl IntoIterator<Item = &'a str>) -> Option<String> {
@@ -205,8 +204,14 @@ pub fn unknown_materials<'a>(materials: impl IntoIterator<Item = &'a str>) -> Op
     (!bad.is_empty()).then(|| bad.join("; "))
 }
 
+/// The mesh material keys a part.json records (`source.materials`).
+fn recorded_materials(p: &PartDef) -> Vec<String> {
+    p.source.get("materials").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_default()
+}
+
 const MATERIAL_HINT: &str = "set `material = \"pm/<preset>\"` in the cook.toml (or the variant), or name the SolidCraft appearance after a preset (render.materials lists them)";
 
+/// `why` = how the edit shows ("it does not match its source.part_sha256").
 fn edited_part_message(part: &PartConfig, why: &str) -> String {
     format!("{} was edited by hand ({why}); tuning (mass, density, material, anchors) belongs in the cook.toml", part.part_file().display())
 }
@@ -475,6 +480,9 @@ fn cook_part(root: &Path, cli: &mut Cli, part: &PartConfig, opts: &Options) -> R
         if let Some(ex) = ex {
             // The prefab is derived from the part.json: (re)write it if it is missing or old.
             write_if_changed(&part.prefab_file(), prefab_text(part, &ex).as_bytes(), &mut out.files_written)?;
+            if let Some(e) = unknown_materials(recorded_materials(&ex).iter().map(String::as_str)) {
+                out.warnings.push(format!("mesh material: {e}; {MATERIAL_HINT}"));
+            }
             return Ok(out);
         }
         // a hand-edited part.json is re-converted like a corrupted mesh
@@ -610,8 +618,7 @@ fn check_part(part: &PartConfig) -> (&'static str, Option<String>) {
     if let Some(e) = verify_outputs(part, &ex) {
         return ("invalid", Some(format!("{e}; run `gv_cook cook --only {} --force`", part.name)));
     }
-    let materials: Vec<String> = ex.source.get("materials").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_default();
-    if let Some(e) = unknown_materials(materials.iter().map(String::as_str)) {
+    if let Some(e) = unknown_materials(recorded_materials(&ex).iter().map(String::as_str)) {
         return ("invalid", Some(format!("mesh material: {e}; {MATERIAL_HINT}, then run `gv_cook cook --only {}`", part.name)));
     }
     match std::fs::read_to_string(part.prefab_file()) {
