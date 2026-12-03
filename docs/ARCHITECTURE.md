@@ -117,8 +117,12 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
   script, assets, scene, save, settings, render, audio, input, control) plus the built-ins
   `rpc.discover` and `rpc.batch`: about 120 methods in the full engine (`rpc.discover` is
   authoritative).
-- Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `deferred` (reply arrives
-  frames later, e.g. `render.screenshot`).
+- Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `host` (reads or writes
+  host state: wall clock and timings, files, saves, settings, platform, runtime diagnostics;
+  refused from script hooks so the simulation depends only on simulation state, allowed from
+  `script.eval` and the control plane, e.g. `perf.stats`, `save.write`), `deferred` (reply
+  arrives frames later, e.g. `render.screenshot`). `scriptable` = neither control-only nor host:
+  what `gv.call` in a hook may use (gv_engine's e2e test keeps that list explicit).
 - Errors are structured (`code`, `message`, `data.hint`, `data.similar`, `data.params_schema`):
   an agent can always tell what to do next. Unknown names get "did you mean".
 - `rpc.batch {calls, stop_on_error, atomic}` — `atomic` snapshots first and restores on failure.
@@ -150,10 +154,12 @@ Contacts become `Signal`s. See docs/systems/physics.md.
 ## 7. Scripting (gv_script)
 
 One Luau VM (mlua `=0.12.3`), sandboxed, per-mod environments, instruction budgets (runaway
-scripts are killed and reported), memory limit. Scripts call the same API as agents
-(`gv.call`), plus fast-path accessors. Per-entity script state lives in the `script.Script`
-component's `vars` (serialized), never in upvalues, so snapshots stay exact. Hot reload keeps
-`vars`. See docs/systems/scripting.md.
+scripts are killed and reported), memory limit and a wall-clock watchdog (machine-dependent
+failures pause the simulation instead of changing script state). Scripts call the same API as
+agents (`gv.call`, scriptable methods only), plus fast-path accessors. Per-entity script state
+lives in the `script.Script` component's `vars` (serialized), never in upvalues: top-level locals
+must keep their load-time values (checked after every hook) and a restore drops every compiled
+chunk, so snapshots stay exact. Hot reload keeps `vars`. See docs/systems/scripting.md.
 
 ## 8. Snapshots and persistence
 

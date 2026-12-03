@@ -23,9 +23,9 @@ Attach it: `entity.spawn {components: {"core.Transform2D": {pos: [0, 0]},
 
 | NAME | Kind | Purpose |
 | --- | --- | --- |
-| `script.Script` | component | `{src, vars, enabled, started, error}`. `src` = asset path (`"core:/scripts/spinner.lua"`). `vars` = JSON object, Lua `self.vars`, written back after every successful hook. `enabled` = false after an error/kill (the engine sets it, `script.reload` clears it). `started` = `on_spawn` ran (set false to run it again). `error` = why it was disabled (heap addresses masked). |
-| `script.Settings` | resource | `hook_budget` (interrupts per hook call, default 1 000 000) and `max_signal_rounds` (signal cascade depth per tick, default 8). Serialized because both change results. |
-| `script.Mods` | resource | Mod main scripts in tick order: `{package, src, vars, enabled, loaded, error}`. |
+| `script.Script` | component | `{src, vars, enabled, started, error}`. `src` = asset path (`"core:/scripts/spinner.lua"`). `vars` = JSON object (at most 64 levels deep), Lua `self.vars`, written back after every successful hook. `enabled` = false after an error/kill, or while its source fails to load or compile (the engine sets it; a fix + `script.reload` clears it). `started` = `on_spawn` ran (set false to run it again; a failing `on_spawn` leaves it false, so the fixed hook runs after the reload). `error` = why it was disabled (heap addresses masked, at most 1 KiB). |
+| `script.Settings` | resource | `hook_budget` (interrupts per hook call, default 1 000 000, range 1..=100 000 000) and `max_signal_rounds` (signal cascade depth per tick, default 8, range 1..=64). Serialized because both change results; out-of-range values are refused. Set it from the control plane (`world.set_resource`) or `script.eval`: script hooks cannot change `script.*` resources. |
+| `script.Mods` | resource | Mod main scripts in tick order: `{package, src, vars, enabled, loaded, error}`. A main script that fails to load or compile sets `enabled: false` and `error` (retried only when its source or file changes, or on `script.reload`); a failing `on_load` leaves `loaded: false`. |
 | `ScriptVm` | runtime (not serialized) | The Luau state, compiled chunks, environments. |
 | `ScriptDiag` | runtime (not serialized) | Error ring (256), per-(src, hook) timings, chunk status, memory, kills. |
 
@@ -50,14 +50,25 @@ Hooks are globals of the script (or fields of a table the chunk returns). All op
 Order: mods in `script.Mods` order, then entities in `script.Script` store order (deterministic).
 An entity spawned during the tick starts next tick. Hook failures disable only that entity's
 script (`enabled = false`, `error`), record a `script.errors` entry and log it (target `script`);
-the vars of the failing call are not written back. The engine keeps running.
+the vars of the failing call are not written back. The engine keeps running. A source that
+fails to load or compile disables every entity running it with that error; the `script.errors`
+record lists them (`entities`) and its hint says how many, and `script.list` counts them per
+source.
 
-Top-level chunk code runs once per compile (first use, hot reload, after a restore into a fresh
-VM). It is **read-only**: `gv.set/spawn/signal/...`, `math.random` and mutating `gv.call`s error
-there; the other `gv.call`s run as read-only calls (`App::call_read_only`: e.g. physics queries
-there do not apply pending edits, so they see the last synced physics state). Globals defined by
-the chunk are frozen afterwards (writes error with "attempt to modify a readonly table");
-per-entity state belongs in `self.vars`.
+Top-level chunk code runs once per compile (first use, hot reload, `script.reload`, after any
+restore). It sees **no world state**: `gv.get/set/spawn/signal/query/...`, `gv.call`,
+`gv.tick/dt` and `math.random` error there (when it runs depends on how the VM was used, not on
+simulation state, so what it read could differ between a continued run and a restored one). It
+defines functions and constants. Afterwards:
+- globals and every table reachable from them, from the returned module table or from the
+  upvalues of its functions are frozen (writes error with "attempt to modify a readonly table");
+- **top-level locals must keep their values**: after every script system, `script.eval` and
+  `script.signal` the engine checks the upvalues of the chunk's functions, and a hook that
+  changed one (`n += 1` on a chunk-level `local n`) fails the chunk like a compile error
+  ("changed a top-level local"): its entities (or its mod) are disabled until the file is fixed;
+- coroutines cannot be kept at top level (a load error).
+
+Per-entity state belongs in `self.vars` (mods: `self.vars`), which snapshots save.
 
 Mods (`ScriptPlugin::default().with_mod("core", "core:/scripts/main.lua")` or
 `script.load_mod`) run in their **package environment**: their globals are visible (read-only) to
@@ -69,15 +80,15 @@ Entities are strings `"3v0"` (`self` works wherever an entity is expected).
 
 | Function | Notes |
 | --- | --- |
-| `gv.call(method, params)` | Any **scriptable** API method (not `control_only`, not deferred, not `rpc.batch`). Errors raise `"gv.call('m'): [code] message (hint: ...) (did you mean: ...)"`. |
+| `gv.call(method, params)` | Any **scriptable** API method: not `control_only`, not `host`, not deferred, not `rpc.batch` (see "What scripts may call"). Errors raise `"gv.call('m'): [code] message (hint: ...) (did you mean: ...)"`. Results convert like hook data (nulls inside arrays are `gv.null`). |
 | `gv.try_call(method, params)` | Returns `result, nil` or `nil, {code, message, data}`. |
 | `gv.get(e, comp)` | Component as a table, `nil` if missing/dead; unknown component names raise with suggestions. |
 | `gv.set(e, comp, value)` / `gv.patch(e, comp, "/json/pointer", value)` | By NAME through reflection. |
 | `gv.has(e, comp)`, `gv.exists(e)` | |
 | `gv.spawn(spec)` / `gv.despawn(e)` | `spec` = `entity.spawn` params; returns the entity string. |
 | `gv.query(comp)` / `gv.query{with = {...}, without = {...}}`, `gv.find(name)` | Lists of entity strings. |
-| `gv.signal(e, name, data)` | Queues a `core.Signal`; delivered this tick at PostTick 900. |
-| `gv.log(level, msg)`, `print(...)` | Engine log, target `script`, prefixed with `[src entity]`. |
+| `gv.signal(e, name, data)` | Queues a `core.Signal`; delivered this tick at PostTick 900. Returns false (and queues nothing) past `ScriptPlugin.max_signals_per_tick` signals this tick. |
+| `gv.log(level, msg)`, `print(...)` | Engine log, target `script`, prefixed with `[src entity]`; each value is clipped to 4 KiB. |
 | `gv.tick()`, `gv.dt()` | Current tick, fixed step. |
 | `gv.rng():float()`, `:range(lo, hi)`, `:int(lo, hi)` | Draw from `core.Rng`. |
 | `gv.null` | JSON null inside tables (plain `nil` drops the key). |
@@ -85,17 +96,42 @@ Entities are strings `"3v0"` (`self` works wherever an entity is expected).
 Lua ↔ JSON: arrays get a marker metatable so `[]` stays an array; `{}` built in Lua is an object;
 keys `1..n` (gaps up to half) make arrays, string keys make objects, mixing both is an error;
 integral numbers are stored as integers; NaN/inf become null; functions/userdata cannot be stored.
+JSON `null` inside an array arrives as `gv.null` (so `[1, null, null]` keeps its length and
+round-trips); in an object it drops the key. Every Lua → JSON conversion (vars, `gv.set`,
+`gv.call` params, signal data, eval results) is bounded: at most 64 levels deep, 262 144 values
+and 16 MiB of strings (a table shared many times counts every time); past that the hook fails
+with "too large".
+
+### What scripts may call
+
+Hooks and mod code may depend only on simulation state, or replays, saves and native vs web runs
+diverge (and a mod could touch the user's files). `host` methods (wall clock and timings, files,
+saves, settings, platform, runtime diagnostics) are refused from hooks with a hint;
+`control_only` ones always are. `script.eval` (the control plane) may also call `host` methods.
+`rpc.discover {method}` shows both flags. The scriptable surface (an explicit list in gv_engine's
+`tests/e2e.rs`):
+
+- `entity.*`, `world.query/resource/schemas/stats/set_resource` (not `script.*` resources),
+  `sim.seed`, `scene.load/spawn/prefab_info`;
+- physics queries and edits (`physics.raycast/query_point/query_aabb/contacts/body/joint/
+  joint_motor/apply_impulse/set_velocity/set_gravity/settings/debug_shapes`);
+- output the simulation never reads back: `render.camera/debug/draw/materials/prims/settings`,
+  `audio.play/stop/set_voice/set_bus/synths`. Audio replies and errors (an ended voice) are host
+  state: use `gv.try_call` and do not branch on them; `audio.Emitter` + signals are preferred.
+
+Read input through `world.resource {name: "input.State"}` (`input.*` methods are host). Saving
+is the game shell's job (`save.write` is host): signal it instead.
 
 ## API
 
 | Method | Flags | Summary |
 | --- | --- | --- |
-| `script.eval {code, entity?, budget?}` | mutates, control_only | Run Luau now: an expression or statements. With `entity`, `self = {entity, src, vars}` and the script's globals are visible; `self.vars` is written back. Returns `{result, output (print lines), tick, wrote_vars, signals_delivered}`. Errors: code 1004 `SCRIPT_ERROR` with `data {kind, message, traceback, output, hint}`; kinds `syntax`, `runtime`, `budget`, `memory`. |
+| `script.eval {code, entity?, budget?}` | mutates, control_only | Run Luau now: an expression or statements. With `entity`, `self = {entity, src, vars}` and the script's globals are visible; `self.vars` is written back. `budget` 1..=1 000 000 000 interrupts (default 20 000 000); wall-clock watchdog `ScriptPlugin.eval_timeout_s`. May call `host` methods. Returns `{result, output (print lines, at most 256 KiB), tick, wrote_vars, signals_delivered}`. Errors: code 1004 `SCRIPT_ERROR` with `data {kind, message, traceback, output, hint}`; kinds `syntax`, `runtime`, `budget`, `memory`, `timeout`. |
 | `script.signal {entity, name, data}` | mutates, control_only | Queue a signal and deliver it (and the cascade it causes) immediately. |
-| `script.reload {src?}` | mutates, control_only | Re-read changed script files, recompile from the current asset bytes; re-enables scripts the engine disabled. Returns `{reloaded, errors}`. |
-| `script.list {src?, limit, offset}` | read | Scripted entities (paged), compiled scripts with their hooks/status/generation, mods. |
-| `script.errors {after?, limit, src?, entity?, clear}` | read | Recent errors with `seq` cursor, `kind`, `src`, `entity`/`package`, `hook`, `message` (`<src>:<line>: ...`), trimmed `traceback`, `hint`. |
-| `script.stats {reset}` | read | Per-(src, hook) calls/total/avg/max time, Lua memory and limit, kills, dropped signals, `float_parity` self-check. |
+| `script.reload {src?}` | mutates, control_only | Re-read changed script files (and load files that failed before, e.g. created after first use), recompile from the current asset bytes; re-enables scripts the engine disabled, or disables them again with the new error. Returns `{reloaded, errors, files_reread}`; `files_reread: false` (browser) comes with a hint: `assets.reload {path}` first. |
+| `script.list {src?, limit, offset}` | read, host | Scripted entities (paged), compiled scripts with their hooks/status/generation/error and `entities` (how many entities run each), mods. |
+| `script.errors {after?, limit, src?, entity?, clear}` | read, host | Recent errors with `seq` cursor, `kind`, `src`, `entity`/`package`, `entities` (load/compile errors: the entities running that source, first 32), `hook`, `message` (`<src>:<line>: ...`), trimmed `traceback`, `hint`. `entity` also matches `entities`. |
+| `script.stats {reset}` | read, host | Per-(src, hook) calls/total/avg/max time, Lua memory and limit, kills, dropped signals, `float_parity` self-check. |
 | `script.load_mod {package, src}` | mutates, control_only | Compile a mod main script now (errors returned immediately); `on_load` runs next tick. A source still loading (asynchronous IO) is not an error: the mod is registered (`script.Mods`, `loaded: false`), the reply says `pending: true` with no hooks, the loading gate holds ticks until the source arrives, and it compiles and runs `on_load` at the first tick after that (tick 0 at boot). |
 | `script.unload_mod {package}` | mutates, control_only | Drop a mod (its package env goes; package scripts recompile without its globals). |
 
@@ -107,8 +143,9 @@ Script errors and kills are also logged (`log.tail {target: "script"}`).
 | --- | --- | --- |
 | – | – | the `"script"` prefetcher (`App::add_prefetch`, not a system): requests every entity script and mod source (Priority::Critical) before every gate check: engine frames (after scene loads were applied), `engine.wait_ready`, before `sim.step`/`sim.step_until`, after every tick of a batch and after restores. A script spawned by a tick is therefore requested right after that tick, and the batch ends there if it is not loaded yet; package scripts are preloaded at mount, so that only happens for files created later. |
 | Tick | 100 | `script.tick`: hot-reload check, mods (`on_load`, `on_tick`), entities (`on_spawn`, `on_tick`) |
-| PostTick | 900 | `script.signals`: deliver this tick's `core.Signal`s (and those sent by handlers, up to `max_signal_rounds` rounds; the rest are dropped with a warning and counted in `script.stats`) |
+| PostTick | 900 | `script.signals`: deliver this tick's `core.Signal`s (and those sent by handlers, up to `max_signal_rounds` rounds and `ScriptPlugin.max_signals_per_tick` deliveries; the rest are dropped with one warning per tick and counted in `script.stats`) |
 | PostRestore | 0 | `script.ensure_resources`: default `script.Settings`/`script.Mods` if a snapshot lacks them |
+| PostRestore | 1 | `script.reset_vm`: drop every compiled chunk, mod chunk and package env, so scripts recompile on next use exactly as in a fresh engine loading the same state (snapshot.load, save.load, atomic batch rollback) |
 
 The VM is taken out of the world while Lua runs (`world.take_runtime`), so `gv.*` callbacks get
 the whole `App`. Re-entrant entry (e.g. `gv.call("script.eval")`) is refused, not deadlocked.
@@ -125,7 +162,7 @@ the whole `App`. Re-entrant entry (e.g. `gv.call("script.eval")`) is refused, no
 - Tested escapes (tests/sandbox.rs): loadstring, getfenv/setfenv, string.dump, os.execute, io.open,
   require, setmetatable/rawset on globals and libraries, string metatable, replacing `gv`.
 
-## Budgets and memory
+## Budgets, memory and faults
 
 - Every Lua entry (hook, chunk load, eval) runs in one reusable coroutine under an **interrupt
   budget**. Luau calls the interrupt at loop back-edges and calls; the count is work, not time, so
@@ -136,10 +173,27 @@ the whole `App`. Re-entrant entry (e.g. `gv.call("script.eval")`) is refused, no
   disables the entity's script and continues.
 - Default `hook_budget` 1 000 000 (`ScriptPlugin.hook_budget`, then `script.Settings`), eval budget
   20 000 000 (`ScriptPlugin.eval_budget` or the `budget` param).
+- **Wall-clock watchdog**: interrupts count safepoints, not time, and one safepoint can do O(n)
+  work (`s = s .. x` on a growing string, `table.insert(t, 1, x)`), so the budget alone would let
+  a tick run for minutes. Every 64th interrupt also checks a deadline:
+  `ScriptPlugin.hook_timeout_s` (default 2 s) per hook call or chunk run,
+  `ScriptPlugin.eval_timeout_s` (default 10 s) per `script.eval`. Hitting it is `kind: "timeout"`.
 - Memory limit (`ScriptPlugin.memory_limit`, default 64 MiB) is armed only while Lua runs (with a
-  limit, mlua wraps every C API call in a protected call). A hook that hits it fails with
-  `kind: "memory"`; the host then runs a full GC (Luau has no emergency GC) so the next script does
-  not inherit a full heap.
+  limit, mlua wraps every C API call in a protected call). Hitting it is `kind: "memory"`; the
+  host then runs a full GC (Luau has no emergency GC) so the next script does not inherit a full
+  heap.
+- **Faults**: `memory` and `timeout` depend on the machine (heap sizes differ between wasm32 and
+  64-bit, timing between machines), so they must not change simulation state. A hook or chunk
+  that hits one is recorded in `script.errors`, its script stays as it was (no disable, no vars
+  write-back), the rest of that tick's Lua is skipped and the simulation pauses with `last_panic`
+  set (`sim.status`; a `sim.step` batch stops there). Fix the script, `script.reload`, then
+  restore a snapshot or `sim.resume`. A fault while the control plane runs Lua (`script.signal`)
+  pauses too, but does not skip the next tick's scripts. In `script.eval` the call just fails.
+- Signals: at most `max_signal_rounds` cascade rounds and `ScriptPlugin.max_signals_per_tick`
+  (default 10 000) queued and delivered signals per tick; `gv.signal` returns false past the cap.
+  Use the same value on every machine that shares saves.
+- Text: `print`/`gv.log` values are clipped to 4 KiB, error messages to 1 KiB, eval output to
+  256 KiB, so host-side buffers stay bounded.
 
 ## Determinism
 
@@ -161,8 +215,11 @@ the whole `App`. Re-entrant entry (e.g. `gv.call("script.eval")`) is refused, no
   `tostring(table)`/`tostring(function)` (addresses); `script.Script.error` masks `0x…` addresses.
 - Avoid weak tables (`__mode`): what they hold depends on GC timing (object sizes differ between
   wasm32 and 64-bit).
-- Memory-limit kills depend on allocation sizes and are not identical across platforms; budget
-  kills are.
+- Memory-limit and watchdog hits are not identical across platforms, so they are faults (the
+  simulation pauses, script state is unchanged); budget kills are identical and disable the
+  script.
+- State only in `vars` and resources: top-level locals are checked after every hook, reachable
+  tables are frozen, and a restore drops all compiled chunks (the same as a fresh engine).
 - Vars written to JSON are re-read exactly (sorted keys, integral numbers as integers).
 
 ## Performance (measured)
@@ -180,25 +237,32 @@ the whole `App`. Re-entrant entry (e.g. `gv.call("script.eval")`) is refused, no
 Lua heap with 1000 wanderers: ~0.6 MiB. Fixed cost per hook call: building `self` (a trampoline
 in Lua), converting `vars` both ways, the coroutine resume, timing. Killing a runaway hook at the
 default budget takes ~11 ms (empty loop) to ~56 ms (allocating loop). The interrupt costs about
-10 ns per loop iteration/call.
+10 ns per loop iteration/call; the wall-clock watchdog adds one clock read per 64 interrupts
+(re-measured after it landed: the table's numbers stayed within run-to-run noise).
 
 ## Tests
 
 `cargo test -p gv_script` and `cargo wtest -p gv_script` (node): the same tests, including the
 golden hash.
 
-- `tests/hooks.rs`: hooks and vars persistence, module-table hooks, JSON shapes, signal dispatch
-  and bounded cascades, `gv.*` API, error isolation + hot-reload recovery, syntax errors on reload,
-  missing scripts, read-only top-level code, frozen globals, bad vars, mods (load, tick, signals,
-  package visibility, unload/load), `script.list/stats/errors`, method flags/examples, address
-  masking.
+- `tests/hooks.rs`: hooks and vars persistence, module-table hooks, JSON shapes (nulls in
+  arrays), signal dispatch and bounded cascades, `gv.*` API, error isolation + hot-reload
+  recovery, syntax errors on reload, missing scripts, top-level code without world access, frozen
+  globals, bad vars, mods (load, tick, signals, package visibility, unload/load, a broken mod
+  reported once), init hooks re-run after a fix, `script.list/stats/errors`, method flags
+  (no `script.*` method is scriptable), address masking.
 - `tests/sandbox.rs`: removed globals, escape attempts, eval isolation, infinite loops (plain,
   inside `pcall`, inside a `table.sort` comparator) killed in bounded time, deterministic kill
-  point, budget as a setting, memory bombs, `script.eval` result and error shapes.
-- `tests/determinism.rs`: snapshot/restore mid-run (same app and fresh app), JSON round trip,
-  seeds, **golden hash** (wanderers + spinners + echo ping-pong + mod, 300 ticks; same value
-  natively and in wasm), `math.*` bit-equal to `libm`, rng, float parity self-check (strict under
-  wasm or when built with `LUAU_CXXFLAGS=-ffp-contract=off`).
+  point, budget as a setting, memory bombs and watchdog timeouts as faults (also between ticks),
+  bounded JSON conversion, signal fan-out cap, clipped text, host methods refused in hooks,
+  validated `script.Settings`, deeply nested vars refused, `script.eval` result and error shapes.
+- `tests/determinism.rs`: snapshot/restore mid-run (same app and fresh app, with scripts and
+  mods, a mod loaded after the snapshot), hooks that try to keep state in top-level locals,
+  JSON round trip, seeds, **golden hash** (wanderers + spinners + echo ping-pong + mod, 300
+  ticks; same value natively and in wasm), `math.*` bit-equal to `libm`, rng, float parity
+  self-check (strict under wasm or when built with `LUAU_CXXFLAGS=-ffp-contract=off`).
+- `tests/reload_from_disk.rs`: `script.reload` with real files and hot reload off (edit, break,
+  fix; a file created after first use; load errors naming their entities).
 - `tests/perf.rs`: the numbers above (loose regression guard).
 
 Example scripts used by the tests: `packages/core/scripts/{spinner,echo,wanderer,main}.lua`.
@@ -216,10 +280,10 @@ Example scripts used by the tests: `packages/core/scripts/{spinner,echo,wanderer
 ## Limits and known gaps
 
 - `script.reload` first re-reads script files that changed on disk since they were loaded
-  (`Assets::refresh_if_changed`, sync backends: native and wasm/node), then recompiles. This
-  works with file watching off (release native, every wasm/node engine). Debug native also
-  hot-reloads on its own (gv_assets sweep, every 0.5 s); in the browser, files are only re-read
-  by `assets.reload`. Replacing an asset (`Assets::insert_bytes`) bumps the generation, which
+  (`Assets::refresh_if_changed`, sync backends: native and wasm/node) and loads again files that
+  had failed to load, then recompiles. This works with file watching off (release native, every
+  wasm/node engine). Debug native also hot-reloads on its own (gv_assets sweep, every 0.5 s); in
+  the browser, files are only re-read by `assets.reload` (the reply says `files_reread: false`). Replacing an asset (`Assets::insert_bytes`) bumps the generation, which
   hot-reloads automatically.
 - Script environments do not have Luau's `safeenv` flag, so FASTCALL builtins (math, string) go
   through normal calls inside scripts: correct, somewhat slower.
