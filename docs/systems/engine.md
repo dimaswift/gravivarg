@@ -90,22 +90,39 @@ the hash, then shuts down the GPU and the audio device.
 
 | Name | Kind | Content |
 |---|---|---|
-| `input.State` | **resource** (serialized, hashed) | `keys` (held, sorted), `pressed` / `released` this tick, `mouse {pos (world m), screen (0..1, top-left), buttons, pressed, released, wheel, inside}`, `text`, `touches [{id, pos, screen}]`, `hold` (key → release tick for timed presses), `viewport [w, h]` (pixels, as of this tick) |
-| `InputQueue` | runtime | Pending events in arrival order. Mouse moves coalesce; at most 4096 events are kept. |
+| `input.State` | **resource** (serialized, hashed) | `keys` (held, sorted), `pressed` / `released` this tick, `mouse {pos (world m), screen (0..1, top-left), buttons, pressed, released, wheel, inside}`, `text`, `touches [{id, pos, screen}]`, `hold` (key → ticks left for timed presses; relative, so a recorded state means the same at any tick), `viewport [w, h]` (pixels, as of this tick) |
+| `InputQueue` | runtime | Pending events in arrival order. Consecutive mouse moves coalesce (last wins) and consecutive wheel events add up. At most 4096 (`MAX_PENDING`) events wait; when full, new events are dropped and counted in `dropped`, except releases (`KeyUp`, `MouseUp`, release-all, mouse leave, touch end), which evict the oldest non-release event so a key or button is never left stuck. |
 | `InputView` | runtime | `ViewMap` (screen ↔ world) plus the current viewport (window framebuffer, offscreen or `--width`/`--height` size; `Resized` events update it). The default map is `CameraView` (below); `input::set_view_map` installs another. |
 | `Recorder` | runtime | Recordings by name, the active recording and the active replay. |
+| `input.restore` | PostRestore system | Keeps the active recording / replay in step with `world.tick` after `snapshot.load`, `save.load`, `snapshot.import` or a rolled-back atomic batch (below). |
 
 Platform `InputEvent`s (`queue_platform_event`) and `input.*` calls (`queue`) only append to
 `InputQueue`. The **`input.apply`** system (**PreTick, order -1000**) runs before any other
 system of the tick:
 
-1. During a replay, it installs the recorded state for this tick and discards live events.
-2. Otherwise it folds the queued events into `input.State` in order. A press and release before
-   the same tick is a **tap**: the key appears in `pressed` and `released` but not in `keys`.
-   Timed holds expire.
+1. During a replay, it installs the recorded state for this tick, or, for a tick the recording
+   did not store, `advance(previous)` (below); live events are discarded.
+2. Otherwise it folds the queued events into `input.State` in order: the previous tick's edges
+   are cleared, timed holds count down by one and those reaching 0 release, then the events
+   apply. A press and release before the same tick is a **tap**: the key appears in `pressed`
+   and `released` but not in `keys`.
 3. It copies the viewport into `input.State.viewport` and recomputes world positions from the
    screen positions through the view map, because the camera may have moved.
-4. It appends the resulting state to the active recording, if it changed.
+4. It appends the state to the active recording unless it equals `advance(previous)`.
+
+**Recording format.** `advance(st)` is what a tick with no input looks like: `st` with its edges
+(`pressed`, `released`, mouse `pressed`/`released`, `wheel`, `text`) cleared and every `hold`
+counted down by one. A recording stores `(offset, state)` for exactly the ticks that differ from
+it, so a wheel notch or the same text on two consecutive ticks is stored twice, and a timed hold
+needs no frames until it releases. `Recording.version` is 1; recordings without it (version 0)
+stored absolute release ticks in `hold` and are converted when replayed.
+
+**Restores.** Recordings and replays are runtime data, but a restore moves `world.tick`.
+`input.restore` (PostRestore) therefore rewinds an active recording to the restored tick (later
+frames are dropped and the next tick is stored in full; a restore to before its start restarts
+it there) and re-seeks an active replay to the restored tick (a tick outside the replay stops
+it, with a warning). So `snapshot.load` while recording records the timeline that is kept, and
+`snapshot.load` during a replay continues it from the restored tick.
 
 ### Mouse → world (`CameraView`, `gv_engine::view`)
 
@@ -146,12 +163,12 @@ keys they are written `"mouse_left"` and so on.
 
 | Method | Flags | Params | Notes |
 |---|---|---|---|
-| `input.state` | | – | `{state, pending, camera, recording, replaying, saved}`; `camera` = the entity whose view maps the mouse (null: the 10 m ortho fallback) |
-| `input.press` | mutates | `key`, `ticks?` (1..100000) | Applied at the next tick. With `ticks`, the key releases itself after exactly N ticks. |
-| `input.release` | mutates | `key` or `all: true` | |
-| `input.set_mouse` | mutates | at most one of `screen [0..1]` / `world [m]`, plus `buttons?` and `wheel?` | At least one field is required. `buttons` replaces the set of held buttons. `world` is converted through the active camera now; behind the camera / far off-screen is an error. |
+| `input.state` | | – | `{state, pending, dropped, camera, recording {name, start_tick, ticks}, replaying {name, start_tick, ticks}, saved}`; `dropped` = events the full queue dropped since start; `camera` = the entity whose view maps the mouse (null: the 10 m ortho fallback) |
+| `input.press` | mutates | `key`, `ticks?` (1..100000) | Applied at the next tick. With `ticks`, the key releases itself after exactly N ticks. BAD_STATE when the input queue is full (step between batches). |
+| `input.release` | mutates | `key` or `all: true` | Always accepted, even when the queue is full. |
+| `input.set_mouse` | mutates | at most one of `screen [0..1]` / `world [m]`, plus `buttons?` and `wheel?` | At least one field is required. `buttons` replaces the set of held buttons as they will be once the already-queued input applies, so `{buttons:["left"]}` then `{buttons:[]}` before one tick is a click (pressed and released that tick, not held); a button held by a timed `input.press` stays held. `world` is converted through the active camera now; behind the camera / far off-screen is an error. BAD_STATE when the input queue is full. |
 | `input.record` | | `action: start\|stop`, `name?` (default `last`), `include?` | `stop` saves the recording under its name and returns `{saved: {name, start_tick, ticks, frames}, recording}`. `recording` is the full object if `include` is set, else null. Recordings are runtime data: they outlive `restore` but are not part of snapshots. |
-| `input.replay` | mutates | `name` or `recording` (inline object), or `stop: true` | Starts at the next tick and returns `end_tick`. Live input is refused while a replay runs. |
+| `input.replay` | mutates | `name` or `recording` (inline object), or `stop: true` | Starts at the next tick and returns `end_tick`. Live input is refused while a replay runs. An inline recording must have `ticks` ≤ 32768, increasing frame offsets below `ticks` and `version` ≤ 1. |
 | `engine.mode` | | – | `{mode, platform, gpu, fast, ticks_target, tick, paused, timescale, loading, loading_gates, window, audio, args}`; `loading` = total pending over all gates, `loading_gates` = `{gate: n}` for the gates that hold |
 | `engine.wait_ready` | control-only, deferred | `timeout_s` (default 60, (0, 3600]) | Replies `{ready: true, tick, paused, entities, waited_ms}` once the content is booted and every loading gate is open (at once if nothing loads); after `timeout_s`, BAD_STATE with `data.loading`. gv-mcp's `engine_launch` calls it, so a launched engine is ready to step. |
 | `engine.quit` | control-only | `code` (default 0) | The process exits after this frame with `code`. |
@@ -275,7 +292,7 @@ All measurements are on an Apple Silicon Mac with debug builds.
 ## Tests
 
 ```
-cargo test  -p gv_engine     # 11 unit (config parsing/env/errors, input folding, camera projection) + 10 e2e (tests/e2e.rs)
+cargo test  -p gv_engine     # unit (config, input folding/queue/advance, camera projection) + e2e (tests/e2e.rs, tests/input_regressions.rs)
 cargo wtest -p gv_engine     # same under node; same golden hashes
 ```
 
@@ -288,6 +305,11 @@ The e2e tests cover:
   renderer's camera; `set_mouse {world}` round trip; behind-camera error; camera priority;
 - record and replay through a following perspective camera with its golden hash;
 - a timed press held for exactly N ticks;
+- `tests/input_regressions.rs`: identical edges on consecutive ticks replay exactly; a timed
+  hold recorded at tick 1000 and replayed at tick 0 releases on time (and a version-0 recording
+  is converted); a restore while recording keeps the surviving timeline and a restore during a
+  replay re-seeks it; `set_mouse` buttons against queued input (click before one tick); absurd
+  recordings refused; a full queue keeps releases and reports `dropped`;
 - structured input errors;
 - `engine.quit` and `engine.mode`, including that `engine.quit` is control-only;
 - a paused engine still serving `sim.step`;
