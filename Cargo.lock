@@ -491,9 +491,14 @@ dependencies = [
 name = "gravivarg"
 version = "0.1.0"
 dependencies = [
+ "gv_audio",
  "gv_core",
  "gv_engine",
+ "gv_platform",
  "log",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -586,6 +591,8 @@ dependencies = [
  "gv_render",
  "gv_script",
  "log",
+ "png",
+ "schemars",
  "serde",
  "serde_json",
 ]

@@ -1,0 +1,524 @@
+//! The frame loop shared by every run mode, the run-mode drivers and the `engine.*` API.
+use crate::{
+    config::{AudioMode, EngineConfig, RunMode},
+    input,
+};
+use gv_core::{ApiError, App, Deserialize, JsonSchema, Plugin, Stage, json, spec};
+use gv_platform::{FrameHandler, InputEvent, audio::AudioDevice};
+use std::path::Path;
+
+/// Ticks per batch in fast mode (between batches: control pump + Frame stage).
+pub const FAST_BATCH: u64 = 64;
+/// Fast mode gives up when Critical assets stay pending this long (seconds).
+pub const GATE_TIMEOUT_S: f64 = 60.0;
+
+/// Exit codes of the engine process.
+pub mod exit {
+    pub const OK: i32 = 0;
+    pub const CONFIG: i32 = 2;
+    pub const SCREENSHOT: i32 = 3;
+    pub const LOADING: i32 = 4;
+    pub const PANIC: i32 = 101;
+}
+
+/// Runtime resource read by `engine.mode` / written by `engine.quit`.
+#[derive(Clone, Debug)]
+pub struct EngineCtl {
+    pub mode: RunMode,
+    pub fast: bool,
+    pub gpu: bool,
+    pub ticks_target: Option<u64>,
+    pub quit: Option<i32>,
+    pub loading: usize,
+    pub args: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuitParams {
+    /// Process exit code (default 0).
+    #[serde(default)]
+    pub code: i32,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NoParams {}
+
+/// Registers `engine.quit` / `engine.mode` and the [`EngineCtl`] runtime resource.
+pub struct EnginePlugin {
+    pub mode: RunMode,
+    pub fast: bool,
+    pub ticks_target: Option<u64>,
+    pub args: Vec<String>,
+}
+
+impl Plugin for EnginePlugin {
+    fn name(&self) -> &'static str {
+        "engine"
+    }
+    fn build(&self, app: &mut App) {
+        app.world.insert_runtime(EngineCtl {
+            mode: self.mode,
+            fast: self.fast,
+            gpu: false,
+            ticks_target: self.ticks_target,
+            quit: None,
+            loading: 0,
+            args: self.args.clone(),
+        });
+        app.api.add(
+            "engine.quit",
+            spec("engine", "Quit the engine after this frame (process exit code)").control_only().example(json!({"code": 0})),
+            |app, p: QuitParams| {
+                let mut ctl = app.world.runtime_mut::<EngineCtl>().ok_or_else(|| {
+                    ApiError::unsupported("no engine driver in this app").hint("engine.quit works in apps started by gv_engine::run")
+                })?;
+                ctl.quit = Some(p.code);
+                Ok(json!({"quitting": true, "code": p.code}))
+            },
+        );
+        app.api.add("engine.mode", spec("engine", "Run mode (windowed|headless|nogpu), platform, GPU, fast/real-time, tick target, audio output"), |app, _: NoParams| {
+            let ctl = app
+                .world
+                .runtime::<EngineCtl>()
+                .ok_or_else(|| ApiError::unsupported("no engine driver in this app").hint("engine.mode works in apps started by gv_engine::run"))?
+                .clone();
+            let audio = app.call("audio.status", json!({})).ok().map(|s| s["output"].clone());
+            Ok(json!({
+                "mode": ctl.mode,
+                "platform": if gv_platform::IS_WEB { "web" } else { "native" },
+                "gpu": ctl.gpu,
+                "fast": ctl.fast,
+                "ticks_target": ctl.ticks_target,
+                "tick": app.world.tick,
+                "paused": app.control.paused,
+                "timescale": app.control.timescale,
+                "loading": ctl.loading,
+                "window": if ctl.mode == RunMode::Windowed { json!({"framebuffer": gv_platform::framebuffer_size(), "dpi_scale": gv_platform::dpi_scale()}) } else { json!(null) },
+                "audio": audio,
+                "args": ctl.args,
+            }))
+        });
+    }
+}
+
+/// What the driver should do after a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Continue,
+    Exit(i32),
+}
+
+/// An App plus everything that drives it (control hub, GPU, audio device, exit conditions).
+pub struct Engine {
+    pub app: App,
+    pub cfg: EngineConfig,
+    pub hub: gv_control::Hub,
+    pub gfx: Option<gv_gfx::Gfx>,
+    pub audio: Option<AudioDevice>,
+    headless_gpu: bool,
+    render_each_frame: bool,
+    started: Option<f64>,
+    gate_since: Option<f64>,
+    scene: Option<String>,
+    frames: u64,
+}
+
+fn sim_pending(app: &App) -> usize {
+    app.world.runtime::<gv_assets::Assets>().map_or(0, |a| a.sim_pending())
+}
+
+impl Engine {
+    /// Build the app (engine plugins + `game`), apply the config, start the control hub.
+    pub fn new(cfg: EngineConfig, game: impl FnOnce(&mut App)) -> Engine {
+        let mut app = crate::build_app(&cfg);
+        game(&mut app);
+        match cfg.log.as_deref() {
+            Some("off") => gv_core::log::set_echo(None),
+            Some(l) => gv_core::log::set_echo(gv_core::log::parse_level(l)),
+            None => {}
+        }
+        app.control.paused = cfg.paused;
+        app.control.timescale = cfg.timescale;
+        input::set_viewport(&mut app, cfg.width as f32, cfg.height as f32);
+        let hub = gv_control::Hub::start(cfg.control.clone());
+        let scene = cfg.scene.clone();
+        Engine {
+            app,
+            cfg,
+            hub,
+            gfx: None,
+            audio: None,
+            headless_gpu: false,
+            render_each_frame: false,
+            started: None,
+            gate_since: None,
+            scene,
+            frames: 0,
+        }
+    }
+
+    fn set_gpu(&mut self, gpu: bool) {
+        if let Some(mut c) = self.app.world.runtime_mut::<EngineCtl>() {
+            c.gpu = gpu;
+        }
+    }
+
+    /// Start audio output per `--audio` (device falls back to virtual).
+    pub fn start_audio(&mut self) {
+        match self.cfg.audio_mode() {
+            AudioMode::Device => {
+                let Some(mut mixer) = gv_audio::take_mixer(&mut self.app) else { return };
+                match AudioDevice::start(48_000, 2, move |out, ch| mixer.render(out, ch)) {
+                    Ok(dev) => {
+                        gv_audio::set_output(
+                            &mut self.app,
+                            gv_audio::OutputInfo {
+                                backend: dev.backend().into(),
+                                sample_rate: dev.sample_rate(),
+                                channels: dev.channels(),
+                                suspended: dev.suspended(),
+                            },
+                        );
+                        log::info!(target: "engine", "audio: {} {} Hz, {} ch, {} frames/buffer", dev.backend(), dev.sample_rate(), dev.channels(), dev.buffer_frames());
+                        self.audio = Some(dev);
+                    }
+                    Err(e) => {
+                        log::warn!(target: "engine", "audio device unavailable ({e}); using virtual audio output");
+                        gv_audio::detach_output(&mut self.app);
+                        gv_audio::set_virtual_output(&mut self.app, true);
+                    }
+                }
+            }
+            AudioMode::Virtual => gv_audio::set_virtual_output(&mut self.app, true),
+            AudioMode::Off => {}
+        }
+    }
+
+    /// Headless: sokol_gfx without a window if the platform supports it.
+    pub fn start_headless_gpu(&mut self) {
+        match gv_gfx::headless::setup() {
+            Ok(()) => {
+                self.gfx = Some(gv_gfx::Gfx::new(&gv_gfx::GfxDesc { sample_count: 1, ..Default::default() }));
+                self.headless_gpu = true;
+                self.render_each_frame = !self.cfg.fast();
+                self.set_gpu(true);
+                log::info!(target: "engine", "headless GPU ready ({}x{})", self.cfg.width, self.cfg.height);
+            }
+            Err(e) => {
+                log::warn!(target: "engine", "headless GPU unavailable ({e}); running without GPU (screenshots will fail)");
+            }
+        }
+    }
+
+    fn pump(&mut self) {
+        let t0 = gv_core::perf::now();
+        loop {
+            let n = self.hub.pump(&mut self.app);
+            // while paused, agents drive the sim: serve queued requests eagerly (≤ 4 ms)
+            if n == 0 || !self.app.control.paused || gv_core::perf::now() - t0 > 0.004 {
+                break;
+            }
+        }
+    }
+
+    fn quit_requested(&mut self) -> Option<i32> {
+        self.app.world.runtime_mut::<EngineCtl>().and_then(|mut c| c.quit.take())
+    }
+
+    /// One frame: control → (startup, scene) → loading gate → update (or a fast batch) → exits.
+    pub fn frame(&mut self, real_dt: f64) -> Step {
+        let now = gv_core::perf::now();
+        let started = *self.started.get_or_insert(now);
+        self.frames += 1;
+        self.pump();
+        if let Some(code) = self.quit_requested() {
+            return Step::Exit(code);
+        }
+        self.app.startup();
+        if let Some(scene) = self.scene.take() {
+            if self.app.api.info("scene.load").is_none() {
+                log::error!(target: "engine", "--scene={scene}: no scene.load method (scene loading is not available in this build)");
+                return Step::Exit(exit::LOADING);
+            }
+            if let Err(e) = self.app.call("scene.load", json!({ "path": scene })) {
+                log::error!(target: "engine", "--scene={scene}: {e}");
+                return Step::Exit(exit::LOADING);
+            }
+            log::info!(target: "engine", "scene {scene} loaded");
+        }
+        let pending = sim_pending(&self.app);
+        if let Some(mut c) = self.app.world.runtime_mut::<EngineCtl>() {
+            c.loading = pending;
+        }
+        if pending > 0 {
+            // loading gate: no ticks while simulation-critical assets load
+            let since = *self.gate_since.get_or_insert(now);
+            if self.cfg.fast() && now - since > GATE_TIMEOUT_S {
+                log::error!(target: "engine", "{pending} critical assets still loading after {GATE_TIMEOUT_S} s; giving up");
+                return Step::Exit(exit::LOADING);
+            }
+            self.app.control.accumulator = 0.0;
+            self.app.run_stage(Stage::Frame);
+        } else {
+            self.gate_since = None;
+            if self.cfg.fast() {
+                let target = self.cfg.ticks.unwrap_or(u64::MAX);
+                let mut n = 0;
+                while n < FAST_BATCH && self.app.world.tick < target && !self.app.control.paused {
+                    self.app.tick();
+                    n += 1;
+                    if sim_pending(&self.app) > 0 {
+                        break;
+                    }
+                }
+                self.app.run_stage(Stage::Frame);
+            } else {
+                self.app.update(real_dt);
+            }
+        }
+        if let Some(code) = self.quit_requested() {
+            return Step::Exit(code);
+        }
+        if let Some(t) = self.cfg.ticks
+            && self.app.world.tick >= t
+        {
+            return Step::Exit(exit::OK);
+        }
+        if let Some(s) = self.cfg.exit_after
+            && now - started >= s
+        {
+            return Step::Exit(exit::OK);
+        }
+        if self.cfg.fast() && self.app.control.paused && self.app.last_panic.is_some() && !self.hub.connected() {
+            log::error!(target: "engine", "simulation paused by a panic ({}); no agent connected to resume it", self.app.last_panic.as_deref().unwrap_or("?"));
+            return Step::Exit(exit::PANIC);
+        }
+        Step::Continue
+    }
+
+    /// Headless with a GPU: render offscreen (per frame in real-time mode).
+    pub fn render_headless(&mut self) {
+        if !self.render_each_frame {
+            return;
+        }
+        if let Some(g) = self.gfx.as_mut()
+            && let Err(e) = g.render_offscreen(&mut self.app, self.cfg.width, self.cfg.height)
+        {
+            log::warn!(target: "engine", "headless render failed ({e}); not rendering every frame any more");
+            self.render_each_frame = false;
+        }
+    }
+
+    /// Run frames back to back (no pacing) until an exit condition; returns the exit code after
+    /// [`Engine::finish`]. For fast headless/nogpu runs and tests.
+    pub fn run_to_exit(&mut self) -> i32 {
+        let mut last = gv_core::perf::now();
+        loop {
+            let t = gv_core::perf::now();
+            let dt = t - last;
+            last = t;
+            if let Step::Exit(code) = self.frame(dt) {
+                return self.finish(code);
+            }
+            self.render_headless();
+        }
+    }
+
+    /// Exit work: `--screenshot`, `--print-hash`, GPU/audio shutdown. Returns the final code.
+    pub fn finish(&mut self, mut code: i32) -> i32 {
+        if let Some(path) = self.cfg.screenshot.clone() {
+            match self.screenshot(&path) {
+                Ok(()) => log::info!(target: "engine", "screenshot saved to {}", path.display()),
+                Err(e) => {
+                    log::error!(target: "engine", "--screenshot={}: {e}", path.display());
+                    eprintln!("screenshot failed: {e}");
+                    if code == exit::OK {
+                        code = exit::SCREENSHOT;
+                    }
+                }
+            }
+        }
+        if self.cfg.print_hash {
+            // fixed key order: {"tick":N,"hash":"…"}
+            println!("{{\"tick\":{},\"hash\":\"{}\"}}", self.app.world.tick, self.app.state_hash_hex());
+        }
+        if let Some(g) = self.gfx.as_mut() {
+            g.shutdown();
+        }
+        self.gfx = None;
+        if self.headless_gpu {
+            gv_gfx::headless::shutdown();
+            self.headless_gpu = false;
+        }
+        if let Some(dev) = self.audio.take() {
+            dev.stop();
+            gv_audio::detach_output(&mut self.app);
+        }
+        log::info!(target: "engine", "exit {code} at tick {} after {} frames", self.app.world.tick, self.frames);
+        code
+    }
+
+    fn screenshot(&mut self, path: &Path) -> Result<(), String> {
+        if gv_platform::IS_WEB {
+            return Err("--screenshot writes files; not available on the web (use render.screenshot through the control link)".into());
+        }
+        let Some(g) = self.gfx.as_mut() else {
+            return Err("no GPU in this run mode (use --mode=windowed or --mode=headless on a machine with Metal)".into());
+        };
+        let img = g.render_offscreen(&mut self.app, self.cfg.width, self.cfg.height)?;
+        if img.rgba.len() != (img.width * img.height * 4) as usize {
+            return Err(format!("renderer returned {} bytes for {}x{}", img.rgba.len(), img.width, img.height));
+        }
+        let file = std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), img.width, img.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().map_err(|e| e.to_string())?;
+        w.write_image_data(&img.rgba).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------------------------- drivers
+
+struct WindowedHandler {
+    engine: Engine,
+    exit: Option<i32>,
+    ready: bool,
+}
+
+impl FrameHandler for WindowedHandler {
+    fn init(&mut self) {
+        let e = &mut self.engine;
+        let fb = gv_platform::framebuffer_size();
+        input::set_viewport(&mut e.app, fb[0] as f32, fb[1] as f32);
+        e.gfx = Some(gv_gfx::Gfx::new(&gv_gfx::GfxDesc { sample_count: e.cfg.msaa as i32, ..Default::default() }));
+        e.set_gpu(true);
+        e.start_audio();
+        gv_platform::web::set_status("running");
+    }
+
+    fn frame(&mut self, dt: f64) {
+        let e = &mut self.engine;
+        if self.exit.is_none()
+            && let Step::Exit(code) = e.frame(dt)
+        {
+            self.exit = Some(code);
+            gv_platform::set_exit_code(code);
+            gv_platform::request_quit();
+        }
+        if let Some(g) = e.gfx.as_mut() {
+            g.render_to_swapchain(&mut e.app, gv_platform::swapchain());
+        }
+        if let Some(dev) = &e.audio {
+            gv_audio::set_suspended(&mut e.app, dev.suspended());
+        }
+        if !self.ready {
+            self.ready = true;
+            gv_platform::web::notify_ready();
+        }
+    }
+
+    fn event(&mut self, ev: &InputEvent) {
+        input::queue_platform_event(&mut self.engine.app, ev);
+        if matches!(ev, InputEvent::QuitRequested) && self.exit.is_none() {
+            self.exit = Some(gv_platform::exit_code());
+        }
+    }
+
+    fn cleanup(&mut self) {
+        let code = self.engine.finish(self.exit.unwrap_or_else(gv_platform::exit_code));
+        gv_platform::set_exit_code(code);
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn run_windowless(mut engine: Engine) -> i32 {
+    if engine.cfg.fast() {
+        return engine.run_to_exit();
+    }
+    // real time: ~60 frames per second; while paused, poll the control link every ~2 ms
+    let mut last = gv_core::perf::now();
+    loop {
+        let t = gv_core::perf::now();
+        let dt = t - last;
+        last = t;
+        if let Step::Exit(code) = engine.frame(dt) {
+            return engine.finish(code);
+        }
+        engine.render_headless();
+        let budget = if engine.hub.busy() {
+            0.0
+        } else if engine.app.control.paused {
+            0.002
+        } else {
+            1.0 / 60.0
+        };
+        let left = budget - (gv_core::perf::now() - t);
+        if left > 0.0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(left));
+        }
+    }
+}
+
+#[cfg(target_os = "emscripten")]
+fn run_windowless(mut engine: Engine) -> i32 {
+    // the browser drives the loop (requestAnimationFrame); fast mode spends ≤ 12 ms per frame
+    let mut last = gv_core::perf::now();
+    gv_platform::web::notify_ready();
+    gv_platform::web::main_loop(move || {
+        let t = gv_core::perf::now();
+        let dt = t - last;
+        last = t;
+        loop {
+            if let Step::Exit(code) = engine.frame(dt) {
+                let code = engine.finish(code);
+                gv_platform::web::notify_exit(code);
+                return false;
+            }
+            engine.render_headless();
+            if !engine.cfg.fast() || gv_core::perf::now() - t > 0.012 {
+                return true;
+            }
+        }
+    });
+    exit::OK
+}
+
+/// Run the engine: build the app (engine plugins + `game`), then drive it in the configured
+/// mode. Returns the process exit code. Native windowed mode exits the process from the window
+/// cleanup and never returns; on the web the browser drives the loop and this returns at once.
+pub fn run(cfg: EngineConfig, game: impl FnOnce(&mut App)) -> i32 {
+    if cfg.fast() && cfg.paused && cfg.control.url.is_none() {
+        eprintln!("--paused with --ticks in {} mode and no --control link would never finish", cfg.mode.name());
+        return exit::CONFIG;
+    }
+    let mut engine = Engine::new(cfg, game);
+    log::info!(target: "engine", "mode {} ({}), {} API methods, plugins {:?}", engine.cfg.mode.name(), if engine.cfg.fast() { "fast" } else { "real-time" }, engine.app.api.len(), engine.app.plugins());
+    match engine.cfg.mode {
+        RunMode::Windowed => {
+            let c = &engine.cfg;
+            let wc = gv_platform::WindowConfig {
+                title: c.title.clone(),
+                width: c.width as i32,
+                height: c.height as i32,
+                sample_count: c.msaa as i32,
+                fullscreen: c.fullscreen,
+                ..Default::default()
+            };
+            gv_platform::run(wc, Box::new(WindowedHandler { engine, exit: None, ready: false }));
+            gv_platform::exit_code()
+        }
+        RunMode::Headless => {
+            engine.start_headless_gpu();
+            engine.start_audio();
+            run_windowless(engine)
+        }
+        RunMode::NoGpu => {
+            engine.start_audio();
+            run_windowless(engine)
+        }
+    }
+}
