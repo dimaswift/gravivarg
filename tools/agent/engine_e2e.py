@@ -245,7 +245,7 @@ def session(m, a, state):
     ref = parity_native()
     ball, ground, box = ref["ball"], ref["ground"], ref["box"]
 
-    @step("discover: summary and one group with schemas")
+    @step("discover: summary, one group with schemas, unknown names -> similar")
     def discover():
         d = m.call("discover")
         names = {x["name"] for x in d["methods"]}
@@ -258,6 +258,11 @@ def session(m, a, state):
         g = m.call("discover", group="entity")
         spawn = next(x for x in g["methods"] if x["name"] == "entity.spawn")
         assert spawn["params"]["properties"]["components"]["description"], spawn
+        assert "component_names" not in g and "groups" not in g, "group replies are trimmed"
+        e = m.expect_error("discover", method="entity.spawm")
+        assert e["code"] == METHOD_NOT_FOUND and "entity.spawn" in e["data"]["similar"], e
+        e = m.expect_error("discover", group="phys")
+        assert e["code"] == INVALID_PARAMS and e["data"]["similar"] == ["physics"], e
         METRICS["discover_bytes"] = {"summary": len(json.dumps(d)), "group_entity": len(json.dumps(g))}
     discover()
 
@@ -392,7 +397,7 @@ def session(m, a, state):
         e = m.expect_error("call", method="entity.get", params={"entity": "4000v0"})
         assert e["code"] == NOT_FOUND, e
         e = m.expect_error("screenshot")
-        assert e["code"] == UNSUPPORTED and "headless" in e["data"]["hint"], e
+        assert e["code"] == UNSUPPORTED and "headless" in e["data"]["hint"] and "engine_launch" in e["data"]["tool_hint"], e
     errors()
 
     @step("atomic batch rolls back on failure")

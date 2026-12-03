@@ -1,0 +1,111 @@
+# Agent friction log
+
+What got in an agent's way while it drove the real engine through gv-mcp (the session that
+became `tools/agent/engine_e2e.py`, plus exploratory sessions against nogpu, headless and node
+engines), and what was done about it. Each open item names the owning area and a concrete
+proposal. Add new entries at the end of a section; move an entry to "Fixed" with the commit
+that fixed it.
+
+## Fixed
+
+| Friction | Fix |
+|---|---|
+| Checking native vs wasm from MCP needed a manual `node …/gravivarg.js --control=auto` plus `engine_attach`. | `engine_launch {mode:"node"}` builds (or takes `bin`) and runs the wasm build under node, paused, in one call (gv-mcp). |
+| The bridge token showed up in tool output: a node engine gets it in argv and `engine.mode` echoes `args`. | Every gv-mcp tool result replaces the token with `<token>` (gv-mcp `util::pretty`). |
+| `discover {group}` / `{method}` repeated ≈1 KB of global name lists (groups, builtins, component and resource names) in every reply. | Trimmed to the method schemas; the lists stay in the no-argument summary (gv-mcp). |
+| `discover {method:"entity.spawm"}` or `{group:"phys"}` returned an empty list and no error, so a typo looked like "no such feature". | METHOD_NOT_FOUND / INVALID_PARAMS with `data.similar` (`entity.spawn`, `physics`) and a hint (gv-mcp). |
+| `screenshot` on a nogpu engine: the engine's hint talks about `--mode=headless`, a command-line flag the agent does not control through MCP. | The error gains `data.tool_hint`: `engine_launch {"mode":"headless"}` (gv-mcp). |
+| The `initialize` instructions did not say that engines boot `packages/` content, how Lua is reached, or how to compare native and wasm. | Instructions updated (still 13 lines). |
+| No test drove the real engine the way an agent does; `cargo xtask test mcp` only covered the echo engine. | `tools/agent/engine_e2e.py`, run by `cargo xtask test mcp` (and `ci`). |
+| ARCHITECTURE §12 quoted a stale "p50 ≈ 3.6 ms". | Replaced with measured figures (trivial call, step, screenshots, node, launch). |
+| `cargo xtask help` described `test mcp` as the echo session only. | Help text names both sessions. |
+
+## Open: engine API (gv_core and plugins)
+
+1. **`sim.step_until` accepts conditions it can never meet.** An unknown `op` (`"below"`) or an
+   entity that does not exist runs all `max_ticks` and returns `met:false` with no error, so the
+   agent waits 10 s of sim time and learns nothing. Proposal: make `op` a schemars enum (the
+   schema then lists `lt|le|gt|ge|eq|ne|exists|missing`, and serde rejects a typo with
+   INVALID_PARAMS naming the valid values); check that the entity exists up front (NOT_FOUND); when the
+   result is unmet, add `data.last_value` (the pointer's value at the last tick) so the agent can
+   see why.
+2. **NOT_FOUND errors carry no hint.** `entity.get {entity:"999v1"}` → `{code:1001, message:
+   "entity 999v1 does not exist (despawned or never spawned)"}` with no `data`. CLAUDE.md promises
+   hints on every error. Proposal: hint "ids change after scene.load/snapshot.load; find entities
+   with entity.find {name} or world.query", and `data.similar` with live ids of the same index.
+3. **The discover summary only shows `mutates`.** `control_only` (not callable from Lua) and
+   `deferred` (reply arrives frames later, cannot be batched) are only visible in per-group
+   schemas, so an agent finds out by failing. Proposal: add `"control_only":true` /
+   `"deferred":true` to summary entries when set (a few bytes each).
+4. **`world.schemas` returns `rust_type`** (`"gv_audio::Emitter"`) next to each NAME. It invites
+   agents and tools to key on Rust paths, which CLAUDE.md rule 2 forbids persisting. Proposal:
+   drop it from the API (keep it in debug logs), or move it under a `debug` flag.
+5. **INVALID_PARAMS replies include the whole params schema** (≈1.5 KB with `$defs` for
+   `sim.step_until`) even when one field is wrong, and the agent usually has it from `discover`
+   already. Proposal: add the serde error path as `data.field` and only that field's schema;
+   keep the full schema one call away (`rpc.discover {method}`, already named in the hint).
+
+## Open: engine runtime (gv_engine, gv_platform, gv_render, gv_physics)
+
+6. **Node engines cannot see environment variables.** Under emscripten `std::env` does not reach
+   `process.env`, so `GV_CONTROL_TOKEN`, `GV_DATA_DIR`, `GV_SEED`… are ignored; gv-mcp has to
+   pass the token in argv (hence the redaction above) and saves under node cannot be redirected.
+   Proposal: in gravivarg's web `main`, copy `GV_*` from `process.env` when running under node,
+   as `crates/gv_control/examples/echo_engine.rs` already does for the control variables.
+7. **`engine.mode.args` echoes `--control-token=<token>`.** gv-mcp now redacts it, but any other
+   client (a Lua script, a log) sees the secret. Proposal: redact `--control-token=*` in
+   `EngineCtl.args` at startup (gv_engine).
+8. **No "content booted" signal.** `EngineCtl.loading` starts at 0 and only becomes
+   `sim_pending + !booted` after the first frame, so a request served in the first pump sees
+   `loading:0` before packages, mods and the start scene are in. Natively and under node the
+   mount is synchronous and the e2e never hit it; in the browser it is async (`index.json`,
+   then each package over `fetch`), so the window is real for `engine_launch web`. Proposal:
+   initialise `loading` to 1, add `booted` and `scene` to `engine.mode`, and have gv-mcp's
+   `engine_launch` wait for `loading == 0` before returning.
+9. **Every node call costs a frame (≈16 ms p50 vs 0.5 ms natively).** The wasm main loop runs on
+   a 16 ms timer and the hub pumps once per frame. Proposal: in nogpu under node, wake the loop
+   from the WebSocket `onmessage` (or run frames with `setImmediate` while requests are queued)
+   so a paused engine answers immediately (≈30× faster trivial calls).
+10. **A paused headless engine renders continuously.** Headless real-time mode calls
+    `render_offscreen` every frame even when paused and nothing changed (hundreds of
+    `render.draw` samples at ≈10 ms each within seconds of launch, so an idle engine keeps a
+    large share of a core busy).
+    Proposal: render on demand in headless (screenshot requests, or when the tick or a visual
+    changed).
+11. **Large screenshots are slow in the dev build.** `render.screenshot` at 1280×720 takes
+    110–270 ms in the engine (written to a file, so no base64), 320×180 about 12 ms: roughly
+    0.1–0.3 µs per pixel. The PNG encoder already uses `Compression::Fast` and is a dependency
+    (opt-level 3), so the cost is likely a per-pixel loop in workspace code (readback, flip,
+    convert), which is opt-level 0 in `dev`. Proposal: profile the path and optimise that loop,
+    or set `[profile.dev.package.gv_gfx] opt-level = 2`.
+12. **`physics.contacts` lags the motion.** Right after `sim.step_until` sees a falling body reach
+    the ground (`/pos/1 < y`), `physics.contacts` is still empty; the pair appears 1–2 ticks
+    later. The e2e steps 5 extra ticks. Proposal: document it in physics.md, and/or accept a
+    contact condition in `sim.step_until` (`{contact:[a, b]}`).
+13. **Physics bodies without `render.Visual` are invisible in screenshots**, so an agent that
+    spawns a body and takes a screenshot sees nothing and cannot tell why. Proposal: a
+    `render.debug {physics:true}` toggle that draws collider outlines with the existing debug
+    primitives, and mention it in the `screenshot` hint.
+
+## Open: build and tooling (tools/xtask, tools/gv_cook)
+
+14. **Feature unification rebuilds the engine.** `cargo build -p gravivarg -p gv-mcp` resolves
+    features differently from `cargo run -p gravivarg` alone, so the next `engine_launch` (which
+    uses `cargo run -p gravivarg`) recompiles for ~18 s. `cargo xtask test mcp` builds them in
+    separate commands for that reason. Proposal: find the feature that differs (`cargo tree -e
+    features -i <crate>` for both invocations) and enable it in the shared dependency's
+    declaration so both invocations resolve the same.
+15. **`cargo xtask cook` with no arguments prints gv_cook's usage and exits 0** instead of
+    cooking; the docs listed it as the cook command. Proposal: make `cook` the default
+    subcommand of gv_cook, or have xtask say "did you mean `cargo xtask cook cook`".
+
+## Open: docs outside this change
+
+16. **docs/systems/engine.md quotes old golden hashes**: `GOLDEN_INPUT_HASH = 4a928fd28cafa8ab`
+    (now `a206c6eebc412f65`), `GOLDEN_RUN_HASH = 0f786b1751d770c2` (now `4b9f833b3d5d9244`) and
+    the 600-tick nogpu hash `03dc39c41f5811cc` (now `dd49699bb1a7f796`, natively and under node).
+    It also says headless has no GPU and `--screenshot` exits 3 "until gv_gfx has a real
+    `render_offscreen`"; both work now. Proposal: update the values and the limits; better,
+    have the doc point at the constants in `crates/gv_engine/tests/e2e.rs` instead of copying them.
+17. **docs/systems/persistence.md mentions `sim.hash`**, which does not exist. The state hash
+    comes from `snapshot.hash` or `sim.step {hash:true}`. Proposal: replace the two mentions.

@@ -428,17 +428,55 @@ impl GvMcp {
     )]
     async fn discover(&self, Parameters(p): Parameters<DiscoverParams>) -> Result<CallToolResult, McpError> {
         let mut params = json!({});
-        if let Some(g) = p.group {
+        if let Some(g) = &p.group {
             params["group"] = json!(g);
         }
-        if let Some(m) = p.method {
+        if let Some(m) = &p.method {
             params["method"] = json!(m);
         }
         if p.types {
             params["types"] = json!(true);
         }
-        let r = self.bridge.call(p.engine.as_deref(), "rpc.discover", params, Duration::from_secs(30)).await;
-        reply(r.map(|(_, v)| v))
+        let (id, mut v) = match self.bridge.call(p.engine.as_deref(), "rpc.discover", params, Duration::from_secs(30)).await {
+            Ok(r) => r,
+            Err(e) => return fail(e),
+        };
+        if p.group.is_none() && p.method.is_none() {
+            return ok(v);
+        }
+        let empty = v["methods"].as_array().is_none_or(|m| m.is_empty());
+        if empty && !p.types {
+            // rpc.discover answers an unknown name with an empty list: say so, with suggestions.
+            let (what, wanted, names): (&str, &str, Vec<String>) = match (&p.method, &p.group) {
+                (Some(m), _) => {
+                    let all = self.bridge.call(Some(&id), "rpc.discover", json!({}), Duration::from_secs(30)).await;
+                    let names = all.ok().and_then(|(_, a)| a["methods"].as_array().cloned()).unwrap_or_default();
+                    ("method", m, names.iter().filter_map(|x| x["name"].as_str().map(str::to_string)).collect())
+                }
+                (None, Some(g)) => {
+                    ("group", g, v["groups"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                }
+                (None, None) => unreachable!("handled above"),
+            };
+            let similar = util::similar(wanted, names.iter().map(String::as_str));
+            return fail(with(
+                err(
+                    if what == "method" { codes::METHOD_NOT_FOUND } else { codes::INVALID_PARAMS },
+                    format!("no {what} named '{wanted}'"),
+                    "discover with no arguments lists every method (one line each) and the groups",
+                ),
+                "similar",
+                json!(similar),
+            ));
+        }
+        // {group}/{method}: the method schemas are the answer; the global name lists that
+        // rpc.discover repeats in every reply (~1 KB) are in the no-argument listing.
+        if let Some(o) = v.as_object_mut() {
+            for k in ["groups", "builtins", "component_names", "resource_names", "protocol"] {
+                o.remove(k);
+            }
+        }
+        ok(v)
     }
 
     #[tool(
@@ -523,6 +561,16 @@ impl GvMcp {
         }
         let (id, v) = match self.bridge.call(p.engine.as_deref(), "render.screenshot", json!({"width": w, "height": h}), timeout).await {
             Ok(r) => r,
+            // The engine's hint speaks of run modes; say how to get a rendering engine from here.
+            Err(e) if e["code"] == codes::UNSUPPORTED || e["code"] == codes::METHOD_NOT_FOUND => {
+                return fail(with(
+                    e,
+                    "tool_hint",
+                    json!(
+                        "this engine cannot render (nogpu/node); engine_launch {\"mode\":\"headless\"} starts one that can (offscreen, paused)"
+                    ),
+                ));
+            }
             Err(e) => return fail(e),
         };
         let shot = match shots::from_reply(v, &self.bridge.root) {

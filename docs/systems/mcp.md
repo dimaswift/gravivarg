@@ -73,11 +73,11 @@ returns `isError: true` with `{"error": {code, message, data:{hint, ...}}}`.
 | `engine_attach` | read-only | `timeout_s: 30`, `new: false` | Waits for an engine started elsewhere (`--control=auto`, or a page with `?control=auto`). |
 | `engine_list` | read-only | `status: true` | `{bridge:{url, port, pid, root, discovery_file}, default_engine, engines:[{id, state, client_name, target, pid, engine_version, plugins, methods, launched:{mode, paused, log, command, page}, exit, status}], recent_events:[...]}` |
 | `engine_stop` | destructive, idempotent | `engine`, `all: false` | Sends `control.quit`, waits up to 3 s, then kills processes this bridge launched. |
-| `discover` | read-only | `group`, `method`, `types: false`, `engine` | Proxies `rpc.discover`. With no args it lists one line per method. `{group}` or `{method}` returns full params schemas. |
+| `discover` | read-only | `group`, `method`, `types: false`, `engine` | Proxies `rpc.discover`. With no args it lists one line per method plus the groups and component/resource names. `{group}` or `{method}` returns only the full method schemas (the name lists are dropped, ≈1 KB less). An unknown `method` is METHOD_NOT_FOUND and an unknown `group` INVALID_PARAMS, both with `data.similar` (where `rpc.discover` itself returns an empty list). |
 | `call` | not read-only | `method`, `params: {}`, `engine`, `timeout_s: 30` | The method's result, unchanged |
 | `batch` | not read-only | `calls: [{method, params}]`, `atomic: false`, `stop_on_error: true`, `engine`, `timeout_s: 60` | Proxies `rpc.batch` and returns `{tick, failed, rolled_back, results:[...]}`. If any call fails, the tool result is an error that still carries the full result. |
 | `step` | not read-only | `ticks: 1` (≤ 100000), `hash: false`, `engine`, `timeout_s: 120` | `sim.step` result: `sim.status` plus `ticks_run`, `wall_ms` and `hash` |
-| `screenshot` | read-only | `width: 320`, `height: 180`, `engine`, `timeout_s: 30` | An MCP **image** block plus a JSON caption `{tick, width, height, path}`. Images over 1024 px are box-downscaled for the inline copy. The full PNG is saved under `shots/`. |
+| `screenshot` | read-only | `width: 320`, `height: 180`, `engine`, `timeout_s: 30` | An MCP **image** block plus a JSON caption `{tick, width, height, path}`. Images over 1024 px are box-downscaled for the inline copy. The full PNG is saved under `shots/`. On an engine that cannot render, the engine's error gains `data.tool_hint` naming `engine_launch {"mode":"headless"}`. |
 | `logs` | read-only | `engine`, `after` (cursor), `level: info`, `target` (prefix), `limit: 100` (≤ 1000), `source: auto\|engine\|bridge\|stderr`, `json: false` | One line per record, `#seq tTick LEVEL target: msg`, followed by `cursor`. `auto` uses the engine's `log.tail` when connected. Otherwise it uses the bridge buffer plus the process stderr tail, which also covers build errors and panics. |
 
 Every params struct uses `deny_unknown_fields`, so a misspelt argument returns a protocol error
@@ -136,7 +136,9 @@ The source text is `tools.rs::INSTRUCTIONS`, and a unit test keeps it between 8 
 ## Errors
 
 The bridge's own codes are listed below. Engine errors (`-32601` METHOD_NOT_FOUND with
-`data.similar`, `-32602` INVALID_PARAMS, `1002` BAD_STATE, ...) pass through unchanged.
+`data.similar`, `-32602` INVALID_PARAMS, `1002` BAD_STATE, ...) pass through unchanged, except
+that `screenshot` adds `data.tool_hint`. `discover` reports unknown names with the engine's codes
+(above).
 
 | Code | Name | When |
 |---|---|---|
@@ -212,8 +214,8 @@ the noise, apart from that downscale (best p50 190 ms).
 - `cargo test -p gv-mcp`:
   - 14 unit tests: authorization rules, launch ids, token randomness, token redaction in tool
     text, URL encoding, page-query building, the default pause per mode, the node command line,
-    PNG extraction and downscaling, garbage replies, log line formatting, params validation, and
-    the instruction length;
+    PNG extraction and downscaling, garbage replies, log line formatting, params validation,
+    "did you mean" names for `discover`, and the instruction length;
   - `tests/e2e.rs`, which runs the real binary over stdio with `--port 0` and a temp root. It
     drives an in-process App and Hub engine with a deferred screenshot. It covers:
     - tool schemas, and `bridge.json` mode 0600;
@@ -254,9 +256,8 @@ the noise, apart from that downscale (best p50 190 ms).
 - If gv-mcp is SIGKILLed, native engines it launched exit on their own (the parent-pid check),
   but a web launch's Chrome and dev server can outlive it. The dev server exits on stdin EOF;
   Chrome does not.
-- `screenshot` needs an engine that implements `render.screenshot` (headless, windowed or web).
-  On a nogpu engine, the engine's error (METHOD_NOT_FOUND, or a deferred timeout with a hint) is
-  passed through.
+- `screenshot` needs an engine that renders (headless, windowed or web). On a nogpu or node
+  engine the engine's error (UNSUPPORTED or METHOD_NOT_FOUND) comes back with a `tool_hint`.
 - `batch` cannot contain deferred methods (`rpc.batch` rejects them).
 - The stale-binary risk of `tools/bin/gv-mcp` is described above. `.mcp.json` cannot check that
   the binary is up to date.

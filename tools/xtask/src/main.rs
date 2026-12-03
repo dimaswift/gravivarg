@@ -24,7 +24,8 @@ cargo xtask <command> [options]
                                native: cargo test --workspace
                                wasm:   cargo wtest for the cross-platform crates ($GV_WASM_CRATES)
                                e2e:    gv-mcp bridge e2e + nogpu replay hashes (+ echo engine parity)
-                               mcp:    scripted MCP agent session (tools/agent/mcp_e2e.py)
+                               mcp:    scripted MCP agent sessions: echo engine (tools/agent/mcp_e2e.py)
+                                       + real engine nogpu/headless/node (tools/agent/engine_e2e.py)
   web [--profile web-dev|web-size] [--release] [--serve] [--open] [--port N] [--smoke]
       [--package P (--bin B | --example E)] [--no-build] [--smoke-args \"k=v ...\"] [--expect TEXT]
       [--timeout S] [--dist DIR]
