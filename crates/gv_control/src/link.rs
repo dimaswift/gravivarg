@@ -12,6 +12,9 @@ pub struct LinkState {
     pub connected: bool,
     /// Increments on every successful (re)connect; 0 = never connected.
     pub generation: u64,
+    /// The process that launched us and owned the bridge is gone (`GV_CONTROL_PARENT_PID`);
+    /// the driver should quit instead of retrying forever.
+    pub orphaned: bool,
 }
 
 /// An inbound message and the connection generation it arrived on.

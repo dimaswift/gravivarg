@@ -75,6 +75,7 @@ struct Shared {
     generation: AtomicU64,
     queued: AtomicUsize,
     stop: AtomicBool,
+    orphaned: AtomicBool,
 }
 
 pub struct WsLink {
@@ -95,13 +96,14 @@ impl WsLink {
             generation: AtomicU64::new(0),
             queued: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            orphaned: AtomicBool::new(false),
         });
         let (waker, sleeper) = wake_pair()?;
         let desc = target.describe();
         let sh = shared.clone();
         let thread = std::thread::Builder::new()
             .name("gv-control-io".into())
-            .spawn(move || IoThread { target, backoff, shared: sh, in_tx, out_rx, sleeper, generation: 0 }.run())?;
+            .spawn(move || IoThread { target, backoff, shared: sh, in_tx, out_rx, sleeper, generation: 0, parent: launcher_pid() }.run())?;
         Ok(WsLink { shared, in_rx, out_tx, waker, thread: Some(thread), target: desc })
     }
 
@@ -115,7 +117,11 @@ impl WsLink {
 
 impl Link for WsLink {
     fn state(&self) -> LinkState {
-        LinkState { connected: self.shared.connected.load(Ordering::Acquire), generation: self.shared.generation.load(Ordering::Acquire) }
+        LinkState {
+            connected: self.shared.connected.load(Ordering::Acquire),
+            generation: self.shared.generation.load(Ordering::Acquire),
+            orphaned: self.shared.orphaned.load(Ordering::Acquire),
+        }
     }
     fn try_recv(&mut self) -> Option<Inbound> {
         let m = self.in_rx.try_recv().ok();
@@ -175,6 +181,8 @@ struct IoThread {
     out_rx: Receiver<Inbound>,
     sleeper: Sleeper,
     generation: u64,
+    /// `GV_CONTROL_PARENT_PID` when it is really our parent (gv-mcp launched us directly).
+    parent: Option<u32>,
 }
 
 enum End {
@@ -212,6 +220,11 @@ impl IoThread {
                     }
                 }
                 Err(problem) => {
+                    if self.parent.is_some_and(|p| current_parent() != Some(p)) {
+                        log::warn!(target: "control", "the process that launched this engine (gv-mcp) is gone; asking the driver to quit");
+                        self.shared.orphaned.store(true, Ordering::Release);
+                        return;
+                    }
                     if problem != last_problem {
                         // Log each distinct problem once, not every retry.
                         log::info!(target: "control", "not connected: {problem} (retrying every <= {} ms)", self.backoff.max.as_millis());
@@ -292,6 +305,26 @@ impl IoThread {
         }
         End::Stop
     }
+}
+
+/// `GV_CONTROL_PARENT_PID` (set by gv-mcp for engines it launches), honoured only when that
+/// process is our actual parent right now: `cargo run` execs the engine on Unix, so the parent
+/// is gv-mcp itself. If it dies we are re-parented, the bridge (and its token) is gone for good,
+/// and the engine should exit instead of retrying forever.
+fn launcher_pid() -> Option<u32> {
+    let want: u32 = std::env::var("GV_CONTROL_PARENT_PID").ok()?.trim().parse().ok()?;
+    (current_parent() == Some(want)).then_some(want)
+}
+
+#[cfg(unix)]
+fn current_parent() -> Option<u32> {
+    // SAFETY: getppid has no preconditions and cannot fail.
+    Some(unsafe { libc::getppid() } as u32)
+}
+
+#[cfg(not(unix))]
+fn current_parent() -> Option<u32> {
+    None
 }
 
 /// Blocking connect + handshake with short timeouts, then switch to non-blocking.

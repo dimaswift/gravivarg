@@ -1,0 +1,857 @@
+//! The bridge: a WebSocket listener that engines DIAL INTO (native, headless and browser
+//! builds all use the same direction because a browser page cannot listen). It authenticates
+//! engines (token + Origin + path), tracks them by id, forwards JSON-RPC calls, keeps pushed
+//! log records and lifecycle events (they survive engine crashes) and writes
+//! `.gravivarg/bridge.json` so engines started with `--control=auto` can find it.
+//!
+//! Wire: one JSON-RPC 2.0 message per text frame (see gv_control::protocol).
+use crate::util::{self, codes, err, with};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{Notify, mpsc, oneshot},
+};
+use tokio_tungstenite::tungstenite::{
+    Message,
+    handshake::server::{ErrorResponse, Request, Response},
+    http,
+};
+
+/// Pushed log records kept per engine.
+pub const LOG_CAP: usize = 5000;
+/// Lifecycle events kept (connects, disconnects, exits, rejections).
+pub const EVENT_CAP: usize = 300;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineState {
+    /// Launched by us, not connected yet (building / starting).
+    Launching,
+    Connected,
+    /// Was connected; the process may still be alive (attached engines reconnect on their own).
+    Disconnected,
+    /// The launched process exited.
+    Exited,
+    /// Launch failed (build error, timeout).
+    Failed,
+    /// Stopped by engine_stop.
+    Stopped,
+}
+
+impl EngineState {
+    pub fn name(self) -> &'static str {
+        match self {
+            EngineState::Launching => "launching",
+            EngineState::Connected => "connected",
+            EngineState::Disconnected => "disconnected",
+            EngineState::Exited => "exited",
+            EngineState::Failed => "failed",
+            EngineState::Stopped => "stopped",
+        }
+    }
+}
+
+type ReplyTx = oneshot::Sender<Result<Value, Value>>;
+
+struct Conn {
+    seq: u64,
+    tx: mpsc::UnboundedSender<String>,
+    pending: HashMap<u64, ReplyTx>,
+}
+
+/// A process we started for an engine (the engine itself, or web server + browser).
+pub struct Launch {
+    pub mode: String,
+    pub command: String,
+    pub log: PathBuf,
+    pub extra_logs: Vec<PathBuf>,
+    pub pid: Option<u32>,
+    pub page_url: Option<String>,
+    pub paused: bool,
+    /// Dropping a sender kills its child.
+    kills: Vec<oneshot::Sender<()>>,
+    pub alive: usize,
+}
+
+impl Launch {
+    pub fn new(mode: &str, command: String, log: PathBuf, paused: bool) -> Launch {
+        Launch { mode: mode.into(), command, log, extra_logs: Vec::new(), pid: None, page_url: None, paused, kills: Vec::new(), alive: 0 }
+    }
+}
+
+pub struct Engine {
+    pub id: String,
+    pub instance: Option<String>,
+    pub hello: Value,
+    pub state: EngineState,
+    conn: Option<Conn>,
+    pub launch: Option<Launch>,
+    logs: VecDeque<Value>,
+    logs_dropped: u64,
+    pub connected_unix: Option<u64>,
+    pub exit: Option<String>,
+    /// Bumped on every state change (waiters compare).
+    pub version: u64,
+}
+
+#[derive(Default)]
+struct State {
+    engines: Vec<Engine>,
+    next_engine: u32,
+    events: VecDeque<Value>,
+    default: Option<String>,
+}
+
+pub struct Bridge {
+    pub root: PathBuf,
+    pub port: u16,
+    pub token: String,
+    pub bridge_file: PathBuf,
+    state: Mutex<State>,
+    changed: Notify,
+    next_req: AtomicU64,
+    next_conn: AtomicU64,
+}
+
+impl Bridge {
+    /// Bind 127.0.0.1:`port` (0 = ephemeral; falls back to ephemeral when taken), write the
+    /// discovery file and start accepting engines.
+    pub async fn start(root: PathBuf, port: u16) -> std::io::Result<Arc<Bridge>> {
+        let listener = match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => l,
+            Err(e) if port != 0 => {
+                eprintln!("gv-mcp: port {port} unavailable ({e}); using an ephemeral port (see .gravivarg/bridge.json)");
+                TcpListener::bind(("127.0.0.1", 0)).await?
+            }
+            Err(e) => return Err(e),
+        };
+        let port = listener.local_addr()?.port();
+        let bridge = Arc::new(Bridge {
+            bridge_file: root.join(".gravivarg/bridge.json"),
+            root,
+            port,
+            token: util::random_token(),
+            state: Mutex::new(State::default()),
+            changed: Notify::new(),
+            next_req: AtomicU64::new(1),
+            next_conn: AtomicU64::new(1),
+        });
+        bridge.write_bridge_file()?;
+        let b = bridge.clone();
+        tokio::spawn(async move { b.accept_loop(listener).await });
+        Ok(bridge)
+    }
+
+    pub fn engine_url(&self) -> String {
+        format!("ws://127.0.0.1:{}/engine", self.port)
+    }
+
+    fn write_bridge_file(&self) -> std::io::Result<()> {
+        if let Some(dir) = self.bridge_file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let body = json!({
+            "port": self.port,
+            "token": self.token,
+            "pid": std::process::id(),
+            "url": self.engine_url(),
+            "root": self.root.display().to_string(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "started_unix": util::unix_now(),
+        });
+        let tmp = self.bridge_file.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&body).unwrap_or_default())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &self.bridge_file)
+    }
+
+    /// Remove the discovery file if it is still ours (another gv-mcp may have replaced it).
+    pub fn remove_bridge_file(&self) {
+        let ours = std::fs::read_to_string(&self.bridge_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| v["pid"].as_u64() == Some(std::process::id() as u64) && v["token"] == self.token.as_str());
+        if ours {
+            let _ = std::fs::remove_file(&self.bridge_file);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn touch(&self) {
+        self.changed.notify_waiters();
+    }
+
+    pub fn event(&self, engine: Option<&str>, kind: &str, detail: Value) {
+        let mut s = self.lock();
+        push_event(&mut s, engine, kind, detail);
+    }
+
+    // -------------------------------------------------------------------------------- accept
+
+    async fn accept_loop(self: Arc<Self>, l: TcpListener) {
+        loop {
+            match l.accept().await {
+                Ok((stream, _)) => {
+                    let b = self.clone();
+                    tokio::spawn(async move { b.handle_conn(stream).await });
+                }
+                Err(e) => {
+                    eprintln!("gv-mcp: accept failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    async fn handle_conn(self: Arc<Self>, stream: TcpStream) {
+        let _ = stream.set_nodelay(true);
+        let seen: Arc<Mutex<(String, Option<String>)>> = Arc::new(Mutex::new((String::new(), None)));
+        let token = self.token.clone();
+        let seen_cb = seen.clone();
+        let check = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+            let path = req.uri().path().to_string();
+            let query = req.uri().query().unwrap_or("").to_string();
+            let origin = req.headers().get("origin").and_then(|o| o.to_str().ok()).map(str::to_string);
+            let verdict = authorize(&path, &query, origin.as_deref(), &token);
+            *seen_cb.lock().unwrap_or_else(|p| p.into_inner()) = (path, verdict.as_ref().err().map(|(_, m)| m.clone()));
+            match verdict {
+                Ok(()) => Ok(resp),
+                Err((status, msg)) => Err(http::Response::builder().status(status).body(Some(msg)).unwrap_or_default()),
+            }
+        };
+        let ws = match tokio_tungstenite::accept_hdr_async(stream, check).await {
+            Ok(ws) => ws,
+            Err(e) => {
+                let (path, why) = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                if let Some(why) = why {
+                    self.event(None, "rejected", json!({"path": path, "reason": why}));
+                } else if !path.is_empty() {
+                    self.event(None, "handshake_failed", json!({"path": path, "error": e.to_string()}));
+                }
+                return;
+            }
+        };
+        let path = seen.lock().unwrap_or_else(|p| p.into_inner()).0.clone();
+        let launch_id = launch_id_from_path(&path);
+        let (mut sink, mut source) = ws.split();
+
+        // The first frame must be engine.hello.
+        let hello = match tokio::time::timeout(Duration::from_secs(10), source.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Value>(t.as_str()).ok(),
+            _ => None,
+        };
+        let Some(hello) = hello.filter(|h| h["method"] == "engine.hello") else {
+            self.event(None, "rejected", json!({"path": path, "reason": "first frame was not engine.hello"}));
+            let _ = sink.close().await;
+            return;
+        };
+        let params = hello["params"].clone();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let seq = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        let id = self.attach(
+            launch_id.or_else(|| params["launch"].as_str().map(str::to_string)),
+            params,
+            Conn { seq, tx, pending: HashMap::new() },
+        );
+
+        let writer = tokio::spawn(async move {
+            while let Some(s) = rx.recv().await {
+                if sink.send(Message::text(s)).await.is_err() {
+                    break;
+                }
+            }
+            let _ = sink.close().await;
+        });
+        while let Some(msg) = source.next().await {
+            match msg {
+                Ok(Message::Text(t)) => self.on_message(&id, seq, t.as_str()),
+                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        writer.abort();
+        self.detach(&id, seq);
+    }
+
+    /// Register a connection: a launched engine (by launch id), a reconnect (same instance),
+    /// or a new attached engine.
+    fn attach(&self, launch_id: Option<String>, hello: Value, conn: Conn) -> String {
+        let mut s = self.lock();
+        let instance = hello["instance"].as_str().map(str::to_string);
+        let idx = launch_id
+            .as_deref()
+            .and_then(|l| s.engines.iter().position(|e| e.id == l && e.launch.is_some()))
+            .or_else(|| instance.as_deref().and_then(|i| s.engines.iter().position(|e| e.instance.as_deref() == Some(i))));
+        let idx = match idx {
+            Some(i) => i,
+            None => {
+                let id = next_id(&mut s);
+                s.engines.push(Engine::new(id, None));
+                s.engines.len() - 1
+            }
+        };
+        let e = &mut s.engines[idx];
+        if let Some(old) = e.conn.replace(conn) {
+            fail_pending(old, "engine reconnected; the previous connection was replaced");
+        }
+        e.instance = instance;
+        e.hello = hello;
+        e.state = EngineState::Connected;
+        e.connected_unix = Some(util::unix_now());
+        e.version += 1;
+        let id = e.id.clone();
+        let detail = json!({"client_name": e.hello["client_name"], "pid": e.hello["pid"], "target": e.hello["target"]});
+        s.default = Some(id.clone());
+        push_event(&mut s, Some(&id), "connected", detail);
+        drop(s);
+        self.touch();
+        id
+    }
+
+    fn detach(&self, id: &str, seq: u64) {
+        let mut s = self.lock();
+        let Some(e) = s.engines.iter_mut().find(|e| e.id == id) else { return };
+        if e.conn.as_ref().is_none_or(|c| c.seq != seq) {
+            return; // already replaced by a newer connection
+        }
+        if let Some(c) = e.conn.take() {
+            fail_pending(c, "engine disconnected");
+        }
+        if e.state == EngineState::Connected {
+            e.state = EngineState::Disconnected;
+        }
+        e.version += 1;
+        push_event(&mut s, Some(id), "disconnected", Value::Null);
+        drop(s);
+        self.touch();
+    }
+
+    fn on_message(&self, id: &str, seq: u64, text: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+        let mut s = self.lock();
+        let Some(e) = s.engines.iter_mut().find(|e| e.id == id) else { return };
+        if let Some(rid) = v.get("id").and_then(Value::as_u64) {
+            if let Some(c) = e.conn.as_mut().filter(|c| c.seq == seq)
+                && let Some(tx) = c.pending.remove(&rid)
+            {
+                let r = match v.get("error") {
+                    Some(err) => Err(err.clone()),
+                    None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                let _ = tx.send(r);
+            }
+            return;
+        }
+        match v["method"].as_str() {
+            Some("log") => {
+                let p = &v["params"];
+                e.logs_dropped += p["dropped"].as_u64().unwrap_or(0);
+                for r in p["records"].as_array().into_iter().flatten() {
+                    if e.logs.len() == LOG_CAP {
+                        e.logs.pop_front();
+                        e.logs_dropped += 1;
+                    }
+                    e.logs.push_back(r.clone());
+                }
+            }
+            Some("engine.hello") => {
+                e.hello = v["params"].clone();
+            }
+            Some(other) => {
+                let (other, params) = (other.to_string(), v["params"].clone());
+                push_event(&mut s, Some(id), &other, params);
+            }
+            None => {}
+        }
+    }
+
+    // -------------------------------------------------------------------------------- calls
+
+    /// Resolve an engine id for a call: explicit id (must be connected) or the default
+    /// (most recently connected/launched engine that is connected).
+    pub fn resolve(&self, engine: Option<&str>) -> Result<String, Value> {
+        let s = self.lock();
+        if let Some(id) = engine {
+            return match s.engines.iter().find(|e| e.id == id) {
+                Some(e) if e.conn.is_some() => Ok(e.id.clone()),
+                Some(e) => Err(with(
+                    err(
+                        codes::DISCONNECTED,
+                        format!("engine {id} is {}", e.state.name()),
+                        "engine_list shows engine states; logs {engine} shows why it stopped; engine_launch starts a new one",
+                    ),
+                    "exit",
+                    json!(e.exit),
+                )),
+                None => Err(with(
+                    err(codes::UNKNOWN_ENGINE, format!("no engine '{id}'"), "engine ids look like \"e1\"; engine_list shows them"),
+                    "engines",
+                    json!(s.engines.iter().map(|e| json!({"id": e.id, "state": e.state.name()})).collect::<Vec<_>>()),
+                )),
+            };
+        }
+        if let Some(d) = s.default.as_deref()
+            && s.engines.iter().any(|e| e.id == d && e.conn.is_some())
+        {
+            return Ok(d.to_string());
+        }
+        if let Some(e) = s.engines.iter().filter(|e| e.conn.is_some()).max_by_key(|e| e.connected_unix) {
+            return Ok(e.id.clone());
+        }
+        let last = s.engines.last().map(|e| json!({"id": e.id, "state": e.state.name(), "exit": e.exit}));
+        if let Some(e) = s.engines.iter().rev().find(|e| e.state == EngineState::Launching) {
+            return Err(with(
+                err(
+                    codes::NO_ENGINE,
+                    format!("engine {} is still launching (building or starting)", e.id),
+                    format!(
+                        "engine_attach {{\"timeout_s\": 300}} waits for it; logs {{\"engine\": \"{}\", \"source\": \"stderr\"}} shows build output",
+                        e.id
+                    ),
+                ),
+                "last_engine",
+                json!(last),
+            ));
+        }
+        Err(with(
+            err(
+                codes::NO_ENGINE,
+                "no engine is connected",
+                "call engine_launch {mode:\"nogpu\"} (or headless/windowed/web), or engine_attach after starting `cargo run -p gravivarg -- --control=auto`",
+            ),
+            "last_engine",
+            json!(last),
+        ))
+    }
+
+    /// Send one JSON-RPC request; returns (engine id, result) or a structured error.
+    pub async fn call(&self, engine: Option<&str>, method: &str, params: Value, timeout: Duration) -> Result<(String, Value), Value> {
+        let id = self.resolve(engine)?;
+        let rid = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let (otx, orx) = oneshot::channel();
+        {
+            let mut s = self.lock();
+            let Some(c) = s.engines.iter_mut().find(|e| e.id == id).and_then(|e| e.conn.as_mut()) else {
+                return Err(err(codes::DISCONNECTED, format!("engine {id} disconnected"), "engine_list shows engine states"));
+            };
+            let msg = json!({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).to_string();
+            if c.tx.send(msg).is_err() {
+                return Err(err(codes::DISCONNECTED, format!("engine {id} disconnected"), "engine_list shows engine states"));
+            }
+            c.pending.insert(rid, otx);
+        }
+        match tokio::time::timeout(timeout, orx).await {
+            Ok(Ok(Ok(v))) => Ok((id, v)),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => {
+                Err(err(codes::DISCONNECTED, format!("engine {id} disconnected during '{method}'"), "logs {engine} shows the last records"))
+            }
+            Err(_) => {
+                if let Some(c) = self.lock().engines.iter_mut().find(|e| e.id == id).and_then(|e| e.conn.as_mut()) {
+                    c.pending.remove(&rid);
+                }
+                Err(err(
+                    codes::TIMEOUT,
+                    format!("'{method}' got no reply from {id} within {:.0} s", timeout.as_secs_f64()),
+                    "the engine main loop may be blocked (long sim.step, breakpoint, runaway script) or not rendering (deferred methods); raise timeout_s or check sim.status",
+                ))
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------------- engines
+
+    /// Reserve an engine id for a launch.
+    pub fn new_launch(&self, launch: Launch) -> String {
+        let mut s = self.lock();
+        let id = next_id(&mut s);
+        let mut e = Engine::new(id.clone(), Some(launch));
+        e.state = EngineState::Launching;
+        s.engines.push(e);
+        s.default = Some(id.clone());
+        let mode = s.engines.last().and_then(|e| e.launch.as_ref()).map(|l| l.mode.clone());
+        push_event(&mut s, Some(&id), "launching", json!({"mode": mode}));
+        id
+    }
+
+    pub fn with_launch<R>(&self, id: &str, f: impl FnOnce(&mut Launch) -> R) -> Option<R> {
+        let mut s = self.lock();
+        s.engines.iter_mut().find(|e| e.id == id).and_then(|e| e.launch.as_mut()).map(f)
+    }
+
+    /// Own a child process for an engine: it is killed when the engine is stopped/forgotten or
+    /// gv-mcp exits; its exit is recorded.
+    pub fn adopt_child(self: &Arc<Self>, id: &str, label: &'static str, mut child: tokio::process::Child) {
+        let (kill_tx, kill_rx) = oneshot::channel::<()>();
+        let pid = child.id();
+        {
+            let mut s = self.lock();
+            if let Some(l) = s.engines.iter_mut().find(|e| e.id == id).and_then(|e| e.launch.as_mut()) {
+                l.kills.push(kill_tx);
+                l.alive += 1;
+                if label == "engine" || l.pid.is_none() {
+                    l.pid = pid;
+                }
+            }
+        }
+        let b = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            let status = tokio::select! {
+                s = child.wait() => s,
+                _ = kill_rx => { let _ = child.start_kill(); child.wait().await }
+            };
+            let desc = match status {
+                Ok(s) => match s.code() {
+                    Some(c) => format!("{label} exited with code {c}"),
+                    None => format!("{label} was terminated by a signal ({s})"),
+                },
+                Err(e) => format!("{label}: wait failed: {e}"),
+            };
+            b.child_exited(&id, label, desc);
+        });
+    }
+
+    fn child_exited(&self, id: &str, label: &str, desc: String) {
+        let mut s = self.lock();
+        let Some(e) = s.engines.iter_mut().find(|e| e.id == id) else { return };
+        if let Some(l) = e.launch.as_mut() {
+            l.alive = l.alive.saturating_sub(1);
+        }
+        // The engine process (or the browser for web) defines the engine's life.
+        let defining = label == "engine" || label == "browser";
+        if defining {
+            if e.exit.is_none() {
+                e.exit = Some(desc.clone());
+            }
+            if matches!(e.state, EngineState::Launching | EngineState::Connected | EngineState::Disconnected) {
+                e.state = if e.state == EngineState::Launching { EngineState::Failed } else { EngineState::Exited };
+            }
+            if let Some(c) = e.conn.take() {
+                fail_pending(c, "engine process exited");
+            }
+        }
+        e.version += 1;
+        push_event(&mut s, Some(id), "process_exit", json!({"process": label, "status": desc}));
+        drop(s);
+        self.touch();
+    }
+
+    /// Kill every child of a launched engine and mark its state.
+    pub fn kill_launch(&self, id: &str, new_state: EngineState) -> bool {
+        let mut s = self.lock();
+        let Some(e) = s.engines.iter_mut().find(|e| e.id == id) else { return false };
+        let had = e.launch.as_mut().map(|l| std::mem::take(&mut l.kills)).unwrap_or_default();
+        let killed = !had.is_empty();
+        for k in had {
+            let _ = k.send(());
+        }
+        if let Some(c) = e.conn.take() {
+            fail_pending(c, "engine stopped");
+        }
+        e.state = new_state;
+        e.version += 1;
+        drop(s);
+        self.touch();
+        killed
+    }
+
+    pub fn set_state(&self, id: &str, st: EngineState, exit: Option<String>) {
+        let mut s = self.lock();
+        if let Some(e) = s.engines.iter_mut().find(|e| e.id == id) {
+            e.state = st;
+            if exit.is_some() {
+                e.exit = exit;
+            }
+            e.version += 1;
+        }
+        drop(s);
+        self.touch();
+    }
+
+    pub fn engine_state(&self, id: &str) -> Option<(EngineState, usize, Option<String>)> {
+        let s = self.lock();
+        s.engines.iter().find(|e| e.id == id).map(|e| (e.state, e.launch.as_ref().map_or(0, |l| l.alive), e.exit.clone()))
+    }
+
+    pub fn is_connected(&self, id: &str) -> bool {
+        self.lock().engines.iter().any(|e| e.id == id && e.conn.is_some())
+    }
+
+    pub fn launch_mode(&self, id: &str) -> Option<String> {
+        self.lock().engines.iter().find(|e| e.id == id).and_then(|e| e.launch.as_ref()).map(|l| l.mode.clone())
+    }
+
+    pub fn launched(&self, id: &str) -> bool {
+        self.lock().engines.iter().any(|e| e.id == id && e.launch.is_some())
+    }
+
+    /// Any engine id (connected or not), resolving None to the default/most recent.
+    pub fn any_engine(&self, engine: Option<&str>) -> Option<String> {
+        let s = self.lock();
+        match engine {
+            Some(id) => s.engines.iter().find(|e| e.id == id).map(|e| e.id.clone()),
+            None => s.default.clone().or_else(|| s.engines.last().map(|e| e.id.clone())),
+        }
+    }
+
+    /// Wait until `pred` holds for some engine (checked on every state change), or timeout.
+    pub async fn wait_until(&self, timeout: Duration, mut pred: impl FnMut(&[Engine]) -> Option<String>) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(id) = pred(&self.lock().engines) {
+                return Some(id);
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return pred(&self.lock().engines);
+            }
+        }
+    }
+
+    /// Connected engine ids (for engine_attach `new: true`).
+    pub fn connected_ids(&self) -> Vec<(String, u64)> {
+        self.lock().engines.iter().filter(|e| e.conn.is_some()).map(|e| (e.id.clone(), e.version)).collect()
+    }
+
+    pub fn summary(&self, id: &str) -> Value {
+        let s = self.lock();
+        s.engines.iter().find(|e| e.id == id).map(|e| engine_json(e, &self.root)).unwrap_or(Value::Null)
+    }
+
+    pub fn list(&self) -> Value {
+        let s = self.lock();
+        json!({
+            "bridge": {"url": self.engine_url(), "port": self.port, "pid": std::process::id(), "root": self.root.display().to_string(),
+                       "discovery_file": self.bridge_file.display().to_string()},
+            "default_engine": s.default,
+            "engines": s.engines.iter().map(|e| engine_json(e, &self.root)).collect::<Vec<_>>(),
+            "recent_events": s.events.iter().rev().take(12).cloned().collect::<Vec<_>>(),
+        })
+    }
+
+    /// Bridge-side log buffer (pushed records; survives disconnects/crashes).
+    pub fn buffered_logs(&self, id: &str, after: Option<u64>, level: &str, target: Option<&str>, limit: usize) -> Value {
+        let s = self.lock();
+        let Some(e) = s.engines.iter().find(|e| e.id == id) else { return Value::Null };
+        let min = level_rank(level);
+        let keep = |r: &&Value| {
+            after.is_none_or(|a| r["seq"].as_u64().unwrap_or(0) > a)
+                && level_rank(r["level"].as_str().unwrap_or("info")) <= min
+                && target.is_none_or(|t| r["target"].as_str().unwrap_or("").starts_with(t))
+        };
+        let mut records: Vec<Value> = match after {
+            Some(_) => e.logs.iter().filter(keep).take(limit).cloned().collect(),
+            None => {
+                let mut v: Vec<Value> = e.logs.iter().rev().filter(keep).take(limit).cloned().collect();
+                v.reverse();
+                v
+            }
+        };
+        records.truncate(limit);
+        let cursor = records.last().and_then(|r| r["seq"].as_u64()).or(after).unwrap_or(0);
+        json!({
+            "records": records,
+            "cursor": cursor,
+            "dropped": e.logs_dropped,
+            "engine_state": e.state.name(),
+            "exit": e.exit,
+        })
+    }
+
+    pub fn log_files(&self, id: &str) -> Vec<PathBuf> {
+        let s = self.lock();
+        s.engines
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.launch.as_ref())
+            .map(|l| std::iter::once(l.log.clone()).chain(l.extra_logs.iter().cloned()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Kill all launched children (gv-mcp is exiting) and remove the discovery file.
+    pub async fn shutdown(&self) {
+        let ids: Vec<String> = self.lock().engines.iter().filter(|e| e.launch.is_some()).map(|e| e.id.clone()).collect();
+        for id in &ids {
+            if self.is_connected(id) {
+                let _ = self.call(Some(id), "control.quit", json!({}), Duration::from_millis(300)).await;
+            }
+        }
+        for id in &ids {
+            self.kill_launch(id, EngineState::Stopped);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && ids.iter().any(|id| self.engine_state(id).is_some_and(|(_, alive, _)| alive > 0)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.remove_bridge_file();
+    }
+}
+
+impl Engine {
+    fn new(id: String, launch: Option<Launch>) -> Engine {
+        Engine {
+            id,
+            instance: None,
+            hello: Value::Null,
+            state: EngineState::Disconnected,
+            conn: None,
+            launch,
+            logs: VecDeque::new(),
+            logs_dropped: 0,
+            connected_unix: None,
+            exit: None,
+            version: 0,
+        }
+    }
+    pub fn connected(&self) -> bool {
+        self.conn.is_some()
+    }
+}
+
+fn next_id(s: &mut State) -> String {
+    s.next_engine += 1;
+    format!("e{}", s.next_engine)
+}
+
+fn push_event(s: &mut State, engine: Option<&str>, kind: &str, detail: Value) {
+    // Collapse repeats (e.g. a stale engine retrying with an old token every 2 s).
+    if let Some(last) = s.events.back_mut()
+        && last["kind"] == kind
+        && last["engine"] == json!(engine)
+        && last["detail"] == detail
+    {
+        last["count"] = json!(last["count"].as_u64().unwrap_or(1) + 1);
+        last["t"] = json!(util::unix_now());
+        return;
+    }
+    if s.events.len() == EVENT_CAP {
+        s.events.pop_front();
+    }
+    let mut ev = json!({"t": util::unix_now(), "kind": kind, "engine": engine});
+    if !detail.is_null() {
+        ev["detail"] = detail;
+    }
+    s.events.push_back(ev);
+}
+
+fn fail_pending(c: Conn, why: &str) {
+    for (_, tx) in c.pending {
+        let _ = tx.send(Err(err(codes::DISCONNECTED, why, "the engine stopped or restarted; engine_list / logs show what happened")));
+    }
+}
+
+fn engine_json(e: &Engine, root: &Path) -> Value {
+    let h = &e.hello;
+    let rel = |p: &PathBuf| p.strip_prefix(root).unwrap_or(p).display().to_string();
+    let mut v = json!({
+        "id": e.id,
+        "state": e.state.name(),
+        "client_name": h["client_name"],
+        "target": h["target"],
+        "pid": h["pid"],
+        "engine_version": h["engine"]["engine_version"],
+        "plugins": h["engine"]["plugins"],
+        "methods": h["engine"]["methods"],
+    });
+    if let Some(l) = &e.launch {
+        v["launched"] = json!({"mode": l.mode, "paused": l.paused, "log": rel(&l.log), "command": l.command, "page": l.page_url});
+    }
+    if let Some(x) = &e.exit {
+        v["exit"] = json!(x);
+    }
+    if let Some(m) = h["exe"]["mtime_unix"].as_u64() {
+        v["exe_mtime_unix"] = json!(m);
+    }
+    v
+}
+
+fn level_rank(l: &str) -> u8 {
+    match l.to_ascii_lowercase().as_str() {
+        "error" => 1,
+        "warn" | "warning" => 2,
+        "info" => 3,
+        "debug" => 4,
+        _ => 5,
+    }
+}
+
+/// `/engine`, `/engine/<id>`, `/engine/<id>/paused` → launch id.
+pub fn launch_id_from_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/engine/")?;
+    let id = rest.split('/').next()?;
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Path + token + Origin checks for an engine connection. Err = (HTTP status, reason).
+pub fn authorize(path: &str, query: &str, origin: Option<&str>, token: &str) -> Result<(), (u16, String)> {
+    if path != "/engine" && !path.starts_with("/engine/") {
+        return Err((404, format!("unknown path '{path}'; engines connect to /engine")));
+    }
+    if let Some(o) = origin
+        && !origin_is_local(o)
+    {
+        return Err((403, format!("origin '{o}' is not allowed (only http(s)://localhost|127.0.0.1|[::1] pages may connect)")));
+    }
+    let given = query.split('&').find_map(|kv| kv.strip_prefix("token="));
+    match given {
+        Some(t) if util::ct_eq(t, token) => Ok(()),
+        Some(_) => Err((401, "wrong token (stale engine? the token is in .gravivarg/bridge.json; --control=auto re-reads it)".into())),
+        None => Err((401, "missing token (pass --control-token, or use --control=auto)".into())),
+    }
+}
+
+fn origin_is_local(o: &str) -> bool {
+    let Some(rest) = o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")) else { return false };
+    let host = if rest.starts_with('[') {
+        rest.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
+    } else {
+        rest.split(':').next().unwrap_or("").to_string()
+    };
+    host == "localhost" || host == "[::1]" || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorization_rules() {
+        assert!(authorize("/engine", "token=abc", None, "abc").is_ok());
+        assert!(authorize("/engine/e3/paused", "x=1&token=abc", Some("http://127.0.0.1:8080"), "abc").is_ok());
+        assert!(authorize("/engine", "token=abc", Some("http://localhost:3000"), "abc").is_ok());
+        assert!(authorize("/engine", "token=abc", Some("http://[::1]:3000"), "abc").is_ok());
+        assert_eq!(authorize("/engine", "token=abd", None, "abc").unwrap_err().0, 401);
+        assert_eq!(authorize("/engine", "", None, "abc").unwrap_err().0, 401);
+        assert_eq!(authorize("/other", "token=abc", None, "abc").unwrap_err().0, 404);
+        assert_eq!(authorize("/engine", "token=abc", Some("https://evil.example"), "abc").unwrap_err().0, 403);
+        assert_eq!(authorize("/engine", "token=abc", Some("null"), "abc").unwrap_err().0, 403);
+        assert_eq!(authorize("/engine", "token=abc", Some("http://127.0.0.1.evil.com"), "abc").unwrap_err().0, 403);
+    }
+
+    #[test]
+    fn launch_ids() {
+        assert_eq!(launch_id_from_path("/engine/e3"), Some("e3".into()));
+        assert_eq!(launch_id_from_path("/engine/e3/paused"), Some("e3".into()));
+        assert_eq!(launch_id_from_path("/engine"), None);
+        assert_eq!(launch_id_from_path("/engine/"), None);
+    }
+}

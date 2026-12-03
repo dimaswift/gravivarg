@@ -273,6 +273,10 @@ impl Hub {
             }
         }
         let st = self.link.as_ref().map(|l| l.state()).unwrap_or_default();
+        if st.orphaned && !self.quit {
+            self.quit = true;
+            log::warn!(target: "control", "launcher gone (GV_CONTROL_PARENT_PID); quit requested");
+        }
         if st.connected && st.generation != self.generation {
             self.on_connect(app, st.generation);
         }

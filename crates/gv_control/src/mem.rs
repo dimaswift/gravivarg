@@ -72,7 +72,7 @@ impl MemPeer {
 impl Link for MemLink {
     fn state(&self) -> LinkState {
         let s = lock(&self.0);
-        LinkState { connected: s.connected, generation: s.generation }
+        LinkState { connected: s.connected, generation: s.generation, orphaned: false }
     }
     fn try_recv(&mut self) -> Option<Inbound> {
         lock(&self.0).to_engine.pop_front()

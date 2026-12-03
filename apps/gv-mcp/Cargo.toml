@@ -8,10 +8,17 @@ publish.workspace = true
 
 [dependencies]
 rmcp.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal", "io-util"] }
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
 base64.workspace = true
+png.workspace = true
+
+# The e2e test drives a REAL engine-side hub (gv_control + gv_core App) in-process; the
+# binary itself knows nothing but JSON (docs/ARCHITECTURE.md §3).
+[dev-dependencies]
+gv_core.workspace = true
+gv_control.workspace = true

@@ -224,7 +224,7 @@ impl WsLink {
 
 impl Link for WsLink {
     fn state(&self) -> LinkState {
-        with(|s| LinkState { connected: s.connected, generation: s.generation }).unwrap_or_default()
+        with(|s| LinkState { connected: s.connected, generation: s.generation, orphaned: false }).unwrap_or_default()
     }
     fn try_recv(&mut self) -> Option<Inbound> {
         with(|s| s.inbox.pop_front()).flatten()
