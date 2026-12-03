@@ -136,8 +136,10 @@ pub enum AutoAnchors {
     None,
 }
 
+/// `[x, y]` or `{ near = [x, y], max_distance_mm = d }`; unknown keys (a misspelled
+/// `max_distance`) are rejected.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum AnchorSpec {
     /// Fixed point, mm, engine XY.
     Point([f64; 2]),
@@ -234,8 +236,14 @@ fn check_positive(what: &str, v: Option<f64>) -> Result<()> {
 impl CookToml {
     pub fn parse(text: &str, path: &Path) -> Result<CookToml> {
         toml::from_str(text).map_err(|e| {
-            CookError::new(format!("{}: {}", path.display(), e.to_string().trim_end()))
-                .hint("see the cook.toml schema in docs/systems/cooking.md (unknown keys are rejected)")
+            let msg = e.to_string();
+            // serde's untagged-enum error names no field: say which forms an anchor takes
+            let hint = if msg.contains("AnchorSpec") {
+                "an anchor is `name = [x, y]` (mm) or `name = { near = [x, y], max_distance_mm = d }`; other keys are rejected (docs/systems/cooking.md)"
+            } else {
+                "see the cook.toml schema in docs/systems/cooking.md (unknown keys are rejected)"
+            };
+            CookError::new(format!("{}: {}", path.display(), msg.trim_end())).hint(hint)
         })
     }
 
@@ -412,5 +420,22 @@ mod tests {
             .parts(Path::new("a.cook.toml"), "core", Path::new("."))
             .unwrap_err();
         assert!(e.message.contains("both"));
+    }
+
+    /// engine_tools-19: a misspelled anchor key is an error, not a silently dropped tolerance.
+    #[test]
+    fn anchor_keys_are_checked() {
+        let parse = |a: &str| CookToml::parse(&format!("bodies = [\"B\"]\n[anchors.points]\npin = {a}\n"), Path::new("x/a.cook.toml"));
+        let e = parse("{ near = [40.0, 0.0], max_distance = 0.5 }").unwrap_err();
+        assert!(e.message.contains("a.cook.toml"), "{e}");
+        assert!(e.hint.as_deref().is_some_and(|h| h.contains("max_distance_mm")), "{e}");
+        assert!(parse("{ nearr = [40.0, 0.0] }").is_err());
+        let ok = parse("{ near = [40.0, 0.0], max_distance_mm = 0.5 }").unwrap();
+        assert_eq!(ok.anchors.points["pin"], AnchorSpec::Near { near: [40.0, 0.0], max_distance_mm: Some(0.5) });
+        assert_eq!(parse("[1.0, 2.0]").unwrap().anchors.points["pin"], AnchorSpec::Point([1.0, 2.0]));
+        assert_eq!(
+            parse("{ near = [1.0, 2.0] }").unwrap().anchors.points["pin"],
+            AnchorSpec::Near { near: [1.0, 2.0], max_distance_mm: None }
+        );
     }
 }

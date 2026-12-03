@@ -168,7 +168,8 @@ auto = "features"                # circular holes → anchors named after the CA
 [anchors.points]
 tip = [46.0, 0.0]                # explicit point (mm); wins over an automatic anchor of the same name
 pin = { near = [40.0, 0.0] }     # the centre of the hole nearest to this point, within
-                                 # max_distance_mm (default 2); error with the list of hole centres otherwise
+                                 # max_distance_mm (default 2); error with the list of hole centres otherwise.
+                                 # Other keys (a misspelled `max_distance`) are rejected.
 
 [variants.spur_gear_z12]         # another part from the same design (output name = the key)
 params = { N = 12 }              # merged over [params]; may also set material, density or mass
