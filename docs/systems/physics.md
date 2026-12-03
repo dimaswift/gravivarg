@@ -256,8 +256,8 @@ go to the smaller entity). Between ticks (agents, tools) they never sync or chan
 bodies as of the last sync/step. Inside a tick (scripts, game systems) they first apply pending
 component edits, exactly like the mutating methods do, so what a script's query sees never
 depends on whether an unrelated script made a mutating `physics.*` call earlier in the tick.
-Read-only callers (`App::call_read_only`, used for a script's top-level chunk code, which runs
-again after a restore) never sync: they see the last synced state.
+Read-only callers (`App::call_read_only`) never sync: they see the last synced state. (A
+script's top-level chunk code has no world access at all, see scripting.md.)
 
 | method | mutates | params (defaults) | result |
 |---|---|---|---|
@@ -272,7 +272,7 @@ again after a restore) never sync: they see the last synced state.
 | `physics.joint` | no | `joint` | `{joint, kind, a, b, active, error, position, velocity, limits, motor, impulse {motor, limit}, anchors_world, contacts_enabled}`; position = relative angle (revolute) or translation along the axis (prismatic) |
 | `physics.contacts` | no | `entity?` (then it is always `a`), `include_sensors` (true), `limit` (256) | `{contacts: [{a, b, sensor, point, normal (a→b), impulse, points}], count, truncated}` |
 | `physics.body` | no | `entity` | kind, implicit, pos, angle, rot, linvel, angvel, sleeping, enabled, quarantined, quarantine_hint, mass, inertia, center_of_mass (world), local_center_of_mass, gravity_scale, damping, ccd, can_sleep, lock_rotation, collider {status ready\|pending\|error\|none, message, handle, sensor, aabb, mass, asset {path, built_generation, current_generation, stale, hint} \| null}, mass_props, joints, handles |
-| `physics.stats` | no | — | rapier version, steps, dt, gravity, bodies (+ by kind), awake, sleeping, colliders, joints, contact_pairs, pending_colliders, collider_errors, joint_errors, quarantined [{entity, body, collider}], stale_colliders [{entity, asset}], rebuilt_from_components, rebuild {format, rapier, pending} \| null, settings, settings_pending, integration {applied, derived}, timing {step_ms {last, avg, max}, sync_ms, writeback_ms, signals} |
+| `physics.stats` | no (host) | — | rapier version, steps, dt, gravity, bodies (+ by kind), awake, sleeping, colliders, joints, contact_pairs, pending_colliders, collider_errors, joint_errors, quarantined [{entity, body, collider}], stale_colliders [{entity, asset}], rebuilt_from_components, rebuild {format, rapier, pending} \| null, settings, settings_pending, integration {applied, derived}, timing {step_ms {last, avg, max}, sync_ms, writeback_ms, signals} |
 | `physics.debug_shapes` | no | `min?` + `max?` (region), `limit` (4096), `joints` (true) | `{shapes: [{entity, body, sleeping, sensor, outlines: [{type: "circle", center, radius, angle} \| {type: "polyline", points, closed}]}], joints: [{joint, kind, a, b, anchor_a, anchor_b, body_a, body_b}], count, truncated}` (world space; for the render debug overlay) |
 
 Error codes: `INVALID_PARAMS` (bad/unknown fields, zero `dir`, `min > max`, `mask: 0`, nothing to
@@ -455,9 +455,10 @@ unrelated calls, one decoded copy per asset.
   `Assets::sim_pending() > 0`.
 - gv_render: draw the physics debug overlay from `physics.debug_shapes` (world-space circles and
   polylines, joint anchor lines), e.g. once per frame while the overlay is on.
-- gv_script: contact/sensor signals arrive at PostTick; scripts may call any `physics.*` method
-  (all are scriptable); mutating ones apply immediately, and queries see every component edit
-  made earlier in the tick.
+- gv_script: contact/sensor signals arrive at PostTick; scripts may call every `physics.*`
+  method except `physics.stats` (`host`: wall-clock step timings and counters that a restore
+  resets); mutating ones apply immediately, and queries see every component edit made earlier in
+  the tick.
 - gv_core (proposal): `World::restore_json` drops opaque resources marked `"<opaque>"`, resetting
   `physics.World` to its default (gravity included). Keeping the current value of a resource whose
   JSON is `"<opaque>"` (instead of the default) would make compact imports keep gravity.

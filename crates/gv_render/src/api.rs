@@ -698,7 +698,7 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "render.stats",
-        spec("render", "What is drawn: instances, batches, triangles, missing meshes, material errors, camera, GPU status"),
+        spec("render", "What is drawn: instances, batches, triangles, missing meshes, material errors, camera, GPU status").host(),
         |app, _: NoParams| stats_method(app),
     );
     api.add_deferred(
@@ -729,12 +729,14 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "render.pick",
         spec("render", "Which entity is under pixel (x, y)? Exact ray/triangle test against drawn meshes")
+            .host()
             .example(json!({"x": 640, "y": 360})),
         pick_method,
     );
     api.add(
         "render.project",
         spec("render", "World points / entity origins → pixel coordinates (top-left origin) for the current camera")
+            .host()
             .example(json!({"points": [[0, 0, 0]], "entities": ["3v0"]})),
         project_method,
     );

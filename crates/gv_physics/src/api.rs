@@ -1135,7 +1135,7 @@ pub(crate) fn register(app: &mut App) {
             .example(json!({"entity": "3v0"})),
         body,
     );
-    api.add("physics.stats", spec("physics", "Physics counts, gravity, errors and step timings"), stats);
+    api.add("physics.stats", spec("physics", "Physics counts, gravity, errors and step timings").host(), stats);
     api.add(
         "physics.debug_shapes",
         spec("physics", "World-space collider outlines (circles/polylines) and joint anchors for debug drawing")
