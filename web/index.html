@@ -10,8 +10,14 @@
   URL params become engine arguments (parsed in Rust, gv_platform::web):
     ?mode=nogpu&ticks=600&print-hash   →  --mode=nogpu --ticks=600 --print-hash
     ?arg=--seed%3D7                    →  --seed=7
+  ?control=auto (or a bare ?control): this shell asks the dev server (`cargo xtask web --serve`,
+  GET /__gv/bridge) for the gv-mcp bridge and passes --control=ws://127.0.0.1:<port>/engine and
+  --control-token through Module.arguments before the engine starts; an explicit URL wins over
+  the URL's own `auto` in the engine (gv_engine config).
   Hooks the engine calls (crates/gv_platform/js/gv_platform.js): Module.gvStatus(text),
   Module.gvProgress(0..1), Module.gvReady(), Module.gvError(text), Module.gvExit(code).
+  When the wasm runtime aborts (or traps), the shell closes every WebSocket of the page (code
+  4011, the reason as text) so the gv-mcp bridge drops the engine at once, and reports exit 134.
   window.gravivarg exposes {status, ready, exitCode, errors, logs} for smoke tests.
 -->
 <style>
@@ -79,7 +85,36 @@
     ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => window.addEventListener(ev, gone, { once: true }));
   }
 
-  window.addEventListener('error', (e) => showError(e.message + (e.filename ? ` (${e.filename}:${e.lineno})` : '')));
+  // The control link is a WebSocket created by emscripten's libwebsocket.js. A dead runtime
+  // never closes it, so the bridge would keep a zombie engine: track sockets, close on abort.
+  const sockets = new Set();
+  const NativeWebSocket = window.WebSocket;
+  window.WebSocket = class extends NativeWebSocket {
+    constructor(...args) {
+      super(...args);
+      sockets.add(this);
+      this.addEventListener('close', () => sockets.delete(this));
+    }
+  };
+  function closeSockets(reason) {
+    // close reasons are at most 123 bytes of UTF-8; codes must be 1000 or 3000..4999
+    const enc = new TextEncoder();
+    let r = String(reason);
+    while (enc.encode(r).length > 123) r = r.slice(0, -1);
+    for (const s of sockets) { try { s.close(4011, r); } catch (e) { /* already closing */ } }
+    sockets.clear();
+  }
+  function aborted(what) {
+    if (state.exitCode === null) state.exitCode = 134;
+    state.status = 'aborted';
+    closeSockets('engine aborted: ' + what);
+  }
+
+  window.addEventListener('error', (e) => {
+    showError(e.message + (e.filename ? ` (${e.filename}:${e.lineno})` : ''));
+    // a wasm trap outside emscripten's abort path (unreachable, out of bounds) kills the runtime
+    if (e.error instanceof WebAssembly.RuntimeError) aborted(e.message);
+  });
   window.addEventListener('unhandledrejection', (e) => showError('unhandled rejection: ' + (e.reason && e.reason.stack || e.reason)));
 
   // Download the wasm ourselves to show progress (XHR: progress events, and the request stays
@@ -108,14 +143,15 @@
 
   window.Module = {
     canvas: $('canvas'),
-    // arguments come from the URL inside Rust (gv_platform::web::args), not from here
+    // URL params reach Rust directly (gv_platform::web::args, after these); only the resolved
+    // ?control=auto bridge address is added here (below)
     arguments: [],
     instantiateWasm,
     print: (text) => { keepLog(text); console.log(text); },
     printErr: (text) => { keepLog(text); console.warn(text); },
     setStatus: (text) => setStatus(text),
     onRuntimeInitialized: () => { setStatus('starting…'); setProgress(1); },
-    onAbort: (what) => showError('aborted: ' + what),
+    onAbort: (what) => { showError('aborted: ' + what); aborted(what); },
     gvStatus: (text) => { setStatus(text); if (text === 'running') ready(); },
     gvProgress: (p) => setProgress(p),
     gvReady: () => ready(),
@@ -126,8 +162,33 @@
       if (code !== 0) showError(`engine exited with code ${code} (see the console / log)`);
     },
   };
+
+  function load() {
+    const s = document.createElement('script');
+    s.src = 'gravivarg.js';
+    s.async = true;
+    s.onerror = () => showError('failed to load gravivarg.js');
+    document.body.appendChild(s);
+  }
+  // ?control=auto (or a bare ?control): resolve the gv-mcp bridge through the dev server first
+  const control = new URLSearchParams(location.search).get('control');
+  if (control === null || (control !== '' && control.toLowerCase() !== 'auto')) {
+    load();
+    return;
+  }
+  setStatus('looking for the gv-mcp bridge…');
+  fetch('/__gv/bridge', { cache: 'no-store' })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((b) => {
+      if (b && b.port && b.token) {
+        window.Module.arguments.push('--control=ws://127.0.0.1:' + b.port + '/engine', '--control-token=' + b.token);
+      } else {
+        console.warn('control=auto: no gv-mcp bridge found (serve with `cargo xtask web --serve` while gv-mcp runs: .gravivarg/bridge.json)');
+      }
+    })
+    .catch((e) => console.warn('control=auto: ' + e))
+    .then(load);
 })();
 </script>
-<script async src="gravivarg.js"></script>
 </body>
 </html>

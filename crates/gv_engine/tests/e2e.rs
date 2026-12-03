@@ -1,13 +1,14 @@
 //! gv_engine end-to-end tests in nogpu mode. Run natively (`cargo test -p gv_engine`) and as
-//! wasm under node (`cargo wtest -p gv_engine`): the golden hashes must match on both.
+//! wasm under node (`cargo wtest -p gv_engine`): the golden hashes must match on both. The
+//! golden tests are named `golden_*` so `cargo xtask golden` selects them.
 use gv_core::{App, Component, Deserialize, JsonSchema, Plugin, Serialize, Stage, Time, Transform2D, Value, json};
 use gv_engine::{Engine, EngineConfig, InputState, RunMode, Step, exit};
 
 /// `--mode=nogpu --ticks=300` with [`TestGame`] and no input.
 const GOLDEN_RUN_HASH: &str = "af461a43f38f3cc6";
-/// The scripted input session of `input_injection_record_and_replay`.
+/// The scripted input session of `golden_input_record_and_replay`.
 const GOLDEN_INPUT_HASH: &str = "cd91afaf305b4331";
-/// The session of `camera_follow_input_record_and_replay` (mouse through a perspective camera
+/// The session of `golden_camera_follow_input_record_and_replay` (mouse through a perspective camera
 /// that follows the mover: libm tan, native == wasm).
 const GOLDEN_CAMERA_INPUT_HASH: &str = "1f3cdaff8e3c12fa";
 
@@ -92,7 +93,7 @@ fn err(app: &mut App, m: &str, p: Value) -> gv_core::ApiError {
 }
 
 #[test]
-fn nogpu_ticks_run_fast_and_hash_is_stable() {
+fn golden_nogpu_run_hash() {
     let mut a = engine(&["--ticks=300", "--seed=42"]);
     assert_eq!(a.cfg.mode, RunMode::NoGpu);
     assert!(a.cfg.fast());
@@ -148,7 +149,7 @@ fn input_session(app: &mut App) -> (String, Value) {
 }
 
 #[test]
-fn input_injection_record_and_replay() {
+fn golden_input_record_and_replay() {
     let mut e = engine(&[]);
     let app = &mut e.app;
     app.startup();
@@ -239,6 +240,14 @@ fn engine_quit_and_mode() {
     assert_eq!(e.frame(1.0 / 60.0), Step::Continue);
     assert_eq!(e.frame(1.0 / 60.0), Step::Continue);
     assert!(e.app.world.tick >= 1, "real-time frames tick");
+    assert_eq!(m["page_visible"], true);
+    assert_eq!(m["panic"], if cfg!(panic = "abort") { "abort" } else { "unwind" });
+    // exit codes the OS cannot carry are refused (256 would read as 0, -1 as 255)
+    for bad in [256, -1, 126, 255] {
+        let x = err(&mut e.app, "engine.quit", json!({"code": bad}));
+        assert_eq!(x.code, gv_core::codes::INVALID_PARAMS, "{bad}: {x}");
+    }
+    assert_eq!(e.frame(1.0 / 60.0), Step::Continue, "a refused quit does not quit");
     call(&mut e.app, "engine.quit", json!({"code": 7}));
     assert_eq!(e.frame(1.0 / 60.0), Step::Exit(7));
     assert_eq!(e.finish(7), 7);
@@ -256,6 +265,19 @@ fn paused_engine_does_not_tick_but_serves_requests() {
     assert_eq!(e.app.world.tick, 3);
 }
 
+/// A paused fast run (`--paused --ticks`, waiting for an agent) waits between idle frames
+/// instead of spinning a core (engine_tools-15). Natively only: under node the idle wait is
+/// skipped (sleeping would busy-wait anyway).
+#[cfg(not(target_os = "emscripten"))]
+#[test]
+fn paused_fast_run_does_not_spin() {
+    let mut e = engine(&["--ticks=100", "--paused", "--exit-after=0.3"]);
+    assert!(e.cfg.fast());
+    assert_eq!(e.run_to_exit(), exit::OK);
+    assert_eq!(e.app.world.tick, 0);
+    assert!(e.frames() < 1000, "{} frames in 0.3 s: the idle loop spins", e.frames());
+}
+
 #[test]
 fn panic_in_fast_mode_exits_with_panic_code() {
     let mut e = Engine::new(nogpu(&["--ticks=100"]), |app| {
@@ -269,12 +291,48 @@ fn panic_in_fast_mode_exits_with_panic_code() {
     assert!(e.app.world.tick <= 11);
 }
 
+/// `--scene` that does not load exits 4 before any tick (docs_tests-8).
 #[test]
-fn missing_scene_loader_is_an_error_exit() {
+fn failing_scene_is_an_error_exit() {
     let mut e = engine(&["--ticks=5", "--scene=core:/nothing.scene.json"]);
-    if e.app.api.info("scene.load").is_none() {
-        assert_eq!(e.run_to_exit(), exit::LOADING);
-    }
+    assert_eq!(e.run_to_exit(), exit::LOADING);
+    assert_eq!(e.app.world.tick, 0);
+    let tail = call(&mut e.app, "log.tail", json!({"level": "error", "limit": 500}));
+    assert!(tail.to_string().contains("nothing.scene.json"), "the error names the scene: {tail}");
+
+    // a scene file that is not a scene: also exit 4, with the parse error in the log
+    let dir = scratch_dir("bad_scene");
+    std::fs::create_dir_all(dir.join("testpkg/scenes")).unwrap();
+    std::fs::write(dir.join("testpkg/package.toml"), "[package]\nid = \"testpkg\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(dir.join("testpkg/scenes/broken.scene.json"), "{ this is not json").unwrap();
+    let mut e = engine(&["--ticks=5", &format!("--packages={}", dir.display()), "--scene=testpkg:/scenes/broken.scene.json"]);
+    assert_eq!(e.run_to_exit(), exit::LOADING);
+    assert_eq!(e.app.world.tick, 0);
+    let tail = call(&mut e.app, "log.tail", json!({"level": "error", "limit": 500}));
+    assert!(tail.to_string().contains("broken.scene.json"), "{tail}");
+}
+
+/// A package root that cannot be read exits 4 instead of running an empty world with a
+/// valid-looking hash (engine_tools-12). `--packages=` (no roots) stays valid.
+#[test]
+fn unreadable_package_root_is_an_error_exit() {
+    let missing = scratch_dir("no_such_root").join("missing");
+    let mut e = engine(&["--ticks=5", &format!("--packages={}", missing.display())]);
+    assert_eq!(e.run_to_exit(), exit::LOADING);
+    assert_eq!(e.app.world.tick, 0);
+    let tail = call(&mut e.app, "log.tail", json!({"level": "error", "limit": 500})).to_string();
+    assert!(tail.contains("--packages="), "the error says how to fix it: {tail}");
+    let mut ok = engine(&["--ticks=5"]);
+    assert_eq!(ok.run_to_exit(), exit::OK);
+}
+
+/// An empty directory for a test's files (unique per test and process, under the target dir
+/// so it is visible natively and to the wasm build under node).
+fn scratch_dir(name: &str) -> std::path::PathBuf {
+    let d = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("gv_engine_e2e_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
 }
 
 /// Spawn a `render.Camera` through the API (JSON by NAME, like an agent or a scene would).
@@ -398,7 +456,7 @@ fn camera_session(app: &mut App) -> (String, Value) {
 }
 
 #[test]
-fn camera_follow_input_record_and_replay() {
+fn golden_camera_follow_input_record_and_replay() {
     let mut e = engine(&[]);
     let app = &mut e.app;
     app.startup();

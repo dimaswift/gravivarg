@@ -5,20 +5,27 @@ use crate::{
 };
 use gv_core::{ApiError, App, Deserialize, JsonSchema, Plugin, ReplyToken, Stage, json, spec};
 use gv_platform::{FrameHandler, InputEvent, audio::AudioDevice};
-use std::path::Path;
+use std::{cell::RefCell, path::Path, rc::Rc};
 
 /// Ticks per batch in fast mode (between batches: control pump + Frame stage).
 pub const FAST_BATCH: u64 = 64;
 /// Fast mode gives up when Critical assets stay pending this long (seconds).
 pub const GATE_TIMEOUT_S: f64 = 60.0;
+/// Web: when no frame came for this long (a hidden tab gets no animation frames), timers and
+/// incoming control messages pump the control link instead ([`Engine::pump_idle`]).
+pub const IDLE_PUMP_AFTER_S: f64 = 0.25;
 
-/// Exit codes of the engine process.
+/// Exit codes of the engine process (`engine.quit {code}` takes any of 0..=125).
 pub mod exit {
     pub const OK: i32 = 0;
     pub const CONFIG: i32 = 2;
     pub const SCREENSHOT: i32 = 3;
+    /// Package roots unreadable, the start scene failed, or critical assets never loaded.
     pub const LOADING: i32 = 4;
     pub const PANIC: i32 = 101;
+    /// Highest code `engine.quit` accepts: 126+ mean "not executable" / signals to shells, and
+    /// POSIX keeps only the low 8 bits.
+    pub const MAX_QUIT: i32 = 125;
 }
 
 /// Runtime resource read by `engine.mode` / written by `engine.quit`.
@@ -73,7 +80,8 @@ fn ready_json(app: &App, waited_s: f64) -> serde_json::Value {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuitParams {
-    /// Process exit code (default 0).
+    /// Process exit code, 0..=125 (default 0). The engine's own: 0 ok, 2 config, 3 screenshot,
+    /// 4 loading, 101 panic.
     #[serde(default)]
     pub code: i32,
 }
@@ -134,6 +142,11 @@ impl Plugin for EnginePlugin {
             "engine.quit",
             spec("engine", "Quit the engine after this frame (process exit code)").control_only().example(json!({"code": 0})),
             |app, p: QuitParams| {
+                if !(0..=exit::MAX_QUIT).contains(&p.code) {
+                    return Err(ApiError::invalid(format!("code {} is outside 0..={}", p.code, exit::MAX_QUIT)).hint(
+                        "exit codes are 0..=125 (the OS keeps 8 bits; 126+ read as signals): 0 ok, 2 config, 3 screenshot, 4 loading, 101 panic, others for your own failures",
+                    ));
+                }
                 let mut ctl = app.world.runtime_mut::<EngineCtl>().ok_or_else(|| {
                     ApiError::unsupported("no engine driver in this app").hint("engine.quit works in apps started by gv_engine::run")
                 })?;
@@ -141,7 +154,7 @@ impl Plugin for EnginePlugin {
                 Ok(json!({"quitting": true, "code": p.code}))
             },
         );
-        app.api.add("engine.mode", spec("engine", "Run mode (windowed|headless|nogpu), platform, GPU, fast/real-time, tick target, audio output"), |app, _: NoParams| {
+        app.api.add("engine.mode", spec("engine", "Run mode (windowed|headless|nogpu), platform, GPU, fast/real-time, tick target, audio output, page visibility, panic strategy"), |app, _: NoParams| {
             let ctl = app
                 .world
                 .runtime::<EngineCtl>()
@@ -161,6 +174,8 @@ impl Plugin for EnginePlugin {
                 "loading_gates": app.loading().into_iter().map(|(g, n)| (g.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
                 "window": if ctl.mode == RunMode::Windowed { json!({"framebuffer": gv_platform::framebuffer_size(), "dpi_scale": gv_platform::dpi_scale()}) } else { json!(null) },
                 "audio": audio,
+                "page_visible": gv_platform::web::page_visible(),
+                "panic": if cfg!(panic = "abort") { "abort" } else { "unwind" },
                 "args": ctl.args,
             }))
         });
@@ -187,6 +202,8 @@ pub struct Engine {
     gate_since: Option<f64>,
     scene: Option<String>,
     frames: u64,
+    /// `perf::now()` at the start of the last frame (None before the first).
+    last_frame: Option<f64>,
 }
 
 fn packages_mounted(app: &App) -> bool {
@@ -229,7 +246,13 @@ impl Engine {
             gate_since: None,
             scene,
             frames: 0,
+            last_frame: None,
         }
+    }
+
+    /// Frames run so far.
+    pub fn frames(&self) -> u64 {
+        self.frames
     }
 
     /// Package content has been applied (see [`EngineCtl::booted`]).
@@ -329,6 +352,40 @@ impl Engine {
         }
     }
 
+    /// Package roots that could not be read (missing or unreadable directory, HTTP error on the
+    /// web): the run would otherwise go on as an empty world and print a valid-looking hash.
+    fn package_root_errors(&self) -> Result<(), String> {
+        let Some(assets) = self.app.world.runtime::<gv_assets::Assets>() else { return Ok(()) };
+        let errors = &assets.vfs().root_errors;
+        if errors.is_empty() {
+            return Ok(());
+        }
+        let cwd = std::env::current_dir().map_or_else(|_| "?".to_string(), |d| d.display().to_string());
+        Err(format!(
+            "{} (working directory {cwd}). A package root is a directory of <package>/package.toml folders: run from the repository root, pass --packages=DIR[,DIR...] (env GV_PACKAGES), or --packages= for none",
+            errors.join("; ")
+        ))
+    }
+
+    /// Serve the control link while no frames come (web: a hidden tab gets no animation
+    /// frames). Requests are answered and deferred ones complete or expire as usual, but
+    /// nothing ticks on its own (an agent's `sim.step` still steps). Queued `render.screenshot`
+    /// requests render offscreen. Does nothing while frames arrive or inside a stage.
+    pub fn pump_idle(&mut self) {
+        let now = gv_core::perf::now();
+        if self.last_frame.is_some_and(|t| now - t < IDLE_PUMP_AFTER_S) || self.app.running_stage().is_some() {
+            return;
+        }
+        self.pump();
+        self.resolve_ready_waiters(self.app.loading_total(), now);
+        let shots = self.app.world.runtime::<gv_render::ScreenshotQueue>().is_some_and(|q| !q.pending.is_empty());
+        if shots && let Some(g) = self.gfx.as_mut() {
+            self.app.run_stage(Stage::Frame); // extract the current state for the renderer
+            g.fulfil_screenshots(&mut self.app);
+            self.hub.pump(&mut self.app); // send the replies now
+        }
+    }
+
     fn quit_requested(&mut self) -> Option<i32> {
         if let Some(code) = self.app.world.runtime_mut::<EngineCtl>().and_then(|mut c| c.quit.take()) {
             return Some(code);
@@ -341,6 +398,7 @@ impl Engine {
     /// scene (`--scene`, else the topmost package's `[scenes] start`; `--scene=none` skips it),
     /// then prefetch collider assets so the loading gate covers them.
     fn boot_content(&mut self) -> Result<(), String> {
+        self.package_root_errors()?;
         let (mods, start) = match self.app.world.runtime::<gv_assets::Assets>() {
             Some(a) => (a.main_scripts(), a.start_scene()),
             None => (Vec::new(), None),
@@ -375,6 +433,7 @@ impl Engine {
         let now = gv_core::perf::now();
         let started = *self.started.get_or_insert(now);
         self.frames += 1;
+        self.last_frame = Some(now);
         self.pump();
         if let Some(code) = self.quit_requested() {
             return Step::Exit(code);
@@ -463,10 +522,29 @@ impl Engine {
             let t = gv_core::perf::now();
             let dt = t - last;
             last = t;
+            let tick = self.app.world.tick;
             if let Step::Exit(code) = self.frame(dt) {
                 return self.finish(code);
             }
             self.render_headless();
+            if self.app.world.tick == tick {
+                self.idle_wait();
+            }
+        }
+    }
+
+    /// Nothing ticked in the last frame (paused, or a loading gate holds): wait a moment for
+    /// agent requests or loads instead of spinning a core.
+    fn idle_wait(&mut self) {
+        // under node (wasm tests) sleeping would only busy-wait; the browser never gets here
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+            if self.hub.enabled() {
+                self.hub.pump_until(&mut self.app, deadline);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
     }
 
@@ -529,14 +607,18 @@ impl Engine {
 // ------------------------------------------------------------------------------------- drivers
 
 struct WindowedHandler {
-    engine: Engine,
+    /// Shared with the web idle pump ([`idle_pump`]), which serves the control link while the
+    /// browser sends no frames.
+    engine: Rc<RefCell<Engine>>,
     exit: Option<i32>,
     ready: bool,
 }
 
 impl FrameHandler for WindowedHandler {
     fn init(&mut self) {
-        let e = &mut self.engine;
+        #[cfg(target_os = "emscripten")]
+        idle_pump::install(&self.engine);
+        let mut e = self.engine.borrow_mut();
         let fb = gv_platform::framebuffer_size();
         input::set_viewport(&mut e.app, fb[0] as f32, fb[1] as f32);
         let mut gfx = gv_gfx::Gfx::new(&gv_gfx::GfxDesc { sample_count: e.cfg.msaa as i32, ..Default::default() });
@@ -548,7 +630,8 @@ impl FrameHandler for WindowedHandler {
     }
 
     fn frame(&mut self, dt: f64) {
-        let e = &mut self.engine;
+        let mut e = self.engine.borrow_mut();
+        let e = &mut *e;
         if self.exit.is_none()
             && let Step::Exit(code) = e.frame(dt)
         {
@@ -569,14 +652,16 @@ impl FrameHandler for WindowedHandler {
     }
 
     fn event(&mut self, ev: &InputEvent) {
-        input::queue_platform_event(&mut self.engine.app, ev);
+        input::queue_platform_event(&mut self.engine.borrow_mut().app, ev);
         if matches!(ev, InputEvent::QuitRequested) && self.exit.is_none() {
             self.exit = Some(gv_platform::exit_code());
         }
     }
 
     fn cleanup(&mut self) {
-        let code = self.engine.finish(self.exit.unwrap_or_else(gv_platform::exit_code));
+        #[cfg(target_os = "emscripten")]
+        idle_pump::uninstall();
+        let code = self.engine.borrow_mut().finish(self.exit.unwrap_or_else(gv_platform::exit_code));
         gv_platform::set_exit_code(code);
     }
 }
@@ -617,16 +702,20 @@ fn run_windowless(mut engine: Engine) -> i32 {
 }
 
 #[cfg(target_os = "emscripten")]
-fn run_windowless(mut engine: Engine) -> i32 {
+fn run_windowless(engine: Engine) -> i32 {
     // the browser drives the loop (requestAnimationFrame); fast mode spends ≤ 12 ms per frame
     let mut last = gv_core::perf::now();
+    let engine = Rc::new(RefCell::new(engine));
+    idle_pump::install(&engine);
     gv_platform::web::notify_ready();
     gv_platform::web::main_loop(move || {
         let t = gv_core::perf::now();
         let dt = t - last;
         last = t;
+        let mut engine = engine.borrow_mut();
         loop {
             if let Step::Exit(code) = engine.frame(dt) {
+                idle_pump::uninstall();
                 let code = engine.finish(code);
                 gv_platform::web::notify_exit(code);
                 return false;
@@ -638,6 +727,65 @@ fn run_windowless(mut engine: Engine) -> i32 {
         }
     });
     exit::OK
+}
+
+/// Web: while the browser sends no frames (hidden tab: no `requestAnimationFrame`), a 1 s
+/// interval and every incoming control message call [`Engine::pump_idle`], so agents keep
+/// getting replies (and timeouts) instead of a frozen control plane. Not under node, where
+/// frames never stop.
+#[cfg(target_os = "emscripten")]
+mod idle_pump {
+    use super::Engine;
+    use std::{
+        cell::{Cell, RefCell},
+        ffi::{c_long, c_void},
+        rc::{Rc, Weak},
+    };
+
+    unsafe extern "C" {
+        fn emscripten_set_interval(cb: extern "C" fn(*mut c_void), msecs: f64, user_data: *mut c_void) -> c_long;
+        fn emscripten_clear_interval(id: c_long);
+    }
+
+    thread_local! {
+        static ENGINE: RefCell<Weak<RefCell<Engine>>> = const { RefCell::new(Weak::new()) };
+        static INTERVAL: Cell<Option<c_long>> = const { Cell::new(None) };
+    }
+
+    pub fn install(engine: &Rc<RefCell<Engine>>) {
+        if gv_platform::web::is_node() || !engine.borrow().hub.enabled() {
+            return;
+        }
+        ENGINE.with(|e| *e.borrow_mut() = Rc::downgrade(engine));
+        if INTERVAL.with(Cell::get).is_none() {
+            // SAFETY: registers a JS interval; the callback ignores its argument.
+            let id = unsafe { emscripten_set_interval(on_interval, 1000.0, std::ptr::null_mut()) };
+            INTERVAL.with(|i| i.set(Some(id)));
+        }
+        gv_control::set_message_waker(Some(wake));
+    }
+
+    pub fn uninstall() {
+        gv_control::set_message_waker(None);
+        if let Some(id) = INTERVAL.with(Cell::take) {
+            // SAFETY: `id` came from emscripten_set_interval and was not cleared yet.
+            unsafe { emscripten_clear_interval(id) };
+        }
+        ENGINE.with(|e| *e.borrow_mut() = Weak::new());
+    }
+
+    extern "C" fn on_interval(_: *mut c_void) {
+        wake();
+    }
+
+    fn wake() {
+        let Some(rc) = ENGINE.with(|e| e.borrow().upgrade()) else { return };
+        // busy: called from inside a frame (cannot happen from a JS task, but be safe)
+        let Ok(mut engine) = rc.try_borrow_mut() else { return };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.pump_idle())).is_err() {
+            log::error!(target: "engine", "idle control pump panicked");
+        }
+    }
 }
 
 /// Run the engine: build the app (engine plugins + `game`), then drive it in the configured
@@ -661,7 +809,7 @@ pub fn run(cfg: EngineConfig, game: impl FnOnce(&mut App)) -> i32 {
                 fullscreen: c.fullscreen,
                 ..Default::default()
             };
-            gv_platform::run(wc, Box::new(WindowedHandler { engine, exit: None, ready: false }));
+            gv_platform::run(wc, Box::new(WindowedHandler { engine: Rc::new(RefCell::new(engine)), exit: None, ready: false }));
             gv_platform::exit_code()
         }
         RunMode::Headless => {

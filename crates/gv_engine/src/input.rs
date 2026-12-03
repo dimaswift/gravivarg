@@ -363,7 +363,10 @@ pub fn queue_platform_event(app: &mut App, ev: &InputEvent) {
             q.push(PendingInput::Touches(touches.iter().filter(|t| t.changed).map(|t| (t.id, t.norm, ended)).collect()));
         }
         InputEvent::Resized { framebuffer, .. } => set_viewport(app, framebuffer[0] as f32, framebuffer[1] as f32),
-        InputEvent::Unfocused | InputEvent::Iconified | InputEvent::Suspended => q.push(PendingInput::ReleaseAll),
+        // the key-up events of a hidden page never arrive
+        InputEvent::Unfocused | InputEvent::Iconified | InputEvent::Suspended | InputEvent::VisibilityChanged { visible: false } => {
+            q.push(PendingInput::ReleaseAll)
+        }
         _ => {}
     }
     for e in q {

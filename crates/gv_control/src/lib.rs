@@ -57,6 +57,16 @@ use std::{collections::VecDeque, time::Duration};
 /// Crate version reported in the hello (`control.version`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Web: call `f` right after a bridge message is queued, so a driver whose frames stopped (a
+/// hidden tab gets no animation frames) can pump from the WebSocket event. `None` removes it.
+/// Natively a no-op: native drivers wait on the link themselves ([`Hub::pump_until`]).
+pub fn set_message_waker(f: Option<fn()>) {
+    #[cfg(target_os = "emscripten")]
+    ws_emscripten::set_message_waker(f);
+    #[cfg(not(target_os = "emscripten"))]
+    let _ = f;
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ControlConfig {
     /// e.g. `ws://127.0.0.1:47800/engine`, or `auto` (discover via `.gravivarg/bridge.json`).

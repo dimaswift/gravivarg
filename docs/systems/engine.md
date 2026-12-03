@@ -33,15 +33,21 @@ EngineConfig::from_env() / from_args(&[String]) / from_args_and_env(args, &env) 
 
 ```
 --mode=windowed|headless|nogpu   --ticks=N   --print-hash   --seed=N   --scene=PATH   --packages=DIR[,DIR…]
---control=URL  --control-token=TOKEN   --width=PX --height=PX   --screenshot=FILE.png   --exit-after=SECONDS
---timescale=X  --paused   --audio=device|virtual|off   --title=TEXT  --fullscreen  --msaa=1|2|4|8   --log=LEVEL|off
-env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_CONTROL_URL, GV_CONTROL_TOKEN (explicit args win)
+--control[=URL|auto]  --control-token=TOKEN  --control-name=NAME   --width=PX --height=PX   --screenshot=FILE.png
+--exit-after=SECONDS  --timescale=X  --paused   --audio=device|virtual|off   --title=TEXT  --fullscreen  --msaa=1|2|4|8
+--log=LEVEL|off
+env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_CONTROL_URL, GV_CONTROL_TOKEN, GV_CONTROL_NAME (explicit args win)
 ```
 
 - Options can be written `--k=v` or `--k v`, and flags also accept `=false`.
 - An unknown option is an error with a "did you mean" suggestion and exits with code 2.
 - `--paused --ticks=N` in a fast mode without `--control` would never finish, so it is refused
   with code 2.
+- A bare `--control` (no value, or followed by another option) means `--control=auto`
+  (discover gv-mcp through `.gravivarg/bridge.json`). An explicit URL wins over `auto` whatever
+  the order, so the web shell's resolved `--control=ws://…` beats the page's own `?control=auto`.
+- `--control-name` / `GV_CONTROL_NAME` is the name agents see (`engine_list`); default
+  `gravivarg-native` / `gravivarg-web`.
 
 **Exit codes** (`gv_engine::exit`):
 
@@ -50,9 +56,9 @@ env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_CONTROL_URL, GV_CONTROL_TOKEN (ex
 | 0 | OK |
 | 2 | configuration error |
 | 3 | screenshot failed |
-| 4 | loading failed: `--scene` without `scene.load`, a scene error, or critical assets pending for more than 60 s in fast mode |
+| 4 | loading failed: a package root that cannot be read (missing directory, wrong working directory, HTTP error; `--packages=` with no roots is fine), the `--scene` / start scene fails to load, or critical assets pending for more than 60 s in fast mode |
 | 101 | panic: the simulation was paused by a panic in fast mode and no agent is connected to resume it |
-| other | the code passed to `engine.quit {code}` |
+| other | the code passed to `engine.quit {code}` (0..=125; larger or negative codes are refused, since the OS keeps 8 bits and shells read 126+ as signals) |
 
 `--print-hash` prints exactly `{"tick":N,"hash":"<16 hex>"}` on stdout at exit.
 
@@ -79,9 +85,18 @@ There are three drivers:
 - **Windowed:** `gv_platform::run` with a `FrameHandler`. Native vsync and the browser's
   requestAnimationFrame pace the loop.
 - **Windowless native:** paced at 60 Hz. While paused it sleeps only 2 ms; while the control
-  link is busy it does not sleep. Fast mode runs `run_to_exit` with no pacing.
+  link is busy it does not sleep. Fast mode runs `run_to_exit` with no pacing while it ticks;
+  a frame that ran no tick (paused, or a loading gate holding) waits up to 2 ms on the control
+  link (1 ms sleep without one) instead of spinning a core.
 - **Windowless web:** a `main_loop` callback per animation frame. Fast mode spends up to 12 ms
   per browser frame.
+- **Hidden browser tab (both web drivers, browsers only):** a hidden page gets no animation
+  frames, so `Engine::pump_idle` serves the control link instead, called by a 1 s interval and
+  by every incoming bridge message (`gv_control::set_message_waker`) once no frame came for
+  0.25 s. Requests are answered and deferred ones expire as usual; nothing ticks on its own
+  (an agent's `sim.step` still steps); queued `render.screenshot`s render offscreen;
+  `engine.wait_ready` resolves or times out. `engine.quit` / `engine_stop` take effect when
+  frames resume. Hiding the page also releases all keys and buttons (`VisibilityChanged`).
 
 At exit, `finish(code)` takes the `--screenshot` (PNG through `gv_gfx::render_offscreen`), prints
 the hash, then shuts down the GPU and the audio device.
@@ -169,9 +184,9 @@ keys they are written `"mouse_left"` and so on.
 | `input.set_mouse` | mutates | at most one of `screen [0..1]` / `world [m]`, plus `buttons?` and `wheel?` | At least one field is required. `buttons` replaces the set of held buttons as they will be once the already-queued input applies, so `{buttons:["left"]}` then `{buttons:[]}` before one tick is a click (pressed and released that tick, not held); a button held by a timed `input.press` stays held. `world` is converted through the active camera now; behind the camera / far off-screen is an error. BAD_STATE when the input queue is full. |
 | `input.record` | | `action: start\|stop`, `name?` (default `last`), `include?` | `stop` saves the recording under its name and returns `{saved: {name, start_tick, ticks, frames}, recording}`. `recording` is the full object if `include` is set, else null. Recordings are runtime data: they outlive `restore` but are not part of snapshots. |
 | `input.replay` | mutates | `name` or `recording` (inline object), or `stop: true` | Starts at the next tick and returns `end_tick`. Live input is refused while a replay runs. An inline recording must have `ticks` ≤ 32768, increasing frame offsets below `ticks` and `version` ≤ 1. |
-| `engine.mode` | | – | `{mode, platform, gpu, fast, ticks_target, tick, paused, timescale, loading, loading_gates, window, audio, args}`; `loading` = total pending over all gates, `loading_gates` = `{gate: n}` for the gates that hold |
+| `engine.mode` | | – | `{mode, platform, gpu, fast, ticks_target, tick, paused, timescale, loading, loading_gates, window, audio, page_visible, panic, args}`; `loading` = total pending over all gates, `loading_gates` = `{gate: n}` for the gates that hold; `page_visible` = false in a hidden browser tab; `panic` = `"unwind"` (panics are caught: `last_panic`, PANIC 1005) or `"abort"` (release web builds, `web-size` profile: a panic kills the instance) |
 | `engine.wait_ready` | control-only, deferred | `timeout_s` (default 60, (0, 3600]) | Replies `{ready: true, tick, paused, entities, waited_ms}` once the content is booted and every loading gate is open (at once if nothing loads); after `timeout_s`, BAD_STATE with `data.loading`. gv-mcp's `engine_launch` calls it, so a launched engine is ready to step. |
-| `engine.quit` | control-only | `code` (default 0) | The process exits after this frame with `code`. |
+| `engine.quit` | control-only | `code` (default 0, 0..=125) | The process exits after this frame with `code`. |
 
 Every params struct uses `deny_unknown_fields`. Every error carries a `hint`, and unknown keys
 or buttons add `similar` suggestions. Recording is capped at 32 768 ticks, about 9 minutes.
@@ -181,6 +196,7 @@ or buttons add `similar` suggestions. Recording is capped at 32 768 ticks, about
 | Stage | Order | System |
 |---|---|---|
 | PreTick | -1000 | `input.apply` |
+| PostRestore | 0 | `input.restore` (rewinds an active recording, re-seeks an active replay) |
 | Frame | – | No system of its own. The engine calls `run_stage(Frame)` during loading and in fast batches. |
 
 The sandbox adds these:
@@ -198,10 +214,10 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
 - **Input:** platform timing never reaches the simulation. Events enter at tick boundaries
   through `input.apply`, `input.State` is a serialized resource, and replays install recorded
   states verbatim (world positions included).
-  - `input_injection_record_and_replay` checks that an API-driven session gives the same hash
+  - `golden_input_record_and_replay` checks that an API-driven session gives the same hash
     when re-run from a snapshot, when replayed by name, and when replayed inline in a fresh
     engine. Golden `GOLDEN_INPUT_HASH = cd91afaf305b4331`.
-  - `camera_follow_input_record_and_replay` does the same with the mouse mapped through a
+  - `golden_camera_follow_input_record_and_replay` does the same with the mouse mapped through a
     perspective camera that follows the entity the mouse drives (a feedback loop through the
     mapping), a touch, a timed key, a viewport change mid-session and `set_mouse {world}`; the
     named replay runs with a different viewport and still matches. Golden
@@ -234,7 +250,15 @@ assembled into `dist/web` by `cargo xtask web`, see tooling.md):
 - a loading overlay with a download progress bar (the wasm is fetched through XHR in
   `instantiateWasm`), then "compiling…" and "running";
 - an error overlay fed by `Module.gvError`, `onAbort`, window errors and non-zero `gvExit` codes;
-- a "click or press a key to enable sound" hint.
+- a "click or press a key to enable sound" hint;
+- `?control=auto` (or a bare `?control`): before loading `gravivarg.js` the shell fetches
+  `/__gv/bridge` from the dev server (`cargo xtask web --serve`) and passes
+  `--control=ws://127.0.0.1:<port>/engine --control-token=<t>` in `Module.arguments`; the
+  explicit URL wins over the page's own `--control=auto` (see the options above);
+- on a runtime abort (`Module.onAbort`) or a wasm trap (`WebAssembly.RuntimeError` reaching
+  `window.onerror`) the shell closes every WebSocket of the page with code 4011 and the reason,
+  so the gv-mcp bridge drops the dead engine at once instead of timing out each call, and sets
+  `status: "aborted"`, `exitCode: 134`.
 
 URL params are parsed in Rust. `window.gravivarg = {status, ready, exitCode, errors, logs}` is
 exposed for tests.
@@ -311,17 +335,20 @@ The e2e tests cover:
   replay re-seeks it; `set_mouse` buttons against queued input (click before one tick); absurd
   recordings refused; a full queue keeps releases and reports `dropped`;
 - structured input errors;
-- `engine.quit` and `engine.mode`, including that `engine.quit` is control-only;
+- `engine.quit` and `engine.mode`, including that `engine.quit` is control-only and refuses
+  codes outside 0..=125;
 - a paused engine still serving `sim.step`;
 - exit 101 after a panic in fast mode;
-- exit 4 when `--scene` has no loader.
+- a paused fast run does not spin (native only);
+- exit 4 when the `--scene` is missing or is not a scene, and when a package root cannot be
+  read.
 
 Manual checks:
 
 - `cargo run -p gravivarg -- --exit-after=2`
 - `--mode=nogpu --ticks=600 --print-hash` (twice, plus under node)
 - `--screenshot` without a GPU exits 3
-- `--scene` without a loader exits 4
+- `--scene` that does not load exits 4; `--packages=/nonexistent` exits 4
 - an unknown option exits 2
 - `node web/smoke.mjs` (after `cargo xtask web`): windowed start scene, the parts fixture
   screenshot, nogpu hash equal to native, the config-error overlay, and `exit-after=1` ending

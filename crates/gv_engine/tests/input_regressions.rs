@@ -273,3 +273,19 @@ fn full_queue_keeps_releases() {
     // the queue drained: input is accepted again
     call(app, "input.press", json!({"key": "a"}));
 }
+
+/// A hidden page never delivers the key-up events, so hiding it releases everything (gap3-3).
+#[test]
+fn hidden_page_releases_input() {
+    let mut e = engine();
+    let app = &mut e.app;
+    call(app, "input.press", json!({"key": "right"}));
+    call(app, "input.set_mouse", json!({"screen": [0.5, 0.5], "buttons": ["left"]}));
+    app.tick();
+    assert!(state(app).held("right"));
+    gv_engine::input::queue_platform_event(app, &gv_platform::InputEvent::VisibilityChanged { visible: false });
+    app.tick();
+    let s = state(app);
+    assert!(s.keys.is_empty() && s.mouse.buttons.is_empty(), "{s:?}");
+    assert_eq!(s.released, vec!["right"]);
+}
