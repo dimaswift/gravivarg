@@ -1,0 +1,827 @@
+//! Behaviour of the components and every physics.* API method, including error cases (every
+//! failure must be a structured ApiError with a hint). Runs natively and under wasm.
+mod common;
+use common::*;
+use gv_core::{ApiError, App, Entity, Transform2D, Value, codes, json};
+
+fn ground(app: &mut App) -> Entity {
+    spawn(
+        app,
+        "ground",
+        json!({"core.Transform2D": {"pos": [0.0, -0.5]}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [50.0, 0.5]}}}}),
+    )
+}
+
+fn crate_at(app: &mut App, name: &str, x: f32, y: f32) -> Entity {
+    spawn(
+        app,
+        name,
+        json!({"core.Transform2D": {"pos": [x, y]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.5, 0.5]}}}}),
+    )
+}
+
+fn body(app: &mut App, e: Entity) -> Value {
+    app.call("physics.body", json!({"entity": e})).unwrap_or_else(|err| panic!("physics.body {e}: {err}"))
+}
+
+fn zero_g(app: &mut App) {
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();
+}
+
+fn f(v: &Value) -> f32 {
+    v.as_f64().unwrap_or_else(|| panic!("not a number: {v}")) as f32
+}
+
+fn v2(v: &Value) -> [f32; 2] {
+    [f(&v[0]), f(&v[1])]
+}
+
+/// The call must fail with `code` and carry a non-empty hint.
+fn fails(app: &mut App, method: &str, params: Value, code: i32) -> ApiError {
+    let e = app.call(method, params.clone()).expect_err(&format!("{method} {params} should fail"));
+    assert_eq!(e.code, code, "{method} {params}: {e}");
+    let hint = e.data.get("hint").and_then(Value::as_str).unwrap_or("");
+    assert!(!hint.is_empty(), "{method} {params}: error without hint: {e}");
+    e
+}
+
+// ------------------------------------------------------------------------------------ components
+
+#[test]
+fn minimal_json_gets_documented_defaults() {
+    let mut app = app();
+    let e = spawn(&mut app, "ball", json!({"physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}));
+    let c = app.call("entity.get", json!({"entity": e})).unwrap();
+    let col = &c["components"]["physics.Collider"];
+    assert_eq!(col["density"], json!(1.0));
+    assert_eq!(col["friction"], json!(0.5));
+    assert_eq!(col["restitution"], json!(0.0));
+    assert_eq!(col["sensor"], json!(false));
+    assert_eq!(col["layer"], json!(1));
+    assert_eq!(col["mask"], json!(u32::MAX));
+    assert_eq!(col["signals"], json!(true));
+    let rb = &c["components"]["physics.RigidBody"];
+    assert_eq!(rb["kind"], json!("dynamic"));
+    assert_eq!(rb["gravity_scale"], json!(1.0));
+    assert_eq!(rb["can_sleep"], json!(true));
+    run(&mut app, 1);
+    // core.Transform2D is added at the origin when missing.
+    assert!(app.world.has::<Transform2D>(e));
+    let b = body(&mut app, e);
+    assert!((f(&b["mass"]) - std::f32::consts::PI * 0.25).abs() < 1e-4, "{b}");
+    assert_eq!(b["collider"]["status"], json!("ready"));
+}
+
+#[test]
+fn component_values_are_validated() {
+    let mut app = app();
+    let bad = [
+        json!({"physics.Collider": {"shape": {"circle": {"radius": -1.0}}}}),
+        json!({"physics.Collider": {"shape": {"circle": {"radiuss": 1.0}}}}),
+        json!({"physics.Collider": {"shape": {"hexagon": {"radius": 1.0}}}}),
+        json!({"physics.Collider": {"shape": {"polygon": {"points": [[0.0, 0.0], [1.0, 0.0]]}}}}),
+        json!({"physics.Collider": {"shape": {"cuboid": {"half_extents": [1.0, 0.0]}}}}),
+        json!({"physics.Collider": {"shape": {"circle": {"radius": 1.0}}, "friction": -0.1}}),
+        json!({"physics.Collider": {"shape": {"circle": {"radius": 1.0}}, "colour": "red"}}),
+        json!({"physics.RigidBody": {"kind": "floating"}}),
+        json!({"physics.RigidBody": {"linear_damping": -1.0}}),
+        json!({"physics.MassProps": {"mass": 0.0}}),
+        json!({"physics.Joint": {"a": "0v0", "b": "1v0", "kind": {"revolute": {"limits": [1.0, -1.0]}}}}),
+        json!({"physics.Joint": {"a": "0v0", "b": "1v0", "kind": {"revolute": {"motor": {"max_force": 0.0}}}}}),
+    ];
+    for comps in bad {
+        let e = app.call("entity.spawn", json!({"components": comps.clone()})).expect_err(&format!("{comps} should be rejected"));
+        assert_eq!(e.code, codes::INVALID_PARAMS, "{comps}: {e}");
+    }
+    // All-or-nothing: nothing was spawned.
+    assert_eq!(app.call("physics.stats", json!({})).unwrap()["bodies"], json!(0));
+}
+
+#[test]
+fn box_falls_rests_and_sleeps() {
+    let mut app = app();
+    ground(&mut app);
+    let b = crate_at(&mut app, "box", 0.0, 3.0);
+    run(&mut app, 240);
+    let p = pos(&app, b);
+    assert!((p[1] - 0.5).abs() < 0.02 && p[0].abs() < 0.01, "box at {p:?}");
+    run(&mut app, 240);
+    let info = body(&mut app, b);
+    assert_eq!(info["sleeping"], json!(true), "{info}");
+    let v = app.world.get_cloned::<gv_physics::Velocity>(b);
+    assert!(v.is_none(), "Velocity is optional and not added implicitly");
+}
+
+#[test]
+fn teleport_through_entity_patch() {
+    let mut app = app();
+    ground(&mut app);
+    let b = crate_at(&mut app, "box", 0.0, 0.5);
+    run(&mut app, 120);
+    app.call("entity.patch", json!({"entity": b, "component": "core.Transform2D", "pointer": "/pos", "value": [3.0, 6.0]})).unwrap();
+    app.call("entity.patch", json!({"entity": b, "component": "core.Transform2D", "pointer": "/rot", "value": 0.5})).unwrap();
+    run(&mut app, 1);
+    let t = tf(&app, b);
+    assert!((t.pos[0] - 3.0).abs() < 1e-3 && t.pos[1] > 5.9 && t.pos[1] < 6.0, "teleported to {t:?}");
+    assert!((t.rot - 0.5).abs() < 1e-3);
+    // Woken up: it falls again and lands.
+    run(&mut app, 180);
+    assert!((pos(&app, b)[1] - 0.5).abs() < 0.05, "{:?}", pos(&app, b));
+}
+
+#[test]
+fn non_finite_transform_is_restored_not_propagated() {
+    let mut app = app();
+    ground(&mut app);
+    let b = crate_at(&mut app, "box", 0.0, 0.5);
+    run(&mut app, 10);
+    let before = tf(&app, b);
+    app.world.insert(b, Transform2D { pos: [f32::NAN, 1.0], rot: 0.0 });
+    run(&mut app, 1);
+    let after = tf(&app, b);
+    assert!(after.pos[0].is_finite() && after.pos[1].is_finite());
+    assert!(dist(before.pos, after.pos) < 0.05);
+}
+
+#[test]
+fn velocity_component_reads_and_writes() {
+    let mut app = app();
+    zero_g(&mut app);
+    let e = spawn(
+        &mut app,
+        "puck",
+        json!({"physics.RigidBody": {}, "physics.Velocity": {"linvel": [1.0, 0.0]}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
+    );
+    run(&mut app, 60);
+    assert!((pos(&app, e)[0] - 1.0).abs() < 1e-3, "initial velocity used: {:?}", pos(&app, e));
+    // External write = new velocity.
+    app.call("entity.patch", json!({"entity": e, "component": "physics.Velocity", "pointer": "/linvel", "value": [0.0, -2.0]})).unwrap();
+    run(&mut app, 30);
+    let p = pos(&app, e);
+    assert!((p[0] - 1.0).abs() < 1e-3 && (p[1] + 1.0).abs() < 1e-3, "{p:?}");
+    let v = app.world.get_cloned::<gv_physics::Velocity>(e).unwrap();
+    assert_eq!(v.linvel, [0.0, -2.0]);
+}
+
+#[test]
+fn mass_props_replace_and_add() {
+    let mut app = app();
+    zero_g(&mut app);
+    let a = spawn(
+        &mut app,
+        "a",
+        json!({"physics.RigidBody": {}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.5, 0.5]}}}, "physics.MassProps": {"mass": 5.0}}),
+    );
+    let b = spawn(
+        &mut app,
+        "b",
+        json!({"core.Transform2D": {"pos": [5.0, 0.0]}, "physics.RigidBody": {},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.5, 0.5]}}},
+               "physics.MassProps": {"mass": 2.0, "mode": "add", "inertia": 1.0}}),
+    );
+    run(&mut app, 1);
+    let ia = body(&mut app, a);
+    assert!((f(&ia["mass"]) - 5.0).abs() < 1e-4, "{ia}");
+    // Unit square inertia (1/6 per kg) scaled to 5 kg.
+    assert!((f(&ia["inertia"]) - 5.0 / 6.0).abs() < 1e-3, "{ia}");
+    let ib = body(&mut app, b);
+    assert!((f(&ib["mass"]) - 3.0).abs() < 1e-4, "density mass 1 + added 2: {ib}");
+    assert!((f(&ib["inertia"]) - (1.0 / 6.0 + 1.0)).abs() < 1e-3, "{ib}");
+    // Centre of mass override shifts the world COM.
+    app.call("entity.patch", json!({"entity": a, "component": "physics.MassProps", "pointer": "/center", "value": [0.25, 0.0]})).unwrap();
+    run(&mut app, 1);
+    let ia = body(&mut app, a);
+    assert!((v2(&ia["local_center_of_mass"])[0] - 0.25).abs() < 1e-5, "{ia}");
+    // Removing MassProps returns to density-derived mass.
+    app.call("entity.remove", json!({"entity": a, "components": ["physics.MassProps"]})).unwrap();
+    run(&mut app, 1);
+    assert!((f(&body(&mut app, a)["mass"]) - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn collider_edits_rebuild_and_recompute_mass() {
+    let mut app = app();
+    zero_g(&mut app);
+    let e = spawn(&mut app, "ball", json!({"physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}));
+    run(&mut app, 1);
+    app.call("entity.patch", json!({"entity": e, "component": "physics.Collider", "pointer": "/shape/circle/radius", "value": 1.0}))
+        .unwrap();
+    run(&mut app, 1);
+    let b = body(&mut app, e);
+    assert!((f(&b["mass"]) - std::f32::consts::PI).abs() < 1e-3, "{b}");
+    app.call("entity.patch", json!({"entity": e, "component": "physics.Collider", "pointer": "/density", "value": 2.0})).unwrap();
+    run(&mut app, 1);
+    assert!((f(&body(&mut app, e)["mass"]) - 2.0 * std::f32::consts::PI).abs() < 1e-3);
+    app.call("entity.patch", json!({"entity": e, "component": "physics.Collider", "pointer": "/sensor", "value": true})).unwrap();
+    run(&mut app, 1);
+    assert_eq!(body(&mut app, e)["collider"]["sensor"], json!(true));
+}
+
+#[test]
+fn removing_components_and_despawn() {
+    let mut app = app();
+    ground(&mut app);
+    let e = crate_at(&mut app, "box", 0.0, 0.5);
+    run(&mut app, 2);
+    // Collider only → implicit fixed body.
+    app.call("entity.remove", json!({"entity": e, "components": ["physics.RigidBody"]})).unwrap();
+    run(&mut app, 1);
+    let b = body(&mut app, e);
+    assert_eq!(b["kind"], json!("fixed"));
+    assert_eq!(b["implicit"], json!(true));
+    // No physics components → no body.
+    app.call("entity.remove", json!({"entity": e, "components": ["physics.Collider"]})).unwrap();
+    run(&mut app, 1);
+    fails(&mut app, "physics.body", json!({"entity": e}), codes::BAD_STATE);
+    assert_eq!(app.call("physics.stats", json!({})).unwrap()["bodies"], json!(1));
+    // Despawn of a body removes it.
+    let c = crate_at(&mut app, "c", 2.0, 0.5);
+    run(&mut app, 1);
+    app.call("entity.despawn", json!({"entity": c})).unwrap();
+    run(&mut app, 1);
+    assert_eq!(app.call("physics.stats", json!({})).unwrap()["bodies"], json!(1));
+    fails(&mut app, "physics.body", json!({"entity": c}), codes::NOT_FOUND);
+}
+
+#[test]
+fn removed_transform_comes_back_at_the_body_pose() {
+    let mut app = app();
+    ground(&mut app);
+    let b = crate_at(&mut app, "box", 4.0, 0.5);
+    run(&mut app, 30);
+    let before = pos(&app, b);
+    app.call("entity.remove", json!({"entity": b, "components": ["core.Transform2D"]})).unwrap();
+    run(&mut app, 1);
+    assert!(dist(pos(&app, b), before) < 0.01, "{:?} vs {before:?}", pos(&app, b));
+}
+
+#[test]
+fn kinematic_and_body_flags() {
+    let mut app = app();
+    ground(&mut app);
+    // kinematic_velocity: moves with its velocity, ignores gravity.
+    let kv = spawn(
+        &mut app,
+        "kv",
+        json!({"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.RigidBody": {"kind": "kinematic_velocity"},
+               "physics.Velocity": {"linvel": [2.0, 0.0]}, "physics.Collider": {"shape": {"circle": {"radius": 0.2}}}}),
+    );
+    // gravity_scale 0: floats.
+    let fl = spawn(
+        &mut app,
+        "float",
+        json!({"core.Transform2D": {"pos": [-5.0, 3.0]}, "physics.RigidBody": {"gravity_scale": 0.0},
+               "physics.Collider": {"shape": {"circle": {"radius": 0.2}}}}),
+    );
+    // lock_rotation: an off-centre impulse does not spin it.
+    let lr = spawn(
+        &mut app,
+        "locked",
+        json!({"core.Transform2D": {"pos": [-10.0, 0.5]}, "physics.RigidBody": {"lock_rotation": true},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.5, 0.5]}}}}),
+    );
+    // kinematic_position: driven by Transform2D writes; pushes a dynamic box.
+    let kp = spawn(
+        &mut app,
+        "kp",
+        json!({"core.Transform2D": {"pos": [10.0, 0.5]}, "physics.RigidBody": {"kind": "kinematic_position"},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.5, 0.5]}}}}),
+    );
+    let pushed = crate_at(&mut app, "pushed", 11.2, 0.5);
+    run(&mut app, 2);
+    app.call("physics.apply_impulse", json!({"entity": lr, "impulse": [0.0, 1.0], "point": [-10.5, 1.0]})).unwrap();
+    for i in 0..60 {
+        let x = 10.0 + 0.02 * (i + 1) as f32;
+        app.world.insert(kp, Transform2D { pos: [x, 0.5], rot: 0.0 });
+        run(&mut app, 1);
+    }
+    assert!((pos(&app, kv)[0] - 124.0 / 60.0).abs() < 1e-3 && (pos(&app, kv)[1] - 3.0).abs() < 1e-6, "{:?}", pos(&app, kv));
+    assert_eq!(pos(&app, fl), [-5.0, 3.0]);
+    assert_eq!(tf(&app, lr).rot, 0.0);
+    assert!((pos(&app, kp)[0] - 11.2).abs() < 1e-4, "kinematic follows its transform: {:?}", pos(&app, kp));
+    assert!(pos(&app, pushed)[0] > 12.1, "kinematic body pushed the box: {:?}", pos(&app, pushed));
+}
+
+#[test]
+fn layers_and_masks_filter_collisions() {
+    let mut app = app();
+    ground(&mut app);
+    let ghost = spawn(
+        &mut app,
+        "ghost",
+        json!({"core.Transform2D": {"pos": [0.0, 1.0]}, "physics.RigidBody": {},
+               "physics.Collider": {"shape": {"circle": {"radius": 0.3}}, "layer": 2, "mask": 2}}),
+    );
+    let solid = spawn(
+        &mut app,
+        "solid",
+        json!({"core.Transform2D": {"pos": [2.0, 1.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.3}}}}),
+    );
+    run(&mut app, 60);
+    assert!(pos(&app, ghost)[1] < -1.0, "layer 2 ignores the ground: {:?}", pos(&app, ghost));
+    assert!((pos(&app, solid)[1] - 0.3).abs() < 0.02);
+}
+
+#[test]
+fn continuous_rotation_is_written_back() {
+    let mut app = app();
+    zero_g(&mut app);
+    let e = spawn(
+        &mut app,
+        "spinner",
+        json!({"physics.RigidBody": {"can_sleep": false}, "physics.Velocity": {"angvel": 10.0}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
+    );
+    run(&mut app, 120);
+    let rot = tf(&app, e).rot;
+    assert!((rot - 20.0).abs() < 0.05, "2 s at 10 rad/s = 20 rad (not wrapped): {rot}");
+    let b = body(&mut app, e);
+    assert!(f(&b["angle"]).abs() <= std::f32::consts::PI);
+}
+
+// ------------------------------------------------------------------------------------ signals
+
+#[test]
+fn contact_signals_reach_both_entities() {
+    let mut app = app();
+    let g = ground(&mut app);
+    let ball = spawn(
+        &mut app,
+        "ball",
+        json!({"core.Transform2D": {"pos": [0.0, 2.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
+    );
+    let quiet = spawn(
+        &mut app,
+        "quiet",
+        json!({"core.Transform2D": {"pos": [3.0, 2.0]}, "physics.RigidBody": {},
+               "physics.Collider": {"shape": {"circle": {"radius": 0.5}}, "signals": false}}),
+    );
+    run(&mut app, 90);
+    let log = signals(&app);
+    assert_eq!(log.count(ball, "contact_begin"), 1, "{:?}", log.by_entity);
+    assert_eq!(log.count(g, "contact_begin"), 2, "ground hears both balls: {:?}", log.by_entity);
+    assert_eq!(log.count(quiet, "contact_begin"), 0, "signals: false silences that entity");
+    let d = log.last(ball, "contact_begin").unwrap();
+    assert_eq!(ent(&d["other"]), g);
+    let n = v2(&d["normal"]);
+    assert!(n[1] < -0.99, "normal points from the ball to the ground: {d}");
+    let p = v2(&d["point"]);
+    assert!(p[1].abs() < 0.05 && p[0].abs() < 0.05, "contact point at the ball's bottom: {d}");
+    assert!(f(&d["impulse"]) >= 0.0);
+    let dg = log.last(g, "contact_begin").unwrap();
+    assert!(v2(&dg["normal"])[1] > 0.99, "ground's normal points up to the ball: {dg}");
+
+    // Despawning a touching body sends contact_end (removed: true) to the survivor.
+    app.call("entity.despawn", json!({"entity": ball})).unwrap();
+    run(&mut app, 1);
+    let log = signals(&app);
+    assert_eq!(log.count(g, "contact_end"), 1, "{:?}", log.by_entity);
+    let end = log.last(g, "contact_end").unwrap();
+    assert_eq!(ent(&end["other"]), ball);
+    assert_eq!(end["removed"], json!(true));
+    assert_eq!(log.count(ball, "contact_end"), 0, "dead entities get no signals");
+}
+
+#[test]
+fn sensor_signals_enter_and_exit() {
+    let mut app = app();
+    ground(&mut app);
+    let zone = spawn(
+        &mut app,
+        "zone",
+        json!({"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [1.0, 0.5]}}, "sensor": true}}),
+    );
+    let ball = spawn(
+        &mut app,
+        "ball",
+        json!({"core.Transform2D": {"pos": [0.0, 5.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.2}}}}),
+    );
+    run(&mut app, 120);
+    let log = signals(&app);
+    for (e, other) in [(zone, ball), (ball, zone)] {
+        assert_eq!(log.count(e, "sensor_enter"), 1, "{:?}", log.by_entity);
+        assert_eq!(log.count(e, "sensor_exit"), 1, "{:?}", log.by_entity);
+        assert_eq!(ent(&log.last(e, "sensor_exit").unwrap()["other"]), other);
+    }
+    // The sensor never pushed: the ball fell through to the ground.
+    assert!((pos(&app, ball)[1] - 0.2).abs() < 0.02);
+
+    // A kinematic body (e.g. a character) walking through a fixed trigger is detected too.
+    let walker = spawn(
+        &mut app,
+        "walker",
+        json!({"core.Transform2D": {"pos": [-3.0, 3.0]}, "physics.RigidBody": {"kind": "kinematic_velocity"},
+               "physics.Velocity": {"linvel": [3.0, 0.0]}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.3, 0.3]}}}}),
+    );
+    run(&mut app, 120);
+    let log = signals(&app);
+    assert_eq!(log.count(walker, "sensor_enter"), 1, "{:?}", log.by_entity);
+    assert_eq!(log.count(walker, "sensor_exit"), 1, "{:?}", log.by_entity);
+    assert_eq!(log.count(zone, "sensor_enter"), 2);
+}
+
+// ------------------------------------------------------------------------------------ queries
+
+#[test]
+fn raycast_query_point_and_aabb() {
+    let mut app = app();
+    let g = ground(&mut app);
+    let b = crate_at(&mut app, "box", 0.0, 0.5);
+    let s = spawn(
+        &mut app,
+        "zone",
+        json!({"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}, "sensor": true, "layer": 4}}),
+    );
+    run(&mut app, 1);
+    let r = app.call("physics.raycast", json!({"origin": [0.0, 10.0], "dir": [0.0, -2.0]})).unwrap();
+    let hit = &r["hit"];
+    assert_eq!(ent(&hit["entity"]), b, "{r}");
+    assert!((v2(&hit["point"])[1] - 1.0).abs() < 1e-3 && (f(&hit["distance"]) - 9.0).abs() < 1e-3, "{r}");
+    let n = v2(&hit["normal"]);
+    assert!(n[0].abs() < 1e-6 && (n[1] - 1.0).abs() < 1e-6, "{r}");
+    assert!(r.get("hits").is_none());
+    // exclude + all + sensors.
+    let r = app
+        .call("physics.raycast", json!({"origin": [0.0, 10.0], "dir": [0.0, -1.0], "exclude": [b], "all": true, "include_sensors": true}))
+        .unwrap();
+    let hits: Vec<Entity> = r["hits"].as_array().unwrap().iter().map(|h| ent(&h["entity"])).collect();
+    assert_eq!(hits, vec![s, g], "{r}");
+    assert_eq!(r["hits"][0]["sensor"], json!(true));
+    // mask: only layer 4 (the sensor), sensors excluded by default → nothing.
+    let r = app.call("physics.raycast", json!({"origin": [0.0, 10.0], "dir": [0.0, -1.0], "mask": 4})).unwrap();
+    assert!(r["hit"].is_null(), "{r}");
+    // max_dist too short.
+    let r = app.call("physics.raycast", json!({"origin": [0.0, 10.0], "dir": [0.0, -1.0], "max_dist": 5.0})).unwrap();
+    assert!(r["hit"].is_null());
+
+    let r = app.call("physics.query_point", json!({"point": [0.1, 0.5]})).unwrap();
+    assert_eq!(r["count"], json!(1));
+    assert_eq!(ent(&r["hits"][0]["entity"]), b);
+    let r = app.call("physics.query_point", json!({"point": [0.0, 3.0]})).unwrap();
+    assert_eq!(ent(&r["hits"][0]["entity"]), s, "sensors included by default for point queries");
+    let r = app.call("physics.query_point", json!({"point": [0.0, 3.0], "include_sensors": false})).unwrap();
+    assert_eq!(r["count"], json!(0));
+
+    let r = app.call("physics.query_aabb", json!({"min": [-0.2, 0.9], "max": [0.2, 2.6]})).unwrap();
+    let es: Vec<Entity> = r["hits"].as_array().unwrap().iter().map(|h| ent(&h["entity"])).collect();
+    assert_eq!(es, vec![b, s], "{r}");
+    // Exact vs bounding box: box corner region outside the circle but inside its AABB.
+    let r = app.call("physics.query_aabb", json!({"min": [0.42, 3.42], "max": [0.5, 3.5], "include_sensors": true})).unwrap();
+    assert_eq!(r["count"], json!(0), "{r}");
+    let r = app.call("physics.query_aabb", json!({"min": [0.42, 3.42], "max": [0.5, 3.5], "exact": false})).unwrap();
+    assert_eq!(r["count"], json!(1), "{r}");
+}
+
+#[test]
+fn queries_use_current_body_poses() {
+    let mut app = app();
+    let b = crate_at(&mut app, "box", 0.0, 0.0);
+    zero_g(&mut app);
+    run(&mut app, 1);
+    app.call("physics.set_velocity", json!({"entity": b, "linvel": [60.0, 0.0]})).unwrap();
+    run(&mut app, 1);
+    // After one step the box is at x = 1; the query must see it there.
+    let r = app.call("physics.query_point", json!({"point": [1.0, 0.0]})).unwrap();
+    assert_eq!(r["count"], json!(1), "{r}");
+    let r = app.call("physics.query_point", json!({"point": [-0.4, 0.0]})).unwrap();
+    assert_eq!(r["count"], json!(0), "{r}");
+}
+
+// ------------------------------------------------------------------------------------ mutations
+
+#[test]
+fn apply_impulse_set_velocity_set_gravity() {
+    let mut app = app();
+    zero_g(&mut app);
+    let b = spawn(
+        &mut app,
+        "box",
+        json!({"physics.RigidBody": {}, "physics.Velocity": {}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.5, 0.5]}}}}),
+    );
+    // Works on an entity spawned this tick (the method syncs first).
+    let r = app.call("physics.apply_impulse", json!({"entity": b, "impulse": [2.0, 0.0]})).unwrap();
+    assert_eq!(v2(&r["linvel"]), [2.0, 0.0], "1 kg box: dv = impulse: {r}");
+    assert_eq!(app.world.get_cloned::<gv_physics::Velocity>(b).unwrap().linvel, [2.0, 0.0], "Velocity mirrored");
+    run(&mut app, 30);
+    assert!((pos(&app, b)[0] - 1.0).abs() < 1e-3, "{:?}", pos(&app, b));
+    // Off-centre impulse spins it; angular impulse alone too.
+    // Box centre at x = 1: an upward impulse 0.5 m to its right spins it CCW (+0.5 / (1/6) = 3).
+    let r = app.call("physics.apply_impulse", json!({"entity": b, "impulse": [0.0, 1.0], "point": [1.5, 0.0]})).unwrap();
+    assert!((f(&r["angvel"]) - 3.0).abs() < 1e-3, "{r}");
+    let r = app.call("physics.apply_impulse", json!({"entity": b, "angular_impulse": 1.0})).unwrap();
+    assert!((f(&r["angvel"]) - 9.0).abs() < 1e-3, "angular impulse 1 adds 6 rad/s: {r}");
+    let r = app.call("physics.set_velocity", json!({"entity": b, "linvel": [0.0, 0.0], "angvel": 0.0})).unwrap();
+    assert_eq!(v2(&r["linvel"]), [0.0, 0.0]);
+    run(&mut app, 10);
+    let p = pos(&app, b);
+    let r = app.call("physics.set_gravity", json!({"gravity": [0.0, -9.81]})).unwrap();
+    assert_eq!(v2(&r["previous"]), [0.0, 0.0]);
+    run(&mut app, 30);
+    assert!(pos(&app, b)[1] < p[1] - 1.0, "gravity applies");
+}
+
+#[test]
+fn set_gravity_wakes_sleeping_bodies() {
+    let mut app = app();
+    ground(&mut app);
+    let b = crate_at(&mut app, "box", 0.0, 0.5);
+    run(&mut app, 300);
+    assert_eq!(body(&mut app, b)["sleeping"], json!(true));
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 9.81]})).unwrap();
+    run(&mut app, 30);
+    assert!(pos(&app, b)[1] > 1.0, "{:?}", pos(&app, b));
+}
+
+#[test]
+fn joints_motors_and_limits() {
+    let mut app = app();
+    let g = ground(&mut app);
+    let wheel = spawn(
+        &mut app,
+        "wheel",
+        json!({"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
+    );
+    let axle = spawn(&mut app, "axle", json!({"physics.Joint": {"a": g, "b": wheel, "kind": {"revolute": {"anchor_a": [0.0, 3.5]}}}}));
+    let slider = spawn(
+        &mut app,
+        "slider",
+        json!({"core.Transform2D": {"pos": [5.0, 2.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.3, 0.3]}}}}),
+    );
+    let rail = spawn(
+        &mut app,
+        "rail",
+        json!({"physics.Joint": {"a": g, "b": slider, "kind": {"prismatic": {"axis": [1.0, 0.0], "anchor_a": [5.0, 2.5], "limits": [0.0, 1.0]}}}}),
+    );
+    run(&mut app, 30);
+    // Revolute: the wheel hangs on its axle (does not fall).
+    assert!(dist(pos(&app, wheel), [0.0, 3.0]) < 1e-3);
+    let j = app.call("physics.joint", json!({"joint": axle})).unwrap();
+    assert_eq!(j["active"], json!(true), "{j}");
+    assert!(j["motor"].is_null());
+    let m = app.call("physics.joint_motor", json!({"joint": axle, "target_vel": 3.0})).unwrap();
+    assert_eq!(m["motor"]["target_vel"], json!(3.0));
+    assert_eq!(m["motor"]["damping"], json!(gv_physics::DEFAULT_MOTOR_DAMPING));
+    // The component was edited (it is the source of truth).
+    let comp: gv_physics::Joint = app.world.get_cloned(axle).unwrap();
+    assert_eq!(comp.motor().unwrap().target_vel, 3.0);
+    run(&mut app, 60);
+    let j = app.call("physics.joint", json!({"joint": axle})).unwrap();
+    assert!((f(&j["velocity"]) - 3.0).abs() < 0.05, "{j}");
+    // Servo to an angle.
+    app.call("physics.joint_motor", json!({"joint": axle, "target_vel": 0.0, "target_pos": 1.0, "stiffness": 200.0, "damping": 30.0}))
+        .unwrap();
+    run(&mut app, 180);
+    let j = app.call("physics.joint", json!({"joint": axle})).unwrap();
+    assert!((f(&j["position"]) - 1.0).abs() < 0.05, "servo reached 1 rad: {j}");
+    // Remove the motor.
+    let r = app.call("physics.joint_motor", json!({"joint": axle, "remove": true})).unwrap();
+    assert!(r["motor"].is_null());
+
+    // Prismatic: driven past its upper limit, it stops at 1 m.
+    app.call("physics.joint_motor", json!({"joint": rail, "target_vel": 2.0, "max_force": 100.0})).unwrap();
+    run(&mut app, 120);
+    let j = app.call("physics.joint", json!({"joint": rail})).unwrap();
+    assert!((f(&j["position"]) - 1.0).abs() < 0.02, "{j}");
+    assert!((pos(&app, slider)[0] - 6.0).abs() < 0.02 && (pos(&app, slider)[1] - 2.0).abs() < 0.01, "{:?}", pos(&app, slider));
+    assert_eq!(j["limits"], json!([0.0, 1.0]));
+    assert_eq!(j["kind"], json!("prismatic"));
+    // Breaking the joint: despawn its entity; the slider falls.
+    app.call("entity.despawn", json!({"entity": rail})).unwrap();
+    run(&mut app, 60);
+    assert!(pos(&app, slider)[1] < 0.5);
+    assert_eq!(app.call("physics.stats", json!({})).unwrap()["joints"], json!(1));
+}
+
+#[test]
+fn joint_errors_are_reported_and_heal() {
+    let mut app = app();
+    let g = ground(&mut app);
+    let thing = spawn(&mut app, "thing", json!({"core.Transform2D": {"pos": [0.0, 2.0]}}));
+    let j = spawn(&mut app, "j", json!({"physics.Joint": {"a": g, "b": thing, "kind": {"fixed": {"anchor_a": [0.0, 2.5]}}}}));
+    let same = spawn(&mut app, "same", json!({"physics.Joint": {"a": g, "b": g, "kind": {"fixed": {}}}}));
+    let zero_axis =
+        spawn(&mut app, "zero_axis", json!({"physics.Joint": {"a": g, "b": thing, "kind": {"prismatic": {"axis": [0.0, 0.0]}}}}));
+    run(&mut app, 1);
+    let info = app.call("physics.joint", json!({"joint": j})).unwrap();
+    assert_eq!(info["active"], json!(false));
+    assert!(info["error"].as_str().unwrap().contains("no physics body"), "{info}");
+    let stats = app.call("physics.stats", json!({})).unwrap();
+    assert_eq!(stats["joint_errors"].as_array().unwrap().len(), 3, "{stats}");
+    assert!(app.call("physics.joint", json!({"joint": same})).unwrap()["error"].as_str().unwrap().contains("same entity"));
+    // Give `thing` a body: the joints become active (the zero axis one still errors).
+    app.call(
+        "entity.set",
+        json!({"entity": thing, "components": {"physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.3}}}}}),
+    )
+    .unwrap();
+    run(&mut app, 30);
+    assert_eq!(app.call("physics.joint", json!({"joint": j})).unwrap()["active"], json!(true));
+    let z = app.call("physics.joint", json!({"joint": zero_axis})).unwrap();
+    assert!(z["error"].as_str().unwrap().contains("axis"), "{z}");
+    // Fixed joint holds it in place.
+    assert!(dist(pos(&app, thing), [0.0, 2.0]) < 1e-2, "{:?}", pos(&app, thing));
+}
+
+#[test]
+fn asset_colliders_error_then_heal() {
+    let mut app = app();
+    zero_g(&mut app);
+    let e = spawn(
+        &mut app,
+        "part",
+        json!({"physics.RigidBody": {}, "physics.Collider": {"shape": {"asset": {"path": "test:/missing.gvcol"}}}}),
+    );
+    run(&mut app, 1);
+    let b = body(&mut app, e);
+    assert_eq!(b["collider"]["status"], json!("error"), "{b}");
+    assert!(b["collider"]["message"].as_str().unwrap().contains("missing.gvcol"), "{b}");
+    let stats = app.call("physics.stats", json!({})).unwrap();
+    assert_eq!(stats["collider_errors"].as_array().unwrap().len(), 1);
+    // The asset appears (late insert / hot load): the collider is built at the next sync.
+    app.world
+        .runtime_mut::<gv_assets::Assets>()
+        .unwrap()
+        .insert_collider("test:/missing.gvcol", gv_assets::Collider2D { convex_parts: ring_parts(1.0, 1.4), ..Default::default() })
+        .unwrap();
+    run(&mut app, 1);
+    let b = body(&mut app, e);
+    assert_eq!(b["collider"]["status"], json!("ready"), "{b}");
+    // Ring area = 8 trapezoids between r=1 and r=1.4 octagons: 2*sqrt(2)*(1.96-1).
+    let area = 2.0 * 2f32.sqrt() * (1.96 - 1.0);
+    assert!((f(&b["mass"]) - area).abs() < 1e-3, "{b}");
+    // The hole is real: the ring's centre is empty.
+    let r = app.call("physics.query_point", json!({"point": [0.0, 0.0]})).unwrap();
+    assert_eq!(r["count"], json!(0));
+    let r = app.call("physics.query_point", json!({"point": [1.2, 0.0]})).unwrap();
+    assert_eq!(r["count"], json!(1));
+}
+
+#[test]
+fn contacts_and_debug_shapes() {
+    let mut app = app();
+    let g = ground(&mut app);
+    let a = crate_at(&mut app, "a", 0.0, 0.5);
+    let pill = spawn(
+        &mut app,
+        "pill",
+        json!({"core.Transform2D": {"pos": [3.0, 1.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"capsule": {"half_height": 0.5, "radius": 0.5}}}}),
+    );
+    let far = spawn(
+        &mut app,
+        "far",
+        json!({"core.Transform2D": {"pos": [40.0, 0.5]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
+    );
+    let w = spawn(
+        &mut app,
+        "w",
+        json!({"physics.Joint": {"a": a, "b": pill, "kind": {"revolute": {"anchor_a": [1.5, 0.0], "anchor_b": [-1.5, -0.5]}}}}),
+    );
+    run(&mut app, 30);
+    let c = app.call("physics.contacts", json!({})).unwrap();
+    let pairs: Vec<(Entity, Entity)> = c["contacts"].as_array().unwrap().iter().map(|p| (ent(&p["a"]), ent(&p["b"]))).collect();
+    assert!(pairs.contains(&(g, a)) && pairs.contains(&(g, far)), "{c}");
+    let c = app.call("physics.contacts", json!({"entity": a})).unwrap();
+    let first = &c["contacts"][0];
+    assert_eq!(ent(&first["a"]), a, "the requested entity is always `a`: {c}");
+    assert!(v2(&first["normal"])[1] < -0.99, "normal points from a (box) to b (ground): {c}");
+    assert!(f(&first["impulse"]) > 0.0);
+    let c = app.call("physics.contacts", json!({"limit": 1})).unwrap();
+    assert_eq!(c["truncated"], json!(true));
+
+    let d = app.call("physics.debug_shapes", json!({})).unwrap();
+    assert_eq!(d["count"], json!(4));
+    let shapes = d["shapes"].as_array().unwrap();
+    let of = |e: Entity| shapes.iter().find(|s| ent(&s["entity"]) == e).unwrap().clone();
+    assert_eq!(of(a)["outlines"][0]["type"], json!("polyline"));
+    assert_eq!(of(a)["outlines"][0]["points"].as_array().unwrap().len(), 4);
+    assert_eq!(of(far)["outlines"][0]["type"], json!("circle"));
+    assert_eq!(of(pill)["outlines"][0]["closed"], json!(true));
+    assert_eq!(of(g)["body"], json!("fixed"));
+    let joints = d["joints"].as_array().unwrap();
+    assert_eq!(joints.len(), 1);
+    assert_eq!(ent(&joints[0]["joint"]), w);
+    // Region filter.
+    let d = app.call("physics.debug_shapes", json!({"min": [35.0, -5.0], "max": [45.0, 5.0]})).unwrap();
+    let es: Vec<Entity> = d["shapes"].as_array().unwrap().iter().map(|s| ent(&s["entity"])).collect();
+    assert_eq!(es, vec![g, far]);
+    assert!(d["joints"].as_array().unwrap().is_empty());
+    let d = app.call("physics.debug_shapes", json!({"limit": 2})).unwrap();
+    assert_eq!(d["truncated"], json!(true));
+}
+
+#[test]
+fn stats_and_perf_counters() {
+    let mut app = app();
+    ground(&mut app);
+    crate_at(&mut app, "a", 0.0, 0.5);
+    run(&mut app, 10);
+    let s = app.call("physics.stats", json!({})).unwrap();
+    assert_eq!(s["bodies"], json!(2));
+    assert_eq!(s["colliders"], json!(2));
+    assert_eq!(s["steps"], json!(10));
+    assert_eq!(s["by_kind"]["dynamic"], json!(1));
+    assert_eq!(s["by_kind"]["fixed"], json!(1));
+    assert_eq!(s["rapier"], json!("0.36.1"));
+    assert!(s["timing"]["step_ms"]["avg"].as_f64().unwrap() >= 0.0);
+    let perf = app.call("perf.stats", json!({})).unwrap().to_string();
+    for k in ["physics.step", "physics.bodies", "physics.awake"] {
+        assert!(perf.contains(k), "perf.stats lacks {k}: {perf}");
+    }
+}
+
+// ------------------------------------------------------------------------------------ API errors
+
+#[test]
+fn api_errors_are_structured_with_hints() {
+    let mut app = app();
+    let g = ground(&mut app);
+    let b = crate_at(&mut app, "box", 0.0, 0.5);
+    let plain = spawn(&mut app, "plain", json!({"core.Transform2D": {"pos": [0.0, 0.0]}}));
+    let fixed_joint = spawn(&mut app, "fj", json!({"physics.Joint": {"a": g, "b": b, "kind": {"fixed": {}}}}));
+    let dead = spawn(&mut app, "dead", json!({}));
+    app.call("entity.despawn", json!({"entity": dead})).unwrap();
+    // Read-only methods never sync: a body spawned this tick does not exist yet.
+    let e = fails(&mut app, "physics.body", json!({"entity": b}), codes::BAD_STATE);
+    assert!(e.data["hint"].as_str().unwrap().contains("sim.step"), "not created yet → step hint: {e}");
+
+    // Params: unknown fields, bad values, missing fields.
+    fails(&mut app, "physics.raycast", json!({"origin": [0.0, 0.0], "dir": [0.0, -1.0], "maxdist": 3.0}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.raycast", json!({"origin": [0.0, 0.0]}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.raycast", json!({"origin": [0.0, 0.0], "dir": [0.0, 0.0]}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.raycast", json!({"origin": [0.0, 0.0], "dir": [0.0, -1.0], "max_dist": -1.0}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.raycast", json!({"origin": [0.0, 0.0], "dir": [0.0, -1.0], "mask": 0}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.query_aabb", json!({"min": [1.0, 0.0], "max": [0.0, 1.0]}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.query_point", json!({"point": [0.0]}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.debug_shapes", json!({"min": [0.0, 0.0]}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.debug_shapes", json!({"limit": 0}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.contacts", json!({"limit": 0}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.set_gravity", json!({}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.stats", json!({"verbose": true}), codes::INVALID_PARAMS);
+
+    // Entities: dead, not physical, wrong kind.
+    fails(&mut app, "physics.apply_impulse", json!({"entity": dead, "impulse": [1.0, 0.0]}), codes::NOT_FOUND);
+    fails(&mut app, "physics.body", json!({"entity": dead}), codes::NOT_FOUND);
+    fails(&mut app, "physics.contacts", json!({"entity": dead}), codes::NOT_FOUND);
+    fails(&mut app, "physics.apply_impulse", json!({"entity": plain, "impulse": [1.0, 0.0]}), codes::BAD_STATE);
+    fails(&mut app, "physics.apply_impulse", json!({"entity": g, "impulse": [1.0, 0.0]}), codes::BAD_STATE);
+    fails(&mut app, "physics.apply_impulse", json!({"entity": b}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.set_velocity", json!({"entity": b}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.set_velocity", json!({"entity": g, "linvel": [1.0, 0.0]}), codes::BAD_STATE);
+    fails(&mut app, "physics.body", json!({"entity": plain}), codes::BAD_STATE);
+    fails(&mut app, "physics.contacts", json!({"entity": plain}), codes::BAD_STATE);
+
+    // Joints.
+    fails(&mut app, "physics.joint", json!({"joint": b}), codes::BAD_STATE);
+    fails(&mut app, "physics.joint_motor", json!({"joint": b, "target_vel": 1.0}), codes::BAD_STATE);
+    fails(&mut app, "physics.joint_motor", json!({"joint": fixed_joint, "target_vel": 1.0}), codes::UNSUPPORTED);
+    fails(&mut app, "physics.joint_motor", json!({"joint": fixed_joint}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.joint_motor", json!({"joint": fixed_joint, "remove": true, "target_vel": 1.0}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.joint_motor", json!({"joint": dead, "target_vel": 1.0}), codes::NOT_FOUND);
+    fails(&mut app, "physics.joint_motor", json!({"joint": fixed_joint, "stiffness": -1.0}), codes::INVALID_PARAMS);
+
+    // Nothing above changed the simulation.
+    run(&mut app, 1);
+    assert!(app.last_panic.is_none());
+}
+
+#[test]
+fn api_methods_are_registered_with_schemas() {
+    let app = app();
+    let expect = [
+        ("physics.raycast", false),
+        ("physics.query_point", false),
+        ("physics.query_aabb", false),
+        ("physics.apply_impulse", true),
+        ("physics.set_velocity", true),
+        ("physics.set_gravity", true),
+        ("physics.joint_motor", true),
+        ("physics.joint", false),
+        ("physics.contacts", false),
+        ("physics.body", false),
+        ("physics.stats", false),
+        ("physics.debug_shapes", false),
+    ];
+    for (name, mutates) in expect {
+        let info = app.api.info(name).unwrap_or_else(|| panic!("{name} not registered"));
+        assert_eq!(info.mutates, mutates, "{name}");
+        assert!(info.scriptable, "{name} should be callable from Lua");
+        assert!(!info.summary.is_empty());
+        let schema = info.params.to_string();
+        assert!(schema.contains("\"additionalProperties\":false"), "{name}: params must deny unknown fields: {schema}");
+        if let Some(props) = info.params.get("properties").and_then(Value::as_object) {
+            for (field, s) in props {
+                assert!(
+                    s.get("description").is_some() || s.get("$ref").is_some() || s.get("allOf").is_some(),
+                    "{name}.{field} lacks a doc comment: {s}"
+                );
+            }
+        }
+    }
+    // Components and the resource are registered by NAME with docs.
+    for n in ["physics.RigidBody", "physics.Velocity", "physics.Collider", "physics.MassProps", "physics.Joint"] {
+        let info = app.world.registry().info(n).unwrap_or_else(|| panic!("{n} not registered"));
+        assert!(!info.doc.is_empty(), "{n} has no doc");
+    }
+    assert!(app.world.registry().resource_info("physics.World").is_some());
+    let e = app.world.resource_json("physics.World").expect_err("physics.World is opaque");
+    assert!(e.to_string().contains("opaque"));
+}
