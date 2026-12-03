@@ -5,8 +5,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+build = "build.rs"
 
 [dependencies]
 gv_core.workspace = true
 sokol.workspace = true
 log.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

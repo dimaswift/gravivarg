@@ -1,0 +1,68 @@
+// gv_platform web glue (emscripten --js-library). Linked by apps/gravivarg/build.rs via
+// crates/gv_platform/web_link_args.rs (every crates/*/js/*.js file is linked the same way).
+//
+// Rules for engine JS libraries:
+//  * Rust -> JS: functions declared here are imported by `unsafe extern "C"` blocks in Rust.
+//  * JS -> Rust: call exported Rust `#[unsafe(no_mangle)] extern "C"` fns as `_name(...)`, and
+//    list them in the caller's `__deps` so emcc exports them (no EXPORTED_FUNCTIONS needed).
+//  * Never cache HEAPU8 across a call into wasm (memory growth replaces the buffer).
+//  * Never call exit() synchronously from code that Rust called (it throws through Rust
+//    frames and aborts); defer with setTimeout as gv_platform_exit does.
+//  * Page shell hooks are optional `Module.gv*` callbacks (web/index.html defines them), so
+//    the same build also runs under node (tests, nogpu) where there is no document.
+addToLibrary({
+  $GVPlatform: { visible: true, hooked: false },
+
+  gv_platform_init__deps: ['$GVPlatform', 'gv_platform_on_visibility'],
+  gv_platform_init: () => {
+    if (GVPlatform.hooked || typeof document == 'undefined') return;
+    GVPlatform.hooked = true;
+    GVPlatform.visible = document.visibilityState != 'hidden';
+    document.addEventListener('visibilitychange', () => {
+      const v = document.visibilityState != 'hidden';
+      if (v == GVPlatform.visible) return;
+      GVPlatform.visible = v;
+      try { _gv_platform_on_visibility(v ? 1 : 0); } catch (e) { console.error('gv_platform_on_visibility:', e); }
+    });
+  },
+
+  // Copy location.search (UTF-8, NUL-terminated) into buf if it fits; returns its byte length.
+  gv_platform_url_query__deps: ['$stringToUTF8', '$lengthBytesUTF8'],
+  gv_platform_url_query: (buf, cap) => {
+    const q = (typeof location != 'undefined' && location.search) ? location.search : '';
+    const n = lengthBytesUTF8(q);
+    if (buf && cap > n) stringToUTF8(q, buf, cap);
+    return n;
+  },
+
+  gv_platform_page_visible: () =>
+    (typeof document == 'undefined' || document.visibilityState != 'hidden') ? 1 : 0,
+
+  gv_platform_set_status__deps: ['$UTF8ToString'],
+  gv_platform_set_status: (ptr, len) => {
+    const s = UTF8ToString(ptr, len);
+    if (Module['gvStatus']) Module['gvStatus'](s);
+  },
+
+  gv_platform_set_progress: (p) => {
+    if (Module['gvProgress']) Module['gvProgress'](p);
+  },
+
+  gv_platform_ready: () => {
+    if (Module['gvReady']) Module['gvReady']();
+  },
+
+  gv_platform_error__deps: ['$UTF8ToString'],
+  gv_platform_error: (ptr, len) => {
+    const s = UTF8ToString(ptr, len);
+    if (Module['gvError']) Module['gvError'](s); else console.error(s);
+  },
+
+  // Engine finished: notify the page from a fresh task (never exit() inside a Rust callback).
+  gv_platform_exit: (code) => {
+    setTimeout(() => {
+      if (Module['gvExit']) Module['gvExit'](code);
+      else if (code != 0) console.error('gravivarg exited with code ' + code);
+    }, 0);
+  },
+});
