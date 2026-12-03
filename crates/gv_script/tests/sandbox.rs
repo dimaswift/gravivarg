@@ -207,6 +207,7 @@ fn eval_results_and_error_shapes() {
     // Errors from gv.* carry the engine's error (code, hint, suggestions).
     let err = app.call("script.eval", json!({"code": "gv.get('0v0', 'core.Transfrom2D')"})).unwrap_err();
     let msg = err.data["message"].as_str().unwrap();
+    assert!(msg.starts_with("eval:1: gv.get: "), "location first: {msg}");
     assert!(msg.contains("unknown component 'core.Transfrom2D'") && msg.contains("core.Transform2D"), "{msg}");
     let err = app.call("script.eval", json!({"code": "gv.set('99v0', 'core.Transform2D', {pos = {0, 0}})"})).unwrap_err();
     assert!(err.data["message"].as_str().unwrap().contains("99v0"), "{err}");

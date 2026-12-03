@@ -42,6 +42,38 @@ const MAX_DEPTH: u32 = 64;
 pub(crate) fn to_json(lua: &Lua, v: Value) -> LuaResult<Json> {
     json_of(&v, &lua.array_metatable(), 0)
 }
+/// [`to_json`] with the array marker metatable already at hand (hot path).
+pub(crate) fn to_json_with(v: &Value, array_mt: &Table) -> LuaResult<Json> {
+    json_of(v, array_mt, 0)
+}
+
+/// JSON → Lua without serde (hot path: vars, signal data). Arrays get the array marker
+/// metatable (so `[]` stays an array), null becomes nil.
+pub(crate) fn json_to_lua(lua: &Lua, v: &Json, array_mt: &Table) -> LuaResult<Value> {
+    Ok(match v {
+        Json::Null => Value::Nil,
+        Json::Bool(b) => Value::Boolean(*b),
+        Json::Number(n) => Value::Number(n.as_f64().unwrap_or(0.0)),
+        Json::String(s) => Value::String(lua.create_string(s)?),
+        Json::Array(a) => {
+            let t = lua.create_table_with_capacity(a.len(), 0)?;
+            for (i, x) in a.iter().enumerate() {
+                t.raw_set(i + 1, json_to_lua(lua, x, array_mt)?)?;
+            }
+            t.set_metatable(Some(array_mt.clone()))?;
+            Value::Table(t)
+        }
+        Json::Object(m) => Value::Table(map_to_lua(lua, m, array_mt)?),
+    })
+}
+/// A JSON object (e.g. `Vars`) → Lua table.
+pub(crate) fn map_to_lua(lua: &Lua, m: &serde_json::Map<String, Json>, array_mt: &Table) -> LuaResult<Table> {
+    let t = lua.create_table_with_capacity(0, m.len())?;
+    for (k, x) in m {
+        t.raw_set(k.as_str(), json_to_lua(lua, x, array_mt)?)?;
+    }
+    Ok(t)
+}
 
 fn json_number(n: f64) -> Json {
     if n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 && !(n == 0.0 && n.is_sign_negative()) {
@@ -73,11 +105,14 @@ fn json_of_table(t: &Table, array_mt: &Table, depth: u32) -> LuaResult<Json> {
     let mut fields: std::collections::BTreeMap<String, Json> = std::collections::BTreeMap::new();
     for pair in t.pairs::<Value, Value>() {
         let (k, v) = pair?;
+        // (mlua::Integer is i64 natively and i32 in wasm: compare as f64.)
         let index = match &k {
-            Value::Integer(i) if *i >= 1 && *i <= i32::MAX as i64 => Some(*i as usize),
-            Value::Number(n) if *n >= 1.0 && n.fract() == 0.0 && *n <= i32::MAX as f64 => Some(*n as usize),
+            Value::Integer(i) => Some(*i as f64),
+            Value::Number(n) => Some(*n),
             _ => None,
-        };
+        }
+        .filter(|n| *n >= 1.0 && n.fract() == 0.0 && *n <= i32::MAX as f64)
+        .map(|n| n as usize);
         let jv = json_of(&v, array_mt, depth + 1)?;
         match (index, &k) {
             (Some(i), _) => items.push((i, jv)),
@@ -412,7 +447,7 @@ pub(crate) fn install(lua: &Lua, g: &Table, host: Rc<Host>) -> LuaResult<()> {
         "random",
         lua.create_function(move |_, (m, n): (Option<f64>, Option<f64>)| {
             mutation_ok(&h, "math.random")?;
-            let r = h.with_app("math.random", |app| {
+            h.with_app("math.random", |app| {
                 let mut rng = app.world.resource_mut::<Rng>();
                 match (m, n) {
                     (None, _) => Ok(math::rng_f64(&mut rng)),
@@ -424,8 +459,7 @@ pub(crate) fn install(lua: &Lua, g: &Table, host: Rc<Host>) -> LuaResult<()> {
                         .and_then(|(m, n)| math::rng_int(&mut rng, m, n).map_err(|e| rt(format!("math.random: {e}"))))
                         .map(|v| v as f64),
                 }
-            })?;
-            r
+            })?
         })?,
     )?;
     let h = host.clone();

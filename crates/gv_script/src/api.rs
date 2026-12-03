@@ -1,6 +1,6 @@
 //! `script.*` API methods (agents, tests, and — where scriptable — Lua via gv.call).
 use crate::{
-    bindings::{to_json, to_lua},
+    bindings::{map_to_lua, to_json},
     component::{ModState, Mods, Script, Vars},
     diag::{ErrorKind, ScriptDiag, ScriptError},
     runtime::{self, ChunkState, with_vm},
@@ -181,7 +181,7 @@ fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiErr
             t.raw_set("entity", e.to_string()).map_err(le)?;
             if let Some(s) = &script {
                 t.raw_set("src", s.src.as_str()).map_err(le)?;
-                t.raw_set("vars", to_lua(&lua, &s.vars).map_err(le)?).map_err(le)?;
+                t.raw_set("vars", map_to_lua(&lua, &s.vars.0, &vm.array_mt).map_err(le)?).map_err(le)?;
             }
             (parent, Some(t), script.map(|s| s.src))
         }

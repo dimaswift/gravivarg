@@ -1,10 +1,10 @@
 //! Systems: hook dispatch for entity scripts and mods, signal delivery, source prefetch, hot
 //! reload. Everything here runs with the VM checked out of the world ([`with_vm`]).
 use crate::{
-    bindings::{to_json, to_lua},
+    bindings::{json_to_lua, map_to_lua, to_json_with},
     component::{Mods, Script, Settings, Vars},
     diag::{ChunkInfo, ErrorKind, ScriptDiag, ScriptError},
-    vm::{CallCtx, Chunk, Failure, Mode, ScriptVm, Slot},
+    vm::{CallCtx, Chunk, Failure, HookKind, ScriptVm, Slot},
 };
 use gv_assets::{AssetPath, Assets, LoadState, Priority};
 use gv_core::{App, Entity, Signal, Time};
@@ -156,7 +156,7 @@ fn ensure_mod_chunk(app: &mut App, vm: &mut ScriptVm, package: &str, src: &str) 
         Some(Slot::Failed { .. }) => return ChunkState::Failed,
         _ => {}
     }
-    compile_mod_src(app, vm, package, src).map_or_else(|_| ChunkState::Failed, |c| c)
+    compile_mod_src(app, vm, package, src).unwrap_or(ChunkState::Failed)
 }
 
 /// (Re)compile a mod main script. `Err` carries the failure (already recorded).
@@ -270,37 +270,26 @@ fn reenable_mod(app: &mut App, package: &str) {
 
 // ------------------------------------------------------------------------------------------ hook calls
 
-/// Extra hook arguments after `self`.
-pub(crate) fn args_of(self_t: Table, extra: Vec<Value>) -> MultiValue {
-    let mut v = Vec::with_capacity(extra.len() + 1);
-    v.push(Value::Table(self_t));
+fn lua_err(e: mlua::Error) -> Failure {
+    crate::vm::describe(&e)
+}
+
+/// Trampoline arguments: `(hook, who, src, vars, extra...)`.
+fn hook_args(hook: &Function, who: Value, src: &mlua::LuaString, vars: Table, extra: Vec<Value>) -> MultiValue {
+    let mut v = Vec::with_capacity(4 + extra.len());
+    v.push(Value::Function(hook.clone()));
+    v.push(who);
+    v.push(Value::String(src.clone()));
+    v.push(Value::Table(vars));
     v.extend(extra);
     MultiValue::from_vec(v)
 }
 
-/// Build `self` for an entity: `{entity, src, vars}`.
-fn entity_self(app: &App, vm: &ScriptVm, e: Entity, src: &str) -> Result<Table, Failure> {
-    let lua = &vm.lua;
-    let vars = {
-        let Some(s) = app.world.get::<Script>(e) else { return Err(Failure::new(ErrorKind::Runtime, "script component vanished")) };
-        to_lua(lua, &s.vars).map_err(|e| crate::vm::describe(&e))?
-    };
-    let t = lua.create_table_with_capacity(0, 3).map_err(|e| crate::vm::describe(&e))?;
-    (|| -> mlua::Result<()> {
-        t.raw_set("entity", e.to_string())?;
-        t.raw_set("src", src)?;
-        t.raw_set("vars", vars)
-    })()
-    .map_err(|e| crate::vm::describe(&e))?;
-    Ok(t)
-}
-
-/// `self.vars` (Lua) → JSON object.
-fn read_vars(vm: &ScriptVm, self_t: &Table) -> Result<Vars, Failure> {
-    let v: Value = self_t.raw_get("vars").map_err(|e| crate::vm::describe(&e))?;
+/// `self.vars` as returned by the trampoline → JSON object.
+fn read_vars(vm: &ScriptVm, v: Value) -> Result<Vars, Failure> {
     match v {
         Value::Nil => Ok(Vars::default()),
-        Value::Table(_) => match to_json(&vm.lua, v) {
+        Value::Table(_) => match to_json_with(&v, &vm.array_mt) {
             Ok(serde_json::Value::Object(m)) => Ok(Vars(m)),
             Ok(serde_json::Value::Array(a)) if a.is_empty() => Ok(Vars::default()),
             Ok(other) => {
@@ -317,8 +306,8 @@ fn short(v: &serde_json::Value) -> String {
     if s.len() > 60 { format!("{}...", &s[..s.floor_char_boundary(60)]) } else { s }
 }
 
-/// Run one entity hook; on failure the entity's script is disabled and the error recorded.
-/// Returns false on failure.
+/// Run one entity hook (`self = {entity, src, vars}`); `self.vars` is written back on success.
+/// On failure the entity's script is disabled and the error recorded. Returns false on failure.
 pub(crate) fn run_entity_hook(
     app: &mut App,
     vm: &mut ScriptVm,
@@ -331,10 +320,15 @@ pub(crate) fn run_entity_hook(
     let budget = app.world.resource::<Settings>().hook_budget;
     let t0 = gv_core::perf::now();
     let result = (|| {
-        let self_t = entity_self(app, vm, e, &chunk.src)?;
+        let args = {
+            let Some(s) = app.world.get::<Script>(e) else { return Err(Failure::new(ErrorKind::Runtime, "script component vanished")) };
+            let vars = map_to_lua(&vm.lua, &s.vars.0, &vm.array_mt).map_err(lua_err)?;
+            let who = Value::String(vm.lua.create_string(e.to_string()).map_err(lua_err)?);
+            hook_args(f, who, &chunk.src_lua, vars, extra)
+        };
         *vm.host.ctx.borrow_mut() = CallCtx { src: Some(chunk.src.clone()), entity: Some(e), package: None };
-        vm.call(app, Mode::Run, f, args_of(self_t.clone(), extra), budget)?;
-        let vars = read_vars(vm, &self_t)?;
+        let ret = vm.call_hook(app, HookKind::Entity, args, budget)?;
+        let vars = read_vars(vm, ret)?;
         if let Some(mut s) = app.world.get_mut::<Script>(e)
             && s.src == *chunk.src
         {
@@ -358,30 +352,23 @@ pub(crate) fn run_entity_hook(
     }
 }
 
-/// Run one mod hook (state in the `script.Mods` resource, found by package).
+/// Run one mod hook (`self = {package, src, vars}`, state in the `script.Mods` resource).
 fn run_mod_hook(app: &mut App, vm: &mut ScriptVm, package: &str, chunk: &Rc<Chunk>, hook: &str, f: &Function, extra: Vec<Value>) -> bool {
     let budget = app.world.resource::<Settings>().hook_budget;
     let t0 = gv_core::perf::now();
     let result = (|| {
-        let lua = &vm.lua;
-        let self_t = {
+        let args = {
             let mods = app.world.resource::<Mods>();
             let Some(m) = mods.mods.iter().find(|m| m.package == package) else {
                 return Err(Failure::new(ErrorKind::Runtime, format!("mod '{package}' vanished")));
             };
-            let vars = to_lua(lua, &m.vars).map_err(|e| crate::vm::describe(&e))?;
-            let t = lua.create_table_with_capacity(0, 3).map_err(|e| crate::vm::describe(&e))?;
-            (|| -> mlua::Result<()> {
-                t.raw_set("package", package)?;
-                t.raw_set("src", &*chunk.src)?;
-                t.raw_set("vars", vars)
-            })()
-            .map_err(|e| crate::vm::describe(&e))?;
-            t
+            let vars = map_to_lua(&vm.lua, &m.vars.0, &vm.array_mt).map_err(lua_err)?;
+            let who = Value::String(vm.lua.create_string(package).map_err(lua_err)?);
+            hook_args(f, who, &chunk.src_lua, vars, extra)
         };
         *vm.host.ctx.borrow_mut() = CallCtx { src: Some(chunk.src.clone()), entity: None, package: Some(package.into()) };
-        vm.call(app, Mode::Run, f, args_of(self_t.clone(), extra), budget)?;
-        let vars = read_vars(vm, &self_t)?;
+        let ret = vm.call_hook(app, HookKind::Mod, args, budget)?;
+        let vars = read_vars(vm, ret)?;
         if let Some(m) = app.world.resource_mut::<Mods>().mods.iter_mut().find(|m| m.package == package && m.src == *chunk.src) {
             m.vars = vars;
         }
@@ -489,7 +476,7 @@ pub(crate) fn dispatch(app: &mut App, vm: &mut ScriptVm, sig: &Signal) {
     if let Some(chunk) = entity_chunk(app, vm, sig.entity)
         && ensure_started(app, vm, sig.entity, &chunk)
     {
-        let data = to_lua(&vm.lua, &sig.data).unwrap_or(Value::Nil);
+        let data = json_to_lua(&vm.lua, &sig.data, &vm.array_mt).unwrap_or(Value::Nil);
         if let Some(f) = chunk.named(&sig.name) {
             run_entity_hook(app, vm, sig.entity, &chunk, &format!("on_{}", sig.name), &f, vec![data]);
         } else if let Some(f) = &chunk.on_signal {
@@ -507,7 +494,7 @@ pub(crate) fn dispatch(app: &mut App, vm: &mut ScriptVm, sig: &Signal) {
             Ok(vec![
                 Value::String(lua.create_string(sig.entity.to_string())?),
                 Value::String(lua.create_string(&*sig.name)?),
-                to_lua(lua, &sig.data)?,
+                json_to_lua(lua, &sig.data, &vm.array_mt)?,
             ])
         })();
         if let Ok(args) = args {

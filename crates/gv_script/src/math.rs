@@ -75,8 +75,8 @@ pub(crate) fn install(lua: &Lua, globals: &Table) -> LuaResult<()> {
         lua.create_function(|_, (x, base): (f64, Option<f64>)| {
             Ok(match base {
                 None => libm::log(x),
-                Some(b) if b == 2.0 => libm::log2(x),
-                Some(b) if b == 10.0 => libm::log10(x),
+                Some(2.0) => libm::log2(x),
+                Some(10.0) => libm::log10(x),
                 Some(b) => libm::log(x) / libm::log(b),
             })
         })?,

@@ -58,3 +58,28 @@ fn cost_per_scripted_entity_per_tick() {
     eprintln!("  lua memory with {N} wanderers: {} KiB", stats["memory_bytes"].as_u64().unwrap() / 1024);
     assert!(spinner < 500.0, "spinner costs {spinner} us per entity per tick");
 }
+
+/// How long a runaway hook runs before the default budget kills it.
+#[test]
+fn kill_latency_with_default_budget() {
+    let mut app = common::app();
+    put(&mut app, "test:/spin.lua", "function on_tick(self) while true do end end");
+    put(&mut app, "test:/work.lua", "function on_tick(self) local t = {} while true do t[#t % 64 + 1] = {x = 1} end end");
+    let a = spawn(&mut app, "test:/spin.lua", json!({}));
+    let b = spawn(&mut app, "test:/work.lua", json!({}));
+    app.step(1); // compile
+    let s = app.call("script.stats", json!({"reset": true})).unwrap();
+    assert_eq!(s["kills"], json!(2));
+    let errs = errors(&mut app);
+    assert!(errs.iter().all(|e| e["kind"] == "budget"), "{errs:?}");
+    for (e, what) in [(a, "empty loop"), (b, "allocating loop")] {
+        // Run the same hook again under eval to time it alone.
+        let src = script(&app, e).src;
+        let t0 = gv_core::perf::now();
+        let r = app.call("script.eval", json!({"code": "on_tick(self)", "entity": e, "budget": gv_script::DEFAULT_HOOK_BUDGET}));
+        let ms = (gv_core::perf::now() - t0) * 1e3;
+        assert_eq!(r.unwrap_err().data["kind"], json!("budget"));
+        eprintln!("kill after {} interrupts ({what}, {src}): {ms:.1} ms", gv_script::DEFAULT_HOOK_BUDGET);
+        assert!(ms < 5000.0);
+    }
+}

@@ -178,7 +178,7 @@ fn hint_for(kind: ErrorKind, message: &str) -> String {
 fn trim_traceback(tb: &str) -> Vec<String> {
     tb.lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && *l != "stack traceback:" && !l.starts_with("[C]") && !l.starts_with("[string \"gv_script"))
+        .filter(|l| !l.is_empty() && *l != "stack traceback:" && !l.starts_with("[C]") && !l.starts_with("gv_script."))
         .take(8)
         .map(String::from)
         .collect()
@@ -206,10 +206,11 @@ pub(crate) fn describe(e: &mlua::Error) -> Failure {
             let mut f = describe(root);
             let tb = trim_traceback(traceback);
             // Prefix the innermost script location, like Lua does for its own errors.
-            if let Some(loc) = tb.first().and_then(|l| l.split_once(' ').map(|(a, _)| a.to_string()).or(Some(l.clone()))) {
-                if !f.message.starts_with(&loc) {
-                    f.message = format!("{loc}: {}", f.message);
-                }
+            if let Some(loc) = tb.first().and_then(|l| l.split(' ').next()).map(|l| l.trim_end_matches(':').to_string())
+                && !loc.is_empty()
+                && !f.message.starts_with(&loc)
+            {
+                f.message = format!("{loc}: {}", f.message);
             }
             if f.traceback.is_empty() {
                 f.traceback = tb;
@@ -230,6 +231,8 @@ pub(crate) fn describe(e: &mlua::Error) -> Failure {
 /// A compiled script (entity script or mod main), shared by every entity that uses it.
 pub(crate) struct Chunk {
     pub src: Rc<str>,
+    /// `src` as a Lua string (passed to every hook call as `self.src`).
+    pub src_lua: mlua::LuaString,
     pub package: String,
     /// Asset generation it was compiled from.
     pub generation: u64,
@@ -337,6 +340,34 @@ pub(crate) struct ScriptVm {
     pub eval_budget: u64,
     pub memory_limit: usize,
     pub float_parity: FloatParity,
+    /// Marker metatable of JSON arrays (so `[]` round-trips).
+    pub array_mt: Table,
+    /// `(hook, entity, src, vars, ...)` → builds `self`, calls the hook, returns `self.vars`.
+    entity_tramp: Function,
+    /// `(hook, package, src, vars, ...)`: the same for mod hooks.
+    mod_tramp: Function,
+}
+
+/// Lua-side hook trampolines: building `self` in Lua is cheaper than through the C API.
+const TRAMPOLINES: &str = r#"
+local function entity(hook, entity, src, vars, ...)
+    local self = { entity = entity, src = src, vars = vars }
+    hook(self, ...)
+    return self.vars
+end
+local function mod(hook, package, src, vars, ...)
+    local self = { package = package, src = src, vars = vars }
+    hook(self, ...)
+    return self.vars
+end
+return entity, mod
+"#;
+
+/// Which trampoline [`ScriptVm::call_hook`] uses.
+#[derive(Clone, Copy)]
+pub(crate) enum HookKind {
+    Entity,
+    Mod,
 }
 
 pub(crate) struct VmConfig {
@@ -353,7 +384,10 @@ impl ScriptVm {
         lua.set_compiler(
             Compiler::new().set_optimization_level(2).set_debug_level(1).set_disabled_builtins(math::DISABLED_BUILTINS.iter().copied()),
         );
-        lua.set_memory_limit(cfg.memory_limit)?;
+        // The limit is armed only while Lua code runs (see `call`): with a limit set, mlua wraps
+        // every C API operation in a protected call, which would triple the host-side cost of
+        // building hook arguments. Host-side conversions are bounded by serialized state.
+        lua.set_memory_limit(0)?;
 
         let budget = Rc::new(Budget::default());
         budget.disarm();
@@ -386,6 +420,8 @@ impl ScriptVm {
         lua.sandbox(true)?;
 
         let float_parity = math::probe(&lua)?;
+        let (entity_tramp, mod_tramp): (Function, Function) = lua.load(TRAMPOLINES).set_name("=gv_script.hook").eval()?;
+        let array_mt = mlua::LuaSerdeExt::array_metatable(&lua);
         let thread = lua.create_thread(lua.create_function(|_, ()| Ok(()))?)?;
         Ok(ScriptVm {
             lua,
@@ -400,6 +436,9 @@ impl ScriptVm {
             eval_budget: cfg.eval_budget,
             memory_limit: cfg.memory_limit,
             float_parity,
+            array_mt,
+            entity_tramp,
+            mod_tramp,
         })
     }
 
@@ -431,7 +470,9 @@ impl ScriptVm {
         self.budget.arm(limit);
         self.host.mode.set(mode);
         self.host.app.set(app as *mut App);
+        let _ = self.lua.set_memory_limit(self.memory_limit);
         let r = self.thread.resume::<MultiValue>(args);
+        let _ = self.lua.set_memory_limit(0);
         self.host.app.set(std::ptr::null_mut());
         self.host.mode.set(Mode::Idle);
         let killed = self.budget.killed.get();
@@ -462,12 +503,23 @@ impl ScriptVm {
         }
     }
 
+    /// Call a hook through its trampoline: `args` = `(hook, entity|package, src, vars, extra...)`.
+    /// Returns the (possibly replaced) `self.vars`.
+    pub fn call_hook(&mut self, app: &mut App, kind: HookKind, args: MultiValue, limit: u64) -> Result<Value, Failure> {
+        let f = match kind {
+            HookKind::Entity => self.entity_tramp.clone(),
+            HookKind::Mod => self.mod_tramp.clone(),
+        };
+        self.call(app, Mode::Run, &f, args, limit).map(|r| r.into_iter().next().unwrap_or(Value::Nil))
+    }
+
     /// Compile `code` as chunk `name` (error locations read `<name>:<line>`) in `env`.
     fn load_function(&self, name: &str, code: &[u8], env: &Table) -> mlua::Result<Function> {
         self.lua.load(code).set_name(format!("={name}")).set_mode(ChunkMode::Text).set_environment(env.clone()).into_function()
     }
 
     /// Compile + run a chunk's top-level code in `env`, then freeze what it defined.
+    #[allow(clippy::too_many_arguments)] // private; a struct would only rename the arguments
     fn load_chunk(
         &mut self,
         app: &mut App,
@@ -495,6 +547,7 @@ impl ScriptVm {
         let get = |n: &str| Chunk::lookup(&module, &env, n);
         Ok(Chunk {
             src: src.into(),
+            src_lua: self.lua.create_string(src).map_err(|e| describe(&e))?,
             package: package.to_string(),
             generation,
             on_spawn: get("on_spawn"),
