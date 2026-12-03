@@ -135,13 +135,13 @@ over 200 000 triangles is refused with a hint (for example `plate?holes=256x256`
 | `render.camera` | mutates | Get or set the active camera; spawns one if none exists. `fit: true` frames all visible parts. Also accepts `entity`, `unfollow`. The whole edit is validated first (`far > near`, `fit` needs something visible on the camera's layers): a failed call spawns and changes nothing. |
 | `render.settings` | mutates | Get or set `RenderSettings`; `reset: true` restores the defaults. Values are range-checked and errors carry a hint. |
 | `render.debug` | mutates | Toggle overlays: `all`, `stats`, `aabbs`, `names`, `origins`, `lights`, `camera`. |
-| `render.stats` | read | Visuals, drawn, hidden, instances, batches, triangles, missing meshes (with state), material errors, camera, `extract_ms` and the GPU `RendererStatus`. |
+| `render.stats` | read, host | Visuals, drawn, hidden, instances, batches, triangles, missing meshes (with state), material errors, camera, `extract_ms` and the GPU `RendererStatus`. |
 | `render.screenshot` | **deferred** | `{width?, height?, path?, include_data?}`. Replies after the next rendered frame with `{width, height, mime, data?, data_omitted?, path?, bytes, tick, backend}`. Fails immediately (`unsupported` with a hint) when no renderer is attached (nogpu), and with `bad_state` while the GPU context is lost. Sizes are 16..8192 (16..4096 in the browser, where the wasm heap is at most 2 GB and never shrinks); `path` must end in `.png`. At most 64 requests and two max-size shots' worth of pixels may wait at once; more are refused with "wait for the pending replies". PNGs over 8 MiB are never inlined (the control link carries 16 MiB per message): with a `path` the reply has `data_omitted` instead of `data`, without one the call fails with a hint to pass a path or ask for a smaller size. |
 | `render.materials` | read | List presets and parameters, or validate `{key}`. |
 | `render.prims` | read | List the primitives and their parameters. |
 | `render.draw` | mutates | `{lines:[{a,b,color}], texts:[{pos,text,color}], seconds, clear}`: immediate-mode debug geometry (also used by physics and scripts). At most 100 000 items per call and 262 144 live lines / 4096 live texts in all: a call that would go over adds nothing and fails with a hint (`clear: true`, shorter `seconds`, fewer items). `render.stats` reports `debug_lines` / `debug_texts`. |
-| `render.pick` | read | Which entity is under pixel (x, y)? Uses an exact ray/triangle test against the drawn meshes. |
-| `render.project` | read | World points or entity origins → pixel coordinates (top-left origin), depth and on-screen flag. |
+| `render.pick` | read, host | Which entity is under pixel (x, y)? Uses an exact ray/triangle test against the drawn meshes. |
+| `render.project` | read, host | World points or entity origins → pixel coordinates (top-left origin), depth and on-screen flag. |
 
 Every params struct has `deny_unknown_fields` and a JSON schema. Bad input returns a structured
 `ApiError` with a hint, such as an unknown material id with the list of ids, or an msaa value

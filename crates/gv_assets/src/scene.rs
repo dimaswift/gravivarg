@@ -1174,6 +1174,7 @@ pub(crate) fn register(app: &mut App) {
         )
         .mutates()
         .no_rollback()
+        .host()
         .example(json!({"path": "core:/scenes/my_level.scene.json", "resources": ["physics.Settings"], "dry_run": true})),
         |app, p: SaveParams| {
             let ap = parse_path(&p.path)?;
@@ -1221,7 +1222,7 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "scene.list",
-        spec("scene", "Scenes and prefabs available through the VFS (+ start scene, pending and recently failed loads)"),
+        spec("scene", "Scenes and prefabs available through the VFS (+ start scene, pending and recently failed loads)").host(),
         |app, p: ListParams| {
             let a = assets_mut(app)?;
             let files = a.vfs().list(&p.prefix);

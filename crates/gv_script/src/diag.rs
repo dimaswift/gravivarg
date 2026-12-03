@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 /// Errors kept for `script.errors`.
 pub const ERROR_RING: usize = 256;
+/// Entities listed in one compile/load error record (`ScriptError::entities`).
+pub const MAX_ATTRIBUTED: usize = 32;
 
 /// What went wrong.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,12 +21,15 @@ pub enum ErrorKind {
     Runtime,
     /// The hook used more than its interrupt budget and was killed.
     Budget,
-    /// The VM hit its memory limit.
+    /// The VM hit its memory limit. A fault: the simulation pauses (heap sizes are
+    /// platform-dependent, so this must not change script state).
     Memory,
     /// The script asset could not be loaded (missing file, bad path).
     Load,
     /// `self.vars` could not be converted back to JSON.
     Vars,
+    /// The call ran past the wall-clock watchdog. A fault like `Memory`.
+    Timeout,
 }
 
 /// One recorded script error.
@@ -38,6 +43,10 @@ pub struct ScriptError {
     pub src: String,
     /// Entity whose script failed (null for mods, eval without entity, compile errors).
     pub entity: Option<Entity>,
+    /// Compile/load errors: the entities running this source, which are disabled with this error
+    /// (first [`MAX_ATTRIBUTED`]; the hint gives the total). `script.errors {entity}` matches them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub entities: Vec<Entity>,
     /// Package of a failing mod script.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
@@ -95,8 +104,11 @@ pub struct ScriptDiag {
     pub float_parity: Option<FloatParity>,
     /// Sources already warned about (pending during a tick) so the log is not spammed.
     pub warned_pending: std::collections::BTreeSet<String>,
-    /// Signals not delivered because the cascade exceeded `max_signal_rounds`.
+    /// Signals not queued or not delivered because a cascade exceeded `max_signal_rounds` or
+    /// `ScriptPlugin::max_signals_per_tick`.
     pub dropped_signals: u64,
+    /// Tick of the last "too many signals" warning (one per tick).
+    pub dropped_warn_tick: Option<u64>,
 }
 
 impl ScriptDiag {
@@ -104,7 +116,7 @@ impl ScriptDiag {
         self.next_seq += 1;
         e.seq = self.next_seq;
         self.total_errors += 1;
-        if e.kind == ErrorKind::Budget {
+        if matches!(e.kind, ErrorKind::Budget | ErrorKind::Timeout) {
             self.kills += 1;
         }
         let who = match (&e.entity, &e.package) {

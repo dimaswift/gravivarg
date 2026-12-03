@@ -380,22 +380,24 @@ hostile header cannot size a multi-GiB read (or panic on wasm32).
 
 | method | flags | summary |
 |---|---|---|
-| `assets.packages {}` | read | packages (state, load order, errors + hints), overrides, warnings, start scene, main scripts |
-| `assets.list {prefix?, state?, source?, limit?, offset?}` | read | files through the VFS (`source:"files"`) or cache entries (`"cache"`), with state and generation |
-| `assets.info {path}` | read | resolution, providers, cache entry, decoded summary (mesh stats, text preview, ...) |
-| `assets.request {path, priority?, wait?}` | mutates | start loading; `wait` loads synchronously where possible; retries a failed load |
-| `assets.cancel {path}` | mutates | drop a pending load or cached data |
-| `assets.reload {path?, force?}` | mutates | reload one asset, or rescan packages and reload changed files (failed ones too); simulation files reload synchronously on sync backends |
-| `assets.stats {}` | read | counters: states, bytes cached vs budget, in flight, decode ms, evictions, hot reloads |
+| `assets.packages {}` | read, host | packages (state, load order, errors + hints), overrides, warnings, start scene, main scripts |
+| `assets.list {prefix?, state?, source?, limit?, offset?}` | read, host | files through the VFS (`source:"files"`) or cache entries (`"cache"`), with state and generation |
+| `assets.info {path}` | read, host | resolution, providers, cache entry, decoded summary (mesh stats, text preview, ...) |
+| `assets.request {path, priority?, wait?}` | mutates, host | start loading; `wait` loads synchronously where possible (refused inside a stage); retries a failed load |
+| `assets.cancel {path}` | mutates, host | drop a pending load or cached data (refused inside a stage) |
+| `assets.reload {path?, force?}` | mutates, host | reload one asset, or rescan packages and reload changed files (failed ones too); simulation files reload synchronously on sync backends. Refused inside a stage (a mid-tick remount or generation bump would change what the rest of the tick reads) |
+| `assets.stats {}` | read, host | counters: states, bytes cached vs budget, in flight, decode ms, evictions, hot reloads |
 | `assets.enable_package {id, enabled?}` | mutates, control-only | enable or disable a package and remount (refused inside a stage) |
 | `scene.load {path, clear?}` | mutates | instantiate a scene (entities, prefab instances, resource patches) |
-| `scene.save {path, with?, exclude?, resources?, dry_run?, include_referenced?}` | mutates | write entities (and chosen resources) as a scene into a package folder; reports `dangling` raw-id references |
+| `scene.save {path, with?, exclude?, resources?, dry_run?, include_referenced?}` | mutates, host | write entities (and chosen resources) as a scene into a package folder; reports `dangling` raw-id references |
 | `scene.spawn {prefab, at?, name?, vars?}` | mutates | instantiate a prefab; returns `root` and every entity |
-| `scene.list {prefix?}` | read | scenes, prefabs (serving package, overrides, `redirected_to`), start scene, pending loads, recently failed loads (`failed_loads`: path, error, hint) |
+| `scene.list {prefix?}` | read, host | scenes, prefabs (serving package, overrides, `redirected_to`), start scene, pending loads, recently failed loads (`failed_loads`: path, error, hint) |
 | `scene.prefab_info {prefab}` | read | a prefab's doc, vars (defaults; `null` = required), anchors, components and child entities; for a cooked part (`<pkg>:/parts/<stem>.part.json`) also its mass, anchors and design `parameters` (gear `N` teeth, `module`, pitch radius `rp`, ...). The part is omitted inside ticks (it may be a file created after mounting, which is not preloaded) |
 
 All parameter structs use `deny_unknown_fields`. Every error carries `data.hint`, and
-`data.similar` where it helps.
+`data.similar` where it helps. `host` methods (IO state, files, package listings) are refused
+from Lua hooks (scripting.md "What scripts may call"); scripts use `scene.load/spawn/prefab_info`
+and get their assets through the loading gate.
 
 ## Components, resources, systems
 

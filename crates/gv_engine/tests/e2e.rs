@@ -254,6 +254,95 @@ fn engine_quit_and_mode() {
     assert!(e.app.api.info("engine.quit").is_some_and(|i| !i.scriptable), "engine.quit is control-only");
 }
 
+/// The methods a script hook (or mod code) may call through `gv.call`. They read or change
+/// simulation state only. Everything else is `host` (wall clock, files, saves, settings,
+/// platform, runtime diagnostics: allowed from script.eval and the control plane) or
+/// control-only. A new method lands here only on purpose: hooks that read host state make
+/// replays, saves and native vs web runs diverge, and mods must not touch the user's files.
+const SCRIPT_CALLABLE: &[&str] = &[
+    // Sound effects are fire-and-forget output (the simulation never reads audio state).
+    "audio.play",
+    "audio.set_bus",
+    "audio.set_voice",
+    "audio.stop",
+    "audio.synths",
+    "entity.despawn",
+    "entity.find",
+    "entity.get",
+    "entity.patch",
+    "entity.remove",
+    "entity.set",
+    "entity.spawn",
+    "physics.apply_impulse",
+    "physics.body",
+    "physics.contacts",
+    "physics.debug_shapes",
+    "physics.joint",
+    "physics.joint_motor",
+    "physics.query_aabb",
+    "physics.query_point",
+    "physics.raycast",
+    "physics.set_gravity",
+    "physics.set_velocity",
+    "physics.settings",
+    // View output (camera follow, debug drawing); the simulation does not read it back.
+    "render.camera",
+    "render.debug",
+    "render.draw",
+    "render.materials",
+    "render.prims",
+    "render.settings",
+    // Prefab reads inside a tick use the same deterministic fetch as scene.spawn (no part files).
+    "scene.load",
+    "scene.prefab_info",
+    "scene.spawn",
+    "sim.seed",
+    "world.query",
+    "world.resource",
+    "world.schemas",
+    "world.set_resource",
+    "world.stats",
+];
+
+#[test]
+fn script_callable_surface_is_an_explicit_allowlist() {
+    let e = engine(&[]);
+    let scriptable: Vec<&str> = e.app.api.infos().filter(|i| i.scriptable).map(|i| i.name).collect();
+    assert_eq!(
+        scriptable, SCRIPT_CALLABLE,
+        "scriptable methods changed: mark host/diagnostic methods .host(), or extend the allowlist on purpose"
+    );
+    for m in [
+        "scene.save",
+        "scene.list",
+        "save.write",
+        "save.delete",
+        "save.list",
+        "save.autosave",
+        "settings.set",
+        "settings.get",
+        "perf.stats",
+        "engine.mode",
+        "engine.info",
+        "physics.stats",
+        "assets.reload",
+        "assets.info",
+        "log.tail",
+        "snapshot.list",
+        "script.stats",
+        "audio.status",
+        "render.stats",
+        "input.press",
+        "log.mark",
+    ] {
+        let i = e.app.api.info(m).unwrap_or_else(|| panic!("{m} registered"));
+        assert!(i.host && !i.scriptable, "{m} must be host-only");
+    }
+    for i in e.app.api.infos() {
+        assert!(!(i.host && i.scriptable), "{}: host methods are never scriptable", i.name);
+    }
+}
+
 #[test]
 fn paused_engine_does_not_tick_but_serves_requests() {
     let mut e = engine(&["--paused"]);

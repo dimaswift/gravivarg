@@ -75,6 +75,7 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "save.write",
         spec("save", "Save the game to a named slot (header + snapshot); inside a tick it is written at the end of that tick")
+            .host()
             .mutates()
             .no_rollback()
             .example(json!({"name": "slot1", "label": "before the bridge"})),
@@ -119,7 +120,7 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "save.list",
-        spec("save", "Saves (newest first) with header info, plus storage backend (persistent? flushed?) and autosave policy"),
+        spec("save", "Saves (newest first) with header info, plus storage backend (persistent? flushed?) and autosave policy").host(),
         |app, _: NoParams| {
             let saves = crate::list_saves(app)?;
             let p = persist(app)?;
@@ -138,6 +139,7 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "save.info",
         spec("save", "One save's header (engine/package versions, tick, hash, label), optionally with its thumbnail")
+            .host()
             .example(json!({"name": "slot1", "thumbnail": false})),
         |app, p: InfoParams| {
             let (info, thumb) = crate::save_info(app, &p.name, p.thumbnail)?;
@@ -150,7 +152,7 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "save.delete",
-        spec("save", "Delete a save slot").mutates().no_rollback().example(json!({"name": "slot1"})),
+        spec("save", "Delete a save slot").mutates().no_rollback().host().example(json!({"name": "slot1"})),
         |app, p: NameParams| {
             let existed = crate::delete_save(app, &p.name)?;
             if !existed {
@@ -163,6 +165,7 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "save.autosave",
         spec("save", "Get/set the autosave policy (every N ticks, slots kept); now=true writes one immediately")
+            .host()
             .mutates()
             .no_rollback()
             .example(json!({"every_ticks": 3600, "keep": 3})),
@@ -197,6 +200,7 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "settings.get",
         spec("settings", "Read user settings (non-simulation JSON: audio, graphics, controls); key is dotted")
+            .host()
             .example(json!({"key": "audio.master_volume"})),
         |app, p: SettingsGetParams| {
             let v = crate::get_setting(app, p.key.as_deref())?;
@@ -206,6 +210,7 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "settings.set",
         spec("settings", "Set a user setting (dotted key, any JSON; null removes) and persist settings.json")
+            .host()
             .mutates()
             .no_rollback()
             .example(json!({"key": "audio.master_volume", "value": 0.8})),

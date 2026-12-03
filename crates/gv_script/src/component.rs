@@ -2,9 +2,18 @@
 //! `script.Mods` resources. Everything a script remembers between hook calls lives here (rule 4:
 //! no simulation state in Lua upvalues), so snapshots and replays stay exact.
 use gv_core::{Component, JsonSchema, Resource};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::Error as _};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, DeserializeSeed, EnumAccess, Error as _, MapAccess, SeqAccess, VariantAccess, Visitor},
+    ser::Error as _,
+};
 use serde_json::{Map, Value};
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, fmt};
+
+/// Deepest nesting of `Vars` (the vars object itself is level 1), like Lua → JSON conversion.
+/// Enforced when decoding snapshots and saves too: a crafted file with deeper nesting would
+/// otherwise overflow the stack (an abort natively, a dead tab on the web).
+pub const MAX_VARS_DEPTH: usize = 64;
 
 /// Per-entity (or per-mod) script state: a JSON object. Lua sees it as `self.vars`.
 ///
@@ -22,12 +31,40 @@ impl Serialize for Vars {
 impl<'de> Deserialize<'de> for Vars {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         if d.is_human_readable() {
-            Map::deserialize(d).map(Vars)
+            let m = Map::deserialize(d)?;
+            let depth = depth_of(&m);
+            if depth > MAX_VARS_DEPTH {
+                return Err(D::Error::custom(too_deep(depth)));
+            }
+            Ok(Vars(m))
         } else {
-            let m = BTreeMap::<String, Bin>::deserialize(d)?;
-            Ok(Vars(m.into_iter().map(|(k, v)| (k, v.into_json())).collect()))
+            BinMapSeed { depth: 1 }.deserialize(d).map(Vars)
         }
     }
+}
+
+fn too_deep(depth: usize) -> String {
+    format!("script vars nested {depth} levels deep; at most {MAX_VARS_DEPTH} levels are allowed (flatten the data, or use string keys)")
+}
+
+/// Nesting depth of an object (1 = flat), without recursion.
+fn depth_of(m: &Map<String, Value>) -> usize {
+    let mut max = 1;
+    let mut stack: Vec<(&Value, usize)> = m.values().map(|v| (v, 2)).collect();
+    while let Some((v, d)) = stack.pop() {
+        match v {
+            Value::Array(a) => {
+                max = max.max(d);
+                stack.extend(a.iter().map(|x| (x, d + 1)));
+            }
+            Value::Object(o) => {
+                max = max.max(d);
+                stack.extend(o.values().map(|x| (x, d + 1)));
+            }
+            _ => {}
+        }
+    }
+    max
 }
 
 // Binary encoding of JSON values. Variant order is part of the snapshot format: append only.
@@ -67,30 +104,120 @@ impl Serialize for BinRef<'_> {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename = "ScriptValue")]
-enum Bin {
-    Null,
-    Bool(bool),
-    U64(u64),
-    I64(i64),
-    F64(f64),
-    Str(String),
-    Arr(Vec<Bin>),
-    Obj(BTreeMap<String, Bin>),
+// Decoding the tagged tree straight into JSON values, carrying the depth (a derived recursive
+// enum would have no limit). Variants: 0 Null, 1 Bool, 2 U64, 3 I64, 4 F64, 5 Str, 6 Arr, 7 Obj.
+const VARIANTS: &[&str] = &["Null", "Bool", "U64", "I64", "F64", "Str", "Arr", "Obj"];
+
+/// One `ScriptValue` at `depth` (the level a container found here would have).
+struct BinSeed {
+    depth: usize,
 }
-impl Bin {
-    fn into_json(self) -> Value {
-        match self {
-            Bin::Null => Value::Null,
-            Bin::Bool(b) => Value::Bool(b),
-            Bin::U64(u) => Value::from(u),
-            Bin::I64(i) => Value::from(i),
-            Bin::F64(f) => serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number),
-            Bin::Str(t) => Value::String(t),
-            Bin::Arr(a) => Value::Array(a.into_iter().map(Bin::into_json).collect()),
-            Bin::Obj(m) => Value::Object(m.into_iter().map(|(k, v)| (k, v.into_json())).collect()),
+/// A `ScriptValue` object or the vars map itself, at `depth`.
+struct BinMapSeed {
+    depth: usize,
+}
+struct BinSeqSeed {
+    depth: usize,
+}
+/// Variant tag: postcard sends the index, self-describing formats the name.
+struct Tag(u32);
+
+impl<'de> Deserialize<'de> for Tag {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = Tag;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a ScriptValue variant")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Tag, E> {
+                if v < VARIANTS.len() as u64 { Ok(Tag(v as u32)) } else { Err(E::invalid_value(de::Unexpected::Unsigned(v), &self)) }
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Tag, E> {
+                VARIANTS.iter().position(|n| *n == v).map(|i| Tag(i as u32)).ok_or_else(|| E::unknown_variant(v, VARIANTS))
+            }
         }
+        d.deserialize_identifier(V)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for BinSeed {
+    type Value = Value;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        struct V {
+            depth: usize,
+        }
+        impl<'de> Visitor<'de> for V {
+            type Value = Value;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a ScriptValue")
+            }
+            fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Value, A::Error> {
+                let (Tag(tag), v) = data.variant::<Tag>()?;
+                Ok(match tag {
+                    0 => {
+                        v.unit_variant()?;
+                        Value::Null
+                    }
+                    1 => Value::Bool(v.newtype_variant()?),
+                    2 => Value::from(v.newtype_variant::<u64>()?),
+                    3 => Value::from(v.newtype_variant::<i64>()?),
+                    4 => serde_json::Number::from_f64(v.newtype_variant()?).map_or(Value::Null, Value::Number),
+                    5 => Value::String(v.newtype_variant()?),
+                    6 | 7 if self.depth > MAX_VARS_DEPTH => return Err(A::Error::custom(too_deep(self.depth))),
+                    6 => Value::Array(v.newtype_variant_seed(BinSeqSeed { depth: self.depth })?),
+                    _ => Value::Object(v.newtype_variant_seed(BinMapSeed { depth: self.depth })?),
+                })
+            }
+        }
+        d.deserialize_enum(BIN, VARIANTS, V { depth: self.depth })
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for BinSeqSeed {
+    type Value = Vec<Value>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Vec<Value>, D::Error> {
+        struct V {
+            depth: usize,
+        }
+        impl<'de> Visitor<'de> for V {
+            type Value = Vec<Value>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a ScriptValue array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Value>, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
+                while let Some(x) = seq.next_element_seed(BinSeed { depth: self.depth + 1 })? {
+                    out.push(x);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_seq(V { depth: self.depth })
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for BinMapSeed {
+    type Value = Map<String, Value>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Map<String, Value>, D::Error> {
+        struct V {
+            depth: usize,
+        }
+        impl<'de> Visitor<'de> for V {
+            type Value = Map<String, Value>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a ScriptValue map")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Map<String, Value>, A::Error> {
+                let mut out = Map::new();
+                while let Some(k) = map.next_key::<String>()? {
+                    let v = map.next_value_seed(BinSeed { depth: self.depth + 1 })?;
+                    out.insert(k, v);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(V { depth: self.depth })
     }
 }
 
@@ -152,16 +279,56 @@ impl Script {
     }
 }
 
+/// Largest accepted `script.Settings.hook_budget` (about 1-2 s of pure Lua natively).
+pub const MAX_HOOK_BUDGET: u64 = 100_000_000;
+/// Largest accepted `script.Settings.max_signal_rounds`.
+pub const MAX_SIGNAL_ROUNDS: u32 = 64;
+
 /// `script.Settings`: simulation-relevant scripting limits. Serialized because the budget decides
-/// *where* a runaway script is killed, which changes results.
+/// *where* a runaway script is killed, which changes results. Values are validated on every
+/// write (world.set_resource, snapshots, saves); scripts cannot change them.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     /// Interrupts (Luau safepoints: loop back-edges and calls) one hook call may use before it is
-    /// killed. Deterministic: counts work, not time.
+    /// killed, 1..=100000000. Deterministic: counts work, not time.
+    #[serde(deserialize_with = "hook_budget")]
+    #[schemars(range(min = 1, max = 100_000_000))]
     pub hook_budget: u64,
-    /// Max rounds of signal dispatch per tick (signals sent while dispatching start a new round).
+    /// Max rounds of signal dispatch per tick (signals sent while dispatching start a new round), 1..=64.
+    #[serde(deserialize_with = "signal_rounds")]
+    #[schemars(range(min = 1, max = 64))]
     pub max_signal_rounds: u32,
+}
+
+fn hook_budget<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let v = u64::deserialize(d)?;
+    if (1..=MAX_HOOK_BUDGET).contains(&v) {
+        Ok(v)
+    } else {
+        Err(D::Error::custom(format!(
+            "hook_budget {v} is out of range 1..={MAX_HOOK_BUDGET} (0 would kill every hook, a huge value disables the runaway-script kill)"
+        )))
+    }
+}
+fn signal_rounds<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let v = u32::deserialize(d)?;
+    if (1..=MAX_SIGNAL_ROUNDS).contains(&v) {
+        Ok(v)
+    } else {
+        Err(D::Error::custom(format!("max_signal_rounds {v} is out of range 1..={MAX_SIGNAL_ROUNDS}")))
+    }
+}
+
+impl Settings {
+    /// `hook_budget` within its valid range (for values inserted from Rust without validation).
+    pub fn budget(&self) -> u64 {
+        self.hook_budget.clamp(1, MAX_HOOK_BUDGET)
+    }
+    /// `max_signal_rounds` within its valid range.
+    pub fn rounds(&self) -> u32 {
+        self.max_signal_rounds.clamp(1, MAX_SIGNAL_ROUNDS)
+    }
 }
 impl Default for Settings {
     fn default() -> Self {

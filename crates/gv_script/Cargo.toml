@@ -17,3 +17,7 @@ schemars.workspace = true
 log.workspace = true
 # Pure-Rust musl port: transcendental math that is bit-identical natively and in wasm (Lua math.*).
 libm = "0.2.16"
+
+[dev-dependencies]
+# Crafted snapshot bytes (nesting-limit tests).
+postcard.workspace = true

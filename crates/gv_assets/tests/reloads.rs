@@ -121,6 +121,42 @@ fn control_plane_reads_see_edits_with_hot_reload_off() {
     assert!(app.world.find_by_name("v1").is_empty());
 }
 
+/// gap1-13 / assets-13: reloading, cancelling or loading synchronously from inside a tick would
+/// change which bytes resolve mid-simulation (and block on IO natively only): refused with a
+/// hint; between ticks the same calls work.
+#[test]
+fn io_methods_are_refused_inside_a_tick() {
+    let root = tmp_dir("io_in_tick");
+    let d = package(&root, "game", "1.0.0", "");
+    write(&d, "cfg/a.json", r#"{"v": 1}"#);
+    let mut app = app_with(vec![root.clone()]);
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let out = seen.clone();
+    app.add_system(gv_core::Stage::Tick, "test.io", 0, move |app| {
+        let calls = [
+            ("assets.reload", json!({})),
+            ("assets.reload", json!({"path": "game:/cfg/a.json"})),
+            ("assets.cancel", json!({"path": "game:/cfg/a.json"})),
+            ("assets.request", json!({"path": "game:/cfg/a.json", "wait": true})),
+        ];
+        for (m, p) in calls {
+            out.borrow_mut().push(match app.call(m, p) {
+                Ok(v) => format!("{m}: ok {v}"),
+                Err(e) => format!("{m}: {} | {}", e.message, e.data["hint"]),
+            });
+        }
+    });
+    app.step(1);
+    let errs = seen.borrow().clone();
+    assert_eq!(errs.len(), 4);
+    for e in &errs {
+        assert!(e.contains("cannot run inside a system") && e.contains("control plane"), "{e}");
+    }
+    app.call("assets.request", json!({"path": "game:/cfg/a.json", "wait": true})).unwrap();
+    app.call("assets.reload", json!({"path": "game:/cfg/a.json"})).unwrap();
+    app.call("assets.cancel", json!({"path": "game:/cfg/a.json"})).unwrap();
+}
+
 /// Sync backend whose `read_now` lets an "editor" rewrite the file right after the bytes were
 /// read (before the cache can stat it).
 struct EditDuringRead {

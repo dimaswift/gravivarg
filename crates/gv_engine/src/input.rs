@@ -763,7 +763,7 @@ fn buttons_after_queue(st: &InputState, queued: &[PendingInput]) -> Vec<(MouseBu
 fn register_api(app: &mut App) {
     app.api.add(
         "input.state",
-        spec("input", "Current input.State (keys, mouse, touches) plus recording/replay status"),
+        spec("input", "Current input.State (keys, mouse, touches) plus recording/replay status").host(),
         |app, _: NoParams| {
             let st = app.world.resource::<InputState>().clone();
             let rec = app.world.runtime::<Recorder>();
@@ -783,6 +783,7 @@ fn register_api(app: &mut App) {
     app.api.add(
         "input.press",
         spec("input", "Press a key or mouse button at the next tick (optionally for N ticks)")
+            .host()
             .mutates()
             .no_rollback()
             .example(json!({"key": "space", "ticks": 10})),
@@ -808,7 +809,11 @@ fn register_api(app: &mut App) {
     );
     app.api.add(
         "input.release",
-        spec("input", "Release a key / mouse button (or all) at the next tick").mutates().no_rollback().example(json!({"key": "space"})),
+        spec("input", "Release a key / mouse button (or all) at the next tick")
+            .mutates()
+            .no_rollback()
+            .host()
+            .example(json!({"key": "space"})),
         |app, p: ReleaseParams| {
             not_while_replaying(app)?;
             match (p.key, p.all) {
@@ -830,6 +835,7 @@ fn register_api(app: &mut App) {
     app.api.add(
         "input.set_mouse",
         spec("input", "Move the mouse (screen 0..1 or world metres), set held buttons, scroll")
+            .host()
             .mutates()
             .no_rollback()
             .example(json!({"world": [1.5, 2.0], "buttons": ["left"]})),
@@ -912,6 +918,7 @@ fn register_api(app: &mut App) {
         "input.record",
         spec("input", "Start/stop recording per-tick input states (replay with input.replay)")
             .no_rollback()
+            .host()
             .example(json!({"action": "start", "name": "jump"})),
         |app, p: RecordParams| {
             let name = p.name.unwrap_or_else(|| "last".into());
@@ -945,6 +952,7 @@ fn register_api(app: &mut App) {
         spec("input", "Replay a recording from the next tick (live input ignored meanwhile)")
             .mutates()
             .no_rollback()
+            .host()
             .example(json!({"name": "jump"})),
         |app, p: ReplayParams| {
             let tick = app.world.tick;

@@ -99,7 +99,10 @@ the 1 s motor sound restarts each second as a continuous hum. The `camera` entit
 ## API
 
 All methods are in group `audio`. None of them changes simulation state, so none is
-`.mutates()`.
+`.mutates()`. Scripts may call `audio.play/stop/set_voice/set_bus/synths` (output the
+simulation never reads back), but their replies and errors (an ended voice, a sound still
+loading) are host state: use `gv.try_call` and never branch on them, or prefer
+`audio.Emitter` + signals. `audio.voices/status/sounds/load` are `host` (refused from hooks).
 
 | Method | Params | Returns / notes |
 |---|---|---|

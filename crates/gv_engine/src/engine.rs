@@ -171,7 +171,7 @@ impl Plugin for EnginePlugin {
                 Ok(json!({"quitting": true, "code": p.code}))
             },
         );
-        app.api.add("engine.mode", spec("engine", "Run mode (windowed|headless|nogpu), platform, GPU, fast/real-time, tick target, audio output, page visibility, panic strategy"), |app, _: NoParams| {
+        app.api.add("engine.mode", spec("engine", "Run mode (windowed|headless|nogpu), platform, GPU, fast/real-time, tick target, audio output, page visibility, panic strategy").host(), |app, _: NoParams| {
             let ctl = app
                 .world
                 .runtime::<EngineCtl>()

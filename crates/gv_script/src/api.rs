@@ -23,7 +23,8 @@ pub struct EvalParams {
     /// Run as this entity: `self = {entity, src, vars}` (vars of its script.Script, written back on success) and
     /// the script's own globals are visible. Omit to run in the sandbox globals.
     pub entity: Option<Entity>,
-    /// Interrupt budget for this call (default: ScriptPlugin.eval_budget).
+    /// Interrupt budget for this call, 1..=1000000000 (default: ScriptPlugin.eval_budget). A
+    /// wall-clock watchdog (ScriptPlugin.eval_timeout_s, default 10 s) stops it in any case.
     pub budget: Option<u64>,
 }
 
@@ -63,7 +64,7 @@ pub struct ErrorsParams {
     pub limit: usize,
     /// Only errors of this script asset.
     pub src: Option<String>,
-    /// Only errors of this entity.
+    /// Only errors of this entity (including compile/load errors of the script it runs).
     pub entity: Option<Entity>,
     /// Forget all recorded errors after returning them (diagnostics only; world state unchanged).
     #[serde(default)]
@@ -159,13 +160,23 @@ fn eval_hint(mut f: Failure) -> Failure {
         ErrorKind::Budget => {
             f.hint = "the code ran past its interrupt budget (an endless loop?); pass a larger `budget` if the work is legitimate".into()
         }
+        ErrorKind::Timeout => {
+            f.hint = "the code ran past the eval watchdog (ScriptPlugin.eval_timeout_s): O(n) work per loop step (s = s .. x, table.insert(t, 1, x)) or simply too much work for one call; split it".into()
+        }
         _ => {}
     }
     f
 }
 
 fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiError> {
-    let budget = p.budget.unwrap_or(vm.eval_budget).max(1);
+    if let Some(b) = p.budget
+        && !(1..=crate::MAX_EVAL_BUDGET).contains(&b)
+    {
+        return Err(ApiError::invalid(format!("script.eval: budget {b} is out of range 1..={}", crate::MAX_EVAL_BUDGET))
+            .hint("one script.eval blocks the engine until it returns: split long work into several calls"));
+    }
+    let budget = p.budget.unwrap_or(vm.eval_budget);
+    runtime::begin_entry(vm);
     let lua = vm.lua.clone();
     let le = |e: mlua::Error| failure_error("script.eval", &crate::vm::describe(&e), None);
     // Context: an entity's script env + self, or the plain sandbox globals.
@@ -204,8 +215,11 @@ fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiErr
     let before = app.events::<Signal>().len();
     *vm.host.ctx.borrow_mut() = ctx;
     *vm.host.output.borrow_mut() = Some(Vec::new());
-    let r = vm.call(app, Mode::Run, &f, (), budget);
+    vm.host.output_bytes.set(0);
+    let r = vm.call(app, Mode::Eval, &f, (), budget);
     let output = vm.host.output.borrow_mut().take().unwrap_or_default();
+    // Eval code can call a script's functions (as an entity): no top-level local may change.
+    runtime::check_upvalues(app, vm, true);
     let values = match r {
         Ok(v) => v,
         Err(fail) => {
@@ -218,6 +232,7 @@ fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiErr
                     kind: fail.kind,
                     src: "eval".into(),
                     entity: p.entity,
+                    entities: Vec::new(),
                     package: None,
                     hook: "eval".into(),
                     message: fail.message.clone(),
@@ -291,14 +306,18 @@ pub(crate) fn register(app: &mut App) {
             }
             let before = app.events::<Signal>().len();
             app.send_event(Signal { entity: p.entity, name: Cow::Owned(p.name), data: p.data });
-            let delivered = with_vm(app, |app, vm| runtime::flush_outside_tick(app, vm, before)).ok_or_else(vm_busy)?;
+            let delivered = with_vm(app, |app, vm| {
+                runtime::begin_entry(vm);
+                runtime::flush_outside_tick(app, vm, before)
+            })
+            .ok_or_else(vm_busy)?;
             Ok(json!({"delivered": delivered, "tick": app.world.tick}))
         },
     );
 
     api.add(
         "script.reload",
-        spec("script", "Recompile scripts from their current asset bytes; re-enables scripts the engine disabled after errors")
+        spec("script", "Re-read script files from disk and recompile them; re-enables scripts the engine disabled after errors")
             .mutates()
             .control_only()
             .example(json!({"src": "core:/scripts/spinner.lua"})),
@@ -307,7 +326,8 @@ pub(crate) fn register(app: &mut App) {
                 check_src(src)?;
             }
             // Re-read script files edited on disk first, so this works with file watching off
-            // (release native, wasm/node) too.
+            // (release native, wasm/node) too: an agent that just edited a script gets the new
+            // code now, not whenever the wall-clock hot-reload sweep notices the change.
             let srcs: Vec<String> = match &p.src {
                 Some(src) => vec![src.clone()],
                 None => {
@@ -318,9 +338,20 @@ pub(crate) fn register(app: &mut App) {
                     v
                 }
             };
+            // The browser's fetch backend cannot read synchronously: there, the agent re-fetches
+            // with assets.reload first (the reply says so).
+            let mut files_reread = true;
             if let Some(mut a) = app.world.runtime_mut::<gv_assets::Assets>() {
+                files_reread = a.has_sync_io();
                 for src in &srcs {
-                    a.refresh_if_changed(src);
+                    // A file that failed to load (created only after first use) is loaded again.
+                    if a.refresh_if_changed(src) == 0
+                        && files_reread
+                        && let Ok(path) = gv_assets::AssetPath::parse(src)
+                        && matches!(a.state(path.id()), gv_assets::LoadState::Failed(_))
+                    {
+                        let _ = a.reload(path.id());
+                    }
                 }
             }
             let seq_before = app.world.runtime::<ScriptDiag>().map_or(0, |d| d.next_seq);
@@ -336,13 +367,18 @@ pub(crate) fn register(app: &mut App) {
                     ApiError::not_found("script", format!("'{src}'")).hint("script.list shows loaded scripts; the asset must exist")
                 );
             }
-            Ok(json!({"reloaded": ok, "errors": errors}))
+            let mut out = json!({"reloaded": ok, "errors": errors, "files_reread": files_reread});
+            if !files_reread {
+                out["hint"] = json!("this build cannot re-read files synchronously (web): call assets.reload {path} for the edited file, let a frame pass, then script.reload {src}");
+            }
+            Ok(out)
         },
     );
 
     api.add(
         "script.list",
         spec("script", "Scripted entities (src, enabled, started, error), compiled scripts with their hooks, and mods")
+            .host()
             .example(json!({"src": "core:/scripts/spinner.lua", "limit": 20})),
         |app, p: ListParams| {
             let store = app.world.store::<Script>();
@@ -360,8 +396,25 @@ pub(crate) fn register(app: &mut App) {
                     row
                 })
                 .collect();
+            // Entities per source, so a script that fails to compile names how many it stops.
+            let mut users: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+            for (_, s) in store.iter() {
+                *users.entry(s.src.as_str()).or_default() += 1;
+            }
             let d = app.world.runtime::<ScriptDiag>();
-            let scripts: Vec<Value> = d.as_ref().map(|d| d.chunks.values().map(|c| json!(c)).collect()).unwrap_or_default();
+            let scripts: Vec<Value> = d
+                .as_ref()
+                .map(|d| {
+                    d.chunks
+                        .values()
+                        .map(|c| {
+                            let mut v = json!(c);
+                            v["entities"] = json!(users.get(c.src.as_str()).copied().unwrap_or(0));
+                            v
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let mod_chunks: Value = d.as_ref().map(|d| json!(d.mod_chunks)).unwrap_or(Value::Null);
             Ok(json!({
                 "total": total,
@@ -377,13 +430,14 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "script.errors",
         spec("script", "Recent script errors (syntax, runtime, budget kills, memory) with location, trimmed traceback and hint")
+            .host()
             .example(json!({"after": 0, "limit": 20})),
         |app, p: ErrorsParams| {
             let Some(mut d) = app.world.runtime_mut::<ScriptDiag>() else { return Err(vm_busy()) };
             let keep = |e: &&ScriptError| {
                 p.after.is_none_or(|a| e.seq > a)
                     && p.src.as_ref().is_none_or(|s| &e.src == s)
-                    && p.entity.is_none_or(|x| e.entity == Some(x))
+                    && p.entity.is_none_or(|x| e.entity == Some(x) || e.entities.contains(&x))
             };
             let limit = p.limit.clamp(1, 1000);
             let mut errors: Vec<ScriptError> = match p.after {
@@ -407,6 +461,7 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "script.stats",
         spec("script", "Script cost per (src, hook), Lua memory, kills, error counts, float determinism self-check")
+            .host()
             .example(json!({"reset": false})),
         |app, p: StatsParams| {
             let vm_mem = app.world.runtime::<ScriptVm>().map(|vm| vm.lua.used_memory());

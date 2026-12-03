@@ -225,7 +225,10 @@ fn missing_script_is_reported_not_fatal() {
     let errs = errors(&mut app);
     assert_eq!(errs.len(), 1, "reported once: {errs:?}");
     assert_eq!(errs[0]["kind"], json!("load"));
-    assert!(script(&app, e).enabled, "load errors mark the chunk, not the entity");
+    // The entity says why it does nothing (and is not retried every tick).
+    let s = script(&app, e);
+    assert!(!s.enabled, "an entity whose script cannot load is disabled");
+    assert!(s.error.as_deref().unwrap_or("").contains("cannot load"), "{s:?}");
     let bad = app.call("script.reload", json!({"src": "nopackage.lua"})).unwrap_err();
     assert_eq!(bad.code, codes::INVALID_PARAMS);
     assert!(bad.data["hint"].is_string());
@@ -233,28 +236,38 @@ fn missing_script_is_reported_not_fatal() {
 
 #[test]
 fn top_level_code_is_read_only() {
+    // Top-level code runs again on hot reload and when a save is loaded into a fresh engine: it
+    // may define constants and functions only. Reading the world there would bake a value that
+    // depends on *when* the chunk compiled (script-6), so reads are refused like writes.
     let mut app = app();
     put(&mut app, "test:/toplevel.lua", "local e = gv.spawn({})\nfunction on_tick(self) end");
     put(&mut app, "test:/toplevel_rng.lua", "local r = math.random()\nfunction on_tick(self) end");
+    put(&mut app, "test:/toplevel_read.lua", "local n = #gv.query('core.Transform2D')\nfunction on_tick(self) end");
+    put(&mut app, "test:/toplevel_tick.lua", "START = gv.tick()\nfunction on_tick(self) end");
+    put(&mut app, "test:/toplevel_call.lua", "local w = gv.call('world.stats')\nfunction on_tick(self) end");
     put(
         &mut app,
         "test:/toplevel_ok.lua",
-        "local n = #gv.query('core.Transform2D')\nprint('loaded with', n)\nfunction on_tick(self) self.vars.ok = true end",
+        "local SPEED = 3\nlocal function twice(x) return 2 * x end\nprint('loaded')\nfunction on_tick(self) self.vars.ok = twice(SPEED) end",
     );
-    let a = spawn(&mut app, "test:/toplevel.lua", json!({}));
-    let b = spawn(&mut app, "test:/toplevel_rng.lua", json!({}));
+    let bad: Vec<Entity> = ["toplevel", "toplevel_rng", "toplevel_read", "toplevel_tick", "toplevel_call"]
+        .iter()
+        .map(|n| spawn(&mut app, &format!("test:/{n}.lua"), json!({})))
+        .collect();
     let c = spawn(&mut app, "test:/toplevel_ok.lua", json!({}));
     let before = app.world.entities().count();
     app.step(1);
     assert_eq!(app.world.entities().count(), before);
     let errs = errors(&mut app);
-    assert_eq!(errs.len(), 2, "{errs:?}");
+    assert_eq!(errs.len(), 5, "{errs:?}");
     for e in &errs {
         assert_eq!(e["hook"], json!("chunk"));
-        assert!(e["message"].as_str().unwrap().contains("top-level code"), "{e}");
+        assert!(e["message"].as_str().unwrap().contains("top-level code may only define constants and functions"), "{e}");
     }
-    let _ = (a, b);
-    assert_eq!(vars(&app, c)["ok"], json!(true));
+    for e in bad {
+        assert!(!script(&app, e).enabled, "a chunk that fails to load disables its entities");
+    }
+    assert_eq!(vars(&app, c)["ok"], json!(6));
 }
 
 #[test]
@@ -409,7 +422,129 @@ fn api_methods_are_documented_and_flagged() {
         assert!(!i.example.is_null(), "{} needs an example", i.name);
         assert!(i.params["additionalProperties"] == json!(false), "{} params must deny unknown fields", i.name);
         let control = ["script.eval", "script.reload", "script.signal", "script.load_mod", "script.unload_mod"].contains(&i.name);
-        assert_eq!(i.scriptable, !control, "{}", i.name);
+        // script.list/errors/stats are runtime diagnostics (hook timings, Lua heap size, error
+        // ring): `host`, so hooks cannot branch on them; script.eval can read them.
+        assert!(!i.scriptable, "{}: no script.* method is callable from hooks", i.name);
+        assert_eq!(i.host, !control, "{}", i.name);
         assert_eq!(i.mutates, control, "{}", i.name);
     }
+}
+
+#[test]
+fn a_broken_mod_is_reported_once_and_marked_in_its_state() {
+    // A mod whose hot-reloaded source fails used to recompile (and log) on every tick while
+    // script.Mods still said it was healthy.
+    let mut app = app_with(ScriptPlugin::default().with_mod("core", "core:/scripts/main.lua"));
+    app.step(2);
+    put(&mut app, "core:/scripts/main.lua", "function on_tick(self) end end");
+    app.step(50);
+    let errs = errors(&mut app);
+    assert_eq!(errs.iter().filter(|e| e["hook"] == "chunk").count(), 1, "compiled once per change: {errs:?}");
+    let m = app.world.resource::<Mods>().mods[0].clone();
+    assert!(!m.enabled && m.error.as_deref().unwrap_or("").contains("main.lua"), "{m:?}");
+
+    // A top-level endless loop is not re-run (a full budget burned) every tick either.
+    put(&mut app, "core:/scripts/main.lua", "while true do end");
+    app.step(20);
+    assert_eq!(errors(&mut app).iter().filter(|e| e["kind"] == "budget").count(), 1);
+
+    // Fixing the file re-enables it.
+    put(&mut app, "core:/scripts/main.lua", MAIN);
+    app.step(1);
+    let m = app.world.resource::<Mods>().mods[0].clone();
+    assert!(m.enabled && m.error.is_none(), "{m:?}");
+}
+
+#[test]
+fn fixed_init_hooks_run_again_after_reload() {
+    let mut app = app_with(ScriptPlugin::default().with_mod("core", "core:/scripts/boot.lua"));
+    put(
+        &mut app,
+        "core:/scripts/sp.lua",
+        "function on_spawn(self) self.vars.speed = nil + 1 end\nfunction on_tick(self) self.vars.v = self.vars.speed * 2 end",
+    );
+    put(
+        &mut app,
+        "core:/scripts/boot.lua",
+        "function on_load(self) self.vars.x = nil + 1 end\nfunction on_tick(self) self.vars.y = self.vars.x * 2 end",
+    );
+    let e = spawn(&mut app, "core:/scripts/sp.lua", json!({}));
+    app.step(1);
+    let s = script(&app, e);
+    assert!(!s.enabled && !s.started, "a failed on_spawn is retried once re-enabled: {s:?}");
+    let m = app.world.resource::<Mods>().mods[0].clone();
+    assert!(!m.enabled && !m.loaded, "{m:?}");
+
+    put(
+        &mut app,
+        "core:/scripts/sp.lua",
+        "function on_spawn(self) self.vars.speed = 2 end\nfunction on_tick(self) self.vars.v = self.vars.speed * 2 end",
+    );
+    put(
+        &mut app,
+        "core:/scripts/boot.lua",
+        "function on_load(self) self.vars.x = 3 end\nfunction on_tick(self) self.vars.y = self.vars.x * 2 end",
+    );
+    app.call("script.reload", json!({})).unwrap();
+    app.step(1);
+    let s = script(&app, e);
+    assert!(s.enabled && s.started, "{s:?}");
+    assert_eq!(vars(&app, e), json!({"speed": 2, "v": 4}));
+    let m = app.world.resource::<Mods>().mods[0].clone();
+    assert!(m.enabled && m.loaded, "{m:?}");
+    assert_eq!(Value::Object(m.vars.0), json!({"x": 3, "y": 6}));
+}
+
+#[test]
+fn a_script_created_after_first_use_compiles() {
+    // The failed slot used to record generation 1 for a never-loaded asset, the same as the
+    // file's first real generation, so it was never retried.
+    let mut app = app();
+    let e = spawn(&mut app, "core:/scripts/later.lua", json!({}));
+    app.step(2);
+    assert!(script(&app, e).error.is_some());
+    put(&mut app, "core:/scripts/later.lua", "function on_tick(self) self.vars.n = (self.vars.n or 0) + 1 end");
+    app.step(3);
+    let s = script(&app, e);
+    assert!(s.enabled && s.error.is_none(), "{s:?}");
+    assert_eq!(vars(&app, e)["n"], json!(3));
+    let list = app.call("script.list", json!({})).unwrap();
+    let info = list["scripts"].as_array().unwrap().iter().find(|s| s["src"] == "core:/scripts/later.lua").unwrap().clone();
+    assert_eq!(info["status"], json!("ok"), "{info}");
+}
+
+#[test]
+fn nulls_in_arrays_round_trip_through_hooks_and_gv_call() {
+    let mut app = app();
+    put(&mut app, "test:/noop.lua", "function on_tick(self) end");
+    put(
+        &mut app,
+        "test:/nulls.lua",
+        "function on_tick(self) local r = gv.call('entity.get', {entity = self.entity}) local s = r.components['script.Script'].vars.slots self.vars.len = #s self.vars.second_is_null = s[2] == gv.null end",
+    );
+    let a = spawn(&mut app, "test:/noop.lua", json!({"slots": [1, null, null]}));
+    let mut grid = vec![Value::Null; 10];
+    grid.push(json!(1));
+    let b = spawn(&mut app, "test:/noop.lua", json!({"grid": grid.clone(), "mid": [1, null, 3]}));
+    let c = spawn(&mut app, "test:/nulls.lua", json!({"slots": [1, null, null]}));
+    app.step(2);
+    assert_eq!(vars(&app, a), json!({"slots": [1, null, null]}), "trailing nulls are kept");
+    let sb = script(&app, b);
+    assert!(sb.enabled, "{:?}", sb.error);
+    assert_eq!(vars(&app, b), json!({"grid": grid, "mid": [1, null, 3]}));
+    let vc = vars(&app, c);
+    assert_eq!(vc["len"], json!(3), "{vc}");
+    assert_eq!(vc["second_is_null"], json!(true));
+    assert_eq!(eval_as(&mut app, a, "return #self.vars.slots").unwrap(), json!(3));
+}
+
+#[test]
+fn many_distinct_signal_names_reach_on_signal() {
+    let mut app = app();
+    let e = spawn(&mut app, "core:/scripts/echo.lua", json!({}));
+    put(&mut app, "test:/gen.lua", &format!("function on_tick(self) gv.signal('{e}', 'evt_' .. gv.tick(), {{}}) end"));
+    spawn(&mut app, "test:/gen.lua", json!({}));
+    app.step(50);
+    assert_eq!(vars(&app, e)["last"], json!("evt_49"));
+    assert!(script(&app, e).enabled);
 }

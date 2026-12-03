@@ -112,14 +112,14 @@ it asynchronously. To keep that window short and observable:
 
 | method | flags | summary |
 |---|---|---|
-| `save.write {name, label?, thumbnail?}` | mutates, no_rollback | Write a save: header + snapshot (+ a base64 PNG thumbnail, or the last `set_thumbnail`). The reply includes `persistent` and `durable`. Called from a tick (scripts), it is **queued** and written at the end of that tick; the reply has `queued: true`. `autosave*` names are reserved; labels are at most 1024 characters. |
+| `save.write {name, label?, thumbnail?}` | mutates, no_rollback, host | Write a save: header + snapshot (+ a base64 PNG thumbnail, or the last `set_thumbnail`). The reply includes `persistent` and `durable`. Called from a tick (a Rust game system), it is **queued** and written at the end of that tick; the reply has `queued: true`. `autosave*` names are reserved; labels are at most 1024 characters. |
 | `save.load {name}` | mutates, control-only | Restore a save. Returns the tick, the hash, `missing_packages`, `version_mismatches`, `added_packages`, `orphans`, `orphan_resources`, `notes`, `warnings` and `ms`. |
-| `save.list {}` | read | Saves, newest first (name, kind, label, tick, time, bytes, packages, entities, has_thumbnail), plus the backend, its location, `persistent`, `flushed`, queued saves, the autosave policy and stats. |
-| `save.info {name, thumbnail?}` | read | One save's header. `thumbnail: true` adds the PNG as base64. |
-| `save.delete {name}` | mutates, no_rollback | Delete a slot. `NOT_FOUND` lists the existing saves. |
-| `save.autosave {every_ticks?, keep?, now?}` | mutates, no_rollback | Get or set the autosave policy. `now: true` writes an autosave immediately, or at the end of the tick when called inside one. |
-| `settings.get {key?}` | read | The whole settings object, or one dotted key such as `audio.master_volume`. |
-| `settings.set {key, value}` | mutates, no_rollback | Set a dotted key (`null` removes it), write `settings.json` atomically, and return the old value. |
+| `save.list {}` | read, host | Saves, newest first (name, kind, label, tick, time, bytes, packages, entities, has_thumbnail), plus the backend, its location, `persistent`, `flushed`, queued saves, the autosave policy and stats. |
+| `save.info {name, thumbnail?}` | read, host | One save's header. `thumbnail: true` adds the PNG as base64. |
+| `save.delete {name}` | mutates, no_rollback, host | Delete a slot. `NOT_FOUND` lists the existing saves. |
+| `save.autosave {every_ticks?, keep?, now?}` | mutates, no_rollback, host | Get or set the autosave policy. `now: true` writes an autosave immediately, or at the end of the tick when called inside one. |
+| `settings.get {key?}` | read, host | The whole settings object, or one dotted key such as `audio.master_volume`. |
+| `settings.set {key, value}` | mutates, no_rollback, host | Set a dotted key (`null` removes it), write `settings.json` atomically, and return the old value. |
 
 Names are 1 to 64 characters from `[A-Za-z0-9_-]`. Names that differ only in letter case are
 one file on macOS and Windows but two in memory and IndexedDB, so every backend behaves the
@@ -171,7 +171,7 @@ reset to Default, physics rebuilt from components...).
 ## Stages and ordering
 
 - **Snapshots are taken only between ticks.** `save.write` (and `save.autosave {now}`) from a
-  PreTick, Tick or PostTick system (a script) is checked right away (name, label, case variant:
+  PreTick, Tick or PostTick system (Rust game code) is checked right away (name, label, case variant:
   errors go back to the caller) and queued, and `App::defer` writes it at the end of that tick,
   after PostTick and before the next tick. The save holds exactly that tick's state, however the
   ticks are batched (`sim.step {ticks: 100}` without frames included). While the browser storage
@@ -187,6 +187,10 @@ reset to Default, physics rebuilt from components...).
   apart, and gv_core's re-entrancy guard would skip `PostRestore`. `save.load` therefore refuses
   with `BAD_STATE` and a hint inside any stage. A game shell that wants scripted loads should
   queue them and call `load_save` between frames (see integration notes).
+- **Lua cannot reach saves or settings.** Every `save.*` and `settings.*` method is `host`
+  (it touches the user's files), so `gv.call` from a script hook or mod refuses it with a hint;
+  `script.eval` and the control plane may call them. A script that wants a save signals the game
+  shell (Rust), which calls `save.write`.
 - **Autosave rotation.**
   1. Write the new autosave to the staging key `saves/autosave.gvsave.new` (not listed).
   2. Rename `autosave-(keep-2)` to `autosave-(keep-1)`, and so on down to `autosave` →

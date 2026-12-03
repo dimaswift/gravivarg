@@ -914,7 +914,11 @@ fn api_methods_are_registered_with_schemas() {
     for (name, mutates) in expect {
         let info = app.api.info(name).unwrap_or_else(|| panic!("{name} not registered"));
         assert_eq!(info.mutates, mutates, "{name}");
-        assert!(info.scriptable, "{name} should be callable from Lua");
+        // physics.stats reports wall-clock step timings and runtime counters (reset on restore):
+        // host diagnostics, refused from script hooks (script.eval and the control plane only).
+        let host = name == "physics.stats";
+        assert_eq!(info.scriptable, !host, "{name}: callable from Lua hooks unless it is a host diagnostic");
+        assert_eq!(info.host, host, "{name}");
         assert!(!info.summary.is_empty());
         let schema = info.params.to_string();
         assert!(schema.contains("\"additionalProperties\":false"), "{name}: params must deny unknown fields: {schema}");

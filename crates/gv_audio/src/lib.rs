@@ -1305,7 +1305,7 @@ fn register_api(app: &mut App) {
     );
     app.api.add(
         "audio.voices",
-        spec("audio", "Live voices: id, sound, state, bus, volume/pan/pitch, loop, elapsed"),
+        spec("audio", "Live voices: id, sound, state, bus, volume/pan/pitch, loop, elapsed").host(),
         |app, p: VoicesParams| {
             let rt = runtime(app)?;
             let voices: Vec<VoiceInfo> = rt
@@ -1330,7 +1330,7 @@ fn register_api(app: &mut App) {
     );
     app.api.add(
         "audio.status",
-        spec("audio", "Output device, bus gains, voice/sound counts, mixer load and counters"),
+        spec("audio", "Output device, bus gains, voice/sound counts, mixer load and counters").host(),
         |app, _: NoParams| {
             let rt = runtime(app)?;
             let sh = &rt.ctl.shared;
@@ -1374,7 +1374,7 @@ fn register_api(app: &mut App) {
     );
     app.api.add(
         "audio.sounds",
-        spec("audio", "Sounds in the bank: ready / loading / failed, format, duration, bytes"),
+        spec("audio", "Sounds in the bank: ready / loading / failed, format, duration, bytes").host(),
         |app, _: NoParams| {
             let rt = runtime(app)?;
             Ok(Value::Array(rt.bank.iter().map(|(k, e)| sound_entry(k, &e.slot)).collect()))
@@ -1388,6 +1388,7 @@ fn register_api(app: &mut App) {
     app.api.add(
         "audio.load",
         spec("audio", "Preload / synthesize sounds so the first play is instant")
+            .host()
             .example(json!({"sounds": ["synth:click", "core:/sfx/hit.ogg"]})),
         |app, p: LoadParams| {
             if p.sounds.len() > 256 {

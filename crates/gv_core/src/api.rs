@@ -153,12 +153,17 @@ pub struct MethodInfo {
     pub mutates: bool,
     /// Reply may arrive frames later (not usable inside rpc.batch or from Lua).
     pub deferred: bool,
-    /// Usable from Lua `gv.call` (false for control-plane-only methods like sim.step).
+    /// Usable from Lua hooks and mod code through `gv.call` (false for control-plane-only
+    /// methods like sim.step, and for `host` methods).
     pub scriptable: bool,
     /// Has effects outside the simulation state (files, input queue, settings, loaded
     /// packages/scripts, process exit) that a snapshot restore cannot undo: refused inside an
     /// atomic `rpc.batch`.
     pub no_rollback: bool,
+    /// Reads or writes host state outside the simulation (wall clock, files, saves, settings,
+    /// platform, runtime diagnostics). Refused from script hooks and top-level code, which must
+    /// depend only on simulation state; allowed from `script.eval` and the control plane.
+    pub host: bool,
     pub params: Value,
     #[serde(skip_serializing_if = "Value::is_null")]
     pub example: Value,
@@ -169,14 +174,17 @@ pub struct MethodSpec {
     pub group: &'static str,
     pub summary: &'static str,
     pub mutates: bool,
+    /// False after [`MethodSpec::control_only`].
     pub scriptable: bool,
     pub no_rollback: bool,
+    /// Set by [`MethodSpec::host`].
+    pub host: bool,
     pub example: Value,
 }
 
 /// Start a method spec: `spec("physics", "Cast a ray").example(json!({...}))`.
 pub fn spec(group: &'static str, summary: &'static str) -> MethodSpec {
-    MethodSpec { group, summary, mutates: false, scriptable: true, no_rollback: false, example: Value::Null }
+    MethodSpec { group, summary, mutates: false, scriptable: true, no_rollback: false, host: false, example: Value::Null }
 }
 impl MethodSpec {
     /// Effects a snapshot restore cannot undo (files, input queue, settings, loaded content,
@@ -192,6 +200,14 @@ impl MethodSpec {
     /// Control-plane only: not callable from Lua (e.g. stepping the sim from inside a tick).
     pub fn control_only(mut self) -> Self {
         self.scriptable = false;
+        self
+    }
+    /// Touches host state outside the simulation: wall clock or timings, files, saves, settings,
+    /// the platform, or runtime-only diagnostics. Script hooks may not call it (a simulation that
+    /// read it would differ between runs, machines and native/web); `script.eval` and the control
+    /// plane may.
+    pub fn host(mut self) -> Self {
+        self.host = true;
         self
     }
     pub fn example(mut self, v: Value) -> Self {
@@ -298,7 +314,8 @@ impl Api {
             summary: s.summary,
             mutates: s.mutates,
             deferred: false,
-            scriptable: s.scriptable,
+            scriptable: s.scriptable && !s.host,
+            host: s.host && s.scriptable,
             no_rollback: s.no_rollback,
             params: schema_of::<P>(),
             example: s.example,
@@ -328,6 +345,7 @@ impl Api {
             deferred: true,
             scriptable: false,
             no_rollback: s.no_rollback,
+            host: false,
             params: schema_of::<P>(),
             example: s.example,
         };
@@ -532,7 +550,9 @@ impl App {
                 .infos()
                 .map(|i| {
                     let mut v = json!({"name": i.name, "summary": i.summary, "mutates": i.mutates});
-                    if !i.scriptable {
+                    if i.host {
+                        v["host"] = json!(true);
+                    } else if !i.scriptable {
                         v["control_only"] = json!(true);
                     }
                     if i.deferred {
@@ -551,7 +571,7 @@ impl App {
             "builtins": [
                 "rpc.discover {method?, group?, types?} - this listing ({\"group\":\"rpc\"}: the built-ins' schemas)",
                 "rpc.batch {calls:[{method, params}], stop_on_error=true, atomic=false} - run calls in order; atomic undoes all of them if one fails",
-                "flags: control_only = not callable from Lua; deferred = replies later, not in rpc.batch; no_rollback = effects a restore cannot undo, refused in an atomic rpc.batch"
+                "flags: control_only = not callable from Lua; host = reads/writes host state (clock, files, saves, settings, diagnostics): not from script hooks, fine from script.eval and agents; deferred = replies later, not in rpc.batch; no_rollback = effects a restore cannot undo, refused in an atomic rpc.batch"
             ],
             "methods": methods,
         });
@@ -723,6 +743,7 @@ fn builtin_infos() -> [MethodInfo; 2] {
             deferred: false,
             scriptable: false,
             no_rollback: false,
+            host: false,
             params: schema_of::<BatchParams>(),
             example: json!({"atomic": true, "calls": [
                 {"method": "entity.spawn", "params": {"name": "probe"}},
@@ -737,6 +758,7 @@ fn builtin_infos() -> [MethodInfo; 2] {
             deferred: false,
             scriptable: true,
             no_rollback: false,
+            host: false,
             params: schema_of::<DiscoverParams>(),
             example: json!({"group": "entity"}),
         },

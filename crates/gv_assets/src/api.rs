@@ -161,13 +161,15 @@ pub(crate) fn register(app: &mut App) {
     let api = &mut app.api;
     api.add(
         "assets.packages",
-        spec("assets", "Packages found in the roots: state (loaded/disabled/failed/shadowed), load order, errors with hints, overrides"),
+        spec("assets", "Packages found in the roots: state (loaded/disabled/failed/shadowed), load order, errors with hints, overrides")
+            .host(),
         |app, _: NoParams| Ok(packages_json(&*assets_mut(app)?)),
     );
 
     api.add(
         "assets.list",
         spec("assets", "List files visible through the VFS (or requested assets) with their load state")
+            .host()
             .example(json!({"prefix": "/scenes/", "state": "ready"})),
         |app, p: ListParams| {
             let a = assets_mut(app)?;
@@ -220,6 +222,7 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "assets.info",
         spec("assets", "How a path resolves (package, file/archive range, overrides, providers) and its cache entry + decoded summary")
+            .host()
             .example(json!({"path": "/prefabs/marker.prefab.json"})),
         |app, p: PathParams| {
             let ap = parse_path(&p.path)?;
@@ -262,10 +265,14 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "assets.request",
         spec("assets", "Start loading an asset (priority low|normal|high|critical); wait=true loads synchronously where possible")
+            .host()
             .mutates()
             .example(json!({"path": "core:/scenes/sandbox.scene.json", "priority": "critical"})),
         |app, p: RequestParams| {
             parse_path(&p.path)?;
+            if p.wait {
+                not_in_stage(app, "assets.request {wait: true}")?;
+            }
             let mut a = assets_mut(app)?;
             let id = if p.wait {
                 if app.running_stage().is_none() {
@@ -298,9 +305,10 @@ pub(crate) fn register(app: &mut App) {
 
     api.add(
         "assets.cancel",
-        spec("assets", "Cancel a pending load or drop a cached asset (it can be requested again)").mutates(),
+        spec("assets", "Cancel a pending load or drop a cached asset (it can be requested again)").host().mutates(),
         |app, p: PathParams| {
             let ap = parse_path(&p.path)?;
+            not_in_stage(app, "assets.cancel")?;
             let existed = assets_mut(app)?.cancel(ap.id());
             Ok(json!({"path": ap.to_string(), "removed": existed}))
         },
@@ -309,10 +317,12 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "assets.reload",
         spec("assets", "Reload one asset, or rescan packages and reload changed files (force=true: all)")
+            .host()
             .mutates()
             .no_rollback()
             .example(json!({"path": "core:/prefabs/marker.prefab.json"})),
         |app, p: ReloadParams| {
+            not_in_stage(app, "assets.reload")?;
             let mut a = assets_mut(app)?;
             match p.path {
                 Some(path) => {
@@ -333,7 +343,7 @@ pub(crate) fn register(app: &mut App) {
 
     api.add(
         "assets.stats",
-        spec("assets", "Cache/IO counters: states, bytes cached vs budget, in flight, decode time, evictions, hot reloads"),
+        spec("assets", "Cache/IO counters: states, bytes cached vs budget, in flight, decode time, evictions, hot reloads").host(),
         |app, _: NoParams| Ok(assets_mut(app)?.stats()),
     );
 
@@ -345,16 +355,23 @@ pub(crate) fn register(app: &mut App) {
             .control_only()
             .example(json!({"id": "test_mod", "enabled": true})),
         |app, p: EnableParams| {
-            if let Some(st) = app.running_stage() {
-                return Err(ApiError::bad_state(format!("assets.enable_package cannot run inside a system ({st:?})"))
-                    .hint("call it from the control plane between ticks"));
-            }
+            not_in_stage(app, "assets.enable_package")?;
             let mut a = assets_mut(app)?;
             a.set_package_enabled(&p.id, p.enabled).map_err(asset_err)?;
             let status = a.vfs().statuses.iter().rev().find(|s| s.id == p.id).cloned();
             Ok(json!({"package": status, "packages": packages_json(&a)}))
         },
     );
+}
+
+/// Remounting, reloading, cancelling or loading synchronously inside a system would change which
+/// bytes resolve mid-simulation (and block on IO natively but not on the web): refuse it.
+fn not_in_stage(app: &App, what: &str) -> Result<(), ApiError> {
+    match app.running_stage() {
+        Some(st) => Err(ApiError::bad_state(format!("{what} cannot run inside a system ({st:?})"))
+            .hint("call it from the control plane (or script.eval) between ticks; scripts get their assets through the loading gate")),
+        None => Ok(()),
+    }
 }
 
 /// For docs/tests: the source kind of a mount (`"dir"` / `"archive"`).
