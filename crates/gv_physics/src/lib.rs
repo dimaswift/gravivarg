@@ -7,15 +7,19 @@
 //!   `physics.MassProps`, `physics.Joint` (on its own entity). See [`components`].
 //! - Resource `physics.World` (opaque, INSPECT=false): rapier sets + pipeline state + entity maps,
 //!   serialized with snapshots (postcard), so restore → continuation is byte-exact.
+//! - Resource `physics.Settings` ([`Settings`]): rapier integration parameters (`length_unit`,
+//!   solver iteration counts, CCD substeps, joint warm-start, contact recycling); applied to the
+//!   rapier world by the sync system whenever they differ (also after restores/imports).
 //! - Systems: `physics.sync` (Tick 490, ECS → rapier: create/update/remove, teleports, velocity
 //!   writes), `physics.step` (Tick 500, `core.Time.dt`, contact/sensor `core::Signal`s to both
 //!   entities), `physics.writeback` (Tick 510, `core.Transform2D` + `physics.Velocity`),
 //!   `physics.post_restore` (PostRestore), `physics.prefetch` (Frame: requests collider assets).
 //! - API (`physics.*`): raycast, query_point, query_aabb, apply_impulse, set_velocity,
-//!   set_gravity, joint_motor, joint, contacts, body, stats, debug_shapes.
+//!   set_gravity, settings, joint_motor, joint, contacts, body, stats, debug_shapes.
 //!
 //! CONTRACT: [`PhysicsPlugin`]; component NAMEs `physics.RigidBody`, `physics.Velocity`,
-//! `physics.Collider`, `physics.MassProps`, `physics.Joint`; resource `physics.World`.
+//! `physics.Collider`, `physics.MassProps`, `physics.Joint`; resources `physics.World`,
+//! `physics.Settings`.
 //!
 //! Determinism: every iteration is over sorted entity lists / BTreeMaps; rapier is built with
 //! `enhanced-determinism` (libm math, no SIMD/parallelism); events are sorted canonically; the
@@ -23,6 +27,7 @@
 pub mod api;
 pub mod components;
 mod debug;
+pub mod settings;
 mod shapes;
 pub mod state;
 mod sync;
@@ -30,6 +35,7 @@ mod sync;
 pub use components::{
     BodyKind, Collider, DEFAULT_MOTOR_DAMPING, Joint, JointKind, MassMode, MassProps, Motor, MotorModel, RigidBody, Shape, Velocity,
 };
+pub use settings::Settings;
 pub use state::{PhysicsRuntime, PhysicsState, STATE_FORMAT};
 pub use sync::{step, sync_world, writeback};
 
@@ -54,6 +60,9 @@ impl Plugin for PhysicsPlugin {
         components::register(&mut app.world);
         app.world.register_resource::<PhysicsState>(
             "Opaque rapier2d world (bodies, colliders, joints, contacts, gravity) + entity maps; serialized with snapshots. Inspect with physics.stats/body/contacts/joint.",
+        );
+        app.world.register_resource::<Settings>(
+            "rapier integration parameters: length_unit (typical object size, m; ~0.05 for cm CAD parts), num_solver_iterations, num_internal_pgs_iterations, num_internal_stabilization_iterations, max_ccd_substeps, warmstart_joints, contact_recycling. Applied at the next physics sync; physics.settings reads/sets it.",
         );
         app.world.insert_runtime(PhysicsRuntime::default());
 

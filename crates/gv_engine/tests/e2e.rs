@@ -4,9 +4,9 @@ use gv_core::{App, Component, Deserialize, JsonSchema, Plugin, Serialize, Stage,
 use gv_engine::{Engine, EngineConfig, InputState, RunMode, Step, exit};
 
 /// `--mode=nogpu --ticks=300` with [`TestGame`] and no input.
-const GOLDEN_RUN_HASH: &str = "4b9f833b3d5d9244";
+const GOLDEN_RUN_HASH: &str = "6cd03fdadc197e52";
 /// The scripted input session of `input_injection_record_and_replay`.
-const GOLDEN_INPUT_HASH: &str = "a206c6eebc412f65";
+const GOLDEN_INPUT_HASH: &str = "a692d57bf1a6bf55";
 
 /// Moves with the arrow keys, follows the mouse while the left button is held, counts jumps.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]

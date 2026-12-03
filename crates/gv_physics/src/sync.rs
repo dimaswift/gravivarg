@@ -3,6 +3,7 @@
 //! or BTreeMaps, so rapier objects are created/updated in the same order on every platform.
 use crate::{
     components::{BodyKind, Collider, Joint, JointKind, MassProps, Motor, MotorModel, RigidBody, Shape, Velocity},
+    settings::Settings,
     shapes::{self, Built, v2},
     state::{BodyEntry, ColState, JointEntry, PhysicsRuntime, PhysicsState},
 };
@@ -61,6 +62,7 @@ pub fn sync_world(world: &mut World) {
     let world: &World = world;
     let mut st_ref = world.resource_mut::<PhysicsState>();
     let st = &mut *st_ref;
+    apply_settings(st, world);
     {
         let PhysicsState { world: pw, bodies, removed, .. } = &mut *st;
         let mut cx = Ctx { pw, removed };
@@ -108,6 +110,19 @@ pub fn sync_world(world: &mut World) {
         bodies.extend(created);
     }
     sync_joints(st, world);
+}
+
+/// `physics.Settings` → rapier `IntegrationParameters`, whenever they differ (first sync, after an
+/// edit, after a restore/import of a world written with other settings). A change wakes every
+/// body: sleep thresholds scale with `length_unit`, and new solver settings should act at once.
+/// Pure assignments in a fixed order, so it is deterministic. Without the resource (a bare
+/// world in a unit test) nothing changes.
+fn apply_settings(st: &mut PhysicsState, world: &World) {
+    let Some(settings) = world.try_resource::<Settings>() else { return };
+    if settings.apply(&mut st.world.integration_parameters) {
+        log::debug!(target: "physics", "physics.Settings applied: {:?}", *settings);
+        st.world.wake_up_all(true);
+    }
 }
 
 /// The parts of [`PhysicsState`] the per-body sync mutates (disjoint from `bodies`, so entries are

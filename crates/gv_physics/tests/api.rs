@@ -728,6 +728,116 @@ fn stats_and_perf_counters() {
     }
 }
 
+// ------------------------------------------------------------------------------------ settings
+
+/// A 2 cm ball drifting at 3 cm/s in zero gravity: whether it falls asleep depends on
+/// `length_unit` (rapier's sleep threshold is 0.05 length units per second, drift-based).
+fn drifting_ball(app: &mut App) -> Entity {
+    zero_g(app);
+    spawn(
+        app,
+        "drifter",
+        json!({"physics.RigidBody": {}, "physics.Velocity": {"linvel": [0.03, 0.0]},
+               "physics.Collider": {"shape": {"circle": {"radius": 0.01}}}}),
+    )
+}
+
+#[test]
+fn settings_resource_api_and_effect() {
+    // Defaults are rapier's; nothing pending.
+    let mut app = app();
+    let s = app.call("physics.settings", json!({})).unwrap();
+    assert_eq!(
+        s["settings"],
+        json!({"length_unit": 1.0, "num_solver_iterations": 4, "num_internal_pgs_iterations": 1,
+               "num_internal_stabilization_iterations": 1, "max_ccd_substeps": 1, "warmstart_joints": false,
+               "contact_recycling": true})
+    );
+    assert_eq!(s["changed"], json!(false));
+    assert_eq!(app.world.resource_json("physics.Settings").unwrap(), s["settings"], "registered by NAME, inspectable");
+    let st = app.call("physics.stats", json!({})).unwrap();
+    assert_eq!(st["settings"], s["settings"]);
+    assert_eq!(st["settings_pending"], json!(false));
+    assert!((f(&st["integration"]["derived"]["prediction_distance"]) - 0.02).abs() < 1e-7);
+
+    // Same behaviour as before the resource existed: the slow ball falls asleep at length_unit 1.
+    let b = drifting_ball(&mut app);
+    run(&mut app, 60);
+    assert_eq!(body(&mut app, b)["sleeping"], json!(true), "3 cm/s is 'at rest' for 1 m objects");
+
+    // Set through the API: applied at once (derived tolerances scale), bodies woken.
+    let mut app = common::app();
+    let r = app.call("physics.settings", json!({"length_unit": 0.05, "num_solver_iterations": 8, "warmstart_joints": true})).unwrap();
+    assert_eq!(r["changed"], json!(true));
+    assert_eq!(r["previous"]["length_unit"], json!(1.0));
+    assert_eq!(r["settings"]["num_solver_iterations"], json!(8));
+    assert!((f(&r["derived"]["prediction_distance"]) - 0.001).abs() < 1e-7, "{r:#}");
+    assert!((f(&r["derived"]["allowed_linear_error"]) - 0.00025).abs() < 1e-8, "{r:#}");
+    let st = app.call("physics.stats", json!({})).unwrap();
+    assert_eq!(st["integration"]["applied"], r["settings"]);
+    let b = drifting_ball(&mut app);
+    run(&mut app, 60);
+    assert_eq!(body(&mut app, b)["sleeping"], json!(false), "3 cm/s is real motion for 5 cm objects");
+    assert!((pos(&app, b)[0] - 0.03).abs() < 1e-3, "{:?}", pos(&app, b));
+
+    // reset: back to rapier defaults (other given fields still apply).
+    let r = app.call("physics.settings", json!({"reset": true, "max_ccd_substeps": 2})).unwrap();
+    assert_eq!(r["settings"]["length_unit"], json!(1.0));
+    assert_eq!(r["settings"]["max_ccd_substeps"], json!(2));
+    assert_eq!(r["settings"]["warmstart_joints"], json!(false));
+
+    // Set by NAME like any resource: pending until the next sync, then applied.
+    app.call("world.set_resource", json!({"name": "physics.Settings", "pointer": "/length_unit", "value": 0.1})).unwrap();
+    let st = app.call("physics.stats", json!({})).unwrap();
+    assert_eq!(st["settings_pending"], json!(true));
+    run(&mut app, 1);
+    let st = app.call("physics.stats", json!({})).unwrap();
+    assert_eq!(st["settings_pending"], json!(false));
+    assert!((f(&st["integration"]["applied"]["length_unit"]) - 0.1).abs() < 1e-7);
+    // The resource validates on write too (no hint-less garbage reaches rapier).
+    for bad in [json!({"length_unit": 0.0}), json!({"length_unit": -1.0}), json!({"num_solver_iterations": 0}), json!({"lenght_unit": 1.0})]
+    {
+        let e = app.call("world.set_resource", json!({"name": "physics.Settings", "value": bad})).unwrap_err();
+        assert_eq!(e.code, codes::INVALID_PARAMS, "{bad}: {e}");
+    }
+    assert!((f(&app.world.resource_json("physics.Settings").unwrap()["length_unit"]) - 0.1).abs() < 1e-7, "unchanged");
+
+    // Snapshot/restore carries the settings and the rapier world that uses them.
+    let snap = app.snapshot().unwrap();
+    let h = app.state_hash();
+    app.call("physics.settings", json!({"length_unit": 0.5})).unwrap();
+    app.restore(&snap).unwrap();
+    assert_eq!(app.state_hash(), h);
+    let st = app.call("physics.stats", json!({})).unwrap();
+    assert!((f(&st["settings"]["length_unit"]) - 0.1).abs() < 1e-7);
+    assert_eq!(st["settings_pending"], json!(false));
+}
+
+#[test]
+fn settings_errors_have_hints() {
+    let mut app = app();
+    for (params, field) in [
+        (json!({"length_unit": 0.0}), "length_unit"),
+        (json!({"length_unit": -0.05}), "length_unit"),
+        (json!({"num_solver_iterations": 0}), "num_solver_iterations"),
+        (json!({"num_solver_iterations": 65}), "num_solver_iterations"),
+        (json!({"num_internal_pgs_iterations": 0}), "num_internal_pgs_iterations"),
+        (json!({"num_internal_stabilization_iterations": 17}), "num_internal_stabilization_iterations"),
+        (json!({"max_ccd_substeps": 99}), "max_ccd_substeps"),
+    ] {
+        let e = fails(&mut app, "physics.settings", params.clone(), codes::INVALID_PARAMS);
+        assert_eq!(e.data["field"], json!(field), "{params}: {e}");
+        assert!(e.message.contains(field), "{e}");
+        assert_eq!(e.data["current"]["length_unit"], json!(1.0), "the current settings are shown");
+    }
+    let e = fails(&mut app, "physics.settings", json!({"length_unit": 0.0}), codes::INVALID_PARAMS);
+    assert!(e.data["hint"].as_str().unwrap().contains("0.05"), "hint suggests a value: {e}");
+    fails(&mut app, "physics.settings", json!({"lenght_unit": 0.05}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.settings", json!({"num_solver_iterations": -1}), codes::INVALID_PARAMS);
+    // Nothing was changed by the failures.
+    assert_eq!(app.call("physics.settings", json!({})).unwrap()["settings"]["length_unit"], json!(1.0));
+}
+
 // ------------------------------------------------------------------------------------ API errors
 
 #[test]
@@ -793,6 +903,7 @@ fn api_methods_are_registered_with_schemas() {
         ("physics.apply_impulse", true),
         ("physics.set_velocity", true),
         ("physics.set_gravity", true),
+        ("physics.settings", true),
         ("physics.joint_motor", true),
         ("physics.joint", false),
         ("physics.contacts", false),
@@ -822,6 +933,9 @@ fn api_methods_are_registered_with_schemas() {
         assert!(!info.doc.is_empty(), "{n} has no doc");
     }
     assert!(app.world.registry().resource_info("physics.World").is_some());
+    let settings = app.world.registry().resource_info("physics.Settings").expect("physics.Settings registered");
+    assert!(!settings.doc.is_empty());
+    assert!(settings.schema().as_value().to_string().contains("length_unit"));
     let e = app.world.resource_json("physics.World").expect_err("physics.World is opaque");
     assert!(e.to_string().contains("opaque"));
 }
