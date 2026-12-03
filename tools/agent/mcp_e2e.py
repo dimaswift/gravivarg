@@ -295,6 +295,16 @@ def session(m, a, work, state, extra):
             assert h == h_fresh, f"browser {h} != native {h_fresh}"
             png, cap = m.screenshot(engine=eid, width=64, height=36)
             assert png_size(png) == (64, 36)
+            # The token rides in the page URL's fragment: never in Chrome's console `source:`
+            # lines that land in the (0600) engine log, nor in the dev server's request log.
+            token = __import__("json").load(open(os.path.join(state, "bridge.json")))["token"]
+            e = next(x for x in m.call("engine_list")["engines"] if x["id"] == eid)
+            assert "#control-token=<token>" in e["launched"]["page"], e["launched"]
+            engine_log = os.path.join(os.path.abspath(a.root), e["launched"]["log"])  # absolute stays absolute
+            for path in (engine_log, os.path.join(state, "logs", f"{eid}-web.log")):
+                assert os.path.exists(path), path
+                assert token not in open(path, errors="replace").read(), f"bridge token in {path}"
+                assert os.stat(path).st_mode & 0o077 == 0, f"{path} is {oct(os.stat(path).st_mode)}"
             s = m.call("engine_stop", engine=eid)
             assert s["stopped"] is True, s
         web()
