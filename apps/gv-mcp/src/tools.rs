@@ -41,7 +41,7 @@ screenshot returns a small PNG (default 320x180) and saves the full image under 
 logs returns engine log lines; pass the returned cursor as after to get only new ones. After a crash it \
 falls back to the bridge buffer and the process stderr (build errors too).
 Errors are JSON {code, message, data:{hint, ...}}: follow the hint, check params with discover {method}, retry.
-Several engines: every engine tool takes engine:\"eN\" (default: the most recent); engine_list shows them.
+Several engines: every engine tool takes engine:\"eN\" (default: the one launched or attached last); engine_list shows them.
 Changed engine code? engine_stop, then engine_launch again (cargo rebuilds).";
 
 // ------------------------------------------------------------------------------- params
@@ -112,7 +112,7 @@ pub struct DiscoverParams {
     /// Also return component and resource JSON schemas.
     #[serde(default)]
     pub types: bool,
-    /// Engine id; default: the most recent connected engine.
+    /// Engine id; default: the engine launched or attached last (engine_list: default_engine).
     pub engine: Option<String>,
 }
 
@@ -123,7 +123,7 @@ pub struct CallParams {
     pub method: String,
     /// Method params object (default {}).
     pub params: Option<Value>,
-    /// Engine id; default: the most recent connected engine.
+    /// Engine id; default: the engine launched or attached last (engine_list: default_engine).
     pub engine: Option<String>,
     /// Seconds to wait for the reply (default 30).
     pub timeout_s: Option<f64>,
@@ -149,7 +149,7 @@ pub struct BatchParams {
     pub atomic: bool,
     /// Stop at the first failing call (default true; always true when atomic).
     pub stop_on_error: Option<bool>,
-    /// Engine id; default: the most recent connected engine.
+    /// Engine id; default: the engine launched or attached last (engine_list: default_engine).
     pub engine: Option<String>,
     /// Seconds to wait for the reply (default 60).
     pub timeout_s: Option<f64>,
@@ -163,7 +163,7 @@ pub struct StepParams {
     /// Include the FNV state hash (determinism checks).
     #[serde(default)]
     pub hash: bool,
-    /// Engine id; default: the most recent connected engine.
+    /// Engine id; default: the engine launched or attached last (engine_list: default_engine).
     pub engine: Option<String>,
     /// Seconds to wait for the reply (default 120).
     pub timeout_s: Option<f64>,
@@ -172,11 +172,11 @@ pub struct StepParams {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenshotParams {
-    /// Width in pixels (default 320). Small images save tokens.
+    /// Width in pixels, 16..=4096 (default 320). Small images save tokens.
     pub width: Option<u32>,
-    /// Height in pixels (default 180).
+    /// Height in pixels, 16..=4096 (default 180).
     pub height: Option<u32>,
-    /// Engine id; default: the most recent connected engine.
+    /// Engine id; default: the engine launched or attached last (engine_list: default_engine).
     pub engine: Option<String>,
     /// Seconds to wait for the frame (default 30).
     pub timeout_s: Option<f64>,
@@ -232,6 +232,34 @@ fn reply(r: Result<Value, Value>) -> Result<CallToolResult, McpError> {
         Ok(v) => ok(v),
         Err(e) => fail(e),
     }
+}
+
+/// Add a `{"note": ...}` text block (the untargeted call went to a different engine than the
+/// previous one) to a tool result, success or error.
+fn noted(r: Result<CallToolResult, McpError>, note: Option<String>) -> Result<CallToolResult, McpError> {
+    match (r, note) {
+        (Ok(mut res), Some(n)) => {
+            res.content.push(ContentBlock::text(util::pretty(&json!({ "note": n }))));
+            Ok(res)
+        }
+        (r, _) => r,
+    }
+}
+
+/// Screenshot tool sizes: the engine renders 16..=8192, but the tool's image also travels
+/// base64 in the reply and inline, so it stops at 4096.
+pub const SHOT_SIDES: std::ops::RangeInclusive<u32> = 16..=4096;
+
+fn shot_size(width: Option<u32>, height: Option<u32>) -> Result<(u32, u32), Value> {
+    let (w, h) = (width.unwrap_or(320), height.unwrap_or(180));
+    if SHOT_SIDES.contains(&w) && SHOT_SIDES.contains(&h) {
+        return Ok((w, h));
+    }
+    Err(err(
+        codes::BAD_ARGS,
+        format!("size {w}x{h} is out of range: width and height must be {}..={}", SHOT_SIDES.start(), SHOT_SIDES.end()),
+        "small images save tokens; for a file up to 8192 a side use call render.screenshot {width, height, path:\"target/shots/big.png\", include_data:false}",
+    ))
 }
 
 /// Validate a timeout in seconds.
@@ -307,6 +335,14 @@ impl GvMcp {
         Self { bridge, tool_router: Self::tool_router() }
     }
 
+    /// The engine a call goes to, and for a call without `engine` a note when that is not the
+    /// engine the previous such call went to.
+    fn target(&self, engine: Option<&str>) -> Result<(String, Option<String>), Value> {
+        let id = self.bridge.resolve(engine)?;
+        let note = if engine.is_none() { self.bridge.note_target(&id) } else { None };
+        Ok((id, note))
+    }
+
     #[tool(
         description = "Start an engine that connects back to this bridge and wait until it is ready. mode: nogpu | headless | windowed | web. Builds with cargo first (stderr/build output: logs {source:\"stderr\"}). Returns the engine id, summary and sim.status.",
         annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
@@ -334,6 +370,7 @@ impl GvMcp {
         if !p.new
             && let Ok(id) = self.bridge.resolve(None)
         {
+            self.bridge.set_default(&id);
             return ok(json!({"engine": self.bridge.summary(&id), "waited": false}));
         }
         let t0 = std::time::Instant::now();
@@ -348,7 +385,12 @@ impl GvMcp {
             })
             .await;
         match got {
-            Some(id) => ok(json!({"engine": self.bridge.summary(&id), "waited_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0})),
+            Some(id) => {
+                // The engine the agent attached to is the target of calls without `engine` now
+                // (a connection alone never takes that over).
+                self.bridge.set_default(&id);
+                ok(json!({"engine": self.bridge.summary(&id), "waited_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0}))
+            }
             None => {
                 let list = self.bridge.list();
                 fail(with(
@@ -492,7 +534,11 @@ impl GvMcp {
         if p.method.trim().is_empty() {
             return fail(err(codes::BAD_ARGS, "method is empty", "discover lists method names"));
         }
-        reply(self.bridge.call(p.engine.as_deref(), &p.method, params, timeout).await.map(|(_, v)| v))
+        let (id, note) = match self.target(p.engine.as_deref()) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        noted(reply(self.bridge.call(Some(&id), &p.method, params, timeout).await.map(|(_, v)| v)), note)
     }
 
     #[tool(
@@ -515,11 +561,16 @@ impl GvMcp {
             }
         }
         let params = json!({"calls": calls, "atomic": p.atomic, "stop_on_error": p.stop_on_error.unwrap_or(true)});
-        match self.bridge.call(p.engine.as_deref(), "rpc.batch", params, timeout).await {
+        let (id, note) = match self.target(p.engine.as_deref()) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        let r = match self.bridge.call(Some(&id), "rpc.batch", params, timeout).await {
             Ok((_, v)) if v["failed"].as_u64().unwrap_or(0) > 0 => Ok(CallToolResult::error(vec![ContentBlock::text(util::pretty(&v))])),
             Ok((_, v)) => ok(v),
             Err(e) => fail(e),
-        }
+        };
+        noted(r, note)
     }
 
     #[tool(
@@ -539,8 +590,12 @@ impl GvMcp {
                 "split long runs into several step calls",
             ));
         }
-        let r = self.bridge.call(p.engine.as_deref(), "sim.step", json!({"ticks": ticks, "hash": p.hash}), timeout).await;
-        reply(r.map(|(_, v)| v))
+        let (id, note) = match self.target(p.engine.as_deref()) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        let r = self.bridge.call(Some(&id), "sim.step", json!({"ticks": ticks, "hash": p.hash}), timeout).await;
+        noted(reply(r.map(|(_, v)| v)), note)
     }
 
     #[tool(
@@ -552,40 +607,50 @@ impl GvMcp {
             Ok(t) => t,
             Err(e) => return fail(e),
         };
-        let (w, h) = (p.width.unwrap_or(320), p.height.unwrap_or(180));
-        if !(8..=4096).contains(&w) || !(8..=4096).contains(&h) {
-            return fail(err(
-                codes::BAD_ARGS,
-                format!("size {w}x{h} is out of range"),
-                "width and height must be 8..=4096 (small images save tokens)",
-            ));
-        }
-        let (id, v) = match self.bridge.call(p.engine.as_deref(), "render.screenshot", json!({"width": w, "height": h}), timeout).await {
-            Ok(r) => r,
-            // The engine's hint speaks of run modes; say how to get a rendering engine from here.
-            Err(e) if e["code"] == codes::UNSUPPORTED || e["code"] == codes::METHOD_NOT_FOUND => {
-                return fail(with(
-                    e,
-                    "tool_hint",
-                    json!(
-                        "this engine cannot render (nogpu/node); engine_launch {\"mode\":\"headless\"} starts one that can (offscreen, paused)"
-                    ),
-                ));
-            }
-            Err(e) => return fail(e),
-        };
-        let shot = match shots::from_reply(v, &self.bridge.root) {
+        let (w, h) = match shot_size(p.width, p.height) {
             Ok(s) => s,
             Err(e) => return fail(e),
         };
-        let saved = match shots::save(&shot, &self.bridge.state, &id) {
-            Ok(p) => p,
+        let (id, note) = match self.target(p.engine.as_deref()) {
+            Ok(t) => t,
             Err(e) => return fail(e),
         };
-        let (png, iw, ih) = shots::inline(&shot, shots::MAX_INLINE);
-        let caption = shots::caption(&shot, &saved, &self.bridge.root, (iw, ih), &id);
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-        Ok(CallToolResult::success(vec![ContentBlock::image(b64, "image/png"), ContentBlock::text(util::pretty(&caption))]))
+        let v = match self.bridge.call(Some(&id), "render.screenshot", json!({"width": w, "height": h}), timeout).await {
+            Ok((_, v)) => v,
+            // The engine's hint speaks of run modes; say how to get a rendering engine from here.
+            Err(e) if e["code"] == codes::UNSUPPORTED || e["code"] == codes::METHOD_NOT_FOUND => {
+                return noted(
+                    fail(with(
+                        e,
+                        "tool_hint",
+                        json!(
+                            "this engine cannot render (nogpu/node); engine_launch {\"mode\":\"headless\"} starts one that can (offscreen, paused)"
+                        ),
+                    )),
+                    note,
+                );
+            }
+            Err(e) => return noted(fail(e), note),
+        };
+        // Decoding, saving and downscaling a big PNG takes a while: keep it off the runtime
+        // thread that also serves the engines' WebSockets.
+        let (state, root, engine) = (self.bridge.state.clone(), self.bridge.root.clone(), id.clone());
+        let done = tokio::task::spawn_blocking(move || -> Result<(Value, String), Value> {
+            let shot = shots::from_reply(v, (w, h))?;
+            let saved = shots::save(&shot, &state, &engine)?;
+            let (png, iw, ih) = shots::inline(&shot, shots::MAX_INLINE);
+            let caption = shots::caption(&shot, &saved, &root, (iw, ih), &engine);
+            Ok((caption, base64::engine::general_purpose::STANDARD.encode(&png)))
+        })
+        .await;
+        let r = match done {
+            Ok(Ok((caption, b64))) => {
+                Ok(CallToolResult::success(vec![ContentBlock::image(b64, "image/png"), ContentBlock::text(util::pretty(&caption))]))
+            }
+            Ok(Err(e)) => fail(e),
+            Err(e) => fail(err(codes::BAD_REPLY, format!("processing the screenshot failed: {e}"), "try a smaller width/height")),
+        };
+        noted(r, note)
     }
 
     #[tool(
@@ -680,6 +745,19 @@ mod tests {
         assert_eq!(obj_params(Some(json!([1]))).unwrap_err()["code"], codes::BAD_ARGS);
         let e: Result<CallParams, _> = serde_json::from_value(json!({"method": "x", "bogus": 1}));
         assert!(e.is_err(), "unknown fields are rejected");
+    }
+
+    #[test]
+    fn screenshot_sizes_match_the_engine_minimum() {
+        // agent_ux-15: the engine renders 16..=8192; the tool must not accept what it refuses.
+        let e = shot_size(Some(15), Some(100)).unwrap_err();
+        assert_eq!(e["code"], codes::BAD_ARGS);
+        assert!(e["message"].as_str().unwrap().contains("16..=4096"), "{e}");
+        assert!(e["data"]["hint"].as_str().unwrap().contains("render.screenshot"), "{e}");
+        assert_eq!(shot_size(Some(16), Some(16)).unwrap(), (16, 16));
+        assert_eq!(shot_size(None, None).unwrap(), (320, 180));
+        assert_eq!(shot_size(Some(4096), Some(4096)).unwrap(), (4096, 4096));
+        assert!(shot_size(Some(4097), Some(16)).is_err() && shot_size(Some(10), Some(10)).is_err());
     }
 
     #[test]

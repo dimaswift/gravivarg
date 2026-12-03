@@ -216,7 +216,7 @@ def session(m, a, work, state, extra):
         r = m.call("engine_attach", new=True, timeout_s=20)
         eid = r["engine"]["id"]
         assert eid == "e2" and r["engine"]["client_name"] == "echo-engine", r
-        assert m.call("call", method="echo.mode")["mode"] == "windowed", "the newest engine is the default"
+        assert m.call("call", method="echo.mode")["mode"] == "windowed", "engine_attach makes it the default"
         assert m.call("call", method="echo.mode", engine="e1")["mode"] == "nogpu"
         s = m.call("engine_stop", engine=eid)
         assert s["quit"] is True, s
@@ -263,12 +263,26 @@ def session(m, a, work, state, extra):
         assert "stderr" in lg, lg
     crash()
 
-    @step("launch failure reports exit status and log tail")
+    @step("launch failure reports exit status and log tail; bin must be a build output")
     def bad_launch():
+        # engine_launch never runs an arbitrary program (an agent can be talked into anything)
         e = m.expect_error("engine_launch", mode="nogpu", bin="/usr/bin/false", timeout_s=30)
-        assert e["code"] == LAUNCH_FAILED and "code 1" in e["message"], e
-        e = m.expect_error("engine_launch", mode="nogpu", args=["--control=ws://elsewhere"])
-        assert e["code"] == BAD_ARGS, e
+        assert e["code"] == BAD_ARGS and "build_dirs" in e["data"], e
+        target = os.path.join(os.path.abspath(a.root), os.environ.get("CARGO_TARGET_DIR") or "target")
+        os.makedirs(os.path.join(target, "mcp-e2e"), exist_ok=True)
+        script = os.path.join(target, "mcp-e2e", f"fail-{os.getpid()}.sh")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\necho 'boom: cannot start' >&2\nexit 1\n")
+        os.chmod(script, 0o755)
+        try:
+            e = m.expect_error("engine_launch", mode="nogpu", bin=script, timeout_s=30)
+            assert e["code"] == LAUNCH_FAILED and "code 1" in e["message"], e
+            assert any("boom" in x for x in e["data"]["log_tail"]), e
+        finally:
+            os.remove(script)
+        for bad in (["--control=ws://elsewhere"], ["--Control_Token=x"]):
+            e = m.expect_error("engine_launch", mode="nogpu", args=bad)
+            assert e["code"] == BAD_ARGS, e
     bad_launch()
 
     if not a.no_web:
@@ -281,6 +295,16 @@ def session(m, a, work, state, extra):
             assert h == h_fresh, f"browser {h} != native {h_fresh}"
             png, cap = m.screenshot(engine=eid, width=64, height=36)
             assert png_size(png) == (64, 36)
+            # The token rides in the page URL's fragment: never in Chrome's console `source:`
+            # lines that land in the (0600) engine log, nor in the dev server's request log.
+            token = __import__("json").load(open(os.path.join(state, "bridge.json")))["token"]
+            e = next(x for x in m.call("engine_list")["engines"] if x["id"] == eid)
+            assert "#control-token=<token>" in e["launched"]["page"], e["launched"]
+            engine_log = os.path.join(os.path.abspath(a.root), e["launched"]["log"])  # absolute stays absolute
+            for path in (engine_log, os.path.join(state, "logs", f"{eid}-web.log")):
+                assert os.path.exists(path), path
+                assert token not in open(path, errors="replace").read(), f"bridge token in {path}"
+                assert os.stat(path).st_mode & 0o077 == 0, f"{path} is {oct(os.stat(path).st_mode)}"
             s = m.call("engine_stop", engine=eid)
             assert s["stopped"] is True, s
         web()

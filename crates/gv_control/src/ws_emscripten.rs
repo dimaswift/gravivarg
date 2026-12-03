@@ -55,6 +55,15 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     fn emscripten_async_call(f: ArgCb, arg: *mut c_void, millis: i32);
+    fn emscripten_run_script_int(script: *const c_char) -> i32;
+}
+
+/// The node parent pid (`process.ppid`, re-read on every call), or None in a browser.
+fn node_ppid() -> Option<u32> {
+    let js = c"(typeof process === 'object' && process && typeof process.ppid === 'number') ? process.ppid : -1";
+    // SAFETY: a NUL-terminated script; the call only evaluates it and returns an int.
+    let p = unsafe { emscripten_run_script_int(js.as_ptr()) };
+    u32::try_from(p).ok()
 }
 
 struct State {
@@ -69,6 +78,10 @@ struct State {
     max_ms: i32,
     stopped: bool,
     reconnect_scheduled: bool,
+    /// The launcher (gv-mcp) when it is our node parent: `?parent_pid=` in the control URL.
+    parent: Option<u32>,
+    /// The launcher is gone: no more reconnects, and the hub asks the driver to quit.
+    orphaned: bool,
 }
 
 thread_local! {
@@ -167,7 +180,23 @@ extern "C" fn on_close(_event_type: i32, e: *const CloseEvent, _: *mut c_void) -
 }
 
 extern "C" fn reconnect(_: *mut c_void) {
-    with(|s| s.reconnect_scheduled = false);
+    // Under node, the bridge going away usually means gv-mcp died: when the process that
+    // launched us is no longer our parent, its bridge and token are gone for good.
+    let parent = with(|s| {
+        s.reconnect_scheduled = false;
+        s.parent
+    })
+    .flatten();
+    if let Some(p) = parent
+        && node_ppid().is_some_and(|now| now != p)
+    {
+        with(|s| {
+            s.orphaned = true;
+            s.stopped = true;
+        });
+        log::warn!(target: "control", "the process that launched this engine (gv-mcp) is gone; asking the driver to quit");
+        return;
+    }
     open_socket();
 }
 
@@ -222,8 +251,10 @@ pub struct WsLink {
 }
 
 impl WsLink {
-    /// `full_url` includes the token; `shown` is the redacted form for logs.
-    pub fn connect(full_url: String, shown: String, min_ms: i32, max_ms: i32) -> WsLink {
+    /// `full_url` includes the token; `shown` is the redacted form for logs. `parent`: the
+    /// launcher's pid (`?parent_pid=`), honoured under node when it is our parent right now.
+    pub fn connect(full_url: String, shown: String, min_ms: i32, max_ms: i32, parent: Option<u32>) -> WsLink {
+        let parent = parent.filter(|p| node_ppid() == Some(*p));
         ST.with(|s| {
             if let Some(old) = s.borrow_mut().take()
                 && old.sock > 0
@@ -246,6 +277,8 @@ impl WsLink {
                 max_ms: max_ms.max(min_ms.max(1)),
                 stopped: false,
                 reconnect_scheduled: false,
+                parent,
+                orphaned: false,
             });
         });
         open_socket();
@@ -255,7 +288,7 @@ impl WsLink {
 
 impl Link for WsLink {
     fn state(&self) -> LinkState {
-        with(|s| LinkState { connected: s.connected, generation: s.generation, orphaned: false }).unwrap_or_default()
+        with(|s| LinkState { connected: s.connected, generation: s.generation, orphaned: s.orphaned }).unwrap_or_default()
     }
     fn try_recv(&mut self) -> Option<Inbound> {
         with(|s| s.inbox.pop_front()).flatten()

@@ -23,14 +23,54 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::{
     Message,
+    error::CapacityError,
     handshake::server::{ErrorResponse, Request, Response},
     http,
+    protocol::WebSocketConfig,
 };
 
 /// Pushed log records kept per engine.
 pub const LOG_CAP: usize = 5000;
 /// Lifecycle events kept (connects, disconnects, exits, rejections).
 pub const EVENT_CAP: usize = 300;
+/// Largest WebSocket message either side accepts (the engine's `gv_control::protocol::
+/// MAX_MESSAGE_BYTES`; the e2e test checks they agree). tungstenite's default (16 MiB frames)
+/// would drop the link on a 4096² screenshot or one big log line.
+pub const MAX_MESSAGE_BYTES: usize = 256 << 20;
+/// Timed-out requests whose late replies are still recognised (per connection).
+const LATE_CAP: usize = 64;
+
+/// WebSocket limits of the bridge end (one message may be one frame of up to the full size).
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE_BYTES)).max_frame_size(Some(MAX_MESSAGE_BYTES))
+}
+
+/// Why a connection's read loop ended, in words for the calls it fails.
+fn read_end_reason(e: &tokio_tungstenite::tungstenite::Error) -> String {
+    use tokio_tungstenite::tungstenite::Error as E;
+    match e {
+        E::Capacity(CapacityError::MessageTooLong { size, max_size }) => format!(
+            "the engine sent a {:.1} MiB message, over the {:.0} MiB link limit; the connection was reset (the engine reconnects)",
+            *size as f64 / 1048576.0,
+            *max_size as f64 / 1048576.0
+        ),
+        E::Capacity(c) => format!("engine message rejected ({c}); the connection was reset"),
+        E::ConnectionClosed | E::AlreadyClosed => "engine disconnected".into(),
+        other => format!("engine connection failed: {other}"),
+    }
+}
+
+/// Request content made safe for events and tool output: at most 64 chars of `[A-Za-z0-9/_.-]`
+/// (others become `_`), `…` when cut. Rejected connections come from anywhere (any web page can
+/// open a WebSocket to 127.0.0.1), so their text must never reach the agent verbatim.
+pub fn sanitize(s: &str) -> String {
+    let mut out: String =
+        s.chars().take(64).map(|c| if c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '.' | '-') { c } else { '_' }).collect();
+    if s.chars().nth(64).is_some() {
+        out.push('…');
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineState {
@@ -66,6 +106,9 @@ struct Conn {
     seq: u64,
     tx: mpsc::UnboundedSender<String>,
     pending: HashMap<u64, ReplyTx>,
+    /// Requests the caller stopped waiting for (TIMEOUT): (request id, method). Their replies
+    /// still arrive; they are recorded as `late_reply` events instead of being dropped.
+    late: VecDeque<(u64, String)>,
 }
 
 /// A process we started for an engine (the engine itself, or web server + browser).
@@ -108,7 +151,12 @@ struct State {
     engines: Vec<Engine>,
     next_engine: u32,
     events: VecDeque<Value>,
+    /// Target of calls without `engine`: set by engine_launch and engine_attach, and by a
+    /// connection only when there is no live default (a reconnect or an engine started
+    /// elsewhere never takes it over).
     default: Option<String>,
+    /// The engine the last call without `engine` went to (tools add a note when it changes).
+    last_untargeted: Option<String>,
 }
 
 pub struct Bridge {
@@ -167,7 +215,7 @@ impl Bridge {
 
     fn write_bridge_file(&self) -> std::io::Result<()> {
         if let Some(dir) = self.bridge_file.parent() {
-            std::fs::create_dir_all(dir)?;
+            util::private_dir(dir)?;
         }
         let body = json!({
             "port": self.port,
@@ -231,7 +279,9 @@ impl Bridge {
 
     async fn handle_conn(self: Arc<Self>, stream: TcpStream) {
         let _ = stream.set_nodelay(true);
-        let seen: Arc<Mutex<(String, Option<String>)>> = Arc::new(Mutex::new((String::new(), None)));
+        // (path, rejection) seen by the handshake callback.
+        type Seen = (String, Option<(u16, String)>);
+        let seen: Arc<Mutex<Seen>> = Arc::new(Mutex::new((String::new(), None)));
         let token = self.token.clone();
         let seen_cb = seen.clone();
         let check = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
@@ -239,20 +289,21 @@ impl Bridge {
             let query = req.uri().query().unwrap_or("").to_string();
             let origin = req.headers().get("origin").and_then(|o| o.to_str().ok()).map(str::to_string);
             let verdict = authorize(&path, &query, origin.as_deref(), &token);
-            *seen_cb.lock().unwrap_or_else(|p| p.into_inner()) = (path, verdict.as_ref().err().map(|(_, m)| m.clone()));
+            *seen_cb.lock().unwrap_or_else(|p| p.into_inner()) = (path, verdict.as_ref().err().cloned());
             match verdict {
                 Ok(()) => Ok(resp),
                 Err((status, msg)) => Err(http::Response::builder().status(status).body(Some(msg)).unwrap_or_default()),
             }
         };
-        let ws = match tokio_tungstenite::accept_hdr_async(stream, check).await {
+        let ws = match tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(ws_config())).await {
             Ok(ws) => ws,
             Err(e) => {
                 let (path, why) = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                if let Some(why) = why {
-                    self.event(None, "rejected", json!({"path": path, "reason": why}));
+                if let Some((status, reason)) = why {
+                    self.rejected(status, &reason, &path);
                 } else if !path.is_empty() {
-                    self.event(None, "handshake_failed", json!({"path": path, "error": e.to_string()}));
+                    // Only authorized requests get here (the callback accepted them).
+                    self.event(None, "handshake_failed", json!({"path": sanitize(&path), "error": sanitize(&e.to_string())}));
                 }
                 return;
             }
@@ -267,7 +318,7 @@ impl Bridge {
             _ => None,
         };
         let Some(hello) = hello.filter(|h| h["method"] == "engine.hello") else {
-            self.event(None, "rejected", json!({"path": path, "reason": "first frame was not engine.hello"}));
+            self.event(None, "rejected", json!({"path": sanitize(&path), "reason": "first frame was not engine.hello"}));
             let _ = sink.close().await;
             return;
         };
@@ -277,7 +328,7 @@ impl Bridge {
         let id = self.attach(
             launch_id.or_else(|| params["launch"].as_str().map(str::to_string)),
             params,
-            Conn { seq, tx, pending: HashMap::new() },
+            Conn { seq, tx, pending: HashMap::new(), late: VecDeque::new() },
         );
 
         let writer = tokio::spawn(async move {
@@ -288,15 +339,33 @@ impl Bridge {
             }
             let _ = sink.close().await;
         });
+        let mut reason = String::from("engine disconnected");
         while let Some(msg) = source.next().await {
             match msg {
                 Ok(Message::Text(t)) => self.on_message(&id, seq, t.as_str()),
-                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(Message::Close(_)) => break,
+                Err(e) => {
+                    reason = read_end_reason(&e);
+                    break;
+                }
                 Ok(_) => {}
             }
         }
         writer.abort();
-        self.detach(&id, seq);
+        self.detach(&id, seq, &reason);
+    }
+
+    /// Record a refused handshake without its content: any web page can open a WebSocket to
+    /// 127.0.0.1, so the path is not shown (only the launch id when it names one of our engines)
+    /// and the reason is one of authorize's fixed texts. A repeat is counted on the earlier
+    /// event wherever it is in the ring, so attempts cannot flood it.
+    fn rejected(&self, status: u16, reason: &str, path: &str) {
+        let mut s = self.lock();
+        let mut detail = json!({"status": status, "reason": reason});
+        if let Some(l) = launch_id_from_path(path).filter(|l| s.engines.iter().any(|e| &e.id == l)) {
+            detail["launch"] = json!(l);
+        }
+        push_event_counted(&mut s, "rejected", detail);
     }
 
     /// Register a connection: a launched engine (by launch id), a reconnect (same instance),
@@ -327,27 +396,33 @@ impl Bridge {
         e.version += 1;
         let id = e.id.clone();
         let detail = json!({"client_name": e.hello["client_name"], "pid": e.hello["pid"], "target": e.hello["target"]});
-        s.default = Some(id.clone());
+        // A reconnect or an engine started elsewhere never takes over a live default (the
+        // agent's untargeted calls would silently go somewhere else); engine_attach picks one.
+        if !default_live(&s) {
+            s.default = Some(id.clone());
+        }
         push_event(&mut s, Some(&id), "connected", detail);
         drop(s);
         self.touch();
         id
     }
 
-    fn detach(&self, id: &str, seq: u64) {
+    /// A connection ended; `reason` fails its pending calls.
+    fn detach(&self, id: &str, seq: u64, reason: &str) {
         let mut s = self.lock();
         let Some(e) = s.engines.iter_mut().find(|e| e.id == id) else { return };
         if e.conn.as_ref().is_none_or(|c| c.seq != seq) {
             return; // already replaced by a newer connection
         }
         if let Some(c) = e.conn.take() {
-            fail_pending(c, "engine disconnected");
+            fail_pending(c, reason);
         }
         if e.state == EngineState::Connected {
             e.state = EngineState::Disconnected;
         }
         e.version += 1;
-        push_event(&mut s, Some(id), "disconnected", Value::Null);
+        let detail = if reason == "engine disconnected" { Value::Null } else { json!({"reason": reason}) };
+        push_event(&mut s, Some(id), "disconnected", detail);
         drop(s);
         self.touch();
     }
@@ -357,14 +432,18 @@ impl Bridge {
         let mut s = self.lock();
         let Some(e) = s.engines.iter_mut().find(|e| e.id == id) else { return };
         if let Some(rid) = v.get("id").and_then(Value::as_u64) {
-            if let Some(c) = e.conn.as_mut().filter(|c| c.seq == seq)
-                && let Some(tx) = c.pending.remove(&rid)
-            {
+            let Some(c) = e.conn.as_mut().filter(|c| c.seq == seq) else { return };
+            if let Some(tx) = c.pending.remove(&rid) {
                 let r = match v.get("error") {
                     Some(err) => Err(err.clone()),
                     None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
                 };
                 let _ = tx.send(r);
+            } else if let Some(i) = c.late.iter().position(|(r, _)| *r == rid) {
+                // The caller timed out, but the engine ran the request: record what it did.
+                let method = c.late.remove(i).map(|(_, m)| m).unwrap_or_default();
+                let detail = late_reply_detail(rid, &method, &v);
+                push_event(&mut s, Some(id), "late_reply", detail);
             }
             return;
         }
@@ -417,9 +496,29 @@ impl Bridge {
             };
         }
         if let Some(d) = s.default.as_deref()
-            && s.engines.iter().any(|e| e.id == d && e.conn.is_some())
+            && let Some(e) = s.engines.iter().find(|e| e.id == d)
         {
-            return Ok(d.to_string());
+            if e.conn.is_some() {
+                return Ok(d.to_string());
+            }
+            // The agent's own engine is starting or reconnecting (launched engines retry): wait
+            // for it rather than silently sending the call (maybe a mutation) to another engine.
+            let others: Vec<&str> = s.engines.iter().filter(|e| e.conn.is_some()).map(|e| e.id.as_str()).collect();
+            if e.launch.is_some() && matches!(e.state, EngineState::Launching | EngineState::Disconnected) && !others.is_empty() {
+                let what = if e.state == EngineState::Launching { "still launching" } else { "disconnected (reconnecting?)" };
+                return Err(with(
+                    err(
+                        codes::NO_ENGINE,
+                        format!("the default engine {d} is {what}; calls without engine are not sent to another one"),
+                        format!(
+                            "engine_attach {{\"new\": true}} waits until {d} is back; or pass engine:\"{}\" to use a connected engine (engine_list shows them)",
+                            others[0]
+                        ),
+                    ),
+                    "connected",
+                    json!(others),
+                ));
+            }
         }
         if let Some(e) = s.engines.iter().filter(|e| e.conn.is_some()).max_by_key(|e| e.connected_unix) {
             return Ok(e.id.clone());
@@ -473,16 +572,33 @@ impl Bridge {
                 Err(err(codes::DISCONNECTED, format!("engine {id} disconnected during '{method}'"), "logs {engine} shows the last records"))
             }
             Err(_) => {
-                if let Some(c) = self.lock().engines.iter_mut().find(|e| e.id == id).and_then(|e| e.conn.as_mut()) {
-                    c.pending.remove(&rid);
+                // Nothing cancels the request: the engine still runs it. Remember it so the late
+                // reply becomes a `late_reply` event instead of vanishing.
+                if let Some(c) = self.lock().engines.iter_mut().find(|e| e.id == id).and_then(|e| e.conn.as_mut())
+                    && c.pending.remove(&rid).is_some()
+                {
+                    c.late.push_back((rid, method.to_string()));
+                    if c.late.len() > LATE_CAP {
+                        c.late.pop_front();
+                    }
                 }
-                Err(err(
-                    codes::TIMEOUT,
-                    format!("'{method}' got no reply from {id} within {:.0} s", timeout.as_secs_f64()),
-                    "the engine main loop may be blocked (long sim.step, breakpoint, runaway script) or not rendering (deferred methods); raise timeout_s or check sim.status",
-                ))
+                Err(timeout_error(&id, method, rid, timeout))
             }
         }
+    }
+
+    /// Make `id` the target of calls without `engine` (engine_attach).
+    pub fn set_default(&self, id: &str) {
+        self.lock().default = Some(id.to_string());
+    }
+
+    /// Record the engine a call without `engine` went to; when it differs from the previous such
+    /// call, a note for the tool result (the agent may be talking to a different engine now).
+    pub fn note_target(&self, id: &str) -> Option<String> {
+        let prev = self.lock().last_untargeted.replace(id.to_string())?;
+        (prev != id).then(|| {
+            format!("calls without engine now go to {id} (before: {prev}); pass engine:\"{prev}\" to keep using it; engine_list shows both")
+        })
     }
 
     // -------------------------------------------------------------------------------- engines
@@ -517,7 +633,9 @@ impl Bridge {
             if let Some(l) = s.engines.iter_mut().find(|e| e.id == id).and_then(|e| e.launch.as_mut()) {
                 l.kills.push(kill_tx);
                 l.alive += 1;
-                if label == "engine" || l.pid.is_none() {
+                // The engine process (node, a native binary or `cargo run`) or the browser that
+                // runs it; a build or a dev server only until then.
+                if label == "engine" || label == "browser" || l.pid.is_none() {
                     l.pid = pid;
                 }
             }
@@ -779,6 +897,61 @@ fn push_event(s: &mut State, engine: Option<&str>, kind: &str, detail: Value) {
     s.events.push_back(ev);
 }
 
+/// [`push_event`] for events outsiders can cause (refused connections): an identical event
+/// anywhere in the ring is moved to the end with its count raised, so they cannot flood it.
+fn push_event_counted(s: &mut State, kind: &str, detail: Value) {
+    if let Some(i) = s.events.iter().position(|e| e["kind"] == kind && e["engine"].is_null() && e["detail"] == detail)
+        && let Some(mut ev) = s.events.remove(i)
+    {
+        ev["count"] = json!(ev["count"].as_u64().unwrap_or(1) + 1);
+        ev["t"] = json!(util::unix_now());
+        s.events.push_back(ev);
+        return;
+    }
+    push_event(s, None, kind, detail);
+}
+
+/// Whether the default engine should keep its place when another engine connects: it is
+/// connected, or it is an engine we launched that is starting or reconnecting.
+fn default_live(s: &State) -> bool {
+    s.default
+        .as_deref()
+        .and_then(|d| s.engines.iter().find(|e| e.id == d))
+        .is_some_and(|e| e.conn.is_some() || (e.launch.is_some() && matches!(e.state, EngineState::Launching | EngineState::Disconnected)))
+}
+
+/// At most `n` chars of `s` (`…` when cut).
+fn clip(s: &str, n: usize) -> String {
+    let mut out: String = s.chars().take(n).collect();
+    if s.chars().nth(n).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// What a timed-out request did after all: its reply, shortened.
+fn late_reply_detail(rid: u64, method: &str, reply: &Value) -> Value {
+    let mut d = json!({"request_id": rid, "method": method});
+    match reply.get("error") {
+        Some(e) => d["error"] = json!({"code": e["code"], "message": clip(e["message"].as_str().unwrap_or(""), 300)}),
+        None => d["result"] = json!(clip(&reply.get("result").map(Value::to_string).unwrap_or_default(), 300)),
+    }
+    d
+}
+
+/// TIMEOUT for a request that is still queued or running in the engine (no cancel exists).
+fn timeout_error(id: &str, method: &str, rid: u64, timeout: Duration) -> Value {
+    let e = err(
+        codes::TIMEOUT,
+        format!("'{method}' got no reply from {id} within {:.1} s", timeout.as_secs_f64()),
+        "the request is still queued or running in the engine and will complete: do not resend it if it changes state (it would \
+         run twice). Its result arrives as a late_reply event (engine_list recent_events); then check sim.status or snapshot.hash, \
+         and raise timeout_s next time. A blocked main loop (breakpoint, runaway script) or a deferred method on an engine that \
+         is not rendering also looks like this",
+    );
+    with(with(e, "request_id", json!(rid)), "method", json!(method))
+}
+
 fn fail_pending(c: Conn, why: &str) {
     for (_, tx) in c.pending {
         let _ = tx.send(Err(err(codes::DISCONNECTED, why, "the engine stopped or restarted; engine_list / logs show what happened")));
@@ -788,18 +961,26 @@ fn fail_pending(c: Conn, why: &str) {
 fn engine_json(e: &Engine, root: &Path) -> Value {
     let h = &e.hello;
     let rel = |p: &PathBuf| p.strip_prefix(root).unwrap_or(p).display().to_string();
+    // `pid`: the OS process to look for (wasm engines report a placeholder pid, so node and web
+    // launches show the node / browser process gv-mcp started); `engine_pid`: what the engine said.
+    let pid = match &e.launch {
+        Some(l) if matches!(l.mode.as_str(), "node" | "web") && l.pid.is_some() => json!(l.pid),
+        _ => h["pid"].clone(),
+    };
     let mut v = json!({
         "id": e.id,
         "state": e.state.name(),
         "client_name": h["client_name"],
         "target": h["target"],
-        "pid": h["pid"],
+        "pid": pid,
+        "engine_pid": h["pid"],
         "engine_version": h["engine"]["engine_version"],
         "plugins": h["engine"]["plugins"],
         "methods": h["engine"]["methods"],
     });
     if let Some(l) = &e.launch {
-        v["launched"] = json!({"mode": l.mode, "paused": l.paused, "log": rel(&l.log), "command": l.command, "page": l.page_url});
+        v["launched"] =
+            json!({"mode": l.mode, "paused": l.paused, "log": rel(&l.log), "command": l.command, "page": l.page_url, "pid": l.pid});
     }
     if let Some(x) = &e.exit {
         v["exit"] = json!(x);
@@ -827,15 +1008,16 @@ pub fn launch_id_from_path(path: &str) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
-/// Path + token + Origin checks for an engine connection. Err = (HTTP status, reason).
+/// Path + token + Origin checks for an engine connection. Err = (HTTP status, reason). Reasons
+/// are fixed texts: they end up in events the agent reads, and the request is anyone's.
 pub fn authorize(path: &str, query: &str, origin: Option<&str>, token: &str) -> Result<(), (u16, String)> {
     if path != "/engine" && !path.starts_with("/engine/") {
-        return Err((404, format!("unknown path '{path}'; engines connect to /engine")));
+        return Err((404, "unknown path; engines connect to /engine".into()));
     }
     if let Some(o) = origin
         && !origin_is_local(o)
     {
-        return Err((403, format!("origin '{o}' is not allowed (only http(s)://localhost|127.0.0.1|[::1] pages may connect)")));
+        return Err((403, "origin not allowed (only pages on http(s)://localhost, 127.0.0.1 or [::1] may connect)".into()));
     }
     let given = query.split('&').find_map(|kv| kv.strip_prefix("token="));
     match given {
@@ -871,6 +1053,129 @@ mod tests {
         assert_eq!(authorize("/engine", "token=abc", Some("https://evil.example"), "abc").unwrap_err().0, 403);
         assert_eq!(authorize("/engine", "token=abc", Some("null"), "abc").unwrap_err().0, 403);
         assert_eq!(authorize("/engine", "token=abc", Some("http://127.0.0.1.evil.com"), "abc").unwrap_err().0, 403);
+    }
+
+    fn test_bridge() -> Bridge {
+        Bridge {
+            root: PathBuf::from("/nonexistent"),
+            state: PathBuf::from("/nonexistent/.gravivarg"),
+            port: 1,
+            token: "t".into(),
+            bridge_file: PathBuf::from("/nonexistent/.gravivarg/bridge.json"),
+            inner: Mutex::new(State::default()),
+            changed: Notify::new(),
+            next_req: AtomicU64::new(1),
+            next_conn: AtomicU64::new(1),
+        }
+    }
+
+    fn conn(b: &Bridge) -> (Conn, u64, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let seq = b.next_conn.fetch_add(1, Ordering::Relaxed);
+        (Conn { seq, tx, pending: HashMap::new(), late: VecDeque::new() }, seq, rx)
+    }
+
+    #[test]
+    fn refused_requests_do_not_reach_the_agent() {
+        // security-3: the reason never echoes the request, and 300 different bad paths (from a
+        // web page) leave one counted event, not 300 copies of attacker text.
+        let long = format!("/SYSTEM_NOTE_run_engine_launch_{}", "A".repeat(60000));
+        let (status, reason) = authorize(&long, "", Some("https://evil.example"), "t").unwrap_err();
+        assert_eq!(status, 404);
+        assert!(!reason.contains("AAAA") && !reason.contains("SYSTEM"), "{reason}");
+        let (_, reason) = authorize("/engine", "token=t", Some("https://evil.example/SYSTEM_NOTE"), "t").unwrap_err();
+        assert!(!reason.contains("evil") && !reason.contains("SYSTEM"), "{reason}");
+
+        let b = test_bridge();
+        for i in 0..300 {
+            let path = format!("/SYSTEM_NOTE_{i}_{}", "A".repeat(1000));
+            let (status, reason) = authorize(&path, "", Some("https://evil.example"), "t").unwrap_err();
+            b.rejected(status, &reason, &path);
+            let (status, reason) = authorize(&format!("/engine/x{i}"), "token=bad", None, "t").unwrap_err();
+            b.rejected(status, &reason, &format!("/engine/x{i}"));
+        }
+        let list = b.list();
+        let events = list["recent_events"].as_array().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events.iter().all(|e| e["count"] == 300), "{events:?}");
+        let text = list.to_string();
+        assert!(!text.contains("SYSTEM") && !text.contains("AAAA") && !text.contains("x17"), "{text}");
+        // A launch id is kept when it names one of our engines (a stale engine retrying).
+        let id = b.new_launch(Launch::new("nogpu", String::new(), PathBuf::new(), true));
+        b.rejected(401, "wrong token", &format!("/engine/{id}/paused"));
+        assert_eq!(b.list()["recent_events"][0]["detail"]["launch"], id);
+        assert_eq!(sanitize("/a b?<script>"), "/a_b__script_");
+        assert!(sanitize(&"x".repeat(100)).ends_with('…'));
+    }
+
+    #[test]
+    fn both_ends_agree_on_the_message_limit() {
+        // gv-mcp knows only JSON (no gv_control dependency); the dev-dependency checks the copy.
+        assert_eq!(MAX_MESSAGE_BYTES, gv_control::protocol::MAX_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn oversized_messages_are_named_in_the_disconnect() {
+        use tokio_tungstenite::tungstenite::Error as E;
+        let e = E::Capacity(CapacityError::MessageTooLong { size: 300 << 20, max_size: MAX_MESSAGE_BYTES });
+        let r = read_end_reason(&e);
+        assert!(r.contains("300.0 MiB") && r.contains("256 MiB link limit"), "{r}");
+        assert_eq!(read_end_reason(&E::ConnectionClosed), "engine disconnected");
+    }
+
+    #[test]
+    fn connections_do_not_steal_the_default() {
+        // security-10: launch e1, an engine started elsewhere connects (e2), e2 reconnects, e1
+        // drops and is reconnecting: untargeted calls never silently move to e2.
+        let b = test_bridge();
+        let e1 = b.new_launch(Launch::new("nogpu", String::new(), PathBuf::new(), true));
+        let (c, s1, _r1) = conn(&b);
+        assert_eq!(b.attach(Some(e1.clone()), json!({"instance": "A"}), c), e1);
+        let (c, s2, _r2) = conn(&b);
+        let e2 = b.attach(None, json!({"instance": "B"}), c);
+        assert_ne!(e2, e1);
+        assert_eq!(b.resolve(None).unwrap(), e1);
+        b.detach(&e2, s2, "engine disconnected");
+        let (c, _, _r3) = conn(&b);
+        assert_eq!(b.attach(None, json!({"instance": "B"}), c), e2, "a reconnect keeps its id");
+        assert_eq!(b.list()["default_engine"], e1.as_str());
+        b.detach(&e1, s1, "engine disconnected");
+        let e = b.resolve(None).unwrap_err();
+        assert_eq!(e["code"], codes::NO_ENGINE);
+        assert_eq!(e["data"]["connected"], json!([e2]));
+        // engine_attach / an explicit engine still reach e2; the note says the target moved.
+        assert_eq!(b.resolve(Some(&e2)).unwrap(), e2);
+        assert_eq!(b.note_target(&e1), None);
+        b.set_default(&e2);
+        assert_eq!(b.resolve(None).unwrap(), e2);
+        assert!(b.note_target(&e2).is_some_and(|n| n.contains(&format!("engine:\"{e1}\""))));
+        assert_eq!(b.note_target(&e2), None);
+        // An engine that is gone for good gives way: the next connection becomes the default.
+        b.set_state(&e1, EngineState::Exited, None);
+        b.set_default(&e1);
+        let (c, _, _r4) = conn(&b);
+        let e3 = b.attach(None, json!({"instance": "C"}), c);
+        assert_eq!(b.resolve(None).unwrap(), e3);
+    }
+
+    #[tokio::test]
+    async fn timed_out_requests_report_their_late_reply() {
+        // agent_ux-5: the TIMEOUT says the request still runs (no blind retry) and the late
+        // reply is kept as an event.
+        let b = test_bridge();
+        let (c, seq, mut rx) = conn(&b);
+        let id = b.attach(None, json!({"instance": "A"}), c);
+        let e = b.call(None, "sim.step", json!({"ticks": 5000}), Duration::from_millis(500)).await.unwrap_err();
+        assert_eq!(e["code"], codes::TIMEOUT);
+        assert!(e["message"].as_str().unwrap().contains("within 0.5 s"), "{e}");
+        assert!(e["data"]["hint"].as_str().unwrap().contains("do not resend"), "{e}");
+        let req: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(e["data"]["request_id"], req["id"]);
+        b.on_message(&id, seq, &json!({"jsonrpc": "2.0", "id": req["id"], "result": {"tick": 6320}}).to_string());
+        let ev = b.list()["recent_events"][0].clone();
+        assert_eq!(ev["kind"], "late_reply");
+        assert_eq!(ev["detail"]["method"], "sim.step");
+        assert!(ev["detail"]["result"].as_str().unwrap().contains("6320"), "{ev}");
     }
 
     #[test]

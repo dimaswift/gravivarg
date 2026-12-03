@@ -126,6 +126,44 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+/// Create a private directory (0700 on Unix): the state dir holds `bridge.json`, and logs and
+/// screenshots are the user's own. An existing directory is tightened when we may (best effort:
+/// a shared directory owned by someone else is left alone).
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)?;
+    Ok(())
+}
+
+/// Create (truncate) or append to a file readable only by the user (0600 on Unix).
+pub fn private_file(path: &Path, append: bool) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true);
+    if append {
+        o.append(true);
+    } else {
+        o.write(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let f = o.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(f)
+}
+
 /// Project root: `--root`/`GV_ROOT`, else the nearest ancestor of cwd with a workspace Cargo.toml.
 pub fn find_root(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(r) = explicit.or_else(|| std::env::var_os("GV_ROOT").map(PathBuf::from)) {

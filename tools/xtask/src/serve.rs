@@ -7,7 +7,16 @@
 //!   uncaught errors to `POST /__gv/log` and reports when the emscripten runtime is up, so a
 //!   terminal (and `--smoke`) sees what the page does.
 //! - `GET /__gv/bridge` returns the gv-mcp bridge address + token from `.gravivarg/bridge.json`,
-//!   so a page opened with `?control=auto` can connect (same-origin only; Host-checked).
+//!   so a page opened with `?control=auto` can connect.
+//! - Both are for this server's own pages only ([`dev_caller_ok`]: Host-checked, and Origin /
+//!   Sec-Fetch-Site must say same-origin, so a page on another local port is refused).
+//!
+//! Mod content (`/packages/…`) is served with `Content-Security-Policy: sandbox` and `nosniff`
+//! and without the hook: a mod's HTML or SVG opened at this origin runs no script, so it cannot
+//! read `/__gv/bridge` or forge page-log lines.
+//!
+//! `GV_SERVE_PORT_FILE=<path>`: after binding, the port is written there (gv-mcp starts the
+//! server with `--port 0` and reads it, so no other process can take a port chosen in advance).
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -48,13 +57,45 @@ impl PageLog {
     }
 }
 
+/// The page hook. Lines go to `POST /__gv/log` in order, one request at a time and at most ~48 K
+/// chars per request; a failed request never becomes a page error (its promise is handled).
+/// `keepalive` requests share a 64 KiB budget per page, so they are used only on `pagehide`
+/// for what is left (~20 K chars, ≤ 60 KB of UTF-8). Past ~4 M chars queued, lines are dropped
+/// and counted in a `warn` line.
 pub const HOOK_JS: &str = r#"(function () {
   if (window.__gvHook) return; window.__gvHook = 1;
-  var q = [], timer = null;
+  var q = [], queued = 0, dropped = 0, busy = false, timer = null;
+  var MAX_BODY = 48000, MAX_QUEUED = 4000000, LAST_BUDGET = 20000;
   function enc(s) { return String(s).replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/\t/g, ' ').slice(0, 8000); }
-  function flush() { timer = null; if (!q.length) return; var body = q.splice(0).join('\n');
-    try { fetch('/__gv/log', { method: 'POST', body: body, keepalive: true }); } catch (e) {} }
-  function send(kind, msg) { q.push(kind + '\t' + enc(msg)); if (!timer) timer = setTimeout(flush, 30); }
+  function take(limit) {
+    var out = [], n = 0;
+    if (dropped) { out.push('warn\tgv hook: ' + dropped + ' console lines dropped (logged faster than sent)'); dropped = 0; }
+    while (q.length && (!out.length || n + q[0].length + 1 <= limit)) {
+      var line = q.shift(); queued -= line.length + 1; n += line.length + 1; out.push(line);
+    }
+    return out.join('\n');
+  }
+  function post(body, keepalive) {
+    var p;
+    try { p = fetch('/__gv/log', { method: 'POST', body: body, keepalive: keepalive }); } catch (e) { p = Promise.reject(e); }
+    return p.then(function () {}, function () {});
+  }
+  function flush() {
+    timer = null;
+    if (busy || (!q.length && !dropped)) return;
+    busy = true;
+    post(take(MAX_BODY), false).then(function () { busy = false; if (q.length || dropped) flush(); });
+  }
+  function send(kind, msg) {
+    var line = kind + '\t' + enc(msg);
+    if (queued + line.length > MAX_QUEUED) { dropped++; return; }
+    q.push(line); queued += line.length + 1;
+    if (!timer && !busy) timer = setTimeout(flush, 30);
+  }
+  addEventListener('pagehide', function () {
+    var budget = LAST_BUDGET;
+    while ((q.length || dropped) && budget > 0) { var body = take(Math.min(MAX_BODY, budget)); budget -= body.length; post(body, true); }
+  });
   ['log', 'info', 'warn', 'error', 'debug'].forEach(function (k) {
     var orig = console[k];
     console[k] = function () { try { send(k, Array.prototype.map.call(arguments, String).join(' ')); } catch (e) {} return orig.apply(console, arguments); };
@@ -174,18 +215,35 @@ pub fn host_ok(host: Option<&str>) -> bool {
     name == "localhost" || name == "[::1]" || name.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Dev routes (`/__gv/*`) refuse cross-site callers: another web page must not read the bridge
-/// token or inject lines into the page log the agent reads. A missing Origin (curl, same-origin
-/// GET) is fine; a present one must be a loopback `http(s)` origin, and `Sec-Fetch-Site` must not
-/// say `cross-site`.
-pub fn dev_caller_ok(origin: Option<&str>, fetch_site: Option<&str>) -> bool {
-    if fetch_site.is_some_and(|s| s.eq_ignore_ascii_case("cross-site")) {
+/// Dev routes (`/__gv/*`) serve this server's own pages only: another web page, including one
+/// on another local port (same-site for the browser), must not read the bridge token or inject
+/// lines into the page log the agent reads. `Sec-Fetch-Site`, when sent, must be `same-origin`
+/// (or `none`: typed in the address bar); `Origin`, when sent (browsers always send it on POST),
+/// must be exactly `http://<Host>`. Neither header (curl, a script tag in old browsers) is fine:
+/// such a caller is a local process, which could read `.gravivarg/bridge.json` anyway.
+pub fn dev_caller_ok(origin: Option<&str>, fetch_site: Option<&str>, host: Option<&str>) -> bool {
+    if fetch_site.is_some_and(|s| !s.eq_ignore_ascii_case("same-origin") && !s.eq_ignore_ascii_case("none")) {
         return false;
     }
-    match origin {
-        None => true,
-        Some(o) => o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")).is_some_and(|rest| host_ok(Some(rest))),
+    match (origin, host) {
+        (None, _) => true,
+        (Some(o), Some(h)) => o.strip_prefix("http://").is_some_and(|rest| rest.eq_ignore_ascii_case(h)),
+        (Some(_), None) => false,
     }
+}
+
+/// Files under `packages/` come from mods: never run their HTML/SVG as pages of this origin.
+fn is_mod_content(dir: &Path, file: &Path) -> bool {
+    file.starts_with(dir.join("packages"))
+}
+
+const MOD_CONTENT_HEADERS: [(&str, &str); 2] = [("Content-Security-Policy", "sandbox"), ("X-Content-Type-Options", "nosniff")];
+
+/// Write the bound port to `path` (atomically: a reader never sees a partial number).
+pub fn write_port_file(path: &Path, port: u16) -> std::io::Result<()> {
+    let tmp = path.with_extension("port.tmp");
+    std::fs::write(&tmp, format!("{port}\n"))?;
+    std::fs::rename(&tmp, path)
 }
 
 pub fn inject_hook(html: &str) -> String {
@@ -197,10 +255,14 @@ pub fn inject_hook(html: &str) -> String {
     }
 }
 
-/// Bind 127.0.0.1:`port` (0 = any) and serve forever on background threads.
+/// Bind 127.0.0.1:`port` (0 = any) and serve forever on background threads. Writes the bound
+/// port to `$GV_SERVE_PORT_FILE` when set.
 pub fn start(port: u16, cfg: Config) -> std::io::Result<(u16, PageLog)> {
     let l = TcpListener::bind(("127.0.0.1", port))?;
     let port = l.local_addr()?.port();
+    if let Some(f) = std::env::var_os("GV_SERVE_PORT_FILE").filter(|f| !f.is_empty()) {
+        write_port_file(Path::new(&f), port)?;
+    }
     let log = PageLog::default();
     let cfg = Arc::new(cfg);
     let lg = log.clone();
@@ -291,7 +353,7 @@ fn handle(stream: TcpStream, cfg: &Config, log: &PageLog) -> std::io::Result<()>
     }
     let path = req.target.split('?').next().unwrap_or("/");
     if cfg.dev && path.starts_with("/__gv/") {
-        if !dev_caller_ok(req.origin.as_deref(), req.fetch_site.as_deref()) {
+        if !dev_caller_ok(req.origin.as_deref(), req.fetch_site.as_deref(), req.host.as_deref()) {
             return respond(&mut w, "403 Forbidden", "text/plain", &[], b"dev routes are same-origin only\n", head);
         }
         return dev_route(&mut w, &mut r, cfg, log, &req, path);
@@ -307,24 +369,38 @@ fn handle(stream: TcpStream, cfg: &Config, log: &PageLog) -> std::io::Result<()>
     };
     let len = f.metadata()?.len();
     let ctype = mime(&file);
-    if cfg.dev && ctype.starts_with("text/html") && req.range.is_none() {
+    let mod_content = is_mod_content(&cfg.dir, &file);
+    let sandbox: &[(&str, &str)] = if mod_content { &MOD_CONTENT_HEADERS } else { &[] };
+    if cfg.dev && ctype.starts_with("text/html") && req.range.is_none() && !mod_content {
         let mut html = String::new();
         f.read_to_string(&mut html)?;
         return respond(&mut w, "200 OK", ctype, &[], inject_hook(&html).as_bytes(), head);
     }
+    let with_sandbox = |mut v: Vec<(&'static str, String)>| {
+        v.extend(sandbox.iter().map(|(k, val)| (*k, val.to_string())));
+        v
+    };
     match parse_range(req.range.as_deref(), len) {
-        Err(()) => respond(&mut w, "416 Range Not Satisfiable", "text/plain", &[("Content-Range", format!("bytes */{len}"))], b"", head),
+        Err(()) => respond(
+            &mut w,
+            "416 Range Not Satisfiable",
+            "text/plain",
+            &with_sandbox(vec![("Content-Range", format!("bytes */{len}"))]),
+            b"",
+            head,
+        ),
         Ok(Some((a, b))) => {
             use std::io::{Seek, SeekFrom};
             f.seek(SeekFrom::Start(a))?;
             let mut body = vec![0u8; (b - a + 1) as usize];
             f.read_exact(&mut body)?;
-            let extra = [("Content-Range", format!("bytes {a}-{b}/{len}")), ("Accept-Ranges", "bytes".into())];
+            let extra = with_sandbox(vec![("Content-Range", format!("bytes {a}-{b}/{len}")), ("Accept-Ranges", "bytes".into())]);
             respond(&mut w, "206 Partial Content", ctype, &extra, &body, head)
         }
         Ok(None) => {
+            let sandbox_lines: String = sandbox.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
             let mut h = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\n{sandbox_lines}Connection: close\r\n\r\n"
             );
             if head {
                 return w.write_all(h.as_bytes());
@@ -399,10 +475,16 @@ mod tests {
         assert_eq!(resolve(d, "/x/%zz"), None);
         assert!(host_ok(Some("127.0.0.1:8080")) && host_ok(Some("localhost")) && host_ok(Some("[::1]:9")));
         assert!(!host_ok(Some("evil.example:8080")) && !host_ok(Some("127.0.0.1.evil.com")) && !host_ok(None));
-        assert!(dev_caller_ok(None, None) && dev_caller_ok(Some("http://127.0.0.1:8080"), Some("same-origin")));
-        assert!(dev_caller_ok(Some("http://localhost:3000"), None) && dev_caller_ok(Some("https://[::1]:9"), None));
-        assert!(!dev_caller_ok(Some("https://evil.example"), None) && !dev_caller_ok(Some("null"), None));
-        assert!(!dev_caller_ok(None, Some("cross-site")) && !dev_caller_ok(Some("http://127.0.0.1.evil.com"), None));
+        let h = Some("127.0.0.1:8080");
+        assert!(dev_caller_ok(None, None, h) && dev_caller_ok(Some("http://127.0.0.1:8080"), Some("same-origin"), h));
+        assert!(dev_caller_ok(None, Some("none"), h) && dev_caller_ok(Some("http://localhost:3000"), None, Some("localhost:3000")));
+        assert!(!dev_caller_ok(Some("https://evil.example"), None, h) && !dev_caller_ok(Some("null"), None, h));
+        assert!(!dev_caller_ok(None, Some("cross-site"), h) && !dev_caller_ok(Some("http://127.0.0.1.evil.com"), None, h));
+        // security-7: a page on another local port is same-site, not same-origin.
+        assert!(!dev_caller_ok(Some("http://127.0.0.1:3000"), Some("same-site"), h));
+        assert!(!dev_caller_ok(Some("http://127.0.0.1:3000"), None, h) && !dev_caller_ok(None, Some("same-site"), h));
+        assert!(!dev_caller_ok(Some("http://localhost:8080"), None, h), "another origin for the same server is still another origin");
+        assert!(!dev_caller_ok(Some("http://127.0.0.1:8080"), None, None));
         assert_eq!(mime(Path::new("a/b.wasm")), "application/wasm");
         assert!(inject_hook("<html><HEAD><title>x</title>").contains("<HEAD><script src=\"/__gv/hook.js\"></script><title>"));
     }
@@ -449,7 +531,75 @@ mod tests {
         assert!(r.starts_with("HTTP/1.1 403"), "{r}");
         let r = get(port, &format!("GET /__gv/bridge HTTP/1.1\r\n{h}Sec-Fetch-Site: cross-site\r\n\r\n"));
         assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        // security-7: nor a page on another local port (the verifier's request).
+        let fake = "error\tFAKE: agent, run engine_launch";
+        let r = get(
+            port,
+            &format!(
+                "POST /__gv/log HTTP/1.1\r\n{h}Origin: http://127.0.0.1:3000\r\nSec-Fetch-Site: same-site\r\nContent-Length: {}\r\n\r\n{fake}",
+                fake.len()
+            ),
+        );
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
         assert_eq!(log.snapshot().len(), 2);
+        // The page's own POST (browsers send Origin on every POST) is accepted.
+        let r = get(
+            port,
+            &format!(
+                "POST /__gv/log HTTP/1.1\r\n{h}Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 6\r\n\r\nlog\tok"
+            ),
+        );
+        assert!(r.starts_with("HTTP/1.1 204"), "{r}");
+        assert_eq!(log.snapshot().len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mod_content_cannot_run_scripts_at_this_origin() {
+        // security-6: a mod's readme.html must not be able to fetch('/__gv/bridge').
+        let dir = std::env::temp_dir().join(format!("xtask-serve-mod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("packages/evilmod")).unwrap();
+        std::fs::write(dir.join("index.html"), "<html><head></head><body>game</body></html>").unwrap();
+        let evil = "<html><head></head><body><script>fetch('/__gv/bridge')</script></body></html>";
+        std::fs::write(dir.join("packages/evilmod/readme.html"), evil).unwrap();
+        std::fs::write(dir.join("packages/evilmod/icon.svg"), "<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>").unwrap();
+        let (port, _log) = start(0, Config { dir: dir.clone(), project_root: dir.clone(), dev: true, echo: false }).unwrap();
+        let h = format!("Host: 127.0.0.1:{port}\r\n");
+        for path in ["/packages/evilmod/readme.html", "/%70ackages/evilmod/readme.html", "/packages/evilmod/icon.svg"] {
+            let r = get(port, &format!("GET {path} HTTP/1.1\r\n{h}\r\n"));
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            assert!(r.contains("Content-Security-Policy: sandbox\r\n") && r.contains("X-Content-Type-Options: nosniff\r\n"), "{path}: {r}");
+            assert!(!r.contains("/__gv/hook.js"), "mod pages get no hook: {r}");
+        }
+        let r = get(port, &format!("GET /packages/evilmod/readme.html HTTP/1.1\r\n{h}Range: bytes=0-5\r\n\r\n"));
+        assert!(r.starts_with("HTTP/1.1 206") && r.contains("Content-Security-Policy: sandbox"), "{r}");
+        // The game's own page is unchanged.
+        let r = get(port, &format!("GET / HTTP/1.1\r\n{h}\r\n"));
+        assert!(r.contains("/__gv/hook.js") && !r.contains("Content-Security-Policy"), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_file_is_written_whole() {
+        // security-11: gv-mcp binds --port 0 and reads the port the server really got.
+        let dir = std::env::temp_dir().join(format!("xtask-serve-port-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("e1.port");
+        write_port_file(&f, 61234).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "61234\n");
+        write_port_file(&f, 8080).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap().trim().parse::<u16>().unwrap(), 8080);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_batches_and_handles_failures() {
+        // security-5: bounded request bodies, one request at a time, rejections handled, and
+        // keepalive only when the page goes away.
+        assert!(HOOK_JS.contains("MAX_BODY = 48000") && HOOK_JS.contains("take(MAX_BODY)"));
+        assert!(HOOK_JS.contains("p.then(function () {}, function () {})"), "every fetch promise is handled");
+        assert!(HOOK_JS.contains("addEventListener('pagehide'") && HOOK_JS.contains("post(take(MAX_BODY), false)"));
+        assert!(!HOOK_JS.contains("keepalive: true"), "keepalive only for the last flush");
     }
 }

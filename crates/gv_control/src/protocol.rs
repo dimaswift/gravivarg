@@ -22,6 +22,10 @@ pub const BRIDGE_FILE: &str = ".gravivarg/bridge.json";
 pub const HELLO: &str = "engine.hello";
 /// Name of the batched log notification.
 pub const LOG: &str = "log";
+/// Largest WebSocket message either end accepts (gv-mcp's bridge uses the same number). The
+/// hub never sends more: a bigger reply becomes an error reply and log records are cut, so one
+/// oversized message cannot drop the link.
+pub const MAX_MESSAGE_BYTES: usize = 256 << 20;
 
 /// A parsed `ws://` control URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +95,13 @@ impl ControlUrl {
     /// uses; survives being nested in a page URL) or `?paused=1|true|yes`.
     pub fn wants_paused(&self) -> bool {
         self.path.split('/').skip(3).any(|seg| seg == "paused") || matches!(self.query("paused"), Some("1" | "true" | "yes" | ""))
+    }
+
+    /// `?parent_pid=<pid>`: the process that launched this engine (gv-mcp puts it here for
+    /// engines that cannot read their environment, i.e. the wasm build under node). The engine
+    /// quits once that process is gone, like with `GV_CONTROL_PARENT_PID` natively.
+    pub fn parent_pid(&self) -> Option<u32> {
+        self.query("parent_pid")?.parse::<u32>().ok().filter(|p| *p > 1)
     }
 
     /// `/engine/<id>` → `Some(id)`: the bridge-assigned launch id.
@@ -219,6 +230,19 @@ mod tests {
         assert!(p.wants_paused());
         assert_eq!(p.launch_id().as_deref(), Some("e2"));
         assert!(!ControlUrl::parse("ws://127.0.0.1:5/engine/paused").unwrap().wants_paused(), "a launch id named 'paused' is not the flag");
+    }
+
+    #[test]
+    fn parent_pid_rides_in_the_query() {
+        // security-4: gv-mcp passes its pid this way to node engines (no environment there).
+        let u = ControlUrl::parse("ws://127.0.0.1:5/engine/e1/paused?parent_pid=4321").unwrap();
+        assert_eq!(u.parent_pid(), Some(4321));
+        assert_eq!(u.launch_id().as_deref(), Some("e1"));
+        assert!(u.wants_paused());
+        assert_eq!(u.with_token(Some("t")), "ws://127.0.0.1:5/engine/e1/paused?parent_pid=4321&token=t");
+        for bad in ["", "?parent_pid=", "?parent_pid=1", "?parent_pid=x", "?parent_pid=-5"] {
+            assert_eq!(ControlUrl::parse(&format!("ws://127.0.0.1:5/engine{bad}")).unwrap().parent_pid(), None, "{bad}");
+        }
     }
 
     #[test]

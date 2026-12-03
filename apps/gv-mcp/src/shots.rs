@@ -19,16 +19,18 @@ pub struct Shot {
     pub meta: Value,
 }
 
+/// The engine's largest screenshot side (render.screenshot takes 16..=8192).
+pub const MAX_SIDE: u32 = 8192;
+
 fn bad(msg: impl Into<String>) -> Value {
-    err(
-        codes::BAD_REPLY,
-        msg,
-        "render.screenshot must reply {png_base64, width, height, tick} (standard base64 PNG) or {path} to a PNG file",
-    )
+    err(codes::BAD_REPLY, msg, "render.screenshot must reply {data, width, height, tick} with the PNG as standard base64")
 }
 
-/// Accepts `png_base64` | `png` | `image` | `data` (base64, optional data: URL prefix) or `path`.
-pub fn from_reply(mut v: Value, root: &Path) -> Result<Shot, Value> {
+/// The image in a render.screenshot reply: `data` | `png_base64` | `png` | `image` (base64,
+/// optional data: URL prefix). It must not be larger than `requested` (the size the tool asked
+/// for) nor than [`MAX_SIDE`]: the reply comes from whatever holds the token, and its header
+/// sizes the decode buffers. A `path` in the reply is never read (it could name any file).
+pub fn from_reply(mut v: Value, requested: (u32, u32)) -> Result<Shot, Value> {
     let Some(obj) = v.as_object_mut() else { return Err(bad("render.screenshot returned a non-object")) };
     let mut png = None;
     for key in ["png_base64", "png", "image", "data"] {
@@ -43,14 +45,12 @@ pub fn from_reply(mut v: Value, root: &Path) -> Result<Shot, Value> {
             break;
         }
     }
-    if png.is_none()
-        && let Some(p) = obj.get("path").and_then(Value::as_str)
-    {
-        let p = root.join(p);
-        png = Some(std::fs::read(&p).map_err(|e| bad(format!("cannot read screenshot file {}: {e}", p.display())))?);
-    }
-    let png = png.ok_or_else(|| bad("render.screenshot reply has no image"))?;
+    let png = png.ok_or_else(|| bad("render.screenshot reply has no image data"))?;
     let (width, height) = dims(&png)?;
+    let (rw, rh) = (requested.0.min(MAX_SIDE), requested.1.min(MAX_SIDE));
+    if width > rw || height > rh {
+        return Err(bad(format!("the engine sent a {width}x{height} image for a {}x{} request", requested.0, requested.1)));
+    }
     Ok(Shot { png, width, height, meta: v })
 }
 
@@ -66,10 +66,10 @@ pub fn dims(png: &[u8]) -> Result<(u32, u32), Value> {
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Save under `<state>/shots/<engine>-t<tick>-<unix>-<n>.png`.
+/// Save under `<state>/shots/<engine>-t<tick>-<unix>-<n>.png` (private dir).
 pub fn save(shot: &Shot, state: &Path, engine: &str) -> Result<PathBuf, Value> {
     let dir = state.join("shots");
-    std::fs::create_dir_all(&dir)
+    crate::util::private_dir(&dir)
         .map_err(|e| err(codes::BAD_REPLY, format!("cannot create {}: {e}", dir.display()), "check that the project root is writable"))?;
     let tick = shot.meta["tick"].as_u64().map_or(String::new(), |t| format!("-t{t}"));
     let name = format!("{engine}{tick}-{}-{}.png", crate::util::unix_now(), SEQ.fetch_add(1, Ordering::Relaxed));
@@ -93,7 +93,9 @@ fn downscale(png_bytes: &[u8], f: u32) -> Option<(Vec<u8>, u32, u32)> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(png_bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    // from_reply bounds the size; never allocate more than an 8192² RGBA frame regardless.
+    let size = reader.output_buffer_size().filter(|n| *n <= (MAX_SIDE as usize).pow(2) * 4)?;
+    let mut buf = vec![0u8; size];
     let info = reader.next_frame(&mut buf).ok()?;
     let ch = match info.color_type {
         png::ColorType::Grayscale => 1,
@@ -179,7 +181,7 @@ mod tests {
     fn extracts_validates_and_downscales() {
         let png = png_rgba(40, 20);
         let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-        let s = from_reply(json!({"png_base64": b64, "width": 40, "height": 20, "tick": 9}), Path::new(".")).unwrap();
+        let s = from_reply(json!({"png_base64": b64, "width": 40, "height": 20, "tick": 9}), (40, 20)).unwrap();
         assert_eq!((s.width, s.height), (40, 20));
         assert_eq!(s.meta["tick"], 9);
         assert!(s.meta.get("png_base64").is_none());
@@ -192,10 +194,60 @@ mod tests {
 
     #[test]
     fn rejects_garbage() {
-        let e = from_reply(json!({"png_base64": "!!"}), Path::new(".")).err().unwrap();
+        let e = from_reply(json!({"png_base64": "!!"}), (320, 180)).err().unwrap();
         assert_eq!(e["code"], codes::BAD_REPLY);
-        assert!(from_reply(json!({"png_base64": "aGVsbG8="}), Path::new(".")).is_err());
-        assert!(from_reply(json!({"width": 3}), Path::new(".")).is_err());
-        assert!(from_reply(json!(3), Path::new(".")).is_err());
+        assert!(from_reply(json!({"png_base64": "aGVsbG8="}), (320, 180)).is_err());
+        assert!(from_reply(json!({"width": 3}), (320, 180)).is_err());
+        assert!(from_reply(json!(3), (320, 180)).is_err());
+    }
+
+    #[test]
+    fn a_reply_path_is_never_read() {
+        // security-14: an impostor engine answering {path} must not make gv-mcp read a file.
+        let dir = std::env::temp_dir().join(format!("gv-mcp-shot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("private.png");
+        std::fs::write(&file, png_rgba(4, 4)).unwrap();
+        let e = from_reply(json!({"path": file.display().to_string(), "tick": 1}), (320, 180)).err().unwrap();
+        assert_eq!(e["code"], codes::BAD_REPLY);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_image_headers_are_refused_before_decoding() {
+        // security-14: a ~1 KB 1-bit PNG that claims 100000x100000 (10 GB decoded) is refused by
+        // its header; so is anything bigger than requested.
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            let crc = |bytes: &[u8]| {
+                let mut c = 0xffff_ffffu32;
+                for &b in bytes {
+                    c ^= b as u32;
+                    for _ in 0..8 {
+                        c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+                    }
+                }
+                !c
+            };
+            out.extend((data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend(kind);
+            out.extend(data);
+            let c = crc(&out[start..]);
+            out.extend(c.to_be_bytes());
+        }
+        let mut tiny = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend(100_000u32.to_be_bytes());
+        ihdr.extend(100_000u32.to_be_bytes());
+        ihdr.extend([1, 0, 0, 0, 0]); // 1-bit grayscale
+        chunk(&mut tiny, b"IHDR", &ihdr);
+        chunk(&mut tiny, b"IDAT", &[0x78, 0x9c, 0x03, 0x00]);
+        chunk(&mut tiny, b"IEND", &[]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&tiny);
+        let e = from_reply(json!({"data": b64}), (4096, 4096)).err().unwrap();
+        assert!(e["message"].as_str().unwrap().contains("100000x100000"), "{e}");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png_rgba(64, 32));
+        assert!(from_reply(json!({"data": b64.clone()}), (32, 32)).is_err());
+        assert!(from_reply(json!({"data": b64}), (64, 32)).is_ok());
     }
 }
