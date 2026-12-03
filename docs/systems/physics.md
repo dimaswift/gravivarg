@@ -1,0 +1,300 @@
+# Physics (gv_physics)
+
+rapier2d `=0.36.1` (`enhanced-determinism`, `serde-serialize`) driven by plain-data ECS
+components. Native and wasm produce bit-identical state; snapshots restore and continue
+byte-exactly. Crate: `crates/gv_physics` (plugin `PhysicsPlugin`, plugin name `physics`).
+
+```rust
+app.add_plugin(gv_assets::AssetsPlugin::default()); // only needed for {"asset": ...} shapes
+app.add_plugin(gv_physics::PhysicsPlugin::default());
+```
+
+Units: metres, radians (CCW positive), seconds, kilograms. The physics plane is XY (Y up).
+Anchors, offsets and polygon points are in the entity's local frame (origin =
+`core.Transform2D.pos`, rotated by `rot`) unless a field says "world".
+
+## Quick start (what an agent sends)
+
+```jsonc
+// ground: a collider without RigidBody is an implicit fixed body
+{"method": "entity.spawn", "params": {"name": "ground", "components": {
+  "core.Transform2D": {"pos": [0, -0.5]},
+  "physics.Collider": {"shape": {"cuboid": {"half_extents": [20, 0.5]}}}}}}
+// a dynamic crate: every RigidBody/Collider field except `shape` is optional
+{"method": "entity.spawn", "params": {"name": "crate", "components": {
+  "core.Transform2D": {"pos": [0, 3]},
+  "physics.RigidBody": {},
+  "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.5, 0.5]}}}}}}
+// a motorized wheel: the joint lives on its own entity
+{"method": "entity.spawn", "params": {"name": "axle", "components": {
+  "physics.Joint": {"a": "0v0", "b": "2v0", "kind": {"revolute": {"anchor_a": [0, 3.5],
+                    "motor": {"target_vel": 3, "max_force": 500}}}}}}}
+{"method": "sim.step", "params": {"frames": 60}}
+{"method": "physics.raycast", "params": {"origin": [0, 10], "dir": [0, -1]}}
+```
+
+`core.Transform2D` is added at the origin when a physics entity has none. Bodies are created by
+the next `physics.sync` (Tick 490), i.e. on the next `sim.step`; mutating `physics.*` methods
+sync first, so they also work on entities spawned in the same batch.
+
+## Components
+
+All are registered by NAME with docs (`world.schemas` shows the JSON schemas). Every struct
+uses `deny_unknown_fields`; invalid values (negative radius, NaN, `min > max` limits, < 3
+polygon points, ...) are rejected when written, with a message naming the constraint.
+
+### `physics.RigidBody` — `{}` = dynamic body
+
+| field | default | meaning |
+|---|---|---|
+| `kind` | `dynamic` | `dynamic` \| `fixed` \| `kinematic_position` (moved by writing `core.Transform2D` every tick; pushes dynamic bodies) \| `kinematic_velocity` (moved by its velocity) |
+| `linear_damping` | 0 | 1/s, ≥ 0 |
+| `angular_damping` | 0 | 1/s, ≥ 0 |
+| `gravity_scale` | 1 | multiplier on world gravity |
+| `ccd` | false | sweep against moving bodies too (fast bodies always sweep fixed geometry) |
+| `can_sleep` | true | may fall asleep at rest |
+| `lock_rotation` | false | never rotates |
+
+An entity with only `physics.Collider` gets an implicit fixed body (`physics.body` reports
+`"implicit": true`).
+
+### `physics.Velocity` — optional
+
+`{linvel: [vx, vy] m/s (world), angvel: rad/s}`. Written by physics after every tick. Writing it
+yourself (entity.set/patch, Lua) sets the body's velocity at the next sync. Also the initial
+velocity when the body is created. Not added implicitly (`physics.body` always reports velocity).
+
+### `physics.Collider` — minimal `{"shape": {"circle": {"radius": 0.5}}}`
+
+| field | default | meaning |
+|---|---|---|
+| `shape` | required | see below |
+| `offset` | `[0, 0]` | shape offset in the entity frame |
+| `rotation` | 0 | shape rotation relative to the entity |
+| `density` | 1 | kg/m²; mass = density × area unless `physics.MassProps` overrides |
+| `friction` | 0.5 | Coulomb coefficient (pairs average) |
+| `restitution` | 0 | bounciness 0..1 (pairs average) |
+| `sensor` | false | trigger: `sensor_enter`/`sensor_exit` signals, never pushes. Sensors also detect kinematic bodies against fixed ones |
+| `layer` | 1 | membership bits |
+| `mask` | all bits | filter bits; two colliders interact iff each one's `layer` intersects the other's `mask` |
+| `signals` | true | send contact/sensor signals to this entity |
+
+Shapes (externally tagged):
+
+| shape | JSON | notes |
+|---|---|---|
+| circle | `{"circle": {"radius": 0.5}}` | |
+| cuboid | `{"cuboid": {"half_extents": [0.5, 0.25]}}` | |
+| capsule | `{"capsule": {"half_height": 0.5, "radius": 0.25}}` | along local Y |
+| polygon | `{"polygon": {"points": [[x, y], ...]}}` | convex hull of ≥ 3 points |
+| convex_parts | `{"convex_parts": {"parts": [[[x, y], ...], ...]}}` | one compound collider; gaps stay empty (holes are kept) |
+| segment | `{"segment": {"a": [x, y], "b": [x, y]}}` | zero thickness |
+| polyline | `{"polyline": {"points": [[x, y], ...]}}` | open chain, static terrain |
+| asset | `{"asset": {"path": "core:/parts/gear.gvcol"}}` | cooked gv_assets `Collider2D` (exact convex parts, holes kept) |
+
+Asset shapes are requested with `Priority::Critical`. While the asset loads, the body exists
+without a collider (`collider.status: "pending"`); a failed/missing asset gives
+`collider.status: "error"` with the message (also listed by `physics.stats.collider_errors`) and is
+retried every sync, so inserting the asset later heals it. Decoded `.gvcol` bytes are cached by
+(asset id, generation).
+
+Changing `shape` rebuilds the collider; changing any other field updates it in place. Either way
+the body's mass properties are recomputed.
+
+### `physics.MassProps` — minimal `{"mass": 2.5}`
+
+| field | default | meaning |
+|---|---|---|
+| `mass` | required | kg, > 0 |
+| `center` | colliders' centroid (replace) / `[0, 0]` (add) | entity-local centre of mass |
+| `inertia` | collider inertia scaled to `mass`, parallel-axis moved to `center` (replace) / 0 (add) | kg·m² about the COM |
+| `mode` | `replace` | `replace`: these ARE the mass properties (collider densities ignored); `add`: added on top of density mass |
+
+Use it for CAD-derived values (cooked `PartDef.mass` / `center_of_mass` / `inertia`).
+
+### `physics.Joint` — on its own entity
+
+`{a: Entity, b: Entity, kind: {...}, contacts_enabled: false}`. Both `a` and `b` need a body
+(RigidBody or Collider). Despawn the joint entity (or remove the component) to break the joint.
+
+| kind | fields |
+|---|---|
+| `revolute` | `anchor_a`, `anchor_b` (default `[0, 0]`), `limits: [min, max]` rad (relative angle of b w.r.t. a), `motor` |
+| `prismatic` | `axis` (in a's frame, non-zero; normalized), `anchor_a`, `anchor_b`, `limits: [min, max]` m, `motor` |
+| `fixed` | `anchor_a`, `anchor_b`, `angle` (rotation of b relative to a) |
+
+Motor: `{target_vel: 0, target_pos: 0, stiffness: 0, damping: 50, max_force: unlimited, model:
+"acceleration"}`. Velocity motor: `target_vel` (+ `damping` as the gain). Servo: `target_pos` +
+`stiffness > 0`. `model: "acceleration"` (default) makes gains independent of mass; `"force"`
+uses raw forces/torques. `max_force` is a torque (N·m) for revolute joints and a force (N) for
+prismatic ones.
+
+A joint whose body is missing (entity without physics, despawned body, `a == b`, zero prismatic
+axis) is kept with an error (`physics.joint` → `active: false, error`; `physics.stats.joint_errors`)
+and becomes active as soon as the problem is fixed.
+
+## Resource and runtime state
+
+- `physics.World` (`PhysicsState`, INSPECT = false): the whole rapier `PhysicsWorld` (bodies,
+  colliders, impulse joints, broad/narrow phase, islands, CCD, gravity, integration parameters) +
+  entity ↔ body/collider/joint maps + the component values last applied + poses/velocities last
+  written + colliders removed since the last step. Binary snapshots store it as
+  `{format, rapier version, gravity, postcard payload}`; `snapshot.export {"full": true}` emits the
+  payload as base64 (`postcard_base64`), which `snapshot.import` restores exactly. A snapshot of
+  another rapier version / format is not decoded: the world is rebuilt from the components (log
+  warning, `physics.stats.rebuilt_from_components`).
+- `PhysicsRuntime` (runtime, not serialized): step/sync/write-back timings, signal counters,
+  decoded collider-asset cache.
+
+## Systems
+
+| stage | order | name | what |
+|---|---|---|---|
+| Tick | 490 | `physics.sync` | ECS → rapier: create/update/remove bodies, colliders, mass, joints; `core.Transform2D` writes = teleport (`kinematic_position`: next target pose); `physics.Velocity` writes = new velocity; despawn cleanup |
+| Tick | 500 | `physics.step` | one step at `core.Time.dt`; contact/sensor signals; perf span `physics.step`, gauges `physics.bodies/colliders/joints/awake` |
+| Tick | 510 | `physics.writeback` | rapier → `core.Transform2D` (+ `physics.Velocity` if present) for non-fixed bodies |
+| PostRestore | 0 | `physics.post_restore` | reset runtime stats; warn if the world was rebuilt |
+| Frame | 0 | `physics.prefetch` | request every asset collider with `Priority::Critical` (no sim state touched) |
+
+Scripts and game logic run before 490 (writes they make are applied the same tick); consumers
+of contact signals run after 500 (e.g. the script plugin in PostTick).
+
+Write-back keeps `core.Transform2D.rot` continuous: a wheel that turned 3 times reports ≈ 18.85,
+not a value wrapped to ±π (`physics.body.angle` is the wrapped rapier angle).
+
+## Signals
+
+`core::Signal { entity, name, data }`, sent to BOTH entities of a pair (unless that entity's
+collider has `signals: false` or the entity is dead):
+
+| name | when |
+|---|---|
+| `contact_begin` / `contact_end` | two solid colliders start / stop touching |
+| `sensor_enter` / `sensor_exit` | a sensor starts / stops overlapping a collider |
+
+`data = {other, point, normal, impulse, removed}`: `point` = average world contact point, `normal`
+= world unit normal pointing from the receiving entity toward `other`, `impulse` = total normal
+impulse of the step (N·s), `removed` = the pair ended because a collider was removed/despawned.
+`point`/`normal` are null for sensors and when no contact point exists. Order is canonical:
+pairs sorted by (smaller entity, larger entity), rapier's order within a pair, the smaller entity's
+copy first.
+
+## API (`physics.*`)
+
+All params are flat JSON objects with `deny_unknown_fields`; every error carries `data.hint`.
+Queries never change state and never sync: they see bodies as of the last sync/step, at their
+current poses (each collider is tested in entity order; ties go to the smaller entity).
+
+| method | mutates | params (defaults) | result |
+|---|---|---|---|
+| `physics.raycast` | no | `origin`, `dir` (any non-zero length), `max_dist` (1000), `mask?`, `exclude` ([]), `include_sensors` (false), `all` (false), `solid` (true) | `{hit: {entity, point, normal, distance, sensor} \| null, hits?: [...] by distance}` |
+| `physics.query_point` | no | `point`, `mask?`, `exclude`, `include_sensors` (true) | `{hits: [{entity, sensor}], count}` |
+| `physics.query_aabb` | no | `min`, `max`, `mask?`, `exclude`, `include_sensors` (true), `exact` (true; false = bounding boxes only) | `{hits, count}` |
+| `physics.apply_impulse` | yes | `entity`, `impulse` ([0,0], N·s world), `point?` (world; default COM), `angular_impulse?` | `{entity, linvel, angvel}` |
+| `physics.set_velocity` | yes | `entity`, `linvel?`, `angvel?` (at least one) | `{entity, linvel, angvel}` |
+| `physics.set_gravity` | yes | `gravity` (default world `[0, -9.81]`); wakes sleeping bodies | `{gravity, previous}` |
+| `physics.joint_motor` | yes | `joint`, `target_vel?`, `target_pos?`, `stiffness?`, `damping?`, `max_force?`, `model?`, `remove` (false) — edits the motor inside the `physics.Joint` component (creating one with defaults) and applies it immediately | same as `physics.joint` |
+| `physics.joint` | no | `joint` | `{joint, kind, a, b, active, error, position, velocity, limits, motor, impulse {motor, limit}, anchors_world, contacts_enabled}`; position = relative angle (revolute) or translation along the axis (prismatic) |
+| `physics.contacts` | no | `entity?` (then it is always `a`), `include_sensors` (true), `limit` (256) | `{contacts: [{a, b, sensor, point, normal (a→b), impulse, points}], count, truncated}` |
+| `physics.body` | no | `entity` | kind, implicit, pos, angle, rot, linvel, angvel, sleeping, enabled, mass, inertia, center_of_mass (world), local_center_of_mass, gravity_scale, damping, ccd, can_sleep, lock_rotation, collider {status ready\|pending\|error\|none, message, handle, sensor, aabb, mass}, mass_props, joints, handles |
+| `physics.stats` | no | — | rapier version, steps, dt, gravity, bodies (+ by kind), awake, sleeping, colliders, joints, contact_pairs, pending_colliders, collider_errors, joint_errors, rebuilt_from_components, timing {step_ms {last, avg, max}, sync_ms, writeback_ms, signals} |
+| `physics.debug_shapes` | no | `min?` + `max?` (region), `limit` (4096), `joints` (true) | `{shapes: [{entity, body, sleeping, sensor, outlines: [{type: "circle", center, radius, angle} \| {type: "polyline", points, closed}]}], joints: [{joint, kind, a, b, anchor_a, anchor_b, body_a, body_b}], count, truncated}` (world space; for the render debug overlay) |
+
+Error codes: `INVALID_PARAMS` (bad/unknown fields, zero `dir`, `min > max`, `mask: 0`, nothing to
+change), `NOT_FOUND` (dead entity), `BAD_STATE` (entity without a body, body not created yet,
+impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity without
+`physics.Joint`), `UNSUPPORTED` (motor on a fixed joint).
+
+## Determinism
+
+- rapier `enhanced-determinism`: libm math (no platform libm, no FMA differences), no SIMD, no
+  parallelism. gv_physics itself uses no trig in simulation code (angles go through rapier's
+  `Rot2`); the debug-outline code is not simulation.
+- Everything is iterated in sorted order: candidate entities are sorted, bodies/joints live in
+  `BTreeMap<Entity, _>` (merge-join with the sorted entity list), rapier objects are created in
+  entity order. No `HashMap` anywhere.
+- Raw rapier collision events are re-sorted canonically before becoming signals.
+- The step uses the fixed `core.Time.dt` (invalid dt → step skipped with an error log).
+- All sync bookkeeping (last applied component values, last written poses/velocities, colliders
+  removed since the last step) is serialized, so a snapshot taken between an external write and
+  the next tick continues identically.
+- Asset colliders: IO completion must not change the simulation. Assets are requested with
+  `Priority::Critical`; the engine's loading gate must hold ticks while
+  `Assets::sim_pending() > 0` (see Integration).
+- Golden test: `tests/determinism.rs` runs a demo (box stack, motorized gear pair meshing through
+  12 tapered teeth from asset colliders — one inserted as `Collider2D`, one as cooked `.gvcol`
+  bytes —, motorized slider-crank (revolute+prismatic loop), elevator servoed past its prismatic
+  limit, a convex_parts washer with a hole that one ball falls THROUGH while another rests on it,
+  a captive ball inside a falling closed ring, a sensor, a kinematic pusher, plus scripted
+  despawns, a teleport, a joint break, a gravity change, an impulse and a motor reversal) for 360
+  ticks; the state hash (components + rapier world + folded signal log) is `81d78cd813b25792`
+  natively and under wasm/node.
+
+## Performance
+
+`tests/perf.rs` (ignored; run with `-- --ignored --nocapture`): 500 dynamic bodies (boxes,
+circles, triangles) dropped into a walled bin, 600 ticks at 60 Hz, ~1035 contact pairs at rest.
+Measured on an Apple Silicon dev machine that was busy with other builds (numbers are noisy;
+treat them as upper bounds).
+
+| build | step avg (all awake) | step p95 | step avg (sleeping allowed) | sync | write-back | raycast | query_aabb | snapshot 650 KiB save / restore |
+|---|---|---|---|---|---|---|---|---|
+| native release | 0.45 ms | 1.4 ms | 0.20 ms | 0.04–0.06 ms | 0.02 ms | 35 µs | 26 µs | 8 / 17 ms |
+| native debug (deps opt-level 3) | 0.62 ms | 2.1 ms | 0.72 ms | 0.7–1.5 ms | 0.1–0.25 ms | 160 µs | 112 µs | 47 / 194 ms |
+| wasm32 release (node) | 3.4 ms | 12 ms | 1.6 ms | 0.26 ms (no-op 0.05 ms) | 0.06 ms | 204 µs | 89 µs | 191 / 121 ms |
+
+Notes: debug builds compile gv_physics unoptimized (rapier itself is opt-level 3 via the
+workspace profile), so sync/write-back dominate there. Queries are brute force over all colliders
+(≈ 0.07 µs per collider natively in release); fine for agent queries and dozens of script queries
+per tick, not for thousands. Snapshots are ≈ 1.3 KiB per body.
+
+## Tests
+
+| command | what |
+|---|---|
+| `cargo test -p gv_physics` | 26 API/behaviour tests (`tests/api.rs`) + 7 determinism tests (`tests/determinism.rs`) |
+| `cargo wtest -p gv_physics` | the same under wasm32/node; the golden hash must match |
+| `cargo test -p gv_physics --test perf --release -- --ignored --nocapture` | perf numbers above |
+
+Covered: documented defaults of minimal JSON, component validation, rest/sleep, teleport via
+`entity.patch` on `core.Transform2D`, non-finite transforms, Velocity read/write, MassProps
+replace/add/centre, collider edits (rebuild + mass), component removal / despawn, removed
+Transform2D, kinematic bodies, gravity scale, lock rotation, layers/masks, continuous rotation,
+contact and sensor signals to both entities (incl. kinematic bodies in sensors, `signals: false`,
+`removed` on despawn), every query with filters, impulses/velocities/gravity, joints with motors,
+servo, limits and breaking, joint errors that heal, asset colliders that fail then heal (and keep
+their hole), contacts/debug outlines, stats/perf counters, every API error code with a hint,
+method registration/schemas; snapshot restore mid-run (same app and fresh app) is byte-exact,
+pending external edits survive a snapshot, full JSON export/import is exact, compact JSON import
+rebuilds from components.
+
+## Known limits
+
+- No z-slab filtering: `Collider2D.z_range` is ignored; use `layer`/`mask` to keep parts on
+  different depth planes apart.
+- Asset hot reload: a replaced asset (new generation) does not rebuild existing colliders; change
+  the component (or respawn) to pick it up. Failed/pending assets are retried automatically.
+- Queries are brute force (deterministic, always current) — no broad-phase acceleration yet.
+- Queries and read-only methods do not see component edits until the next sync (next tick or a
+  mutating `physics.*` call).
+- Only impulse joints (no multibody joints), no joint springs other than the motor's servo, no
+  rope/distance joint, no one-way platforms or contact modification hooks, no character
+  controller, no per-collider contact-force events.
+- Integration parameters (solver iterations, prediction distance, CCD substeps) use rapier
+  defaults and are not exposed.
+- A compact JSON import (`physics.World` = `"<opaque>"`) rebuilds the world from components:
+  bodies keep pose/velocity (where a Velocity component exists), but contacts, joint warm-start,
+  sleeping state and a non-default gravity are lost (see Integration).
+- `max_force` cannot be reset to "unlimited" through `physics.joint_motor` (write the component).
+
+## Integration (other subsystems)
+
+- gv_engine: call `gv_physics::prefetch_collider_assets(&app.world)` right after loading a scene
+  (before the loading-gate check), and do not tick while `Assets::sim_pending() > 0`.
+- gv_render: draw the physics debug overlay from `physics.debug_shapes` (world-space circles and
+  polylines, joint anchor lines), e.g. once per frame while the overlay is on.
+- gv_script: contact/sensor signals arrive at PostTick; scripts may call any `physics.*` method
+  (all are scriptable); mutating ones apply immediately.
+- gv_core (proposal): `World::restore_json` drops opaque resources marked `"<opaque>"`, resetting
+  `physics.World` to its default (gravity included). Keeping the current value of a resource whose
+  JSON is `"<opaque>"` (instead of the default) would make compact imports keep gravity.
