@@ -1,0 +1,250 @@
+//! GPU tests on headless Metal (macOS only): golden images, readback orientation, the deferred
+//! `render.screenshot` flow and the mesh cache.
+//!
+//! Golden images live in `tests/golden/*.png` (320x240). A mismatch writes
+//! `target/golden-out/<name>.actual.png` and `<name>.diff.png`; `GV_UPDATE_GOLDEN=1` rewrites
+//! the goldens (look at them before committing!).
+#![cfg(target_os = "macos")]
+
+use gv_core::{App, Transform2D, json};
+use gv_gfx::{Gfx, GfxDesc, Image, headless};
+use gv_render::{RenderPlugin, Visual};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// sokol is global, single-threaded state: one GPU test at a time.
+static GPU: Mutex<()> = Mutex::new(());
+
+const W: u32 = 320;
+const H: u32 = 240;
+/// Per-channel tolerance and allowed fraction of differing pixels (other GPUs / drivers).
+const TOLERANCE: u8 = 8;
+const MAX_MISMATCH: f64 = 0.01;
+
+fn with_gfx<R>(f: impl FnOnce(&mut Gfx) -> R) -> R {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    headless::setup().expect("headless Metal setup");
+    let mut gfx = Gfx::new(&GfxDesc::default());
+    assert!(gfx.is_ready(), "renderer not ready: {:?}", gfx.error());
+    let r = f(&mut gfx);
+    gfx.shutdown();
+    r
+}
+
+fn app() -> App {
+    gv_core::log::set_echo(None);
+    let mut app = App::new();
+    app.add_plugin(RenderPlugin::default());
+    app
+}
+
+fn spawn(app: &mut App, name: &str, pos: [f32; 2], rot: f32, v: Visual) {
+    let e = app.world.spawn_named(name);
+    app.world.insert(e, Transform2D { pos, rot });
+    app.world.insert(e, v);
+}
+
+fn vis(mesh: &str, material: &str) -> Visual {
+    Visual { mesh: mesh.into(), material: material.into(), ..Visual::default() }
+}
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn check_golden(name: &str, img: &Image) {
+    let golden = root().join("tests/golden").join(format!("{name}.png"));
+    let out = root().join("../../target/golden-out");
+    if std::env::var("GV_UPDATE_GOLDEN").is_ok_and(|v| v == "1") || !golden.exists() {
+        img.save_png(&golden).unwrap();
+        eprintln!("golden {name}: wrote {}", golden.display());
+        return;
+    }
+    let expected = Image::load_png(&golden).unwrap();
+    let d = img.compare(&expected, TOLERANCE).unwrap();
+    eprintln!("golden {name}: {d:?}");
+    if d.mismatch_ratio() > MAX_MISMATCH {
+        let actual = out.join(format!("{name}.actual.png"));
+        let diff = out.join(format!("{name}.diff.png"));
+        img.save_png(&actual).unwrap();
+        img.diff_image(&expected, TOLERANCE).save_png(&diff).unwrap();
+        panic!(
+            "golden {name} differs: {:.2}% pixels > {TOLERANCE} (max delta {}); see {} and {} (GV_UPDATE_GOLDEN=1 to accept)",
+            d.mismatch_ratio() * 100.0,
+            d.max_delta,
+            actual.display(),
+            diff.display()
+        );
+    }
+}
+
+/// Every primitive in a different material (incl. the magenta fallback), ortho, shadows.
+fn primitives_scene(app: &mut App) {
+    let items = [
+        ("box", "builtin:/prim/box?w=0.8&h=0.8&d=0.8&bevel=0.06", "pm/steel_painted?tint=#c0392b&wear=0.35", 0.3),
+        ("cylinder", "builtin:/prim/cylinder?r=0.4&h=0.6", "pm/aluminium?brush=radial", 0.0),
+        ("sphere", "builtin:/prim/sphere?r=0.42", "pm/copper?rough=0.2", 0.0),
+        ("tube", "builtin:/prim/tube?r=0.42&inner=0.25&h=0.4", "pm/rubber", 0.0),
+        ("gear", "builtin:/prim/gear?teeth=14", "pm/brass?brush=radial", 0.1),
+        ("plate", "builtin:/prim/plate?w=0.9&h=0.6&t=0.05&holes=3x2&hole_r=0.08", "pm/steel_cast", 0.2),
+        ("arrow", "builtin:/prim/arrow?len=0.8&w=0.08&t=0.06", "pm/plastic", 0.6),
+        ("quad", "builtin:/prim/quad?w=0.8&h=0.6", "pm/wood", 0.0),
+        ("fallback", "builtin:/prim/box?w=0.7&h=0.7&d=0.7", "pm/unobtainium", 0.0),
+    ];
+    for (i, (name, mesh, mat, rot)) in items.iter().enumerate() {
+        let (x, y) = ((i % 3) as f32 * 1.25 - 1.25, 1.1 - (i / 3) as f32 * 1.1);
+        spawn(app, name, [x, y], *rot, vis(mesh, mat));
+    }
+    app.call("render.camera", json!({"projection": {"ortho": {"height": 3.6}}, "position": [0.4, 0.8, 12.0], "target": [0.0, 0.0, 0.0]}))
+        .unwrap();
+}
+
+#[test]
+fn golden_showcase() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        gv_render::demo::spawn_showcase(&mut app);
+        app.update(0.0);
+        let img = gfx.render_offscreen(&mut app, W, H).unwrap();
+        assert_eq!((img.width, img.height, img.rgba.len()), (W, H, (W * H * 4) as usize));
+        // rendering is deterministic on one machine
+        let again = gfx.render_offscreen(&mut app, W, H).unwrap();
+        assert_eq!(img, again, "two renders of the same frame differ");
+        check_golden("showcase", &img);
+    });
+}
+
+#[test]
+fn golden_primitives() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        primitives_scene(&mut app);
+        app.update(0.0);
+        let stats = app.call("render.stats", json!({})).unwrap();
+        assert_eq!(stats["stats"]["drawn"], 9, "{stats}");
+        assert_eq!(stats["stats"]["material_errors"][0], "pm/unobtainium");
+        let img = gfx.render_offscreen(&mut app, W, H).unwrap();
+        check_golden("primitives", &img);
+    });
+}
+
+#[test]
+fn golden_debug_overlay() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        primitives_scene(&mut app);
+        app.call("render.debug", json!({"names": true, "aabbs": true, "origins": true, "lights": true})).unwrap();
+        app.call("render.settings", json!({"shadows": false, "grid": false, "vignette": 0.0})).unwrap();
+        app.update(0.0);
+        let img = gfx.render_offscreen(&mut app, W, H).unwrap();
+        check_golden("debug_overlay", &img);
+    });
+}
+
+#[test]
+fn readback_is_top_left_and_clear_is_exact() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        // nothing drawn, no backdrop: the image is exactly the clear colour
+        app.call("render.settings", json!({"backdrop": false, "clear_color": [1.0, 0.0, 0.5]})).unwrap();
+        app.update(0.0);
+        let img = gfx.render_offscreen(&mut app, 64, 48).unwrap();
+        assert_eq!(img.pixel(0, 0), Some([255, 0, 128, 255]));
+        assert_eq!(img.pixel(63, 47), Some([255, 0, 128, 255]));
+        // a bright box in the upper half (+Y): rows near the top must contain it
+        spawn(&mut app, "top", [0.0, 1.0], 0.0, vis("builtin:/prim/box?w=3&h=0.8", "pm/plastic?tint=#ffffff"));
+        app.call("render.camera", json!({"projection": {"ortho": {"height": 4.0}}, "position": [0, 0, 10], "target": [0, 0, 0]})).unwrap();
+        app.update(0.0);
+        let img = gfx.render_offscreen(&mut app, 64, 48).unwrap();
+        let top = img.mean_rgb(16, 8, 48, 16);
+        let bottom = img.mean_rgb(16, 32, 48, 40);
+        assert!(top[1] > 100.0, "box missing at the top: {top:?}");
+        assert!((bottom[0] - 255.0).abs() < 1.0 && bottom[1] < 1.0, "bottom should be clear colour: {bottom:?}");
+    });
+}
+
+#[test]
+fn screenshot_requests_are_completed_after_render() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        gv_render::demo::spawn_showcase(&mut app);
+        gfx.attach(&mut app);
+        let h = app.handle_json(r#"{"jsonrpc":"2.0","id":7,"method":"render.screenshot","params":{"width":96,"height":64}}"#);
+        assert!(h.response.is_none(), "deferred: {:?}", h.response);
+        let path = root().join("../../target/golden-out/screenshot_test.png");
+        let _ = std::fs::remove_file(&path);
+        let p = path.display().to_string();
+        let h2 = app.handle_json(&format!(
+            r#"{{"jsonrpc":"2.0","id":8,"method":"render.screenshot","params":{{"path":{},"include_data":false}}}}"#,
+            serde_json::to_string(&p).unwrap()
+        ));
+        assert!(h2.response.is_none());
+        app.update(0.0);
+        let main = gfx.render_offscreen(&mut app, 200, 100).unwrap();
+        assert_eq!(main.width, 200);
+        let done = app.api.take_completed();
+        assert_eq!(done.len(), 2);
+        let r = done[0].1.as_ref().unwrap();
+        assert_eq!((r["width"].as_u64(), r["height"].as_u64(), r["backend"].as_str()), (Some(96), Some(64), Some("metal")));
+        use base64::Engine;
+        let png = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap()).unwrap();
+        assert_eq!(png.len() as u64, r["bytes"].as_u64().unwrap());
+        let img = Image::from_png(&png).unwrap();
+        assert_eq!((img.width, img.height), (96, 64));
+        // the second used the last render size (200x100) and wrote a file, no inline data
+        let r = done[1].1.as_ref().unwrap();
+        assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(200), Some(100)));
+        assert!(r.get("data").is_none());
+        assert!(std::path::Path::new(r["path"].as_str().unwrap()).exists());
+        let s = app.call("render.stats", json!({})).unwrap();
+        assert_eq!(s["renderer"]["active"], true);
+        assert!(s["renderer"]["screenshot_ms"].as_f64().unwrap() > 0.0);
+        // bad output path: the request still completes, with an actionable error
+        app.handle_json(
+            r#"{"jsonrpc":"2.0","id":9,"method":"render.screenshot","params":{"path":"/dev/null/x.png","include_data":false}}"#,
+        );
+        gfx.render_offscreen(&mut app, 32, 32).unwrap();
+        let done = app.api.take_completed();
+        let e = done[0].1.as_ref().unwrap_err();
+        assert!(e.data["hint"].is_string(), "{e:?}");
+    });
+}
+
+#[test]
+fn mesh_generation_bump_reuploads_and_sizes_are_validated() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        let box_mesh = gv_render::prim::generate("box?w=0.5&h=0.5&d=0.5").unwrap();
+        let ball = gv_render::prim::generate("sphere?r=1").unwrap();
+        app.world.runtime_mut::<gv_assets::Assets>().unwrap().insert_mesh("core:/part.gvmesh", box_mesh).unwrap();
+        spawn(&mut app, "part", [0.0, 0.0], 0.0, vis("core:/part.gvmesh", "pm/plastic"));
+        app.call("render.camera", json!({"projection": {"ortho": {"height": 3.0}}, "position": [0, 0, 10], "target": [0, 0, 0]})).unwrap();
+        app.update(0.0);
+        let a = gfx.render_offscreen(&mut app, 64, 64).unwrap();
+        let s = app.call("render.stats", json!({})).unwrap();
+        assert_eq!(s["renderer"]["gpu_meshes"], 1);
+        // hot reload: same path, new generation -> new GPU mesh, different picture
+        app.world.runtime_mut::<gv_assets::Assets>().unwrap().insert_mesh("core:/part.gvmesh", ball).unwrap();
+        app.update(0.0);
+        let b = gfx.render_offscreen(&mut app, 64, 64).unwrap();
+        assert_ne!(a, b);
+        let s = app.call("render.stats", json!({})).unwrap();
+        assert_eq!(s["renderer"]["gpu_meshes"], 2, "old generation kept until evicted");
+        assert!(gfx.render_offscreen(&mut app, 0, 10).is_err());
+        assert!(gfx.render_offscreen(&mut app, 9000, 10).is_err());
+        // MSAA off works too
+        app.call("render.settings", json!({"msaa": 1})).unwrap();
+        app.update(0.0);
+        let c = gfx.render_offscreen(&mut app, 64, 64).unwrap();
+        assert_eq!(c.width, 64);
+    });
+}
+
+#[test]
+fn renders_without_render_plugin() {
+    with_gfx(|gfx| {
+        let mut app = App::new();
+        let img = gfx.render_offscreen(&mut app, 32, 16).unwrap();
+        assert_eq!(img.rgba.len(), 32 * 16 * 4);
+    });
+}
