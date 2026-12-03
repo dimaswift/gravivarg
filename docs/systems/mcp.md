@@ -186,6 +186,27 @@ The measurements use the debug gv-mcp binary, the debug echo engine and an Apple
 
 A cold `engine_launch` without `bin` is dominated by `cargo build`.
 
+The real engine (`engine_e2e.py`, debug gravivarg and gv-mcp, M1 Max, 3 runs on a busy machine
+with load ≈ 20 on 10 cores; it writes the figures to `target/engine-e2e-metrics.json`):
+
+| What | p50 | p95 |
+|---|---|---|
+| `call sim.status`, nogpu, 200 samples | 0.45–0.50 ms | 1.3–2.0 ms |
+| `step {ticks:60}`, nogpu, 50 samples (engine `wall_ms` p50 1.8–2.1) | 2.8–3.2 ms | 6.3–6.4 ms |
+| `batch` of 5 reads, nogpu | 2.2–3.9 ms | 4.0–6.1 ms |
+| `screenshot` 320×180, headless, 20 samples | 12–16 ms | 17–24 ms |
+| `screenshot` 1280×720, headless, 5 samples | 290–370 ms | 320–390 ms |
+| `step {ticks:60}`, headless | 3.7–4.2 ms | 6.5–11 ms |
+| `call sim.status` / `step 60`, node (wasm, main loop ~16 ms) | 16–17 ms / 16–18 ms | 20–24 ms / 21–35 ms |
+| `engine_launch` with `bin`: nogpu, headless, node | 0.03–0.09 s, 0.11 s, 0.3–0.4 s | |
+| `save.write` / `save.load` (whole world, disk) | 11–24 ms / 1.9–2.1 ms | |
+| `discover` summary / `{group:"entity"}` | 14.1 KB / 4.7 KB of JSON | |
+
+A 1280×720 screenshot is mostly the debug engine encoding a ≈1 MB PNG (110–270 ms measured
+through `call render.screenshot` to a file) plus the inline box-downscale above 1024 px. Keep
+agent screenshots small (the default is 320×180). A release gv-mcp gave the same figures within
+the noise, apart from that downscale (best p50 190 ms).
+
 ## Tests
 
 - `cargo test -p gv-mcp`:

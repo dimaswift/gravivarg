@@ -196,13 +196,32 @@ Agents inject input through `input.*` methods.
 ```
 agent ⇄ (MCP stdio) ⇄ gv-mcp ⇄ (WebSocket, JSON-RPC 2.0) ⇄ gv_control::Hub ⇄ App API
 ```
-The engine **dials out** to the bridge (`ws://127.0.0.1:<port>/engine?token=…`), so the
-identical mechanism works natively and from a browser tab. gv-mcp can launch the native engine
-(any mode) or a headless Chrome with the web build, and exposes tools: launch/attach/stop,
-`discover`, `call` (any method), `batch`, `step`, `screenshot` (MCP image content), `logs`.
-Requests run on the main thread between frames (p50 round trip ≈ 3.6 ms). Deferred methods
-(screenshots) reply after the next render. New log records are pushed as notifications.
-Security: loopback only, random token, Origin check. See docs/systems/control.md.
+The engine **dials out** to the bridge (`ws://127.0.0.1:<port>/engine[/<launch-id>]` plus a
+token), so the identical mechanism works natively, under node and from a browser tab. gv-mcp
+launches the engine (`engine_launch` modes `nogpu`, `headless`, `windowed`, `node` =
+the wasm build under node, `web` = the wasm build in headless Chrome) or attaches to a running
+one, and exposes tools: `engine_launch|attach|list|stop`, `discover`, `call` (any method),
+`batch`, `step`, `screenshot` (MCP image content), `logs`. Requests run on the main thread
+between frames; deferred methods (screenshots) reply after the next render. New log records are
+pushed as notifications. Security: loopback only, random token (redacted from tool output),
+Origin check. See docs/systems/control.md and docs/systems/mcp.md.
+
+Measured MCP round trips (agent → gv-mcp → engine → agent), from `cargo xtask test mcp`
+(`tools/agent/engine_e2e.py` prints them): debug engine + debug gv-mcp, M1 Max, 3 runs on a
+busy machine (load ≈ 20 on 10 cores), so treat them as upper-ish bounds:
+
+| Call | p50 | p95 |
+|---|---|---|
+| trivial (`call sim.status`), native nogpu | 0.45–0.50 ms | 1.3–2.0 ms |
+| `step` 60 ticks, native nogpu (engine wall p50 1.8–2.1 ms) | 2.8–3.2 ms | 6.3–6.4 ms |
+| `screenshot` 320×180, headless | 12–16 ms | 17–24 ms |
+| `screenshot` 1280×720, headless (≈1 MB PNG; gv-mcp downscales >1024 px inline) | 290–370 ms | 320–390 ms |
+| trivial call, wasm under node (paced by its ~16 ms main loop) | 16–17 ms | 20–24 ms |
+| `engine_launch` with a prebuilt binary: nogpu / headless / node | 0.03–0.1 / 0.1 / 0.3–0.4 s | |
+
+A release gv-mcp made no difference beyond noise (the engine and the machine dominate), except
+the 1280×720 downscale (best p50 190 ms). `engine_launch` without `bin` goes through `cargo run`
+(≈1.7 s when nothing needs rebuilding).
 
 ## 13. Assets, packages and mods (gv_assets)
 
