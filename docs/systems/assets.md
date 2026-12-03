@@ -1,0 +1,383 @@
+# Assets, packages, scenes (gv_assets)
+
+**Purpose.** This crate turns folders and archives of game content into named, versioned
+**packages**. It also provides:
+
+- an override stack that mods can layer on top of the base game;
+- asynchronous loading with budgets that works the same natively and in the browser;
+- decoders for the engine's cooked formats and for raw SolidCraft `.glb`;
+- **scenes and prefabs**, so that agents can write levels as JSON data.
+
+Code: `crates/gv_assets`. API groups: `assets.*` and `scene.*`. Log target: `assets`.
+
+## Packages and mods
+
+A package is either a folder `<root>/<id>/package.toml` or an archive `<root>/<id>.gvpk`. The
+base game is `packages/core`. Mods are sibling packages, for example `packages/test_mod`.
+
+```toml
+[package]
+id = "test_mod"              # required: [a-z][a-z0-9_]* (max 64), equals the folder/archive name
+name = "Test Mod"
+version = "0.1.0"            # MAJOR.MINOR.PATCH[-suffix]
+engine = ">=0.1"             # engine requirement (default "*")
+description = "..."
+authors = ["..."]
+enabled = false              # default state; config / assets.enable_package override it
+load_after = ["other_mod"]   # soft order: after these *if* they are loaded
+
+[dependencies]               # hard: must exist, be enabled and match
+core = ">=0.1"
+
+[overrides]                  # explicit redirect: requested path -> file in THIS package
+"core:/prefabs/pair.prefab.json" = "prefabs/long_pair.prefab.json"
+
+[scripts]
+main = "scripts/main.luau"   # entry script, run by gv_script (exposed via Assets::main_scripts)
+
+[scenes]
+start = "scenes/sandbox.scene.json"   # topmost package that sets it wins (Assets::start_scene)
+list = ["scenes/sandbox.scene.json"]  # optional; *.scene.json files are discovered anyway
+```
+
+Unknown keys are rejected, with an error that names the key.
+
+**Version requirements** follow Cargo syntax: `*`, `=1.2.3`, `>1`, `>=1.2`, `<2`, `<=1.2.3`,
+`~1.2` and `^1.2`. A bare `1.2` means `^1.2`. A comma means AND, as in `>=1.0, <2`.
+
+**Resolution** (`package::resolve`) is deterministic. It depends only on the root order and on
+the order in which packages are discovered (sorted by name inside each root). The steps are:
+
+1. Packages are scanned. A broken `package.toml`, or an `id` that differs from the folder name,
+   makes that package **failed**.
+2. When the same id appears in more than one root, the later root wins. The earlier package is
+   marked **shadowed**.
+3. The `enabled` flag comes from the config (`AssetsConfig::packages` or
+   `assets.enable_package`), falling back to the manifest. A disabled package is **disabled**.
+   A package that does not meet the engine requirement is **failed**.
+4. Dependencies are checked until nothing changes. Each check covers three cases: the package
+   is missing, it is disabled or failed, or its version does not match. A failure cascades to
+   every dependent. Each failure comes with a hint, for example
+   `assets.enable_package {"id":"off","enabled":true}`.
+5. Load order is a topological sort over dependencies plus `load_after` edges. Ties are broken
+   by discovery order. A cycle fails every package in it, with a message such as
+   `dependency cycle: a -> b -> a`.
+
+`assets.packages` shows each package's state, `load_index`, error and hint. It also shows the
+explicit overrides, warnings (such as an override target that does not exist), root errors,
+the start scene and the main scripts.
+
+## Paths and the override stack
+
+- `"core:/meshes/gear.glb"` reads from exactly one package.
+- `"/meshes/gear.glb"` resolves through the stack. The topmost package that has the file wins,
+  so a mod that ships `/prefabs/marker.prefab.json` replaces core's copy (an implicit
+  override).
+- `[overrides]` adds explicit redirects. A rule keyed on `"core:/x"` also applies to `"/x"`
+  whenever core is the topmost provider of `/x`. Rules can chain up to 8 hops, and loops are cut.
+- `assets.info {path}` shows how a path resolves: the canonical path, the providing package and
+  its version, the source (`dir` or `archive`), the location and byte range, the overrides
+  applied, and every package that provides the path.
+- Errors are actionable. A disabled package produces the matching `assets.enable_package` hint.
+  A typo produces `similar` with near-miss paths.
+
+## IO backends
+
+All reads go through `io::IoBackend`. A request is submitted, and its completion is applied in
+`Assets::poll`, once per frame.
+
+| backend | where | behaviour |
+|---|---|---|
+| `ThreadPoolBackend` (`"threads"`) | native default | `clamp(cores-1, 1, 4)` workers read the file **and decode it** off the main thread, then return results over a channel. |
+| `SyncBackend` (`"sync"`) | wasm default, tests | Reads inside `poll` on the main thread. Works with MEMFS, NODERAWFS and preloaded files. |
+| `web_fetch_backend(base_url)` (`"web_fetch"`) | browser, opt in | `fetch()` with `Range` requests and `AbortController` through `js/gv_io.js`. Completions are queued by JS and drained by `poll`. Decoding runs in `poll` under the decode budget. |
+
+**Browser build.** Enable the fetch backend in the browser build like this:
+
+```rust
+#[cfg(target_os = "emscripten")]
+app.world.runtime_mut::<gv_assets::Assets>().unwrap()
+    .set_io_backend(gv_assets::io::web_fetch_backend(""));   // URLs relative to the page
+```
+
+Then link `-C link-arg=--js-library=<repo>/crates/gv_assets/js/gv_io.js`. A browser cannot list
+directories, so each package root needs an `index.json` next to it. Generate it with
+`gv_assets::io::build_root_index(root)`, which produces
+`{"format":1,"packages":[{"dir":"core","files":[{"path":"package.toml","size":123}]}],"archives":["x.gvpk"]}`.
+Mounting is then asynchronous: `index.json` is fetched first, then each `package.toml`, then each
+GVPK header and index. `sim_pending()` stays above 0 until mounting is done.
+
+Binaries that never call `web_fetch_backend` do not import the JS functions. Only this crate's
+own tests link the library automatically, via `build.rs` (`rustc-link-arg-tests`).
+
+**Under node** (`cargo wtest`), `gv_io.js` reads locations that have no URL scheme synchronously
+through emscripten's FS (NODERAWFS). A libtest test cannot yield to the JS event loop, so the
+test in `tests/web.rs` exercises the real JS protocol (alloc, copy, done) without needing a web
+server.
+
+## The cache (`Assets`, runtime resource)
+
+`app.world.runtime_mut::<gv_assets::Assets>()`. This resource is not part of snapshots.
+
+- **Lifecycle.** An asset moves through `request` → `Queued` → `Loading` → `Ready` or
+  `Failed(msg)`. `request` returns the `AssetId` immediately. Requesting the same path again
+  raises its priority, or retries it if it failed. `load_now(path)` loads synchronously; it is
+  for the control plane, tools and tests, and does not work with the web backend.
+- **Priorities.** `Low < Normal < High < Critical`. The queue is ordered by priority, then by
+  request order. `max_in_flight` defaults to 8 natively and 6 on the web. **Critical** assets
+  are pinned and never evicted.
+- **Decode budget.** When decoding happens on the main thread (sync and web backends), `poll`
+  spends at most `decode_budget_ms` (4 ms) per frame on it. Critical assets ignore the budget,
+  and at least one decode always runs.
+- **Memory budget.** Once more than `memory_budget` bytes (256 MiB) of decoded data are cached,
+  `poll` evicts the least recently used ready assets that are not pinned and not Critical.
+  `generation(id)` survives eviction.
+- **Cancellation.** `cancel(id)` and `assets.cancel` drop a queued or in-flight load, or drop
+  cached data.
+- **Generations.** A counter is bumped every time an asset's data is replaced, by a load,
+  reload or insert. Consumers such as GPU uploads compare it to decide whether to re-upload.
+- **Hot reload.** This is native only. It runs on sync backends with `hot_reload` on (the
+  default in debug builds). Every `hot_reload_interval_s` (0.5 s), `poll` compares the mtime and
+  size of each loaded loose file. A changed file is reloaded; the old data stays visible until
+  the new data is decoded, then the generation is bumped and the change is logged. A broken
+  edit keeps the previous version and reports the error in `assets.info`. `assets.reload {}`
+  rescans the packages too.
+- **In-memory assets.** `insert_bytes`, `insert_mesh`, `insert_collider` and `insert_part` hold
+  procedural or test data. These assets are never evicted or reloaded.
+- `write_file("pkg:/path", bytes)` writes atomically (temp file + rename) into a folder package.
+  `scene.save` uses it. The file table and any cached copy are refreshed at once.
+
+## Loading gate
+
+Simulation must never depend on IO timing, so the engine does not tick while
+`gv_assets::sim_pending(&app) > 0`. That count includes:
+
+- every Critical asset that is still queued, loading or reloading;
+- packages that are still mounting;
+- pending scene loads.
+
+The engine's frame loop:
+
+```rust
+gv_assets::pump(&mut app);                 // poll IO + apply pending scene loads + gauges
+if gv_assets::sim_pending(&app) == 0 { app.update(dt) } else { /* render the loading screen */ }
+```
+
+The `assets.poll` Frame system calls `pump` too, so apps that always run `update` still make
+progress. If a tick runs while the gate is closed (for example `sim.step` during loading), the
+`assets.gate_check` PreTick system warns once.
+
+Prefabs are preloaded right after mounting, as Critical and synchronously on sync backends, so
+`scene.spawn` from a script inside a tick behaves the same on every platform.
+
+## Decoders
+
+The decoder is chosen by file extension (`DecodeKind::for_path`):
+
+| extension | data | notes |
+|---|---|---|
+| `.gvmesh` | `MeshData` | cooked mesh: magic `GVMESH01` + postcard. Validated (index bounds, finite values). |
+| `.gvcol` | `Collider2D` | cooked 2D collider: magic `GVCOL001` + postcard |
+| `.part.json` | `PartDef` | part manifest. Checks that the mesh and collider paths are valid and that mass > 0. |
+| `.glb` | `MeshData` | raw SolidCraft export, see below |
+| anything else | bytes | scenes, prefabs, scripts and JSON are bytes that their consumer parses |
+
+Decoders never panic on bad input; `decode_guarded` turns a panic into an error anyway.
+
+**SolidCraft `.glb`** (`glb::decode_glb`):
+
+- Every node transform is applied, whether given as a matrix or as TRS. SolidCraft's root node
+  (-90° about X, scale 0.001) therefore turns CAD millimetres with Z up into engine metres with
+  Y up: `engine = (x, z, -y) / 1000`.
+- Normals are transformed by the cofactor matrix, then renormalized. A mirrored transform flips
+  the triangle winding. Flat normals are generated when NORMAL is missing.
+- Indices may be u8, u16 or u32. Only TRIANGLES mode is used.
+- There is one submesh per material. The material's `name` is the material key, and a primitive
+  without a material gets `pm/default`.
+- Helper nodes and meshes named `col.*`, `collider_*` or `ref_*` are skipped.
+- External buffers and sparse accessors are rejected.
+- All math is plain f64, so the output is bit-identical natively and in wasm.
+
+## GVPK archives
+
+The layout is designed for HTTP Range access:
+
+```
+0   "GVPK"   u32 version=1   u64 index_offset   u64 index_len   u64 index_hash (FNV-1a of index)
+32  entry data (contiguous)
+    index: u32 count, per entry: u16 path_len, path (no leading '/'), u64 offset, u64 len,
+           u64 hash (FNV-1a of data), u32 flags (0 = stored)
+```
+
+- Entries are sorted and unique. The archive must contain `package.toml`.
+- Mounting reads 32 bytes, then the index, then `package.toml`.
+- Each later asset read is one range request, checked against its hash.
+- Writing: `GvpkWriter::{new, add, finish}` and `gvpk::pack_dir(dir)`. This is what gv_cook
+  uses, and the output is deterministic.
+- Reading in memory: `GvpkArchive::from_bytes(..).get(path)`.
+
+A corrupt archive fails its package with an error that names the problem, such as a hash
+mismatch.
+
+## Scenes and prefabs (`scene` module)
+
+```json
+// *.scene.json
+{"format": "gv-scene/1", "doc": "...",
+ "entities": [
+   {"name": "a", "components": {"core.Transform2D": {"pos": [1, 2]}, "mymod.Link": {"target": "@b"}}},
+   {"name": "b", "components": {"core.Transform2D": {"pos": [3, 4]}}},
+   {"prefab": "/prefabs/marker.prefab.json", "name": "m1", "vars": {"x": 2},
+    "components": {"core.Transform2D": {"rot": 0.5}}}]}
+// *.prefab.json: one entity (name + components) or several ("entities", root first)
+{"vars": {"x": 0, "y": 0, "label": "marker"},     // defaults; null = required
+ "name": "{{label}}",
+ "components": {"core.Transform2D": {"pos": ["{{x}}", "{{y}}"]}}}
+```
+
+- Components are given by NAME, so any registered component works, including Lua-declared mod
+  components. Unknown names fail with `similar`.
+- **`"@name"` references** in any string inside a component value become entity ids such as
+  `"12v0"`. Instantiation has two passes: spawn every entity, then set the components, so
+  forward references work. Lookup order is: names local to the prefab, then the scene's names,
+  then a uniquely named entity already in the world. Ambiguous or unknown names are errors.
+  `"@@x"` is the literal string `"@x"`.
+- **`{{var}}`**: a string that is exactly `"{{var}}"` takes the var's JSON value, so numbers
+  stay numbers. Inside a longer string the value is interpolated as text, for example
+  `"{{label}}_end"`. Unknown vars are an error that lists the declared ones.
+- A scene's `components` on a prefab instance are a JSON **merge patch** (RFC 7386) over the
+  prefab's root entity.
+- Prefabs can nest up to 8 levels deep.
+- `scene.spawn {at: {pos, rot}}` places the prefab root and transforms the other entities with
+  it, using `libm` sin/cos so results are deterministic. A root without a `core.Transform2D`
+  gets one.
+- **Atomic.** On any failure, entities spawned so far are despawned. With `clear: true`, the
+  old entities are despawned only after the new ones have spawned successfully; resources are
+  kept. Entity generations may advance on failure.
+- **Determinism.** Entities spawn in file order and components are set in name order.
+  - Inside a tick, only files that are already loaded can be used. Prefabs are preloaded, so
+    `scene.spawn` works from scripts.
+  - `scene.load` of a file that is not loaded is refused inside a tick, with a hint.
+  - From the control plane on the web backend, `scene.load` returns `{"pending": true}`. The
+    file is requested as Critical, and the load is applied by `pump` before the gate opens.
+- **`scene.save`** writes entities in index order, optionally filtered by `with` and `exclude`:
+  - entity ids among the saved entities become `"@name"`;
+  - a referenced entity without a unique name gets a generated name such as `entity_<index>`;
+  - strings that start with `@` are escaped as `@@`;
+  - `core.Name` goes into `name`.
+  
+  The file is written into a **folder** package (`"core:/scenes/x.scene.json"`; native or sync
+  backends only). `dry_run: true` returns the JSON and works everywhere. Saving and then loading
+  reproduces the same world, which is tested by comparing state hashes.
+
+## API
+
+| method | flags | summary |
+|---|---|---|
+| `assets.packages {}` | read | packages (state, load order, errors + hints), overrides, warnings, start scene, main scripts |
+| `assets.list {prefix?, state?, source?, limit?, offset?}` | read | files through the VFS (`source:"files"`) or cache entries (`"cache"`), with state and generation |
+| `assets.info {path}` | read | resolution, providers, cache entry, decoded summary (mesh stats, text preview, ...) |
+| `assets.request {path, priority?, wait?}` | mutates | start loading; `wait` loads synchronously where possible |
+| `assets.cancel {path}` | mutates | drop a pending load or cached data |
+| `assets.reload {path?, force?}` | mutates | reload one asset, or rescan packages and reload changed files |
+| `assets.stats {}` | read | counters: states, bytes cached vs budget, in flight, decode ms, evictions, hot reloads |
+| `assets.enable_package {id, enabled?}` | mutates, control-only | enable or disable a package and remount (refused inside a stage) |
+| `scene.load {path, clear?}` | mutates | instantiate a scene |
+| `scene.save {path, with?, exclude?, dry_run?}` | mutates | write entities as a scene into a package folder |
+| `scene.spawn {prefab, at?, name?, vars?}` | mutates | instantiate a prefab; returns `root` and every entity |
+| `scene.list {prefix?}` | read | scenes, prefabs (with overrides), start scene, pending loads |
+
+All parameter structs use `deny_unknown_fields`. Every error carries `data.hint`, and
+`data.similar` where it helps.
+
+## Components, resources, systems
+
+- Components and resources: none of its own. Scenes use registered components by name, for
+  example `core.Transform2D` and `core.Name`. `Assets`, `PendingScenes` and `GateWarned` are
+  runtime resources and are never snapshotted.
+- Systems:
+  - `assets.poll` (Frame, order -1000) calls `pump`: IO completions, decodes, queue, hot reload,
+    eviction, pending scene loads, and perf gauges (`assets.sim_pending`, `assets.in_flight`,
+    `assets.queued`, `assets.bytes_cached`, `assets.decode_ms`).
+  - `assets.gate_check` (PreTick, order `i32::MIN`) warns once if ticks run while the gate is
+    closed.
+
+## Determinism
+
+- No `HashMap` anywhere: queues, tables and lists are `BTreeMap`/`BTreeSet`/`Vec`.
+- Resolution order depends only on the roots and on names.
+- IO completion order never reaches the simulation: Critical assets gate ticks, and inside ticks
+  scenes and prefabs use only cached files.
+- Prefab placement uses `libm`. GLB math is plain f64. JSON numbers are parsed by serde_json,
+  without float formatting round trips.
+- Golden test: `tests/scenes.rs::golden_scene_state_hash_matches_across_platforms`. A scene with
+  nested prefabs, merge patches and rotated placements, followed by 10 ticks, gives
+  `e53979676a93ae4a` both natively and under `cargo wtest`.
+
+## Performance
+
+Measured on an Apple M-series laptop with `tests/perf.rs`. Files are in the OS cache, and node
+uses NODERAWFS. Native numbers come first, wasm numbers (node) second.
+
+| operation | native (release) | wasm/node (release) |
+|---|---|---|
+| mount 20 packages / 4000 files | 20.5 ms | 76 ms |
+| resolve `/x` through a 20-deep stack | 0.5 µs | 1.1 µs |
+| load 400 × 256 KiB (thread pool / sync) | 22 ms ≈ 4.5 GB/s / 30 ms | 47 ms (sync) |
+| decode `.gvmesh`, 100k triangles (5.4 MiB) | 1.9 ms | 6.1 ms |
+| decode `.glb`, 100k triangles (5.7 MiB) | 5.6 ms | 13 ms |
+| GVPK pack 1000 × 4 KiB / mount / load all 1000 | 33 / 1.1 / 24 ms | 75 / 2.8 / 45 ms |
+| `scene.load` 1000 entities (500 via prefab) | 5.0 ms | 8.8 ms |
+| `scene.spawn` (via the API, with placement) | 10 µs each | 27 µs each |
+| `scene.save` dry run, 2000 entities | 12 ms | 23 ms |
+
+Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --nocapture`.
+
+## Tests
+
+- `cargo test -p gv_assets` and `cargo wtest -p gv_assets` (everything except the
+  native-only hot reload test also runs under node):
+  - **unit tests:** version requirements, resolution order, cascades, cycles, engine
+    requirements, shadowing, manifest errors, GVPK round trip and corruption, cooked formats.
+  - **`tests/packages.rs`:** resolution against real directories, the override stack (implicit,
+    explicit, remount), GVPK mounting and shadowing, and `packages/core` with `test_mod`.
+  - **`tests/loading.rs`:**
+    - a generated SolidCraft-style GLB, including mirroring and helper nodes;
+    - decoders running through the cache;
+    - async completion through `poll`, and priority order;
+    - the loading gate with Critical assets;
+    - LRU eviction and cancellation;
+    - API errors;
+    - native hot reload: generation bump, and a broken edit keeping the old data.
+  - **`tests/scenes.rs`:**
+    - `@refs` and save/load round trips, including a state-hash comparison;
+    - atomic failures;
+    - prefab vars, placement and nesting;
+    - in-tick rules;
+    - `scene.list`, and the start scene with and without `test_mod`;
+    - the golden hash.
+  - **`tests/web.rs`** (wasm only): the fetch backend through `gv_io.js`, covering async
+    mounting through `index.json`, GVPK range reads, the gate, pending scene loads and a
+    deleted-file error.
+
+## Known limits
+
+- **No GVPK compression yet.** The per-entry `flags` field is reserved for it (0 = stored).
+- **No mesh LODs or meshopt processing on `.glb` import.** That belongs to the cook step
+  (gv_cook); the runtime decoder produces a single LOD.
+- **The browser cannot hot reload.** `assets.reload` re-fetches the data; there is no file
+  watching.
+- **Browser mounting needs `index.json`.** It is generated by a tool (`build_root_index`); wiring
+  this into `cargo xtask web` is an integration item.
+- **Range requests require server support.** A server that ignores `Range` still works, because
+  the archive is sliced on the client, but the whole archive is downloaded.
+- **`scene.save` limits.**
+  - It writes only to folder packages, through sync backends.
+  - Opaque resources and component data that is not JSON-reflectable cannot be saved.
+  - References are detected as strings shaped like an `Entity` (`"<n>v<g>"`).
+- **The world fallback for `"@name"` must be unique.** Multiple entities with the same name are
+  an error, not a guess.
+- **Two decode paths on native.** The thread pool decodes off the main thread, so the decode
+  budget only applies to the sync and web paths.
+- **Package enable/disable is control-plane only.** Remounting during a tick could change which
+  files resolve mid-simulation.

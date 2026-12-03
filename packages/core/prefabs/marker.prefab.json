@@ -1,0 +1,8 @@
+{
+  "doc": "A named point in the world. vars: x, y (metres), label (core.Name of the root).",
+  "vars": { "x": 0.0, "y": 0.0, "label": "marker" },
+  "name": "{{label}}",
+  "components": {
+    "core.Transform2D": { "pos": ["{{x}}", "{{y}}"], "rot": 0.0 }
+  }
+}

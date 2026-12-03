@@ -1,14 +1,16 @@
 [package]
 name = "gv_persist"
-description = "Save games and settings: versioned save files (header + snapshot), storage backends (native dir, browser IDBFS), save.* API."
+description = "Save games and settings: versioned save files (header + snapshot), storage backends (native dir, browser IDBFS, memory), save.* and settings.* API."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+build = "build.rs"
 
 [dependencies]
 gv_core.workspace = true
+gv_assets.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-postcard.workspace = true
+schemars.workspace = true
 log.workspace = true

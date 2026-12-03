@@ -1,0 +1,1220 @@
+//! The asset cache ([`Assets`], a runtime resource): requests, priorities, IO scheduling,
+//! decode budget, memory budget with LRU eviction, generations, hot reload, package mounting.
+//!
+//! Lifecycle of an entry: `request` → `Queued` (waits for mount / an IO slot, highest priority
+//! first) → `Loading` (IO in flight, then decode) → `Ready` | `Failed(msg)`. Reloads keep the old
+//! data visible (`Ready`) until the new version is decoded, then swap it and bump `generation`.
+//! Evicted entries disappear (state `Unknown`); their generation counter survives.
+use crate::{
+    AssetId, AssetPath, LoadState, Priority,
+    decode::{AssetData, DecodeKind, decode_guarded},
+    io::{FileStamp, IoBackend, IoCompletion, IoError, IoId, IoPayload, IoRequest, RootListing, default_backend},
+    types::{Collider2D, MeshData, PartDef},
+    version::Version,
+    vfs::{self, MountCache, Need, ReadKey, ResolveError, Resolved, Vfs},
+};
+use serde::Serialize;
+use std::{
+    cell::Cell,
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
+
+/// Tunables. Change with [`Assets::configure`] (or `config_mut`) at any time.
+#[derive(Clone, Debug, Serialize)]
+pub struct AssetsConfig {
+    /// Bytes of decoded asset data kept in memory before LRU eviction of unpinned assets.
+    pub memory_budget: usize,
+    /// Main-thread decode time per `poll` (ms). Critical assets ignore it; at least one decode
+    /// always runs so loading makes progress.
+    pub decode_budget_ms: f64,
+    /// Max IO requests in flight (0 = backend default: 8 native, 6 web).
+    pub max_in_flight: usize,
+    /// Poll mtimes of loaded loose files and reload changed ones (native / sync backends).
+    pub hot_reload: bool,
+    /// Seconds between hot-reload mtime sweeps.
+    pub hot_reload_interval_s: f64,
+    /// Preload every `*.prefab.json` of loaded packages as `Critical` after mounting, so
+    /// `scene.spawn` works inside ticks (scripts) identically on every platform.
+    pub preload_prefabs: bool,
+    /// Package id -> enabled, overriding each manifest's `enabled` default.
+    pub packages: BTreeMap<String, bool>,
+}
+
+impl Default for AssetsConfig {
+    fn default() -> Self {
+        AssetsConfig {
+            memory_budget: 256 << 20,
+            decode_budget_ms: 4.0,
+            max_in_flight: 0,
+            hot_reload: cfg!(debug_assertions) && !cfg!(target_os = "emscripten"),
+            hot_reload_interval_s: 0.5,
+            preload_prefabs: true,
+            packages: BTreeMap::new(),
+        }
+    }
+}
+
+/// Error from [`Assets`] operations that agents see (mapped to `ApiError` by the API layer).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssetError {
+    pub message: String,
+    pub hint: String,
+    pub similar: Vec<String>,
+}
+impl AssetError {
+    pub fn new(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        AssetError { message: message.into(), hint: hint.into(), similar: vec![] }
+    }
+}
+impl From<ResolveError> for AssetError {
+    fn from(e: ResolveError) -> Self {
+        AssetError { message: e.message, hint: e.hint, similar: e.similar }
+    }
+}
+impl std::fmt::Display for AssetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)?;
+        if !self.hint.is_empty() {
+            write!(f, " (hint: {})", self.hint)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Entry {
+    pub path: String,
+    pub req: AssetPath,
+    pub kind: DecodeKind,
+    pub state: LoadState,
+    pub data: Option<AssetData>,
+    pub size: usize,
+    pub priority: Priority,
+    pub pinned: bool,
+    /// Inserted from memory (procedural/test data): never read from disk, evicted or reloaded.
+    pub memory: bool,
+    pub resolved: Option<Resolved>,
+    pub io: Option<IoId>,
+    pub reloading: bool,
+    /// Last error (also kept when a reload failed and the previous version stays).
+    pub error: Option<String>,
+    pub hint: Option<String>,
+    pub similar: Vec<String>,
+    pub stamp: Option<FileStamp>,
+    pub last_used: Cell<u64>,
+    pub seq: u64,
+    pub started: f64,
+    pub load_ms: Option<f64>,
+    pub loads: u32,
+}
+
+/// Public view of an entry (`assets.info`, `assets.list`).
+#[derive(Clone, Debug, Serialize)]
+pub struct EntryInfo {
+    pub path: String,
+    pub id: String,
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub generation: u64,
+    pub priority: Priority,
+    pub pinned: bool,
+    pub in_memory: bool,
+    pub reloading: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    pub bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_ms: Option<f64>,
+    pub loads: u32,
+}
+
+pub(crate) fn state_str(s: &LoadState) -> &'static str {
+    match s {
+        LoadState::Unknown => "unknown",
+        LoadState::Queued => "queued",
+        LoadState::Loading => "loading",
+        LoadState::Ready => "ready",
+        LoadState::Failed(_) => "failed",
+    }
+}
+
+/// Counters for `assets.stats` / perf gauges.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AssetStats {
+    pub backend: &'static str,
+    pub mounted: bool,
+    pub packages_loaded: usize,
+    pub entries: usize,
+    pub queued: usize,
+    pub loading: usize,
+    pub ready: usize,
+    pub failed: usize,
+    pub in_flight: usize,
+    pub decode_queue: usize,
+    pub sim_pending: usize,
+    pub bytes_cached: usize,
+    pub memory_budget: usize,
+    pub pinned: usize,
+    pub loads_completed: u64,
+    pub load_failures: u64,
+    pub bytes_read_total: u64,
+    pub evictions: u64,
+    pub hot_reloads: u64,
+    pub decodes_main_thread: u64,
+    pub decode_ms_last_poll: f64,
+    pub decode_ms_total: f64,
+    pub avg_load_ms: f64,
+    pub max_load_ms: f64,
+    pub polls: u64,
+}
+
+struct MountState {
+    cache: MountCache,
+    /// IO id -> what it fetches (`None` key root = index.json of that root).
+    pending: BTreeMap<IoId, MountRead>,
+}
+enum MountRead {
+    Index(String),
+    Read(ReadKey),
+}
+
+struct Decode {
+    id: AssetId,
+    io: IoId,
+    bytes: Vec<u8>,
+    stamp: Option<FileStamp>,
+}
+
+/// The asset cache. Lives in `app.world` as a runtime resource:
+/// `app.world.runtime_mut::<gv_assets::Assets>()`.
+pub struct Assets {
+    roots: Vec<String>,
+    io: Box<dyn IoBackend>,
+    config: AssetsConfig,
+    vfs: Vfs,
+    mount: Option<MountState>,
+    pub(crate) entries: BTreeMap<AssetId, Entry>,
+    generations: BTreeMap<AssetId, u64>,
+    queue: BTreeSet<(Reverse<Priority>, u64, AssetId)>,
+    inflight: BTreeMap<IoId, AssetId>,
+    decodes: Vec<Decode>,
+    next_io: IoId,
+    next_seq: u64,
+    clock: Cell<u64>,
+    stats: AssetStats,
+    last_hot_check: f64,
+    engine: Version,
+}
+
+fn now() -> f64 {
+    gv_core::perf::now()
+}
+
+impl Assets {
+    /// Cache over package `roots` with the platform's default IO backend. Native mounting is
+    /// synchronous (packages are available on return); on the web it completes in `poll`.
+    pub fn new(roots: Vec<PathBuf>) -> Self {
+        Self::with_backend(roots, default_backend(), AssetsConfig::default())
+    }
+
+    pub fn with_backend(roots: Vec<PathBuf>, io: Box<dyn IoBackend>, config: AssetsConfig) -> Self {
+        let roots: Vec<String> = roots.iter().map(|r| r.to_string_lossy().replace('\\', "/")).collect();
+        let mut a = Assets {
+            roots,
+            io,
+            config,
+            vfs: Vfs::default(),
+            mount: None,
+            entries: BTreeMap::new(),
+            generations: BTreeMap::new(),
+            queue: BTreeSet::new(),
+            inflight: BTreeMap::new(),
+            decodes: Vec::new(),
+            next_io: 1,
+            next_seq: 0,
+            clock: Cell::new(0),
+            stats: AssetStats::default(),
+            last_hot_check: now(),
+            engine: Version::parse(gv_core::ENGINE_VERSION).unwrap_or(Version::new(0, 0, 0)),
+        };
+        a.remount();
+        a
+    }
+
+    // ------------------------------------------------------------------ configuration
+
+    pub fn config(&self) -> &AssetsConfig {
+        &self.config
+    }
+    /// Replace the configuration. Package enable flags take effect via a remount.
+    pub fn configure(&mut self, c: AssetsConfig) {
+        let remount = c.packages != self.config.packages;
+        self.config = c;
+        if remount {
+            self.remount();
+        }
+    }
+    /// Swap the IO backend (e.g. `gv_assets::io::web_fetch_backend("")` in the browser build).
+    /// In-flight loads are re-queued and packages are re-mounted through the new backend.
+    pub fn set_io_backend(&mut self, io: Box<dyn IoBackend>) {
+        for (_, aid) in std::mem::take(&mut self.inflight) {
+            if let Some(e) = self.entries.get_mut(&aid) {
+                e.io = None;
+                if e.state == LoadState::Loading {
+                    e.state = LoadState::Queued;
+                }
+                self.queue.insert((Reverse(e.priority), e.seq, aid));
+            }
+        }
+        self.decodes.clear();
+        self.io = io;
+        self.remount();
+    }
+    pub fn backend_name(&self) -> &'static str {
+        self.io.name()
+    }
+    pub fn roots(&self) -> &[String] {
+        &self.roots
+    }
+    pub fn set_roots(&mut self, roots: Vec<PathBuf>) {
+        self.roots = roots.iter().map(|r| r.to_string_lossy().replace('\\', "/")).collect();
+        self.remount();
+    }
+
+    // ------------------------------------------------------------------ packages
+
+    /// True once packages are mounted (always true natively after `new`).
+    pub fn is_mounted(&self) -> bool {
+        self.mount.is_none()
+    }
+    pub fn vfs(&self) -> &Vfs {
+        &self.vfs
+    }
+    /// `(id, version)` of loaded packages, load order (save headers).
+    pub fn package_versions(&self) -> Vec<(String, String)> {
+        self.vfs.package_versions()
+    }
+    /// Enable/disable a package (overrides its manifest default) and remount.
+    pub fn set_package_enabled(&mut self, id: &str, enabled: bool) -> Result<(), AssetError> {
+        if !self.vfs.statuses.iter().any(|s| s.id == id) {
+            let ids: Vec<&str> = self.vfs.statuses.iter().map(|s| s.id.as_str()).collect();
+            return Err(AssetError {
+                message: format!("unknown package '{id}'"),
+                hint: "assets.packages lists discovered packages".into(),
+                similar: gv_core::registry::similar(id, ids.into_iter()),
+            });
+        }
+        self.config.packages.insert(id.to_string(), enabled);
+        self.remount();
+        Ok(())
+    }
+    /// Scene to load at startup: `[scenes] start` of the topmost package that sets it,
+    /// as a package-qualified path.
+    pub fn start_scene(&self) -> Option<String> {
+        self.vfs.mounts.iter().rev().find_map(|m| {
+            let s = m.manifest.scenes.start.as_ref()?;
+            Some(format!("{}:{}", m.id, crate::package::rel_path(s).ok()?))
+        })
+    }
+    /// `[scripts] main` of every loaded package in load order: `(package, "pkg:/path")`.
+    pub fn main_scripts(&self) -> Vec<(String, String)> {
+        self.vfs
+            .mounts
+            .iter()
+            .filter_map(|m| {
+                let s = m.manifest.scripts.main.as_ref()?;
+                Some((m.id.clone(), format!("{}:{}", m.id, crate::package::rel_path(s).ok()?)))
+            })
+            .collect()
+    }
+
+    /// Re-scan the package roots (picks up new/removed packages and files, enable flags).
+    /// Loaded assets whose resolution changed are reloaded; ones that no longer resolve fail.
+    pub fn remount(&mut self) {
+        self.mount = Some(MountState { cache: MountCache::default(), pending: BTreeMap::new() });
+        self.advance_mount();
+    }
+
+    fn advance_mount(&mut self) {
+        loop {
+            let Some(ms) = self.mount.as_mut() else { return };
+            let mut needs = Vec::new();
+            let mut root_errors = Vec::new();
+            if let Some(scanned) = vfs::scan(&self.roots, &ms.cache, &mut needs, &mut root_errors) {
+                let vfs = vfs::build(&self.roots, scanned, &self.config.packages, &self.engine, root_errors);
+                self.mount = None;
+                self.vfs = vfs;
+                self.after_mount();
+                return;
+            }
+            let mut progressed = false;
+            let sync = self.io.is_sync();
+            for need in needs {
+                let ms = self.mount.as_mut().expect("mounting");
+                match need {
+                    Need::List(root) => {
+                        if sync {
+                            let l = self.io.list_root(&root).unwrap_or_else(|| Err("backend cannot list".into()));
+                            ms.cache.lists.insert(root, l);
+                            progressed = true;
+                        } else if !ms.pending.values().any(|p| matches!(p, MountRead::Index(r) if *r == root)) {
+                            let id = self.next_io;
+                            self.next_io += 1;
+                            let location = if root.is_empty() {
+                                "index.json".to_string()
+                            } else {
+                                format!("{}/index.json", root.trim_end_matches('/'))
+                            };
+                            ms.pending.insert(id, MountRead::Index(root));
+                            self.io.submit(id, IoRequest { location, range: None, decode: None, expect_hash: None });
+                        }
+                    }
+                    Need::Read(key) => {
+                        if sync {
+                            let r = self.io.read_now(&key.location, key.range).map_err(|e| e.to_string());
+                            ms.cache.reads.insert(key, r);
+                            progressed = true;
+                        } else if !ms.pending.values().any(|p| matches!(p, MountRead::Read(k) if *k == key)) {
+                            let id = self.next_io;
+                            self.next_io += 1;
+                            let req = IoRequest { location: key.location.clone(), range: key.range, decode: None, expect_hash: None };
+                            ms.pending.insert(id, MountRead::Read(key));
+                            self.io.submit(id, req);
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                return;
+            }
+        }
+    }
+
+    fn mount_completion(&mut self, c: IoCompletion) {
+        let Some(ms) = self.mount.as_mut() else { return };
+        let Some(what) = ms.pending.remove(&c.id) else { return };
+        let bytes = match c.result {
+            Ok(IoPayload::Raw(b)) => Ok(b),
+            Ok(IoPayload::Decoded(_)) => Err("unexpected decoded payload".to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match what {
+            MountRead::Index(root) => {
+                let l = bytes
+                    .map_err(|e| format!("package root '{root}': cannot read index.json ({e}); the web build needs <root>/index.json (gv_assets::io::build_root_index)"))
+                    .and_then(|b| RootListing::from_index_json(&b));
+                ms.cache.lists.insert(root, l);
+            }
+            MountRead::Read(key) => {
+                ms.cache.reads.insert(key, bytes);
+            }
+        }
+        if ms.pending.is_empty() {
+            self.advance_mount();
+        }
+    }
+
+    fn after_mount(&mut self) {
+        let loaded = self.vfs.mounts.len();
+        log::info!(target: "assets", "mounted {loaded} package(s) via {}: {}", self.io.name(),
+            self.vfs.mounts.iter().map(|m| format!("{}@{}", m.id, m.version())).collect::<Vec<_>>().join(", "));
+        // Re-resolve what we have.
+        let ids: Vec<AssetId> = self.entries.keys().copied().collect();
+        for id in ids {
+            let e = self.entries.get_mut(&id).expect("listed");
+            if e.memory {
+                continue;
+            }
+            match self.vfs.resolve(&e.req) {
+                Ok(r) => {
+                    let changed =
+                        e.resolved.as_ref().is_some_and(|old| old.location != r.location || old.range != r.range || old.hash != r.hash);
+                    if e.state == LoadState::Ready && changed && !e.reloading {
+                        log::info!(target: "assets", "'{}' now resolves to {} (packages changed); reloading", e.path, r.canonical);
+                        Self::start_reload_entry(&mut self.queue, e);
+                    }
+                }
+                Err(err) => {
+                    if matches!(e.state, LoadState::Ready) {
+                        log::warn!(target: "assets", "'{}' no longer resolves after remount: {}", e.path, err.message);
+                        e.state = LoadState::Failed(err.message.clone());
+                        e.data = None;
+                        e.size = 0;
+                        e.error = Some(err.message);
+                        e.hint = Some(err.hint);
+                    }
+                }
+            }
+        }
+        if self.config.preload_prefabs {
+            let prefabs: Vec<String> = self
+                .vfs
+                .mounts
+                .iter()
+                .flat_map(|m| m.files.keys().filter(|p| p.ends_with(".prefab.json")).map(move |p| format!("{}:{p}", m.id)))
+                .collect();
+            for p in prefabs {
+                // Sync backends (native, node): ready right away. Async (browser): Critical, so
+                // the loading gate holds ticks until scripts can spawn them deterministically.
+                if self.io.is_sync() {
+                    if let Err(e) = self.load_now(&p) {
+                        log::warn!(target: "assets", "preloading prefab {p} failed: {}", e.message);
+                    }
+                    if let Some(e) = self.entries.get_mut(&AssetPath::parse(&p).expect("valid").id()) {
+                        e.pinned = true;
+                    }
+                } else {
+                    let _ = self.request(&p, Priority::Critical);
+                }
+            }
+        }
+        self.pump_queue();
+    }
+
+    // ------------------------------------------------------------------ requests
+
+    /// Start loading (no-op if known; raises priority; retries failed ones). Returns the id
+    /// immediately; check [`Assets::state`]. `Err` only for malformed paths.
+    pub fn request(&mut self, path: &str, priority: Priority) -> Result<AssetId, String> {
+        let p = AssetPath::parse(path)?;
+        let id = p.id();
+        let seq = self.next_seq;
+        let clock = self.tick_clock();
+        match self.entries.get_mut(&id) {
+            Some(e) => {
+                if priority > e.priority {
+                    self.queue.remove(&(Reverse(e.priority), e.seq, id));
+                    e.priority = priority;
+                    if priority == Priority::Critical {
+                        e.pinned = true;
+                    }
+                    if e.state == LoadState::Queued || (e.reloading && e.io.is_none()) {
+                        self.queue.insert((Reverse(priority), e.seq, id));
+                    }
+                }
+                if let LoadState::Failed(_) = e.state
+                    && !e.memory
+                {
+                    e.state = LoadState::Queued;
+                    e.error = None;
+                    e.started = now();
+                    self.queue.insert((Reverse(e.priority), e.seq, id));
+                }
+                e.last_used.set(clock);
+            }
+            None => {
+                self.next_seq += 1;
+                let kind = DecodeKind::for_path(&p.path);
+                self.entries.insert(
+                    id,
+                    Entry {
+                        path: p.to_string(),
+                        req: p,
+                        kind,
+                        state: LoadState::Queued,
+                        data: None,
+                        size: 0,
+                        priority,
+                        pinned: priority == Priority::Critical,
+                        memory: false,
+                        resolved: None,
+                        io: None,
+                        reloading: false,
+                        error: None,
+                        hint: None,
+                        similar: vec![],
+                        stamp: None,
+                        last_used: Cell::new(clock),
+                        seq,
+                        started: now(),
+                        load_ms: None,
+                        loads: 0,
+                    },
+                );
+                self.queue.insert((Reverse(priority), seq, id));
+            }
+        }
+        self.pump_queue();
+        Ok(id)
+    }
+
+    fn tick_clock(&self) -> u64 {
+        let c = self.clock.get() + 1;
+        self.clock.set(c);
+        c
+    }
+
+    /// Forget an asset: cancel its pending load or drop its cached data. Returns whether it existed.
+    pub fn cancel(&mut self, id: AssetId) -> bool {
+        let Some(e) = self.entries.remove(&id) else { return false };
+        self.queue.remove(&(Reverse(e.priority), e.seq, id));
+        if let Some(io) = e.io {
+            self.inflight.remove(&io);
+            self.io.cancel(io);
+        }
+        self.decodes.retain(|d| d.id != id);
+        true
+    }
+
+    /// Pin (never evicted) or unpin an asset. `Critical` assets are pinned automatically.
+    pub fn pin(&mut self, id: AssetId, pinned: bool) -> bool {
+        self.entries.get_mut(&id).map(|e| e.pinned = pinned).is_some()
+    }
+
+    /// Reload one asset from its source (keeps the current data until the new one is ready).
+    pub fn reload(&mut self, id: AssetId) -> Result<(), AssetError> {
+        let e =
+            self.entries.get_mut(&id).ok_or_else(|| AssetError::new(format!("asset {id:?} is not loaded"), "assets.request it first"))?;
+        if e.memory {
+            return Err(AssetError::new(format!("'{}' was inserted from memory and has no file to reload", e.path), "insert it again"));
+        }
+        match e.state {
+            LoadState::Ready => Self::start_reload_entry(&mut self.queue, e),
+            LoadState::Failed(_) => {
+                e.state = LoadState::Queued;
+                self.queue.insert((Reverse(e.priority), e.seq, id));
+            }
+            _ => {}
+        }
+        self.pump_queue();
+        Ok(())
+    }
+
+    /// Re-scan packages and reload every loaded asset whose file changed (or all with `force`).
+    /// Returns the number of reloads started.
+    pub fn reload_all(&mut self, force: bool) -> usize {
+        self.remount();
+        let mut n = 0;
+        let ids: Vec<AssetId> = self.entries.keys().copied().collect();
+        for id in ids {
+            let e = self.entries.get_mut(&id).expect("listed");
+            if e.memory || e.state != LoadState::Ready || e.reloading {
+                if e.reloading {
+                    n += 1;
+                }
+                continue;
+            }
+            let changed = match (&e.resolved, self.io.is_sync()) {
+                (Some(r), true) if r.range.is_none() => self.io.stamp(&r.location) != e.stamp,
+                _ => false,
+            };
+            if force || changed {
+                Self::start_reload_entry(&mut self.queue, e);
+                n += 1;
+            }
+        }
+        self.pump_queue();
+        n
+    }
+
+    fn start_reload_entry(queue: &mut BTreeSet<(Reverse<Priority>, u64, AssetId)>, e: &mut Entry) {
+        e.reloading = true;
+        queue.insert((Reverse(e.priority), e.seq, e.req.id()));
+    }
+
+    /// Resolve and read an asset synchronously (control plane, tools, tests). Uses the cache when
+    /// ready. Fails on async-only backends (browser): use `request` + the loading gate there.
+    pub fn load_now(&mut self, path: &str) -> Result<AssetId, AssetError> {
+        let p = AssetPath::parse(path)
+            .map_err(|e| AssetError::new(e, "paths look like 'core:/scenes/a.scene.json' or '/scenes/a.scene.json'"))?;
+        let id = p.id();
+        if self.entries.get(&id).is_some_and(|e| e.state == LoadState::Ready) {
+            return Ok(id);
+        }
+        if !self.io.is_sync() {
+            return Err(AssetError::new(
+                format!("cannot load '{path}' synchronously with the '{}' IO backend", self.io.name()),
+                "request it (assets.request {priority: critical}) and wait for the loading gate",
+            ));
+        }
+        if !self.is_mounted() {
+            return Err(AssetError::new("packages are still mounting", "call again after the next frame"));
+        }
+        let r = self.resolve_fresh(&p)?;
+        let bytes =
+            self.io.read_now(&r.location, r.range).map_err(|e| AssetError::new(e.to_string(), "check the file exists and is readable"))?;
+        if let Some(h) = r.hash
+            && gv_core::snapshot::fnv1a(&bytes) != h
+        {
+            return Err(AssetError::new(format!("hash mismatch reading {}", r.location), "re-pack the archive"));
+        }
+        self.stats.bytes_read_total += bytes.len() as u64;
+        let kind = DecodeKind::for_path(&p.path);
+        let data =
+            decode_guarded(kind, bytes).map_err(|e| AssetError::new(format!("{path}: {e}"), "fix the file; assets.info shows details"))?;
+        let stamp = if r.range.is_none() { self.io.stamp(&r.location) } else { None };
+        // Make sure an entry exists, then finish it like an IO completion.
+        if !self.entries.contains_key(&id) {
+            self.request(path, Priority::Normal).map_err(|e| AssetError::new(e, ""))?;
+        }
+        let e = self.entries.get_mut(&id).expect("just requested");
+        if let Some(io) = e.io.take() {
+            self.inflight.remove(&io);
+            self.io.cancel(io);
+        }
+        self.queue.remove(&(Reverse(e.priority), e.seq, id));
+        e.resolved = Some(r);
+        e.state = LoadState::Loading;
+        self.finish(id, Ok(data), stamp);
+        Ok(id)
+    }
+
+    /// Resolve through the VFS. On sync backends, a loose file created after mounting is picked
+    /// up (added to its package's file table) so agents can write a file and load it at once.
+    pub fn resolve_fresh(&mut self, p: &AssetPath) -> Result<Resolved, AssetError> {
+        match self.vfs.resolve(p) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                if self.io.is_sync() {
+                    let candidates: Vec<usize> = if p.package.is_empty() {
+                        (0..self.vfs.mounts.len()).rev().collect()
+                    } else {
+                        self.vfs.mount_index(&p.package).into_iter().collect()
+                    };
+                    for mi in candidates {
+                        let m = &self.vfs.mounts[mi];
+                        if let vfs::MountSource::Dir { path } = &m.source {
+                            let loc = format!("{path}{}", p.path);
+                            if let Some(st) = self.io.stamp(&loc) {
+                                self.vfs.mounts[mi]
+                                    .files
+                                    .insert(p.path.clone(), vfs::FileEntry { size: st.size, stamp: Some(st), pak: None });
+                                return self.vfs.resolve(p).map_err(Into::into);
+                            }
+                        }
+                    }
+                }
+                Err(e.into())
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ in-memory assets
+
+    fn insert(&mut self, path: &str, data: AssetData) -> Result<AssetId, String> {
+        let p = AssetPath::parse(path)?;
+        let id = p.id();
+        if let Some(old) = self.entries.get(&id) {
+            self.queue.remove(&(Reverse(old.priority), old.seq, id));
+            if let Some(io) = old.io {
+                self.inflight.remove(&io);
+                self.io.cancel(io);
+            }
+        }
+        self.decodes.retain(|d| d.id != id);
+        let generation = self.bump_generation(id);
+        let size = data.approx_bytes();
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.insert(
+            id,
+            Entry {
+                path: p.to_string(),
+                kind: DecodeKind::for_path(&p.path),
+                req: p,
+                state: LoadState::Ready,
+                data: Some(data),
+                size,
+                priority: Priority::Normal,
+                pinned: true,
+                memory: true,
+                resolved: None,
+                io: None,
+                reloading: false,
+                error: None,
+                hint: None,
+                similar: vec![],
+                stamp: None,
+                last_used: Cell::new(self.tick_clock()),
+                seq,
+                started: now(),
+                load_ms: Some(0.0),
+                loads: generation as u32,
+            },
+        );
+        Ok(id)
+    }
+    /// Register in-memory data (procedural assets, tests). Replacing bumps `generation`.
+    pub fn insert_bytes(&mut self, path: &str, bytes: Vec<u8>) -> Result<AssetId, String> {
+        self.insert(path, AssetData::Bytes(bytes.into()))
+    }
+    pub fn insert_mesh(&mut self, path: &str, mesh: MeshData) -> Result<AssetId, String> {
+        mesh.validate()?;
+        self.insert(path, AssetData::Mesh(Arc::new(mesh)))
+    }
+    pub fn insert_collider(&mut self, path: &str, c: Collider2D) -> Result<AssetId, String> {
+        self.insert(path, AssetData::Collider(Arc::new(c)))
+    }
+    pub fn insert_part(&mut self, path: &str, p: PartDef) -> Result<AssetId, String> {
+        self.insert(path, AssetData::Part(Arc::new(p)))
+    }
+
+    fn bump_generation(&mut self, id: AssetId) -> u64 {
+        let g = self.generations.entry(id).or_insert(0);
+        *g += 1;
+        *g
+    }
+
+    // ------------------------------------------------------------------ queries
+
+    pub fn state(&self, id: AssetId) -> LoadState {
+        self.entries.get(&id).map_or(LoadState::Unknown, |e| e.state.clone())
+    }
+    fn touch(&self, e: &Entry) {
+        e.last_used.set(self.tick_clock());
+    }
+    /// Decoded data of a ready asset (any kind).
+    pub fn data(&self, id: AssetId) -> Option<AssetData> {
+        let e = self.entries.get(&id)?;
+        self.touch(e);
+        e.data.clone()
+    }
+    pub fn bytes(&self, id: AssetId) -> Option<Arc<[u8]>> {
+        match self.data(id)? {
+            AssetData::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+    pub fn mesh(&self, id: AssetId) -> Option<Arc<MeshData>> {
+        match self.data(id)? {
+            AssetData::Mesh(m) => Some(m),
+            _ => None,
+        }
+    }
+    pub fn collider(&self, id: AssetId) -> Option<Arc<Collider2D>> {
+        match self.data(id)? {
+            AssetData::Collider(c) => Some(c),
+            _ => None,
+        }
+    }
+    pub fn part(&self, id: AssetId) -> Option<Arc<PartDef>> {
+        match self.data(id)? {
+            AssetData::Part(p) => Some(p),
+            _ => None,
+        }
+    }
+    /// Increments whenever the asset's data is replaced (hot reload) so consumers re-upload.
+    /// 0 = never loaded. Survives eviction.
+    pub fn generation(&self, id: AssetId) -> u64 {
+        self.generations.get(&id).copied().unwrap_or(0)
+    }
+    pub fn path_of(&self, id: AssetId) -> Option<&str> {
+        self.entries.get(&id).map(|e| e.path.as_str())
+    }
+    /// Bytes of a ready asset by path, also trying the path's resolved (package-qualified) form.
+    /// Never does IO (safe inside ticks).
+    pub fn ready_bytes(&self, path: &str) -> Option<Arc<[u8]>> {
+        let p = AssetPath::parse(path).ok()?;
+        if let Some(b) = self.bytes(p.id()) {
+            return Some(b);
+        }
+        let r = self.vfs.resolve(&p).ok()?;
+        self.bytes(r.canonical.id())
+    }
+    /// Number of `Priority::Critical` assets still queued/loading/reloading, plus 1 while packages
+    /// are mounting. The engine must not tick while > 0 (the loading gate).
+    pub fn sim_pending(&self) -> usize {
+        let mounting = usize::from(self.mount.is_some());
+        mounting
+            + self
+                .entries
+                .values()
+                .filter(|e| e.priority == Priority::Critical && (matches!(e.state, LoadState::Queued | LoadState::Loading) || e.reloading))
+                .count()
+    }
+    /// Anything queued, in flight or waiting for decode?
+    pub fn is_idle(&self) -> bool {
+        self.mount.is_none() && self.queue.is_empty() && self.inflight.is_empty() && self.decodes.is_empty()
+    }
+
+    pub fn info(&self, id: AssetId) -> Option<EntryInfo> {
+        let e = self.entries.get(&id)?;
+        Some(EntryInfo {
+            path: e.path.clone(),
+            id: format!("{:016x}", id.0),
+            state: state_str(&e.state),
+            error: e.error.clone(),
+            generation: self.generation(id),
+            priority: e.priority,
+            pinned: e.pinned,
+            in_memory: e.memory,
+            reloading: e.reloading,
+            kind: e.data.as_ref().map(AssetData::kind),
+            bytes: e.size,
+            resolved: e.resolved.as_ref().map(|r| r.canonical.to_string()),
+            load_ms: e.load_ms,
+            loads: e.loads,
+        })
+    }
+    pub(crate) fn entry(&self, id: AssetId) -> Option<&Entry> {
+        self.entries.get(&id)
+    }
+    /// Every cache entry, sorted by path.
+    pub fn entries(&self) -> Vec<EntryInfo> {
+        let mut v: Vec<EntryInfo> = self.entries.keys().filter_map(|id| self.info(*id)).collect();
+        v.sort_by(|a, b| a.path.cmp(&b.path));
+        v
+    }
+
+    pub fn stats(&self) -> AssetStats {
+        let mut s = self.stats.clone();
+        s.backend = self.io.name();
+        s.mounted = self.is_mounted();
+        s.packages_loaded = self.vfs.mounts.len();
+        s.entries = self.entries.len();
+        s.queued = self.entries.values().filter(|e| e.state == LoadState::Queued).count();
+        s.loading = self.entries.values().filter(|e| e.state == LoadState::Loading).count();
+        s.ready = self.entries.values().filter(|e| e.state == LoadState::Ready).count();
+        s.failed = self.entries.values().filter(|e| matches!(e.state, LoadState::Failed(_))).count();
+        s.in_flight = self.inflight.len();
+        s.decode_queue = self.decodes.len();
+        s.sim_pending = self.sim_pending();
+        s.bytes_cached = self.bytes_cached();
+        s.memory_budget = self.config.memory_budget;
+        s.pinned = self.entries.values().filter(|e| e.pinned).count();
+        s
+    }
+    pub fn bytes_cached(&self) -> usize {
+        self.entries.values().filter(|e| e.data.is_some()).map(|e| e.size).sum()
+    }
+
+    // ------------------------------------------------------------------ the frame pump
+
+    /// Drive IO completions, decoding (budgeted), new submissions, hot reload and eviction.
+    /// Called once per frame by the `assets.poll` system (Frame stage) and by `gv_assets::pump`.
+    pub fn poll(&mut self) {
+        self.stats.polls += 1;
+        let mut done = Vec::new();
+        self.io.poll(&mut done);
+        for c in done {
+            if self.mount.as_ref().is_some_and(|m| m.pending.contains_key(&c.id)) {
+                self.mount_completion(c);
+                continue;
+            }
+            self.asset_completion(c);
+        }
+        self.run_decodes();
+        self.pump_queue();
+        self.hot_reload_check();
+        self.evict();
+    }
+
+    fn asset_completion(&mut self, c: IoCompletion) {
+        let Some(aid) = self.inflight.remove(&c.id) else { return };
+        let Some(e) = self.entries.get_mut(&aid) else { return };
+        if e.io != Some(c.id) {
+            return; // stale (cancelled / superseded)
+        }
+        self.stats.bytes_read_total += c.bytes_read as u64;
+        match c.result {
+            Err(IoError::Cancelled) => {}
+            Err(err) => {
+                e.io = None;
+                let hint = match &err {
+                    IoError::NotFound(_) => "the file disappeared since mounting; assets.reload {} rescans packages",
+                    _ => "check the file / server; assets.info shows the resolved location",
+                };
+                e.hint = Some(hint.into());
+                self.finish(aid, Err(err.to_string()), c.stamp);
+            }
+            Ok(IoPayload::Decoded(r)) => {
+                e.io = None;
+                self.finish(aid, r, c.stamp);
+            }
+            Ok(IoPayload::Raw(bytes)) => {
+                if e.kind == DecodeKind::Bytes {
+                    e.io = None;
+                    self.finish(aid, Ok(AssetData::Bytes(bytes.into())), c.stamp);
+                } else {
+                    self.decodes.push(Decode { id: aid, io: c.id, bytes, stamp: c.stamp });
+                }
+            }
+        }
+    }
+
+    fn run_decodes(&mut self) {
+        if self.decodes.is_empty() {
+            self.stats.decode_ms_last_poll = 0.0;
+            return;
+        }
+        let entries = &self.entries;
+        self.decodes
+            .sort_by_key(|d| entries.get(&d.id).map(|e| (Reverse(e.priority), e.seq)).unwrap_or((Reverse(Priority::Low), u64::MAX)));
+        let t0 = now();
+        let mut spent = 0.0;
+        let mut ran = 0;
+        let mut rest = Vec::new();
+        for d in std::mem::take(&mut self.decodes) {
+            let Some(e) = self.entries.get(&d.id) else { continue };
+            if e.io != Some(d.io) {
+                continue;
+            }
+            let critical = e.priority == Priority::Critical;
+            if ran > 0 && !critical && spent >= self.config.decode_budget_ms {
+                rest.push(d);
+                continue;
+            }
+            let kind = e.kind;
+            let t = now();
+            let r = decode_guarded(kind, d.bytes);
+            spent += (now() - t) * 1000.0;
+            ran += 1;
+            self.stats.decodes_main_thread += 1;
+            if let Some(e) = self.entries.get_mut(&d.id) {
+                e.io = None;
+            }
+            self.finish(d.id, r, d.stamp);
+        }
+        self.decodes = rest;
+        self.stats.decode_ms_last_poll = (now() - t0) * 1000.0;
+        self.stats.decode_ms_total += self.stats.decode_ms_last_poll;
+    }
+
+    fn finish(&mut self, id: AssetId, r: Result<AssetData, String>, stamp: Option<FileStamp>) {
+        let generation = match &r {
+            Ok(_) => self.bump_generation(id),
+            Err(_) => self.generation(id),
+        };
+        let clock = self.tick_clock();
+        let Some(e) = self.entries.get_mut(&id) else { return };
+        let ms = (now() - e.started) * 1000.0;
+        match r {
+            Ok(data) => {
+                if e.reloading {
+                    self.stats.hot_reloads += 1;
+                    log::info!(target: "assets", "reloaded {} (generation {generation})", e.path);
+                }
+                e.size = data.approx_bytes();
+                e.data = Some(data);
+                e.state = LoadState::Ready;
+                e.error = None;
+                e.hint = None;
+                e.similar.clear();
+                e.stamp = stamp.or(e.resolved.as_ref().and_then(|r| r.stamp));
+                e.load_ms = Some(ms);
+                e.loads += 1;
+                e.last_used.set(clock);
+                self.stats.loads_completed += 1;
+                self.stats.max_load_ms = self.stats.max_load_ms.max(ms);
+                let n = self.stats.loads_completed as f64;
+                self.stats.avg_load_ms += (ms - self.stats.avg_load_ms) / n;
+            }
+            Err(msg) => {
+                self.stats.load_failures += 1;
+                if e.reloading && e.data.is_some() {
+                    log::warn!(target: "assets", "reload of {} failed: {msg}; keeping the previous version", e.path);
+                    e.error = Some(msg);
+                    e.stamp = stamp.or(e.stamp); // don't retry the same broken file every sweep
+                } else {
+                    log::warn!(target: "assets", "failed to load {}: {msg}", e.path);
+                    e.state = LoadState::Failed(msg.clone());
+                    e.error = Some(msg);
+                    e.data = None;
+                    e.size = 0;
+                }
+            }
+        }
+        e.reloading = false;
+    }
+
+    fn pump_queue(&mut self) {
+        if self.mount.is_some() {
+            return;
+        }
+        let max = if self.config.max_in_flight == 0 { self.io.default_max_in_flight() } else { self.config.max_in_flight };
+        while self.inflight.len() < max {
+            let Some(first) = self.queue.pop_first() else { break };
+            let id = first.2;
+            let Some(e) = self.entries.get(&id) else { continue };
+            if e.io.is_some() || !(e.state == LoadState::Queued || e.reloading) {
+                continue;
+            }
+            let req = e.req.clone();
+            let resolved = self.resolve_fresh(&req);
+            let e = self.entries.get_mut(&id).expect("exists");
+            match resolved {
+                Err(err) => {
+                    e.similar = err.similar.clone();
+                    e.hint = Some(err.hint.clone());
+                    self.finish(id, Err(err.message), None);
+                }
+                Ok(r) => {
+                    let io = self.next_io;
+                    self.next_io += 1;
+                    let off_thread = self.io.decodes_off_thread() && e.kind != DecodeKind::Bytes;
+                    let ioreq = IoRequest {
+                        location: r.location.clone(),
+                        range: r.range,
+                        decode: off_thread.then_some(e.kind),
+                        expect_hash: r.hash,
+                    };
+                    if !e.reloading {
+                        e.state = LoadState::Loading;
+                    }
+                    e.started = now();
+                    e.io = Some(io);
+                    e.resolved = Some(r);
+                    self.inflight.insert(io, id);
+                    self.io.submit(io, ioreq);
+                }
+            }
+        }
+    }
+
+    fn hot_reload_check(&mut self) {
+        if !self.config.hot_reload || !self.io.is_sync() {
+            return;
+        }
+        let t = now();
+        if t - self.last_hot_check < self.config.hot_reload_interval_s {
+            return;
+        }
+        self.last_hot_check = t;
+        self.hot_reload_sweep();
+    }
+
+    /// Check mtimes of loaded loose files now; start reloads of changed ones. Returns how many.
+    pub fn hot_reload_sweep(&mut self) -> usize {
+        if !self.io.is_sync() {
+            return 0;
+        }
+        let mut n = 0;
+        for e in self.entries.values_mut() {
+            if e.memory || e.reloading || e.state != LoadState::Ready {
+                continue;
+            }
+            let Some(r) = &e.resolved else { continue };
+            if r.range.is_some() {
+                continue;
+            }
+            let cur = self.io.stamp(&r.location);
+            if cur.is_some() && cur != e.stamp {
+                log::info!(target: "assets", "hot reload: {} changed on disk", e.path);
+                e.stamp = cur;
+                Self::start_reload_entry(&mut self.queue, e);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.pump_queue();
+        }
+        n
+    }
+
+    fn evict(&mut self) {
+        let mut used = self.bytes_cached();
+        if used <= self.config.memory_budget {
+            return;
+        }
+        let mut cands: Vec<(u64, AssetId, usize)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.state == LoadState::Ready && !e.pinned && !e.memory && !e.reloading && e.priority != Priority::Critical)
+            .map(|(id, e)| (e.last_used.get(), *id, e.size))
+            .collect();
+        cands.sort();
+        for (_, id, size) in cands {
+            if used <= self.config.memory_budget {
+                break;
+            }
+            if let Some(e) = self.entries.remove(&id) {
+                log::debug!(target: "assets", "evicted {} ({size} bytes, LRU)", e.path);
+                used -= size;
+                self.stats.evictions += 1;
+            }
+        }
+        if used > self.config.memory_budget {
+            log::debug!(target: "assets", "memory budget exceeded by pinned/critical assets ({used} > {})", self.config.memory_budget);
+        }
+    }
+
+    /// Poll until nothing is pending or `timeout_s` passes (tools/tests; native and sync
+    /// backends). Returns true when idle. Never use inside the frame loop.
+    pub fn block_until_idle(&mut self, timeout_s: f64) -> bool {
+        let t0 = now();
+        loop {
+            self.poll();
+            if self.is_idle() {
+                return true;
+            }
+            if now() - t0 > timeout_s {
+                return false;
+            }
+            #[cfg(not(target_os = "emscripten"))]
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
+    /// Write a loose file into a mounted package folder (dev tools: `scene.save`). Native/sync
+    /// backends only; archives are read-only. Atomic (temp file + rename). Updates the file
+    /// table and the cache entry (generation bump) for the package-qualified path.
+    pub fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<String, AssetError> {
+        let p = AssetPath::parse(path).map_err(|e| AssetError::new(e, "use 'pkg:/dir/file'"))?;
+        if p.package.is_empty() {
+            return Err(AssetError::new(
+                format!("'{path}' has no package"),
+                "write to a package-qualified path, e.g. 'core:/scenes/x.scene.json'",
+            ));
+        }
+        if !self.io.is_sync() {
+            return Err(AssetError::new(
+                format!("cannot write files with the '{}' IO backend", self.io.name()),
+                "use dry_run to get the content, or run natively",
+            ));
+        }
+        let mi = self
+            .vfs
+            .mount_index(&p.package)
+            .ok_or_else(|| AssetError::new(format!("package '{}' is not loaded", p.package), "assets.packages lists loaded packages"))?;
+        let dir = match &self.vfs.mounts[mi].source {
+            vfs::MountSource::Dir { path } => path.clone(),
+            vfs::MountSource::Archive { path } => {
+                return Err(AssetError::new(
+                    format!("package '{}' is an archive ({path}) and read-only", p.package),
+                    "save into a folder package",
+                ));
+            }
+        };
+        let loc = format!("{dir}{}", p.path);
+        let target = std::path::Path::new(&loc);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| AssetError::new(format!("create {}: {e}", parent.display()), "check permissions"))?;
+        }
+        let tmp = format!("{loc}.tmp-{}", std::process::id());
+        std::fs::write(&tmp, bytes).map_err(|e| AssetError::new(format!("write {tmp}: {e}"), "check permissions / disk space"))?;
+        std::fs::rename(&tmp, &loc).map_err(|e| AssetError::new(format!("rename {tmp} -> {loc}: {e}"), "check permissions"))?;
+        let stamp = self.io.stamp(&loc);
+        self.vfs.mounts[mi].files.insert(p.path.clone(), vfs::FileEntry { size: bytes.len() as u64, stamp, pak: None });
+        // Refresh cached copies (pkg-qualified form, and the stack form if this package provides
+        // it) right away, so a following read sees the new content (generation bump).
+        for key in [p.to_string(), p.path.clone()] {
+            let Ok(ap) = AssetPath::parse(&key) else { continue };
+            let id = ap.id();
+            let Some(e) = self.entries.get(&id) else { continue };
+            if e.memory || e.state != LoadState::Ready {
+                continue;
+            }
+            let kind = e.kind;
+            let Ok(r) = self.vfs.resolve(&ap) else { continue };
+            if r.canonical.to_string() != p.to_string() {
+                continue;
+            }
+            let e = self.entries.get_mut(&id).expect("checked");
+            if let Some(io) = e.io.take() {
+                self.inflight.remove(&io);
+                self.io.cancel(io);
+            }
+            e.resolved = Some(r);
+            e.reloading = true;
+            self.finish(id, decode_guarded(kind, bytes.to_vec()), stamp);
+        }
+        Ok(loc)
+    }
+}

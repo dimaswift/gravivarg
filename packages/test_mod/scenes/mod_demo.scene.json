@@ -1,0 +1,9 @@
+{
+  "format": "gv-scene/1",
+  "doc": "test_mod demo: markers from the (overridden) marker prefab below the origin.",
+  "entities": [
+    { "name": "mod_origin", "components": { "core.Transform2D": { "pos": [0.0, -2.0] } } },
+    { "prefab": "/prefabs/marker.prefab.json", "name": "mod_a", "vars": { "x": -1.0, "y": -2.0 } },
+    { "prefab": "/prefabs/marker.prefab.json", "name": "mod_b", "vars": { "x": 1.0, "y": -2.0, "tilt": -0.1 } }
+  ]
+}

@@ -74,7 +74,7 @@ pub enum LoadState {
 /// Load priority. `Critical` = simulation depends on it (colliders, scripts, scenes): the engine
 /// does not advance ticks while any Critical asset is pending (the *loading gate*), which keeps
 /// the simulation deterministic regardless of IO timing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Priority {
     Low,
@@ -145,7 +145,7 @@ impl MeshData {
         if self.lods.is_empty() {
             return Err("mesh has no LODs".into());
         }
-        if self.indices.len() % 3 != 0 {
+        if !self.indices.len().is_multiple_of(3) {
             return Err(format!("index count {} is not a multiple of 3", self.indices.len()));
         }
         let nv = self.vertices.len() as u32;
@@ -154,7 +154,7 @@ impl MeshData {
         }
         for (li, lod) in self.lods.iter().enumerate() {
             for s in lod {
-                if (s.first_index + s.index_count) as usize > self.indices.len() || s.index_count % 3 != 0 {
+                if s.first_index as u64 + s.index_count as u64 > self.indices.len() as u64 || !s.index_count.is_multiple_of(3) {
                     return Err(format!("lod {li} submesh {}+{} out of range or not triangles", s.first_index, s.index_count));
                 }
             }

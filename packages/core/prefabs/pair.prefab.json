@@ -1,0 +1,8 @@
+{
+  "doc": "Two markers 'gap' metres apart along +X: the root '{{label}}' and '{{label}}_end'. scene.spawn 'at' moves and rotates both.",
+  "vars": { "label": "pair", "gap": 1.0 },
+  "entities": [
+    { "name": "{{label}}", "components": { "core.Transform2D": { "pos": [0.0, 0.0] } } },
+    { "prefab": "/prefabs/marker.prefab.json", "vars": { "x": "{{gap}}", "label": "{{label}}_end" } }
+  ]
+}

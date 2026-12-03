@@ -5,3 +5,8 @@ id = "core"
 name = "Gravivarg Core"
 version = "0.1.0"
 engine = ">=0.1"
+description = "Base game content: the sandbox scene and basic prefabs."
+
+[scenes]
+start = "scenes/sandbox.scene.json"
+list = ["scenes/sandbox.scene.json"]

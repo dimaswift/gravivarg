@@ -1,0 +1,21 @@
+# Example mod: a dependency, the implicit override stack and an explicit override.
+# Disabled by default; enable it with assets.enable_package {"id": "test_mod"} or the
+# `packages` table of AssetsConfig. Schema: docs/systems/assets.md
+[package]
+id = "test_mod"
+name = "Test Mod"
+version = "0.1.0"
+engine = ">=0.1"
+description = "Example mod: replaces the marker prefab, redirects the pair prefab, adds a demo scene."
+authors = ["gravivarg"]
+enabled = false
+
+[dependencies]
+core = ">=0.1"
+
+# Explicit override: requests for core's pair prefab get this package's long pair.
+[overrides]
+"core:/prefabs/pair.prefab.json" = "prefabs/long_pair.prefab.json"
+
+[scenes]
+list = ["scenes/mod_demo.scene.json"]
