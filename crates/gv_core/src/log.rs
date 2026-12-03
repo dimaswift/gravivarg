@@ -10,9 +10,10 @@
 //! keeps `debug` and above so agents can look closer after the fact without a restart.
 use serde::Serialize;
 use std::{
+    cell::Cell,
     collections::VecDeque,
     sync::{
-        Mutex, Once,
+        Mutex, MutexGuard, Once,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
 };
@@ -40,6 +41,37 @@ static TICK: AtomicU64 = AtomicU64::new(0);
 /// 0 = off, 1 = error .. 5 = trace
 static ECHO: AtomicU8 = AtomicU8::new(3);
 static INIT: Once = Once::new();
+
+thread_local! {
+    /// This thread holds [`RING`] (see [`ring`]). A panic raised meanwhile must not lock it again
+    /// from the panic hook: `Mutex` is not reentrant, so that would deadlock the thread (and,
+    /// through std's panic-hook lock, every later panic in the process).
+    static HOLDING_RING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The locked ring; [`HOLDING_RING`] stays set until the guard drops (also while unwinding).
+struct RingGuard(MutexGuard<'static, Ring>);
+impl Drop for RingGuard {
+    fn drop(&mut self) {
+        HOLDING_RING.with(|h| h.set(false));
+    }
+}
+impl std::ops::Deref for RingGuard {
+    type Target = Ring;
+    fn deref(&self) -> &Ring {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for RingGuard {
+    fn deref_mut(&mut self) -> &mut Ring {
+        &mut self.0
+    }
+}
+fn ring() -> RingGuard {
+    let g = RING.lock().unwrap_or_else(|p| p.into_inner());
+    HOLDING_RING.with(|h| h.set(true));
+    RingGuard(g)
+}
 
 struct Logger;
 static LOGGER: Logger = Logger;
@@ -93,7 +125,12 @@ impl log::Log for Logger {
 }
 
 fn push(level: &'static str, target: &str, msg: String, tick: u64) {
-    let mut ring = RING.lock().unwrap_or_else(|p| p.into_inner());
+    if HOLDING_RING.with(Cell::get) {
+        // Logging (or panicking) while this thread holds the ring: echo to stderr only.
+        eprintln!("[{tick:>6}] {level:<5} {target}: {msg} (not kept for log.tail: the log ring was busy)");
+        return;
+    }
+    let mut ring = ring();
     let seq = ring.next_seq;
     ring.next_seq += 1;
     if ring.buf.len() == RING_CAPACITY {
@@ -149,10 +186,11 @@ pub struct Tail {
 /// Records with `seq > after`, at or above `min_level`, whose target starts with `target`.
 /// Without `after`, returns the *last* `limit` matching records.
 pub fn tail(after: Option<u64>, limit: usize, min_level: log::Level, target: Option<&str>) -> Tail {
-    let ring = RING.lock().unwrap_or_else(|p| p.into_inner());
+    let ring = ring();
     let cursor = ring.next_seq - 1;
     let oldest = ring.buf.front().map_or(ring.next_seq, |r| r.seq);
-    let dropped = after.map_or(0, |a| oldest.saturating_sub(a + 1));
+    // Records in (after, oldest) were evicted. `after` is agent input: no overflowing arithmetic.
+    let dropped = after.map_or(0, |a| oldest.saturating_sub(a.saturating_add(1)));
     let keep = |r: &&Record| {
         after.is_none_or(|a| r.seq > a)
             && parse_level(r.level).is_some_and(|l| l <= min_level)
@@ -176,11 +214,39 @@ pub fn tail(after: Option<u64>, limit: usize, min_level: log::Level, target: Opt
 
 /// Count of error records with `seq > after` (cheap health check for tests/CI).
 pub fn errors_since(after: u64) -> usize {
-    let ring = RING.lock().unwrap_or_else(|p| p.into_inner());
+    let ring = ring();
     ring.buf.iter().filter(|r| r.seq > after && r.level == "error").count()
 }
 
 /// Current cursor (seq of the newest record).
 pub fn cursor() -> u64 {
-    RING.lock().unwrap_or_else(|p| p.into_inner()).next_seq - 1
+    ring().next_seq - 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// core-2: a panic raised while this thread holds the ring must not deadlock in the panic
+    /// hook (which used to lock the ring again through `push`).
+    #[test]
+    fn panic_while_holding_the_ring_does_not_deadlock() {
+        init();
+        let r = std::panic::catch_unwind(|| {
+            let _g = ring();
+            panic!("boom while holding the log ring");
+        });
+        assert!(r.is_err());
+        assert!(!HOLDING_RING.with(Cell::get), "the guard clears the flag while unwinding");
+        log::error!(target: "test.ring", "after the panic");
+        assert!(tail(None, 10, log::Level::Error, Some("test.ring")).records.iter().any(|r| r.msg == "after the panic"));
+    }
+
+    #[test]
+    fn tail_after_u64_max_is_empty_not_an_overflow() {
+        init();
+        let t = tail(Some(u64::MAX), usize::MAX, log::Level::Trace, None);
+        assert!(t.records.is_empty());
+        assert_eq!(t.dropped, 0);
+    }
 }
