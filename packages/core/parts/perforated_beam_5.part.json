@@ -1,0 +1,86 @@
+{
+  "name": "perforated_beam_5",
+  "mesh": "core:/meshes/perforated_beam_5.gvmesh",
+  "collider": "core:/colliders/perforated_beam_5.gvcol",
+  "mass": 0.0033150683,
+  "center_of_mass": [
+    0.0,
+    0.0
+  ],
+  "inertia": 6.616376e-7,
+  "anchors": {
+    "hole.0": [
+      -0.02,
+      0.0
+    ],
+    "hole.1": [
+      -0.01,
+      0.0
+    ],
+    "hole.2": [
+      0.0,
+      0.0
+    ],
+    "hole.3": [
+      0.01,
+      0.0
+    ],
+    "hole.4": [
+      0.02,
+      0.0
+    ]
+  },
+  "source": {
+    "bodies": [
+      "Beam"
+    ],
+    "cli_key": "161522d27c64b08828535e590ec959dd33b9152b9e4e7f4f3e36a6e5369977c5",
+    "collider_layer": 1,
+    "collider_sha256": "e007031528cf42bc5f8a281cef4d24163d612be6a7b85152dba95698975ec1a8",
+    "converter": "gv_cook-converter/1",
+    "cook_hash": "14045a11863bc7d1a9b21310cc6fffdf2c99b72baa63f8ef769e25d31e21304d",
+    "cook_toml": "core:/src/parts/perforated_beam.cook.toml",
+    "density_kg_m3": 2700.0,
+    "design": "core:/src/parts/perforated_beam.sc",
+    "design_sha256": "521da4f16cebdffe5d381797b286d9f00e8e717ad7542a4b08fcf52bc391a833",
+    "gv_cook": "0.1.0",
+    "mass_source": "cad_exact",
+    "materials": [
+      "pm/aluminum_anodized"
+    ],
+    "mesh_sha256": "7e4a90b96ea7dca577063478988a02b96204ddffefde87e293354cd866eb6c49",
+    "parameters": {
+      "T": {
+        "unit": "mm",
+        "value": 3.0
+      },
+      "W": {
+        "unit": "mm",
+        "value": 10.0
+      },
+      "half": {
+        "unit": "mm",
+        "value": 20.0
+      },
+      "hole_d": {
+        "unit": "mm",
+        "value": 4.2
+      },
+      "n": {
+        "unit": "",
+        "value": 5.0
+      },
+      "p": {
+        "unit": "mm",
+        "value": 10.0
+      }
+    },
+    "params": {
+      "n": "5"
+    },
+    "quality": "standard",
+    "solidcraft": "0.48.1",
+    "variant": "perforated_beam_5",
+    "volume_m3": 1.2278030949842702e-6
+  }
+}

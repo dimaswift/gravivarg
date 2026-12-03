@@ -1,0 +1,110 @@
+{
+  "name": "perforated_beam_11",
+  "mesh": "core:/meshes/perforated_beam_11.gvmesh",
+  "collider": "core:/colliders/perforated_beam_11.gvcol",
+  "mass": 0.0075017433,
+  "center_of_mass": [
+    0.0,
+    0.0
+  ],
+  "inertia": 0.0000073106917,
+  "anchors": {
+    "hole.0": [
+      -0.05,
+      0.0
+    ],
+    "hole.1": [
+      -0.04,
+      0.0
+    ],
+    "hole.10": [
+      0.05,
+      0.0
+    ],
+    "hole.2": [
+      -0.03,
+      0.0
+    ],
+    "hole.3": [
+      -0.02,
+      0.0
+    ],
+    "hole.4": [
+      -0.01,
+      0.0
+    ],
+    "hole.5": [
+      0.0,
+      0.0
+    ],
+    "hole.6": [
+      0.01,
+      0.0
+    ],
+    "hole.7": [
+      0.02,
+      0.0
+    ],
+    "hole.8": [
+      0.03,
+      0.0
+    ],
+    "hole.9": [
+      0.04,
+      0.0
+    ]
+  },
+  "source": {
+    "bodies": [
+      "Beam"
+    ],
+    "cli_key": "57fbc3aebadc98141f51971986502a4218a5a91f7d71758c7f70f4e40b3416b4",
+    "collider_layer": 1,
+    "collider_sha256": "09b4bc59725fde86447924abf37f1ff1f10f878db419d5c831fa3a1a6b90a114",
+    "converter": "gv_cook-converter/1",
+    "cook_hash": "a1ab2a0f2a68620381559635555cb41b012d8eede666b7ad9463b20c3fa70656",
+    "cook_toml": "core:/src/parts/perforated_beam.cook.toml",
+    "density_kg_m3": 2700.0,
+    "design": "core:/src/parts/perforated_beam.sc",
+    "design_sha256": "521da4f16cebdffe5d381797b286d9f00e8e717ad7542a4b08fcf52bc391a833",
+    "gv_cook": "0.1.0",
+    "mass_source": "cad_exact",
+    "materials": [
+      "pm/aluminum_anodized"
+    ],
+    "mesh_sha256": "1cc2c9e4ede5bf743c7cfd93e6a30d8e1cea52cbae05b67567e3d97b39b8a7c8",
+    "parameters": {
+      "T": {
+        "unit": "mm",
+        "value": 3.0
+      },
+      "W": {
+        "unit": "mm",
+        "value": 10.0
+      },
+      "half": {
+        "unit": "mm",
+        "value": 50.0
+      },
+      "hole_d": {
+        "unit": "mm",
+        "value": 4.2
+      },
+      "n": {
+        "unit": "",
+        "value": 11.0
+      },
+      "p": {
+        "unit": "mm",
+        "value": 10.0
+      }
+    },
+    "params": {
+      "n": "11"
+    },
+    "quality": "standard",
+    "solidcraft": "0.48.1",
+    "variant": "perforated_beam_11",
+    "volume_m3": 2.778423470142314e-6
+  }
+}

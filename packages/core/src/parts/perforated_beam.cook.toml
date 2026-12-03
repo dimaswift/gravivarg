@@ -1,0 +1,14 @@
+# Perforated beam (Meccano-style strip): n holes of 4.2 mm at pitch 10 mm, 10 mm wide,
+# 3 mm thick, round ends. Design: perforated_beam.sc (rebuild: perforated_beam.build.json).
+# Parameters: n, p (pitch), W (width), T (thickness), hole_d.
+bodies = ["Beam"]
+density = 2700.0 # kg/m³ (aluminium); overrides the CAD material uniformly
+
+[anchors]
+auto = "index" # hole.0 … hole.{n-1}, left to right
+
+[variants.perforated_beam_5]
+params = { n = 5 }
+
+[variants.perforated_beam_11]
+params = { n = 11 }
