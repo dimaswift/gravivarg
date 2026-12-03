@@ -971,3 +971,41 @@ fn failed_spawn_and_remove_change_nothing() {
     assert_eq!(app.state_hash_hex(), h, "no partial removal behind an error");
     assert!(app.world.has::<Velocity>(e));
 }
+
+/// core-13: a panic in PostTick (before the clear systems) and a restore never let events leak
+/// into another tick.
+#[test]
+fn events_do_not_survive_a_panicking_post_tick_or_a_restore() {
+    struct Ping;
+    let mut app = demo_app();
+    app.add_event::<Ping>();
+    app.add_system(Stage::Tick, "test.send", 0, |app| app.send_event(Ping));
+    app.add_system(Stage::PostTick, "test.bomb", 5, |app| {
+        if app.world.tick == 1 {
+            panic!("boom in PostTick");
+        }
+    });
+    app.step(3);
+    assert!(app.last_panic.is_some());
+    assert!(app.events::<Ping>().is_empty(), "cleared even though PostTick stopped early");
+    let snap = app.snapshot().unwrap();
+    app.send_event(Ping); // from the control plane, between ticks
+    app.restore(&snap).unwrap();
+    assert!(app.events::<Ping>().is_empty(), "a restore drops in-flight events");
+}
+
+/// core-17: app.systems works from inside a stage (a script calling gv.call during a tick).
+#[test]
+fn app_systems_is_complete_inside_a_stage() {
+    let mut app = demo_app();
+    let seen = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let s2 = seen.clone();
+    app.add_system(Stage::Tick, "test.ask", 0, move |app| {
+        let r = app.call("app.systems", json!({})).unwrap();
+        s2.set(r.as_array().unwrap().len());
+    });
+    let outside = app.call("app.systems", json!({})).unwrap().as_array().unwrap().len();
+    app.step(1);
+    assert!(outside > 0);
+    assert_eq!(seen.get(), outside, "the same list inside a stage");
+}

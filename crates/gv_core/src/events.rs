@@ -9,6 +9,12 @@
 use crate::{App, Stage};
 use std::cell::{Ref, RefMut};
 
+fn clear_queue<T: 'static>(w: &crate::World) {
+    if let Some(mut q) = w.runtime_mut::<Events<T>>() {
+        q.0.clear();
+    }
+}
+
 pub struct Events<T>(pub Vec<T>);
 impl<T> Default for Events<T> {
     fn default() -> Self {
@@ -22,13 +28,18 @@ impl App {
         if !self.world.has_runtime::<Events<T>>() {
             self.world.insert_runtime(Events::<T>::default());
             let name = format!("core.clear_events<{}>", std::any::type_name::<T>());
-            self.add_system(Stage::PostTick, name, i32::MAX, |app| {
-                if let Some(mut q) = app.world.runtime_mut::<Events<T>>() {
-                    q.0.clear();
-                }
-            });
+            self.add_system(Stage::PostTick, name, i32::MAX, |app| clear_queue::<T>(&app.world));
+            // Also cleared by the App itself after PostTick (even when a system panicked and the
+            // stage stopped early) and before PostRestore, so no event outlives its tick.
+            self.event_clears.push(clear_queue::<T>);
         }
         self
+    }
+    /// Empty every event queue (end of tick, restores).
+    pub(crate) fn clear_all_events(&self) {
+        for clear in &self.event_clears {
+            clear(&self.world);
+        }
     }
     /// Queue an event. Panics if `add_event::<T>()` was not called (a wiring bug).
     #[track_caller]
