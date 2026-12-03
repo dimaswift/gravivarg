@@ -945,3 +945,29 @@ fn step_until_ignores_a_stale_panic_but_stops_on_a_new_one() {
     assert_eq!(r["stopped"], "panic");
     assert!(r["hint"].is_string());
 }
+
+/// core-16, agent_ux-7, core-12: failed all-or-nothing calls leave the state hash (allocator
+/// included) and later entity ids untouched; entity.remove validates before removing.
+#[test]
+fn failed_spawn_and_remove_change_nothing() {
+    let mut app = demo_app();
+    let h = app.state_hash_hex();
+    let bad = json!({"name": "x", "components": {"core.Transform2D": {"pos": [0, 0]}, "test.Velocity": {"v": "fast"}}});
+    assert_eq!(err_code(app.call("entity.spawn", bad.clone())), codes::INVALID_PARAMS);
+    assert_eq!(app.state_hash_hex(), h, "fresh slot popped exactly");
+    // A reused (free-list) slot is put back exactly too.
+    let victim = app.world.find_by_name("b4")[0];
+    app.call("entity.despawn", json!({"entity": victim})).unwrap();
+    let h = app.state_hash_hex();
+    assert_eq!(err_code(app.call("entity.spawn", bad)), codes::INVALID_PARAMS);
+    assert_eq!(app.state_hash_hex(), h, "reused slot returned to the free list");
+    let next = app.call("entity.spawn", json!({"name": "y"})).unwrap();
+    assert_eq!(next["entity"], json!(format!("{}v{}", victim.index, victim.generation + 1)), "ids did not shift");
+
+    let e = app.world.find_by_name("b3")[0];
+    let h = app.state_hash_hex();
+    let r = app.call("entity.remove", json!({"entity": e, "components": ["test.Velocity", "core.Transfrom2D"]}));
+    assert_eq!(err_code(r), codes::INVALID_PARAMS);
+    assert_eq!(app.state_hash_hex(), h, "no partial removal behind an error");
+    assert!(app.world.has::<Velocity>(e));
+}

@@ -452,7 +452,7 @@ fn spawn_specs(
         .collect();
     let undo = |app: &mut App, ents: &[Entity]| {
         for &e in ents.iter().rev() {
-            app.world.despawn(e);
+            app.world.unspawn(e); // exact undo: ids and state hash as if never spawned
         }
     };
     // 3. resolve refs and set components

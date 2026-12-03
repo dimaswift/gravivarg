@@ -723,7 +723,8 @@ pub(crate) fn register(app: &mut App) {
             match res {
                 Ok(()) => Ok(json!({"entity": e, "components": app.world.components_of(e)})),
                 Err(err) => {
-                    app.world.despawn(e);
+                    // Exact undo: the allocator (and so the state hash and later ids) is as before.
+                    app.world.unspawn(e);
                     Err(err)
                 }
             }
@@ -789,7 +790,14 @@ pub(crate) fn register(app: &mut App) {
             Ok(json!({"entity": p.entity, "component": p.component, "value": app.world.get_json(p.entity, &p.component)?}))
         },
     );
-    api.add("entity.remove", spec("entity", "Remove components from an entity").mutates(), |app, p: RemoveParams| {
+    api.add("entity.remove", spec("entity", "Remove components from an entity (all-or-nothing)").mutates(), |app, p: RemoveParams| {
+        // Validate the entity and every name first: an error never follows a partial removal.
+        for n in &p.components {
+            app.world.has_component_named(p.entity, n)?;
+        }
+        if !app.world.is_alive(p.entity) {
+            return Err(crate::ReflectError::NoSuchEntity(p.entity).into());
+        }
         let mut removed = Vec::new();
         for n in &p.components {
             if app.world.remove_by_name(p.entity, n)? {
