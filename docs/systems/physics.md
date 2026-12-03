@@ -328,7 +328,7 @@ impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity with
   limit, a convex_parts washer with a hole that one ball falls THROUGH while another rests on it,
   a captive ball inside a falling closed ring, a sensor, a kinematic pusher, plus scripted
   despawns, a teleport, a joint break, a gravity change, an impulse and a motor reversal) for 360
-  ticks; the state hash (components + rapier world + folded signal log) is `b40921e594103860`
+  ticks; the state hash (components + rapier world + folded signal log) is `e74ca1b70d27844d`
   natively and under wasm/node.
 
 ## Showcase
@@ -398,8 +398,8 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 
 | command | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
-| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `32091451b7453ddb` | `06bf11eee9525853` |
-| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `32091451b7453ddb` | `06bf11eee9525853` |
+| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `5ddf9d021798eb3f` | `7e48b79c82b3b0d5` |
+| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `5ddf9d021798eb3f` | `7e48b79c82b3b0d5` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change. They
 are recorded here, not asserted by a test; the engine e2e goldens use no packages.
@@ -414,11 +414,13 @@ treat them as upper bounds).
 | build | step avg (all awake) | step p95 | step avg (sleeping allowed) | sync | write-back | raycast | query_aabb | snapshot 650 KiB save / restore |
 |---|---|---|---|---|---|---|---|---|
 | native release | 0.45 ms | 1.4 ms | 0.20 ms | 0.04–0.06 ms | 0.02 ms | 35 µs | 26 µs | 8 / 17 ms |
-| native debug (deps opt-level 3) | 0.62 ms | 2.1 ms | 0.72 ms | 0.7–1.5 ms | 0.1–0.25 ms | 160 µs | 112 µs | 47 / 194 ms |
+| native dev (gv_core, gv_physics opt-level 2; deps 3) | 0.40 ms | 0.87 ms | 0.22 ms | 0.04–0.06 ms | 0.02 ms | 35 µs | 13 µs | 6.8 / 15 ms |
+| native dev before that (gv_physics at 0) | 0.62 ms | 2.1 ms | 0.72 ms | 0.7–1.5 ms | 0.1–0.25 ms | 160 µs | 112 µs | 47 / 194 ms |
 | wasm32 release (node) | 3.4 ms | 12 ms | 1.6 ms | 0.26 ms (no-op 0.05 ms) | 0.06 ms | 204 µs | 89 µs | 191 / 121 ms |
 
-Notes: debug builds compile gv_physics unoptimized (rapier itself is opt-level 3 via the
-workspace profile), so sync/write-back dominate there. Queries are brute force over all colliders
+Notes: the `dev` profile builds gv_core and gv_physics at opt-level 2 (rapier and the other
+dependencies at 3) because their generic serde/postcard/rapier code ran at opt-level 0 before:
+sync/write-back and snapshots dominated (agent-friction #19). Opt-levels do not change results. Queries are brute force over all colliders
 (≈ 0.07 µs per collider natively in release); fine for agent queries and dozens of script queries
 per tick, not for thousands. Snapshots are ≈ 1.3 KiB per body.
 

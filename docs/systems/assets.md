@@ -425,7 +425,7 @@ and get their assets through the loading gate.
   without float formatting round trips.
 - Golden test: `tests/scenes.rs::golden_scene_state_hash_matches_across_platforms`. A scene with
   nested prefabs, merge patches and rotated placements, followed by 10 ticks, gives
-  `10996ac7401e143a` both natively and under `cargo wtest`.
+  `ca03a93720911112` both natively and under `cargo wtest`.
 
 ## Performance
 

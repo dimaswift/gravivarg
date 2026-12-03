@@ -221,7 +221,7 @@ Settings are never part of snapshots and never affect the simulation hash.
   change it, so they never change the tick order or the hash.
 - Golden test: `tests/persist.rs::golden_save_restore_hash_matches_across_platforms` runs a
   demo world for 60 ticks, saves, runs 25 more, loads the save, then runs 30 ticks. It gets
-  `591164018fd224c0` both natively and under `cargo wtest`, and the same value on a second run.
+  `5bc66a58a343c02a` both natively and under `cargo wtest`, and the same value on a second run.
 
 ## Performance
 

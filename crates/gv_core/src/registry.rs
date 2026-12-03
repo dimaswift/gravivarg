@@ -99,8 +99,9 @@ impl ResourceInfo {
 /// Stable 64-bit fingerprint of `T`'s binary (postcard) layout: its canonical JSON schema (see
 /// [`schema_fingerprint`]) plus the trace of `Deserialize` requests a positional format sees,
 /// which adds the field order and nesting the schema loses. Doc-comment edits and Rust type
-/// renames do not change it; added, removed, reordered, renamed or retyped fields and enum
-/// variants do. Identical on every platform.
+/// renames do not change it, nor do numeric bounds (`#[schemars(range(..))]`); added, removed,
+/// reordered, renamed or retyped fields and enum variants do, and so do `length`/`regex`
+/// attributes (see [`NON_LAYOUT_KEYWORDS`]). Identical on every platform.
 pub fn type_fingerprint<T: DeserializeOwned + JsonSchema>() -> u64 {
     let schema = schemars::SchemaGenerator::default().into_root_schema_for::<T>();
     let root = schema.as_value();
@@ -111,8 +112,9 @@ pub fn type_fingerprint<T: DeserializeOwned + JsonSchema>() -> u64 {
     crate::snapshot::fnv1a(&out)
 }
 
-/// Stable 64-bit fingerprint of a JSON schema with documentation keywords removed
-/// (`description`, `title`, `default`, `examples`...), object keys sorted and `$ref`s inlined.
+/// Stable 64-bit fingerprint of a JSON schema with documentation keywords and numeric bounds
+/// removed (`description`, `title`, `default`, `minimum`...), object keys sorted and `$ref`s
+/// inlined.
 pub fn schema_fingerprint(schema: &Schema) -> u64 {
     let root = schema.as_value();
     let mut out = Vec::new();
@@ -121,9 +123,29 @@ pub fn schema_fingerprint(schema: &Schema) -> u64 {
     crate::snapshot::fnv1a(&out)
 }
 
-/// Schema keywords that do not describe the data layout.
-const DOC_KEYWORDS: &[&str] =
-    &["$schema", "$id", "$comment", "title", "description", "default", "examples", "deprecated", "readOnly", "writeOnly"];
+/// Schema keywords that do not describe the data layout: documentation, and the numeric bounds
+/// `#[schemars(range(..))]` emits (they only validate input; schemars also adds `minimum: 0` to
+/// every unsigned integer). Integer width and signedness stay in `format` (`uint8`, `int64`...).
+/// String and array constraints are kept: a custom schema can be told apart only by them (an
+/// `Entity` is a string with a `pattern` but a u64 in postcard), and `minItems`/`maxItems` carry
+/// fixed array lengths, so `#[schemars(length(..))]` and `regex` do change the fingerprint.
+const NON_LAYOUT_KEYWORDS: &[&str] = &[
+    "$schema",
+    "$id",
+    "$comment",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+];
 
 fn canon_schema<'a>(v: &'a Value, root: &'a Value, stack: &mut Vec<&'a str>, out: &mut Vec<u8>) {
     match v {
@@ -143,7 +165,7 @@ fn canon_schema<'a>(v: &'a Value, root: &'a Value, stack: &mut Vec<&'a str>, out
                 }
             }
             let mut keys: Vec<&String> =
-                m.keys().filter(|k| !DOC_KEYWORDS.contains(&k.as_str()) && *k != "$defs" && *k != "definitions").collect();
+                m.keys().filter(|k| !NON_LAYOUT_KEYWORDS.contains(&k.as_str()) && *k != "$defs" && *k != "definitions").collect();
             keys.sort();
             out.push(b'{');
             for k in keys {
@@ -418,7 +440,91 @@ fn osa_distance(a: &str, b: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::similar;
+    use super::{similar, type_fingerprint};
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+
+    /// Numeric bounds and doc comments do not change the binary layout, so they must not change
+    /// the fingerprint (a range tweak would otherwise refuse every old save); a retyped field
+    /// must, including where only the schema sees it (the trace follows the first enum variant).
+    #[test]
+    fn fingerprint_ignores_numeric_bounds_but_not_types() {
+        use crate::Entity;
+        #[derive(Deserialize, JsonSchema)]
+        #[allow(dead_code)]
+        struct Plain {
+            budget: u64,
+            rounds: u32,
+            name: String,
+            scale: f32,
+            dims: [u8; 3],
+        }
+        #[derive(Deserialize, JsonSchema)]
+        #[allow(dead_code)]
+        struct Bounded {
+            /// Documented now.
+            #[schemars(range(min = 1, max = 100_000_000))]
+            budget: u64,
+            #[schemars(range(min = 1, max = 64))]
+            rounds: u32,
+            name: String,
+            #[schemars(range(min = 0.0, max = 10.0))]
+            scale: f32,
+            dims: [u8; 3],
+        }
+        #[derive(Deserialize, JsonSchema)]
+        #[allow(dead_code)]
+        struct Patterned {
+            budget: u64,
+            rounds: u32,
+            #[schemars(length(min = 1, max = 32), regex(pattern = "^[a-z]+$"))]
+            name: String,
+            scale: f32,
+            dims: [u8; 3],
+        }
+        let plain = type_fingerprint::<Plain>();
+        assert_eq!(type_fingerprint::<Bounded>(), plain, "range attributes only validate");
+        assert_ne!(type_fingerprint::<Patterned>(), plain, "length/regex are kept (documented)");
+
+        // In a later enum variant only the schema guards the layout.
+        macro_rules! second_variant {
+            ($name:ident, $t:ty) => {
+                #[derive(Deserialize, JsonSchema)]
+                #[allow(dead_code)]
+                enum $name {
+                    A,
+                    B($t),
+                }
+            };
+        }
+        second_variant!(WPlain, Plain);
+        second_variant!(WBounded, Bounded);
+        second_variant!(WString, String);
+        second_variant!(WEntity, Entity);
+        second_variant!(WU64, u64);
+        second_variant!(WU32, u32);
+        second_variant!(WI64, i64);
+        second_variant!(WArr3, [u8; 3]);
+        second_variant!(WArr4, [u8; 4]);
+        second_variant!(WVec, Vec<u8>);
+        let fp = |f: fn() -> u64| f();
+        assert_eq!(fp(type_fingerprint::<WBounded>), fp(type_fingerprint::<WPlain>));
+        let distinct = [
+            ("String", fp(type_fingerprint::<WString>)),
+            ("Entity (u64 in postcard, a patterned string in the schema)", fp(type_fingerprint::<WEntity>)),
+            ("u64", fp(type_fingerprint::<WU64>)),
+            ("u32", fp(type_fingerprint::<WU32>)),
+            ("i64", fp(type_fingerprint::<WI64>)),
+            ("[u8; 3]", fp(type_fingerprint::<WArr3>)),
+            ("[u8; 4]", fp(type_fingerprint::<WArr4>)),
+            ("Vec<u8>", fp(type_fingerprint::<WVec>)),
+        ];
+        for (i, (a, fa)) in distinct.iter().enumerate() {
+            for (b, fb) in &distinct[i + 1..] {
+                assert_ne!(fa, fb, "{a} and {b} in a later enum variant must not share a fingerprint");
+            }
+        }
+    }
 
     #[test]
     fn similar_suggests_typos_not_unrelated_names() {

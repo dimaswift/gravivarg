@@ -90,7 +90,7 @@ fn golden_state_hash_matches_across_platforms() {
     eprintln!("golden hash = {h}");
     assert_eq!(h, GOLDEN, "state hash changed: determinism broken or scene/scripts changed");
 }
-const GOLDEN: &str = "faab401643453a45";
+const GOLDEN: &str = "8c5795390091e1b9";
 
 /// Run `steps` after restoring `snap` both into `same` (the app that took it, after it ran on and
 /// changed things) and into a fresh app built by `fresh`; both must end in the same state.

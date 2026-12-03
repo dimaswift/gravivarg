@@ -115,7 +115,7 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 `JsonSchema` with `deny_unknown_fields`; `rpc.discover` is generated from the code.
 - Names: `<group>.<verb>` (engine, app, sim, world, entity, snapshot, log, perf, physics,
   script, assets, scene, save, settings, render, audio, input, control) plus the built-ins
-  `rpc.discover` and `rpc.batch`: about 120 methods in the full engine (`rpc.discover` is
+  `rpc.discover` and `rpc.batch`: 107 methods in the game build (`rpc.discover` is
   authoritative).
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `host` (reads or writes
   host state: wall clock and timings, files, saves, settings, platform, runtime diagnostics;
@@ -185,7 +185,8 @@ chunk, so snapshots stay exact. Hot reload keeps `vars`. See docs/systems/script
   `check_invariants`, full consumption of every part and, in format 2, a per-column/resource
   **layout fingerprint** (canonical schema + field order). A refused image changes nothing and
   names the failing part (`INVALID_PARAMS`, `data.part/name/row/entity`). postcard is
-  positional: adding, removing, reordering or retyping a field changes the layout, and
+  positional: adding, removing, reordering or retyping a field changes the layout (doc comments
+  and numeric bounds such as `#[schemars(range(..))]` do not; `length` and `regex` do), and
   `#[serde(default)]` does not make old binary data readable; re-export old data as JSON with
   the build that wrote it. Restores report what they had to do beyond a plain load in `notes`
   (`World::restore_notes`; plugins add theirs with `World::note_restore`).
@@ -294,21 +295,23 @@ pushed as notifications. Security: loopback only, random token (redacted from to
 Origin check. See docs/systems/control.md and docs/systems/mcp.md.
 
 Measured MCP round trips (agent → gv-mcp → engine → agent), from `cargo xtask test mcp`
-(`tools/agent/engine_e2e.py` prints them): debug engine + debug gv-mcp, M1 Max, 3 runs on a
-busy machine (load ≈ 20 on 10 cores), so treat them as upper-ish bounds:
+(`tools/agent/engine_e2e.py` prints them): debug engine + debug gv-mcp booting the sandbox scene,
+M1 Max on a busy machine (load ≈ 35-55 on 10 cores), 2026-12-04; all rows and the method are in
+docs/systems/mcp.md:
 
 | Call | p50 | p95 |
 |---|---|---|
-| trivial (`call sim.status`), native nogpu | 0.45–0.50 ms | 1.3–2.0 ms |
-| `step` 60 ticks, native nogpu (engine wall p50 1.8–2.1 ms) | 2.8–3.2 ms | 6.3–6.4 ms |
-| `screenshot` 320×180, headless | 12–16 ms | 17–24 ms |
-| `screenshot` 1280×720, headless (≈1 MB PNG; gv-mcp downscales >1024 px inline) | 290–370 ms | 320–390 ms |
-| trivial call, wasm under node (each control message wakes the engine; before that it waited for the ~16 ms main loop: p50 16–17 ms) | 0.8–1.9 ms | 6.6–29 ms (load 115–140 on 10 cores) |
-| `engine_launch` with a prebuilt binary: nogpu / headless / node | 0.03–0.1 / 0.1 / 0.3–0.4 s | |
+| trivial (`call sim.status`), native nogpu | 0.31 ms | 0.73 ms |
+| `step` 60 ticks, native nogpu (engine wall p50 7.2 ms) | 8.2 ms | 11.5 ms |
+| `batch` of 5 reads incl. `snapshot.hash` | 3.3 ms | 4.4 ms |
+| `screenshot` 320×180, headless | 5.2 ms | 21 ms |
+| `screenshot` 1280×720, headless (≈1 MB PNG; gv-mcp downscales >1024 px inline) | 45 ms | 54 ms |
+| trivial call, wasm under node (each control message wakes the engine; before that it waited for the ~16 ms main loop: p50 16–17 ms) | 0.32 ms | 0.74 ms |
+| `engine_launch` with a prebuilt binary, content loaded: nogpu / headless / node | 1.4 / 1.4 / 0.3 s | |
 
-A release gv-mcp made no difference beyond noise (the engine and the machine dominate), except
-the 1280×720 downscale (best p50 190 ms). `engine_launch` without `bin` goes through `cargo run`
-(≈1.7 s when nothing needs rebuilding).
+gv_gfx, gv-mcp, gv_core and gv_physics build at opt-level 2 in `dev` (dependencies at 3) because
+generic png, serde and postcard code is instantiated there (docs/agent-friction.md #11, #18, #19).
+`engine_launch` without `bin` goes through `cargo run` (≈1.7 s when nothing needs rebuilding).
 
 ## 13. Assets, packages and mods (gv_assets)
 

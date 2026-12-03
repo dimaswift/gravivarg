@@ -72,6 +72,22 @@ debug = false
 [profile.dev.package.gv_gfx]
 opt-level = 2
 
+# Same for gv-mcp: the generic png and serde_json code its screenshot tool runs (decode,
+# box-downscale, re-encode of up to 8192² images; multi-MB JSON replies) is compiled into gv-mcp,
+# ~5-10x slower at opt-level 0 (agent-friction #18). png's own crates are already at 3 ("*").
+[profile.dev.package.gv-mcp]
+opt-level = 2
+
+# The simulation core: snapshots, hashing and systems instantiate generic serde/postcard and
+# rapier code in these crates, so at opt-level 0 a `snapshot.hash` of the sandbox world took
+# ~10 ms and `step 60` ~9 ms in the dev engine agents launch; at 2: ~1.9 ms and ~7 ms, for about
+# +1 s on an incremental gv_core rebuild (agent-friction #19). Opt-levels do not change results:
+# Rust float math is IEEE without contraction, and the goldens pin it (native == wasm == web).
+[profile.dev.package.gv_core]
+opt-level = 2
+[profile.dev.package.gv_physics]
+opt-level = 2
+
 [profile.release]
 debug = "line-tables-only"
 

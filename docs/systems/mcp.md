@@ -258,27 +258,29 @@ The measurements use the debug gv-mcp binary, the debug echo engine and an Apple
 
 A cold `engine_launch` without `bin` is dominated by `cargo build`.
 
-The real engine (`engine_e2e.py`, debug gravivarg and gv-mcp, M1 Max, 3 runs on a busy machine
-with load ≈ 20 on 10 cores; it writes the figures to `target/engine-e2e-metrics.json`):
+The real engine (`engine_e2e.py`, debug gravivarg and gv-mcp, M1 Max on a busy machine with
+load ≈ 35-55 on 10 cores, engines booting the sandbox scene of 30 entities; it writes the figures
+to `target/engine-e2e-metrics.json`). Measured 2026-12-04:
 
 | What | p50 | p95 |
 |---|---|---|
-| `call sim.status`, nogpu, 200 samples | 0.45–0.50 ms | 1.3–2.0 ms |
-| `step {ticks:60}`, nogpu, 50 samples (engine `wall_ms` p50 1.8–2.1) | 2.8–3.2 ms | 6.3–6.4 ms |
-| `batch` of 5 reads, nogpu | 2.2–3.9 ms | 4.0–6.1 ms |
-| `screenshot` 320×180, headless, 20 samples | 12–16 ms | 17–24 ms |
-| `screenshot` 1280×720, headless, 5 samples | 290–370 ms | 320–390 ms |
-| `step {ticks:60}`, headless | 3.7–4.2 ms | 6.5–11 ms |
-| `call sim.status`, node (wasm; every control message wakes the engine, `Engine::pump_message`) | 0.8–1.9 ms (before: 16–17 ms, one ~16 ms main-loop frame per call) | 6.6–29 ms (load 115–140) |
-| `step 60`, node: before the wake-up 16–18 ms / 21–35 ms; not re-measured on a quiet machine (under load 115–140: 60–190 ms, native 60–175 ms) | | |
-| `engine_launch` with `bin`: nogpu, headless, node | 0.03–0.09 s, 0.11 s, 0.3–0.4 s | |
-| `save.write` / `save.load` (whole world, disk) | 11–24 ms / 1.9–2.1 ms | |
-| `discover` summary / `{group:"entity"}` | 14.1 KB / 4.7 KB of JSON | |
+| `call sim.status`, nogpu, 200 samples | 0.31 ms | 0.73 ms |
+| `step {ticks:60}`, nogpu, 50 samples (engine `wall_ms` p50 7.2) | 8.2 ms | 11.5 ms |
+| `batch` of 5 reads incl. `snapshot.hash`, nogpu, 50 samples | 3.3 ms | 4.4 ms |
+| `screenshot` 320×180, headless, 20 samples | 5.2 ms | 21 ms |
+| `screenshot` 1280×720, headless, 5 samples (raw `call render.screenshot`: ≈35 ms) | 45 ms | 54 ms |
+| `step {ticks:60}`, headless, 20 samples | 10.7 ms | 26 ms |
+| `call sim.status`, node (wasm; every control message wakes the engine, `Engine::pump_message`) | 0.32 ms (before: 16–17 ms, one ~16 ms main-loop frame per call) | 0.74 ms |
+| `step {ticks:60}`, node, 10 samples | 13.6 ms | 46 ms |
+| `engine_launch` with `bin` (content loaded): nogpu, headless, node | 1.4 s, 1.4 s, 0.3 s | |
+| `save.write` / `save.load` (whole world, disk) | 19 ms / 8.3 ms | |
+| `discover` summary / `{group:"entity"}` | 16.8 KB / 4.1 KB of JSON | |
 
-A 1280×720 screenshot is mostly the debug engine encoding a ≈1 MB PNG (110–270 ms measured
-through `call render.screenshot` to a file) plus the inline box-downscale above 1024 px. Keep
-agent screenshots small (the default is 320×180). A release gv-mcp gave the same figures within
-the noise, apart from that downscale (best p50 190 ms).
+A 1280×720 screenshot is the engine's ≈1 MB PNG (≈35 ms through `call render.screenshot`) plus
+gv-mcp's display copy above 1024 px: decode ≈12 ms, box-downscale, and a Fast-compression
+re-encode ≈6 ms (agent-friction #18). Keep agent screenshots small (the default is 320×180).
+gv_gfx, gv-mcp, gv_core and gv_physics build at opt-level 2 in `dev` because generic png, serde
+and postcard code runs there (agent-friction #11, #18, #19).
 
 ## Tests
 

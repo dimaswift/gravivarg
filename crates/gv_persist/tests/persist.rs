@@ -563,7 +563,7 @@ fn golden_save_restore_hash_matches_across_platforms() {
     assert_eq!(h, GOLDEN, "state hash changed: determinism broken or the demo changed");
     assert_eq!(run(), h);
 }
-const GOLDEN: &str = "591164018fd224c0";
+const GOLDEN: &str = "5bc66a58a343c02a";
 
 /// The browser backend's code path under node: IDBFS is skipped (NODERAWFS host dir), the
 /// readiness protocol, write bookkeeping and flushes still run.

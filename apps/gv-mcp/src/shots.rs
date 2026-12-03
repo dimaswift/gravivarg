@@ -220,6 +220,9 @@ fn downscale(png_bytes: &[u8], f: u32) -> Option<(Vec<u8>, u32, u32)> {
         let mut enc = png::Encoder::new(&mut enc_out, ow as u32, oh as u32);
         enc.set_color(info.color_type);
         enc.set_depth(png::BitDepth::Eight);
+        // Fast: a 640x360 image encodes in ~6 ms instead of ~90 ms (Balanced) for ~20% more
+        // bytes; this copy is only for display (the saved file is the engine's full-size PNG).
+        enc.set_compression(png::Compression::Fast);
         let mut wr = enc.write_header().ok()?;
         wr.write_image_data(&out).ok()?;
     }

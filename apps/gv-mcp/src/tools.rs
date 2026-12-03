@@ -31,7 +31,7 @@ screenshots, starts paused) | \"node\" (the wasm build under node, starts paused
 engine_attach. Engines boot the packages/ content (mod scripts, start scene); engine_launch returns once it \
 is loaded (sim.step is refused while content loads: call engine.wait_ready). world.query lists the entities.
 Then discover once (no args: one line per method; {group} or {method}: params schemas) and use call / batch.
-Lua: call script.eval {code} runs Luau now; scripts reach the same methods through gv.call(method, params).
+Lua: call script.eval {code} runs Luau now (any non-control method); script hooks reach the scriptable methods through gv.call(method, params) (not control_only or host ones: rpc.discover marks them).
 Prefer batch for several reads/writes: one round trip at one frame boundary; atomic:true rolls back on failure.
 The simulation is fixed-step and deterministic: advance paused engines with step {ticks, hash:true}; equal \
 hashes mean identical state. When a tick starts loading content, step waits for it and runs the rest \
