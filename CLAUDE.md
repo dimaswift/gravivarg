@@ -11,20 +11,24 @@ cargo wtest -p <crate>         # same tests in wasm under node (determinism pari
 cargo xtask check              # fmt + clippy + all native + wasm tests: run before committing
 cargo run -p gravivarg         # windowed game
 cargo run -p gravivarg -- --mode=nogpu --ticks=600 --print-hash
-cargo xtask web                # browser build (dist/web) + local server
-cargo xtask cook               # SolidCraft → cooked meshes/colliders/parts in packages/
+cargo xtask web --serve        # browser build (dist/web) + local server (`--open` opens it)
+cargo xtask test mcp           # agent sessions through gv-mcp vs the real engine (+ wasm/node)
+cargo xtask cook check         # cooked parts up to date? `cook cook`: SolidCraft → packages/
 cargo xtask help               # everything else
 ```
 
 ## Driving the engine as an agent
 The engine exposes ONE typed API (`rpc.discover` lists it). Same methods from MCP (gv-mcp
 server in `.mcp.json`), Lua (`gv.call`) and Rust tests (`app.call("sim.step", json!({...}))`).
+- MCP: `engine_launch {mode}` (`nogpu`, `headless` for screenshots, `node` = the wasm build for
+  native-vs-wasm hashes, `web`, `windowed`), then `call`/`batch`/`step`/`screenshot`/`logs`.
 - Start with `rpc.discover` (summary) → `rpc.discover {"group":"entity"}` (schemas).
 - Inspect: `world.stats`, `world.query {with, include}`, `entity.get`, `log.tail`, `perf.stats`.
 - Experiment safely: `snapshot.save {slot}` → try things → `snapshot.diff` → `snapshot.load`.
 - Run the sim deterministically: `sim.pause`, `sim.step {ticks}`, `sim.step_until {until}`.
-- See it: `render.screenshot` (headless or windowed mode).
+- See it: `render.screenshot` (headless, windowed or web; MCP `screenshot` returns the image).
 - Errors carry `data.hint` / `data.similar` / `data.params_schema` — read them, they say what to do.
+- Something got in your way? Add it to `docs/agent-friction.md` (fix it, or propose a fix).
 
 ## Rules (tests enforce most of them)
 1. **Determinism**: no HashMap iteration, wall clock, threads or platform libm in simulation;

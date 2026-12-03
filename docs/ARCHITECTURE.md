@@ -32,20 +32,26 @@ crates/gv_gfx           sokol_gfx renderer, shaders, offscreen + readback, headl
 crates/gv_platform      sokol_app window/loop, input events, audio device, web JS glue
 crates/gv_control       engine side of the agent link (WebSocket dial-out, JSON-RPC pump)
 crates/gv_engine        composition root: plugins, run modes, frame loop, loading gate, input
-apps/gravivarg          the game binary (native + web)
+apps/gravivarg          the game binary (native + web; a `sandbox` plugin until the game lands)
 apps/gv-mcp             MCP server for agents (stdio) + engine launcher/bridge
-tools/xtask             `cargo xtask …`: bootstrap, check, test, web, cook, golden, ci
+tools/xtask             `cargo xtask …`: bootstrap check fmt test web serve cook golden mcp ci
+tools/gv_cook           SolidCraft designs → cooked meshes/colliders/parts (native-only tool)
+tools/agent             scripted MCP agent sessions (Python stdlib): engine_e2e.py, mcp_e2e.py
 tools/bin               pinned binaries (sokol-shdc), gitignored, fetched by `cargo xtask bootstrap`
-packages/core           the base game package (assets, scripts, scenes); mods are siblings
+packages/core           the base game package (assets, scripts, scenes, parts); mods are siblings
+packages/test_mod       example mod (disabled by default): dependency, overrides, a demo scene
 third_party/sokol-rust  vendored sokol bindings (see VENDORED.md for rev + patches)
-docs/                   this file, systems/*.md (one per subsystem), adr/*.md (decisions)
-web/                    HTML shell for the wasm build
+docs/                   this file, systems/*.md (one per subsystem), adr/*.md (decisions),
+                        agent-friction.md (what got in agents' way, fixed and open)
+web/                    HTML shell for the wasm build, smoke.mjs (headless-Chrome smoke test)
 ```
 
 ## 2. Toolchain and everyday commands
 
 - Rust 1.97.1 (pinned), targets `aarch64-apple-darwin`, `wasm32-unknown-emscripten`.
-- Emscripten 4.0.x (`emcc` on PATH), node ≥ 20 (wasm tests run under node).
+- Emscripten 4.0.x (`emcc` on PATH), node ≥ 20 (wasm tests and `engine_launch node` run under
+  node; node 24 is used here), Chrome for `cargo xtask web --smoke` (`GV_CHROME`).
+  `cargo xtask bootstrap --check` reports anything missing with the fix command.
 - `tools/bin/sokol-shdc` pinned to sokol-tools-bin `4f5b279…` (sha256 `54b98765…`); older shdc
   builds generate code for an incompatible sokol API.
 
@@ -55,8 +61,11 @@ cargo wtest -p gv_core                # same tests compiled to wasm, run under n
 cargo xtask check                     # fmt + clippy + native tests + wasm tests (the CI gate)
 cargo run -p gravivarg                # windowed native
 cargo run -p gravivarg -- --mode=nogpu --ticks=600 --print-hash   # pure simulation
-cargo xtask web                       # build dist/web, serve, open
-cargo xtask cook                      # SolidCraft designs → cooked meshes/colliders/parts
+cargo xtask web                       # build wasm + assemble dist/web (--serve / --open / --smoke)
+cargo xtask test mcp                  # MCP agent sessions vs the echo engine and the real engine
+cargo xtask cook check                # cooked parts up to date? (no SolidCraft needed)
+cargo xtask cook cook                 # SolidCraft designs → cooked meshes/colliders/parts
+cargo xtask ci                        # check + test e2e + test mcp + web --smoke
 ```
 Profiles: `dev` (deps at opt 3, line tables only), `web-dev` (smaller wasm), `dist` (LTO),
 `web-size`. Don't mix `cargo check` and `cargo build` in a tight loop (they invalidate each
@@ -104,7 +113,8 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 (`app.call`) and the CLI call the same named methods. Params are serde structs deriving
 `JsonSchema` with `deny_unknown_fields`; `rpc.discover` is generated from the code.
 - Names: `<group>.<verb>` (engine, app, sim, world, entity, snapshot, log, perf, physics,
-  script, assets, scene, save, render, audio, input).
+  script, assets, scene, save, settings, render, audio, input, control) plus the built-ins
+  `rpc.discover` and `rpc.batch`: 104 methods in the full engine today.
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `deferred` (reply arrives
   frames later, e.g. `render.screenshot`).
 - Errors are structured (`code`, `message`, `data.hint`, `data.similar`, `data.params_schema`):
@@ -153,7 +163,8 @@ component's `vars` (serialized), never in upvalues, so snapshots stay exact. Hot
 - JSON export/import of the same image for agents (`snapshot.export`), structural diffs
   (`snapshot.diff`), in-memory slots for experiments (`snapshot.save/load`).
 - Save games (gv_persist): header (engine + package versions, tick, hash, thumbnail, label) +
-  snapshot; storage = app data dir natively, IDBFS in the browser (flushed with `syncfs`).
+  snapshot; storage = `$GV_DATA_DIR`, else `.gravivarg/` in the working dir for debug builds
+  (the app data dir for release), IDBFS in the browser (flushed with `syncfs`).
   Physics blobs are tied to the rapier version: bumping rapier is a save-format change.
 
 ## 9. Rendering (gv_render + gv_gfx)
@@ -179,14 +190,31 @@ simulation. Offline rendering for tests.
 ## 11. Platform, run modes and the frame loop (gv_platform + gv_engine)
 
 Modes: `windowed` (sokol_app; native + web), `headless` (offscreen Metal; screenshots work),
-`nogpu` (pure simulation; fastest, used by tests/CI/agents for logic work).
+`nogpu` (pure simulation; fastest, used by tests/CI/agents for logic work). The wasm build is
+the same binary: windowed in a browser, nogpu under node (wasm tests, hash checks,
+`engine_launch node`). `gravivarg --help` lists the options (docs/systems/engine.md).
 
 ```
 frame:  control.pump (agent requests run here, between ticks)
-        loading gate (no ticks while Priority::Critical assets are pending)
+        content boot, once, as soon as the packages are mounted (see below)
+        loading gate (no ticks while Priority::Critical assets or scene loads are pending)
         app.update(real_dt)  → 0..N fixed ticks (PreTick, Tick, PostTick) → Frame stage
         gfx.render (windowed/headless) → audio params
 ```
+**Content boot** (gv_engine `boot_content`): packages → mods → start scene → loading gate.
+1. Packages: the assets plugin mounts every package under the package roots (`--packages=a,b`,
+   env `GV_PACKAGES`, default `packages/`) in dependency/load order; packages with
+   `enabled = false` (e.g. `test_mod`) stay off until `assets.enable_package`.
+2. Mods: each enabled package's `[scripts] main` runs through `script.load_mod` in load order
+   (`--mods=false` skips them; a failing mod script is logged and reported in `script.errors`,
+   it does not stop the engine).
+3. Start scene: `--scene=<asset path>`, else the topmost package's `[scenes] start`
+   (`core:/scenes/sandbox.scene.json` today); `--scene=none` starts empty. It is requested
+   through `scene.load`, and collider assets are prefetched.
+4. Loading gate: no tick runs until all of that is ready (`engine.mode.loading` counts what is
+   pending); fast modes give up after 60 s with exit code 4. IO timing therefore never changes
+   the simulation.
+
 Input is deterministic: platform events go into a pending buffer; at the start of each tick the
 engine copies them into the serialized `input.*` resource, so recorded inputs replay exactly.
 Agents inject input through `input.*` methods.
@@ -229,19 +257,26 @@ the 1280×720 downscale (best p50 190 ms). `engine_launch` without `bin` goes th
   requirement, dependencies, load order, overrides, scripts, scenes). The base game is
   `packages/core`; mods are sibling packages. Asset paths are `"<pkg>:/<path>"`; later packages
   can override earlier paths; `"/<path>"` resolves through the override stack.
-- Async IO everywhere (native thread pool; emscripten `fetch` with Range requests), priorities,
-  streaming budgets, hot reload (native), `generation` counters for consumers.
+- Async IO through one completion-queue backend, polled once per frame, with priorities,
+  streaming budgets, hot reload (native) and `generation` counters for consumers. Backends:
+  native = thread pool that reads and decodes off the main thread; browser = `fetch` + HTTP
+  Range (`crates/gv_assets/js/gv_io.js`) against `dist/web/packages/`, listed by an
+  `index.json` per root, so mounting is async; node = synchronous `std::fs` reads over the host
+  working directory mounted with NODEFS (`gv_platform::web::mount_host_cwd`), like native.
 - **Loading gate**: simulation-critical assets (`Priority::Critical`: colliders, scripts,
   scenes) must be ready before the tick that uses them; the engine doesn't tick while they load,
   so IO timing can never change simulation results.
 - Scenes (`*.scene.json`): entities as `{name, components: {NAME: value}}`, with `"@name"`
   references to other entities; `scene.load/save/spawn` — agents author levels as data.
-- **SolidCraft pipeline** (`cargo xtask cook`): `solidcraft-cli run cook.json --in X.sc
-  --param … --out X.glb --results --json-out X.json` (0.5–1.5 s per part), then the cooker:
-  mm→m, Z-up→Y-up, normals, meshopt LODs, quantization, material names; silhouette → exact
-  `Collider2D` (polygon boolean + convex decomposition, holes preserved); mass/inertia/anchors
-  from CAD measurements → `<name>.part.json` (`PartDef`). Cooked output is deterministic and
-  cached by input hash.
+- **SolidCraft pipeline** (tools/gv_cook, docs/systems/cooking.md): `cargo xtask cook cook`
+  cooks every `packages/<pkg>/src/parts/<name>.sc` + `<name>.cook.toml` that is out of date:
+  `solidcraft-cli run … --in X.sc --param K=V --results --json-out` (cached in
+  `.gravivarg/cook-cache/`), then the cooker: mm→m, Z-up→Y-up, normals, meshopt LODs,
+  quantization, material names → `meshes/*.gvmesh`; silhouette → exact `colliders/*.gvcol`
+  (polygon union + convex decomposition, holes preserved); CAD mass/inertia + anchors →
+  `parts/<name>.part.json` (`PartDef`). Outputs are deterministic and committed, so a checkout
+  works without SolidCraft. `cargo xtask cook check` (also run by `cargo test -p gv_cook`)
+  fails if any cooked file is missing or stale; `cook inspect FILE [--png OUT]` shows one.
 
 ## 14. Determinism rules (enforced by tests)
 
@@ -262,17 +297,24 @@ under wasm/node; changing it on purpose is called out in the commit message.
 | unit/contract | `cargo test -p <crate>` | API behaviour, error shapes, invariants |
 | wasm parity | `cargo wtest -p <crate>` | same results (golden hashes) in wasm |
 | golden images | `cargo test -p gv_gfx` (macOS) | renderer output vs `tests/golden/*.png` (tolerance) |
-| engine e2e | `cargo xtask test e2e` | nogpu/headless runs via the API, replay hashes |
+| golden hashes | `cargo xtask golden [--update]` | every golden test natively and under wasm (update only after both agree) |
+| cooked assets | `cargo xtask cook check` | committed meshes/colliders/parts match their designs and cook settings |
+| engine e2e | `cargo xtask test e2e` | gv-mcp bridge e2e, nogpu replay hashes, echo engine parity |
 | web smoke | `cargo xtask web --smoke` | wasm build boots in headless Chrome, renders, hash matches |
-| agent e2e | `cargo xtask test mcp` | gv-mcp launches the engine; scripted MCP session passes |
+| agent e2e | `cargo xtask test mcp` | scripted MCP sessions: the echo engine (bridge mechanics, web launch) and the real engine through gv-mcp (`tools/agent/engine_e2e.py`: discover, inspect, physics, step/step_until, snapshots, Lua, saves, logs, perf, errors, headless screenshot decoded, nogpu == headless == node hashes, latency) |
+| everything | `cargo xtask ci` | check + test e2e + test mcp + web --smoke |
 
 ## 16. Web specifics
 
-Single-threaded wasm (threads need nightly build-std + COOP/COEP; not worth it yet). Link args:
-`-sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1MB`,
+Single-threaded wasm (threads need nightly build-std + COOP/COEP; not worth it yet). Link args
+live in one place, `crates/gv_platform/web_link_args.rs` (included by every build.rs that links
+gv_platform): `-sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2`,
 `-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$withStackSave,$stringToUTF8OnStack,$findCanvasEventTarget`,
-C/C++ deps built with `-fwasm-exceptions`. Never call `exit()` inside a JS-invoked callback.
-URL `?key=value` params become `--key=value` args. Audio starts on first user gesture.
+`-lidbfs.js -lnodefs.js`, and every `crates/*/js/*.js` as `--js-library`; `.cargo/config.toml`
+adds `-sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1MB`, builds C/C++ deps with `-fwasm-exceptions` and
+Luau with `-ffp-contract=off` (no FMA, so float results match native). The same `gravivarg.js`
+runs in browsers and under node (no `-sENVIRONMENT`). Never call `exit()` inside a JS-invoked
+callback. URL `?key=value` params become `--key=value` args. Audio starts on first user gesture.
 
 ## 17. Conventions
 

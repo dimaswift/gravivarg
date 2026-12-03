@@ -19,6 +19,8 @@ that fixed it.
 | No test drove the real engine the way an agent does; `cargo xtask test mcp` only covered the echo engine. | `tools/agent/engine_e2e.py`, run by `cargo xtask test mcp` (and `ci`). |
 | ARCHITECTURE §12 quoted a stale "p50 ≈ 3.6 ms". | Replaced with measured figures (trivial call, step, screenshots, node, launch). |
 | `cargo xtask help` described `test mcp` as the echo session only. | Help text names both sessions. |
+| CLAUDE.md listed `cargo xtask web` as "build + local server" (it only builds) and `cargo xtask cook` as the cook command (it prints usage). | CLAUDE.md and ARCHITECTURE §2 use `web --serve`, `cook check` / `cook cook`. |
+| ARCHITECTURE did not describe content boot, the IO backends per platform, the cook commands, node mode or the current test layers. | §1, §2, §11, §13, §15 and §16 updated against the code. |
 
 ## Open: engine API (gv_core and plugins)
 
@@ -26,9 +28,9 @@ that fixed it.
    entity that does not exist runs all `max_ticks` and returns `met:false` with no error, so the
    agent waits 10 s of sim time and learns nothing. Proposal: make `op` a schemars enum (the
    schema then lists `lt|le|gt|ge|eq|ne|exists|missing`, and serde rejects a typo with
-   INVALID_PARAMS naming the valid values); check that the entity exists up front (NOT_FOUND); when the
-   result is unmet, add `data.last_value` (the pointer's value at the last tick) so the agent can
-   see why.
+   INVALID_PARAMS naming the valid values); check up front that the entity exists (NOT_FOUND);
+   when the result is unmet, add `data.last_value` (the pointer's value at the last tick) so
+   the agent can see why.
 2. **NOT_FOUND errors carry no hint.** `entity.get {entity:"999v1"}` → `{code:1001, message:
    "entity 999v1 does not exist (despawned or never spawned)"}` with no `data`. CLAUDE.md promises
    hints on every error. Proposal: hint "ids change after scene.load/snapshot.load; find entities
@@ -67,9 +69,9 @@ that fixed it.
    from the WebSocket `onmessage` (or run frames with `setImmediate` while requests are queued)
    so a paused engine answers immediately (≈30× faster trivial calls).
 10. **A paused headless engine renders continuously.** Headless real-time mode calls
-    `render_offscreen` every frame even when paused and nothing changed (hundreds of
-    `render.draw` samples at ≈10 ms each within seconds of launch, so an idle engine keeps a
-    large share of a core busy).
+    `render_offscreen` every frame even when paused and nothing changed: after `perf.reset` and
+    3 s of idling, `perf.stats` showed 1146 `render.draw` spans totalling 1.9 s (≈380 frames/s,
+    ≈60% of a core for an idle engine).
     Proposal: render on demand in headless (screenshot requests, or when the tick or a visual
     changed).
 11. **Large screenshots are slow in the dev build.** `render.screenshot` at 1280×720 takes
@@ -83,9 +85,11 @@ that fixed it.
     later. The e2e steps 5 extra ticks. Proposal: document it in physics.md, and/or accept a
     contact condition in `sim.step_until` (`{contact:[a, b]}`).
 13. **Physics bodies without `render.Visual` are invisible in screenshots**, so an agent that
-    spawns a body and takes a screenshot sees nothing and cannot tell why. Proposal: a
-    `render.debug {physics:true}` toggle that draws collider outlines with the existing debug
-    primitives, and mention it in the `screenshot` hint.
+    spawns a body and takes a screenshot sees nothing and cannot tell why. `physics.debug_shapes`
+    returns the outlines as data and `render.draw` can draw lines, but `render.debug` has no
+    physics toggle, so seeing colliders takes a script. Proposal: `render.debug {physics:true}`
+    wired in gv_engine (render and physics are siblings) that feeds `physics.debug_shapes` into
+    the debug lines every frame, and a mention in the `screenshot` hint.
 
 ## Open: build and tooling (tools/xtask, tools/gv_cook)
 
@@ -96,7 +100,7 @@ that fixed it.
     features -i <crate>` for both invocations) and enable it in the shared dependency's
     declaration so both invocations resolve the same.
 15. **`cargo xtask cook` with no arguments prints gv_cook's usage and exits 0** instead of
-    cooking; the docs listed it as the cook command. Proposal: make `cook` the default
+    cooking (CLAUDE.md now says `cook check` / `cook cook`). Proposal: make `cook` the default
     subcommand of gv_cook, or have xtask say "did you mean `cargo xtask cook cook`".
 
 ## Open: docs outside this change
