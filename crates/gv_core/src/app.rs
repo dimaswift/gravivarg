@@ -56,6 +56,9 @@ pub struct SystemInfo {
     pub order: i32,
 }
 
+/// Work queued by [`App::defer`] while a stage runs.
+type Deferred = Box<dyn FnOnce(&mut App)>;
+
 pub struct App {
     pub world: World,
     pub api: Api,
@@ -70,6 +73,8 @@ pub struct App {
     running_stage: Cell<Option<Stage>>,
     /// Set when a simulation system panicked; the sim is paused and the message kept for agents.
     pub last_panic: Option<String>,
+    /// Commands queued with [`App::defer`] while a stage was running.
+    deferred: Vec<Deferred>,
 }
 
 impl Default for App {
@@ -94,6 +99,7 @@ impl App {
             started: false,
             running_stage: Cell::new(None),
             last_panic: None,
+            deferred: Vec::new(),
         };
         crate::components::register(&mut app.world);
         app.world
@@ -179,11 +185,47 @@ impl App {
         self.running_stage.get()
     }
 
+    /// Run `f` at the next safe point: immediately when no stage is running (control plane),
+    /// otherwise at the end of the current tick (after `PostTick`, before the next tick) or after
+    /// the `Frame` stage. FIFO, deterministic. Use it for operations that must not run inside a
+    /// stage — replacing the world (`snapshot.load`, `save.load`), enabling packages, loading
+    /// scenes — when they are requested from scripts or systems.
+    pub fn defer(&mut self, f: impl FnOnce(&mut App) + 'static) {
+        if self.running_stage.get().is_some() {
+            self.deferred.push(Box::new(f));
+        } else {
+            f(self);
+            self.flush_deferred();
+        }
+    }
+    /// Number of queued deferred commands.
+    pub fn deferred_len(&self) -> usize {
+        self.deferred.len()
+    }
+    /// Run queued deferred commands (also called by `tick`/`update`). Commands may defer more;
+    /// at most 64 rounds per flush (a command that keeps re-deferring itself is a bug).
+    pub fn flush_deferred(&mut self) {
+        if self.running_stage.get().is_some() {
+            return;
+        }
+        for _ in 0..64 {
+            if self.deferred.is_empty() {
+                return;
+            }
+            for f in std::mem::take(&mut self.deferred) {
+                f(self);
+            }
+        }
+        log::error!(target: "core", "deferred commands still re-queueing after 64 rounds; {} dropped", self.deferred.len());
+        self.deferred.clear();
+    }
+
     /// Run `Startup` once. Called automatically by `tick`/`update`.
     pub fn startup(&mut self) {
         if !self.started {
             self.started = true;
             self.run_stage(Stage::Startup);
+            self.flush_deferred();
         }
     }
 
@@ -197,6 +239,7 @@ impl App {
         self.run_stage(Stage::PostTick);
         self.world.tick += 1;
         crate::log::set_tick(self.world.tick);
+        self.flush_deferred();
         self.perf.record_tick(crate::perf::now() - t0);
     }
 
@@ -233,6 +276,7 @@ impl App {
             }
         }
         self.run_stage(Stage::Frame);
+        self.flush_deferred();
         ticks
     }
 

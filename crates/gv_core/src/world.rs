@@ -73,6 +73,9 @@ pub struct World {
     /// Columns found in a save whose component is not registered (e.g. a mod that is not loaded).
     /// Kept verbatim and written back on save so mod data survives.
     pub(crate) orphans: BTreeMap<String, Orphan>,
+    /// Resources found in a save whose type is not registered (mod not loaded): postcard bytes,
+    /// written back verbatim on save and adopted when the resource type is registered.
+    pub(crate) orphan_resources: BTreeMap<String, Vec<u8>>,
     /// Non-serialized runtime state (VMs, caches, GPU handles, IO queues). Never hashed or saved.
     /// Keyed by TypeId; never iterated, so HashMap order is irrelevant.
     runtime: HashMap<TypeId, RefCell<Box<dyn Any>>>,
@@ -94,6 +97,7 @@ impl World {
             stores: Vec::new(),
             resources: Vec::new(),
             orphans: BTreeMap::new(),
+            orphan_resources: BTreeMap::new(),
             runtime: HashMap::new(),
             tick: 0,
         }
@@ -125,9 +129,30 @@ impl World {
     pub fn register_resource<R: Resource>(&mut self, doc: &str) -> &mut Self {
         let r = self.registry.register_resource::<R>(doc);
         if r.new {
-            self.resources.push(Some(RefCell::new(Box::new(R::default()))));
+            let value: R = match self.orphan_resources.remove(R::NAME) {
+                Some(bytes) => postcard::from_bytes(&bytes).unwrap_or_else(|e| {
+                    log::warn!(target: "core", "saved resource '{}' does not match its schema ({e}); using Default", R::NAME);
+                    R::default()
+                }),
+                None => R::default(),
+            };
+            self.resources.push(Some(RefCell::new(Box::new(value))));
         }
         self
+    }
+    /// Is a resource with this NAME registered?
+    pub fn has_resource(&self, name: &str) -> bool {
+        self.registry.res_by_name.contains_key(name)
+    }
+    /// Non-panicking typed access: `None` if `R` is not registered (or not present).
+    pub fn try_resource<R: Resource>(&self) -> Option<Ref<'_, R>> {
+        let i = self.registry.resources.iter().position(|r| r.type_id == TypeId::of::<R>())?;
+        let cell = self.resources[i].as_ref()?;
+        cell.try_borrow().ok().map(|b| Ref::map(b, |b| b.downcast_ref::<R>().unwrap()))
+    }
+    /// Names of saved resources whose type is not registered (mod not loaded).
+    pub fn orphan_resource_names(&self) -> Vec<String> {
+        self.orphan_resources.keys().cloned().collect()
     }
     /// A column saved while its component was unknown becomes live when the type is registered.
     fn adopt_orphan(&mut self, index: usize) {

@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+#![allow(clippy::all)] // gravivarg patch: see VENDORED.md "Patch: clippy allow"
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SokolBackend {

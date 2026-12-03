@@ -27,7 +27,9 @@ sokol = { path = "third_party/sokol-rust" }
 
 # --- data / reflection (exact pins where formats matter) ---
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+# float_roundtrip: parse floats exactly (the default parser can be off by one ulp), so JSON
+# round-trips of simulation state are bit-exact everywhere (snapshot.import, Lua vars).
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 erased-serde = "0.4.11"
 schemars = "=1.2.3"
 postcard = { version = "=1.2.0", default-features = false, features = ["use-std"] }

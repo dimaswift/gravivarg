@@ -85,6 +85,8 @@ mod imp {
         fn gv_platform_init();
         fn gv_platform_url_query(buf: *mut u8, cap: usize) -> usize;
         fn gv_platform_page_visible() -> i32;
+        fn gv_platform_is_node() -> i32;
+        fn gv_platform_mount_host_cwd() -> i32;
         fn gv_platform_set_status(ptr: *const u8, len: usize);
         fn gv_platform_set_progress(p: f64);
         fn gv_platform_ready();
@@ -118,6 +120,14 @@ mod imp {
     pub fn page_visible() -> bool {
         // SAFETY: plain JS call.
         unsafe { gv_platform_page_visible() != 0 }
+    }
+    pub fn is_node() -> bool {
+        // SAFETY: plain JS call.
+        unsafe { gv_platform_is_node() != 0 }
+    }
+    pub fn mount_host_cwd() -> bool {
+        // SAFETY: plain JS call.
+        unsafe { gv_platform_mount_host_cwd() != 0 }
     }
     pub fn set_status(s: &str) {
         // SAFETY: ptr/len describe a valid UTF-8 buffer for the call.
@@ -175,6 +185,12 @@ mod imp {
     pub fn page_visible() -> bool {
         true
     }
+    pub fn is_node() -> bool {
+        false
+    }
+    pub fn mount_host_cwd() -> bool {
+        true
+    }
     pub fn set_status(_: &str) {}
     pub fn set_progress(_: f32) {}
     pub fn notify_ready() {}
@@ -191,6 +207,16 @@ pub(crate) use imp::init_page_hooks;
 /// Raw `location.search` of the page (empty natively / under node).
 pub fn url_query() -> String {
     imp::url_query()
+}
+/// True when this wasm build runs under node (tests, nogpu hash checks); false natively and in
+/// browsers.
+pub fn is_node() -> bool {
+    imp::is_node()
+}
+/// Node: expose the host working directory at the same path in emscripten's FS and `chdir`
+/// there (NODEFS), so relative paths behave like natively. Native: no-op. Browser: false.
+pub fn mount_host_cwd() -> bool {
+    imp::mount_host_cwd()
 }
 /// Web: `document.visibilityState != "hidden"`. Native: always true.
 pub fn page_visible() -> bool {

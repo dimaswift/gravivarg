@@ -1,5 +1,9 @@
 //! Automatically generated sokol bindings for Rust
 
+// gravivarg patch: generated bindings are not ours to lint (clippy 1.97 denies
+// not_unsafe_ptr_arg_deref in log.rs). See VENDORED.md.
+#![allow(clippy::all)]
+
 pub mod app;
 /// Enable feature "imgui" to use
 #[cfg(feature = "imgui")]

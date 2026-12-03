@@ -19,3 +19,7 @@ rustflags = [
 # or the link fails with `undefined symbol: emscripten_longjmp`.
 CFLAGS_wasm32_unknown_emscripten = "-fwasm-exceptions"
 CXXFLAGS_wasm32_unknown_emscripten = "-fwasm-exceptions"
+# Luau must not contract a*b+c into FMA on aarch64, or fractional '%', math.lerp and vector math
+# differ between native and wasm (wasm has no FMA). luau0-src reads LUAU_CXXFLAGS (not CXXFLAGS_<target>).
+# See docs/systems/scripting.md ("float parity"); script.stats reports the self-check.
+LUAU_CXXFLAGS = "-ffp-contract=off"

@@ -116,6 +116,14 @@ extern "C" fn init_cb(user_data: *mut c_void) {
     sg::setup(&sg::Desc {
         environment: sglue::environment(),
         logger: sg::Logger { func: Some(sokol_logger), ..Default::default() },
+        // Pools sized for gv_gfx (mesh cache, instance buffers, shadow/offscreen targets); keep in
+        // sync with gv_gfx::headless's desc. sokol's defaults (128 buffers) run out with ~60 meshes.
+        buffer_pool_size: 4096,
+        image_pool_size: 256,
+        view_pool_size: 512,
+        sampler_pool_size: 32,
+        shader_pool_size: 32,
+        pipeline_pool_size: 128,
         ..Default::default()
     });
     if !sg::isvalid() {

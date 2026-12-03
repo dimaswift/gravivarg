@@ -28,3 +28,11 @@
 2. Install the sokol-tools-bin build that matches, update the pin in `tools/xtask` and this file.
 3. `cargo xtask shaders` (regenerate), `cargo clean` (stale C objects cause struct-layout corruption),
    then `cargo xtask check`.
+
+## Patch: clippy allow (2026-12-03)
+
+`src/lib.rs` and `build.rs` have `#![allow(clippy::all)]`: the vendored crate sits inside the
+workspace directory, so cargo makes it a workspace member and `cargo clippy --workspace -- -D
+warnings` lints it. lib.rs stops at a deny-level lint (`not_unsafe_ptr_arg_deref`, src/log.rs) in
+the generated bindings; build.rs at `useless_borrows_in_formatting` (new in clippy 1.97).
+Re-apply after updating the vendored copy.

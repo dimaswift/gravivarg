@@ -35,6 +35,29 @@ addToLibrary({
     return n;
   },
 
+  // 1 under node (tests, `node gravivarg.js --mode=nogpu`), 0 in a browser.
+  gv_platform_is_node: () => ((typeof ENVIRONMENT_IS_NODE != 'undefined') && ENVIRONMENT_IS_NODE) ? 1 : 0,
+
+  // Node only: make the host's working directory visible at the same absolute path and chdir
+  // there, so relative paths (packages/, saves/) resolve exactly as in the native binary.
+  // No-op (returns 1) when the host FS is already visible (NODERAWFS test binaries).
+  // Returns 0 in a browser or on failure (the error is printed).
+  gv_platform_mount_host_cwd__deps: ['$FS', '$NODEFS'],
+  gv_platform_mount_host_cwd: () => {
+    if (!((typeof ENVIRONMENT_IS_NODE != 'undefined') && ENVIRONMENT_IS_NODE)) return 0;
+    try {
+      const cwd = process.cwd().replace(/\\/g, '/');
+      if (FS.analyzePath(cwd).exists) { FS.chdir(cwd); return 1; }
+      FS.mkdirTree(cwd);
+      FS.mount(NODEFS, { root: process.cwd() }, cwd);
+      FS.chdir(cwd);
+      return 1;
+    } catch (e) {
+      console.error('gv_platform_mount_host_cwd:', e);
+      return 0;
+    }
+  },
+
   gv_platform_page_visible: () =>
     (typeof document == 'undefined' || document.visibilityState != 'hidden') ? 1 : 0,
 

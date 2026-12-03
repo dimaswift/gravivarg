@@ -318,3 +318,66 @@ fn events_are_tick_local() {
     assert_eq!(*seen.borrow(), vec![0, 1, 2]);
     assert!(app.events::<Ping>().is_empty(), "queues must be empty between ticks");
 }
+
+#[test]
+fn defer_runs_at_end_of_tick_in_order() {
+    let mut app = demo_app();
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let l = log.clone();
+    app.add_system(Stage::Tick, "test.defer", 0, move |app| {
+        let t = app.world.tick;
+        l.borrow_mut().push(format!("sys{t}"));
+        let l2 = l.clone();
+        app.defer(move |app| l2.borrow_mut().push(format!("deferred{t}@{}", app.world.tick)));
+    });
+    app.step(2);
+    assert_eq!(*log.borrow(), vec!["sys0", "deferred0@1", "sys1", "deferred1@2"]);
+    // outside a stage: runs immediately
+    let l3 = log.clone();
+    app.defer(move |_| l3.borrow_mut().push("now".into()));
+    assert_eq!(log.borrow().last().unwrap(), "now");
+    assert_eq!(app.deferred_len(), 0);
+}
+
+#[test]
+fn unloaded_mod_resources_survive_and_compact_json_keeps_opaque() {
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct ModState {
+        level: u32,
+    }
+    impl gv_core::Resource for ModState {
+        const NAME: &'static str = "mod.State";
+    }
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct Blob {
+        x: u64,
+    }
+    impl gv_core::Resource for Blob {
+        const NAME: &'static str = "test.Blob";
+        const INSPECT: bool = false;
+    }
+    let mut with_mod = demo_app();
+    with_mod.world.register_resource::<ModState>("mod state");
+    with_mod.world.resource_mut::<ModState>().level = 7;
+    let bytes = with_mod.snapshot().unwrap();
+
+    let mut without = demo_app();
+    without.restore(&bytes).unwrap();
+    assert_eq!(without.world.orphan_resource_names(), vec!["mod.State".to_string()]);
+    assert_eq!(without.snapshot().unwrap(), bytes, "orphan resource must be written back verbatim");
+    without.world.register_resource::<ModState>("mod state");
+    assert_eq!(without.world.resource::<ModState>().level, 7);
+    assert!(without.world.try_resource::<ModState>().is_some());
+    assert!(without.world.has_resource("mod.State"));
+
+    // compact JSON (opaque elided) → import keeps the current opaque value
+    let mut a = demo_app();
+    a.world.register_resource::<Blob>("opaque");
+    a.world.resource_mut::<Blob>().x = 99;
+    let h = a.state_hash_hex();
+    let j = a.call("snapshot.export", json!({"format": "json"})).unwrap();
+    assert_eq!(j["resources"]["test.Blob"], "<opaque>");
+    a.call("snapshot.import", json!({"format": "json", "data": j})).unwrap();
+    assert_eq!(a.world.resource::<Blob>().x, 99);
+    assert_eq!(a.state_hash_hex(), h);
+}

@@ -72,8 +72,11 @@ pub struct EngineConfig {
     pub ticks: Option<u64>,
     /// `--print-hash`: print `{"tick":N,"hash":"…"}` on stdout at exit.
     pub print_hash: bool,
-    /// `--scene=<asset path>`: loaded through `scene.load` after startup.
+    /// `--scene=<asset path>`: loaded through `scene.load` once packages are mounted. Default:
+    /// the topmost package's `[scenes] start`; `--scene=none` starts with an empty world.
     pub scene: Option<String>,
+    /// `--mods=false`: don't run packages' `[scripts] main` mod scripts at boot (default true).
+    pub mods: bool,
     /// `--control=<ws url>`, `--control-token=<t>` (env `GV_CONTROL_URL` / `GV_CONTROL_TOKEN`).
     pub control: ControlConfig,
     /// Window / offscreen size in pixels (`--width`, `--height`).
@@ -110,6 +113,7 @@ impl Default for EngineConfig {
             ticks: None,
             print_hash: false,
             scene: None,
+            mods: true,
             control: ControlConfig { url: None, token: None, client_name: default_client_name() },
             width: 1280,
             height: 720,
@@ -156,10 +160,16 @@ const OPTS: &[Opt] = &[
     Opt { name: "ticks", value: Some("N"), doc: "exit when the simulation reaches tick N (fast in headless/nogpu)" },
     Opt { name: "print-hash", value: None, doc: "print {\"tick\":N,\"hash\":\"…\"} on stdout at exit" },
     Opt { name: "seed", value: Some("N"), doc: "simulation RNG seed (default 0; env GV_SEED)" },
-    Opt { name: "scene", value: Some("PATH"), doc: "scene asset to load after startup (scene.load)" },
+    Opt {
+        name: "scene",
+        value: Some("PATH|none"),
+        doc: "scene to load at boot (default: the package's [scenes] start; none = empty world)",
+    },
+    Opt { name: "mods", value: Some("true|false"), doc: "run packages' [scripts] main mod scripts at boot (default true)" },
     Opt { name: "packages", value: Some("DIR[,DIR…]"), doc: "package roots (default packages; env GV_PACKAGES)" },
     Opt { name: "control", value: Some("URL"), doc: "agent bridge websocket, e.g. ws://127.0.0.1:47800/engine (env GV_CONTROL_URL)" },
     Opt { name: "control-token", value: Some("TOKEN"), doc: "agent bridge token (env GV_CONTROL_TOKEN)" },
+    Opt { name: "control-name", value: Some("NAME"), doc: "name shown to agents for this engine (env GV_CONTROL_NAME)" },
     Opt { name: "width", value: Some("PX"), doc: "window / offscreen width (default 1280)" },
     Opt { name: "height", value: Some("PX"), doc: "window / offscreen height (default 720)" },
     Opt { name: "screenshot", value: Some("FILE.png"), doc: "render one frame at exit and save it (needs a GPU)" },
@@ -270,11 +280,19 @@ impl EngineConfig {
                 "print-hash" => cfg.print_hash = flag_on,
                 "seed" => cfg.seed = num(&key, &v)?,
                 "scene" => cfg.scene = Some(v).filter(|s| !s.trim().is_empty()),
+                "mods" => {
+                    cfg.mods = match v.as_str() {
+                        "" | "true" | "1" | "on" => true,
+                        "false" | "0" | "off" => false,
+                        _ => return Err(bad(format!("--mods={v}: expected true or false"))),
+                    }
+                }
                 "packages" => {
                     cfg.package_roots = v.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
                 }
                 "control" => control_args.push(format!("--control={v}")),
                 "control-token" => control_args.push(format!("--control-token={v}")),
+                "control-name" => control_args.push(format!("--control-name={v}")),
                 "width" | "height" => {
                     let px: u32 = num(&key, &v)?;
                     if !(16..=16384).contains(&px) {

@@ -60,6 +60,9 @@ impl World {
                 resources.insert(info.name.to_string(), postcard::to_stdvec((info.ser)(r.borrow().as_ref())).map_err(fe)?);
             }
         }
+        for (name, bytes) in &self.orphan_resources {
+            resources.entry(name.clone()).or_insert_with(|| bytes.clone());
+        }
         postcard::to_stdvec(&BinSnapshot { format: FORMAT_VERSION, tick: self.tick, alloc: self.alloc.clone(), columns, resources })
             .map_err(fe)
     }
@@ -112,7 +115,8 @@ impl World {
         }
         for (name, bytes) in snap.resources {
             let Some(&i) = self.registry.res_by_name.get(name.as_str()) else {
-                log::warn!(target: "core", "snapshot has unknown resource '{name}' (plugin not loaded); dropped");
+                log::warn!(target: "core", "snapshot has unknown resource '{name}' (plugin/mod not loaded); kept verbatim and written back on save");
+                w.orphan_resources.insert(name, bytes);
                 continue;
             };
             let info = &self.registry.resources[i];
@@ -129,6 +133,7 @@ impl World {
         self.stores = w.stores;
         self.resources = w.resources;
         self.orphans = w.orphans;
+        self.orphan_resources = w.orphan_resources;
     }
 
     /// Human/agent-readable image: `{format, tick, alloc, components:{name:[[entity,value],...]}, resources:{...}}`.
@@ -185,6 +190,16 @@ impl World {
                     continue;
                 };
                 if val.as_str() == Some("<opaque>") {
+                    // Compact JSON elides opaque resources (e.g. physics.World): keep the current
+                    // value instead of resetting it to Default, so a compact export → import of an
+                    // unchanged world is exact. Exact transfer of opaque state needs full=true or postcard.
+                    let info = &self.registry.resources[i];
+                    if let Some(cur) = self.resources[i].as_ref() {
+                        let bytes = postcard::to_stdvec((info.ser)(cur.borrow().as_ref())).map_err(fe)?;
+                        let mut de = postcard::Deserializer::from_bytes(&bytes);
+                        let r = (info.de)(&mut <dyn erased_serde::Deserializer>::erase(&mut de)).map_err(fe)?;
+                        w.resources[i] = Some(RefCell::new(r));
+                    }
                     continue;
                 }
                 let info = &self.registry.resources[i];

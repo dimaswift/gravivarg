@@ -122,17 +122,35 @@ pub struct Engine {
     started: Option<f64>,
     gate_since: Option<f64>,
     scene: Option<String>,
+    /// Package content (mod main scripts, start scene) applied once the packages are mounted.
+    booted: bool,
     frames: u64,
 }
 
+/// Critical assets still loading + pending scene loads (the loading gate).
 fn sim_pending(app: &App) -> usize {
-    app.world.runtime::<gv_assets::Assets>().map_or(0, |a| a.sim_pending())
+    gv_assets::sim_pending(app)
+}
+
+fn packages_mounted(app: &App) -> bool {
+    app.world.runtime::<gv_assets::Assets>().is_none_or(|a| a.is_mounted())
 }
 
 impl Engine {
     /// Build the app (engine plugins + `game`), apply the config, start the control hub.
     pub fn new(cfg: EngineConfig, game: impl FnOnce(&mut App)) -> Engine {
+        // wasm under node: see the host working dir (packages/) before the assets plugin mounts.
+        let node = gv_platform::web::is_node();
+        if node && !gv_platform::web::mount_host_cwd() {
+            log::warn!(target: "engine", "could not mount the host working directory; packages will be missing");
+        }
         let mut app = crate::build_app(&cfg);
+        #[cfg(target_os = "emscripten")]
+        if !node && let Some(mut a) = app.world.runtime_mut::<gv_assets::Assets>() {
+            // Browser: packages are fetched relative to the page (dist/web/packages/…, index.json).
+            // Node keeps the synchronous std::fs backend over the NODEFS mount (same as native).
+            a.set_io_backend(gv_assets::io::web_fetch_backend(""));
+        }
         game(&mut app);
         match cfg.log.as_deref() {
             Some("off") => gv_core::log::set_echo(None),
@@ -155,6 +173,7 @@ impl Engine {
             started: None,
             gate_since: None,
             scene,
+            booted: false,
             frames: 0,
         }
     }
@@ -200,7 +219,9 @@ impl Engine {
     pub fn start_headless_gpu(&mut self) {
         match gv_gfx::headless::setup() {
             Ok(()) => {
-                self.gfx = Some(gv_gfx::Gfx::new(&gv_gfx::GfxDesc { sample_count: 1, ..Default::default() }));
+                let mut gfx = gv_gfx::Gfx::new(&gv_gfx::GfxDesc { sample_count: 1, ..Default::default() });
+                gfx.attach(&mut self.app);
+                self.gfx = Some(gfx);
                 self.headless_gpu = true;
                 self.render_each_frame = !self.cfg.fast();
                 self.set_gpu(true);
@@ -224,7 +245,44 @@ impl Engine {
     }
 
     fn quit_requested(&mut self) -> Option<i32> {
-        self.app.world.runtime_mut::<EngineCtl>().and_then(|mut c| c.quit.take())
+        if let Some(code) = self.app.world.runtime_mut::<EngineCtl>().and_then(|mut c| c.quit.take()) {
+            return Some(code);
+        }
+        // the bridge asked this engine to stop (gv-mcp engine_stop)
+        self.hub.quit_requested().then_some(exit::OK)
+    }
+
+    /// Once packages are mounted: load mod main scripts (`[scripts] main`, load order), then the
+    /// scene (`--scene`, else the topmost package's `[scenes] start`; `--scene=none` skips it),
+    /// then prefetch collider assets so the loading gate covers them.
+    fn boot_content(&mut self) -> Result<(), String> {
+        let (mods, start) = match self.app.world.runtime::<gv_assets::Assets>() {
+            Some(a) => (a.main_scripts(), a.start_scene()),
+            None => (Vec::new(), None),
+        };
+        if self.cfg.mods && self.app.api.info("script.load_mod").is_some() {
+            for (package, src) in mods {
+                match self.app.call("script.load_mod", json!({ "package": package, "src": src })) {
+                    Ok(_) => log::info!(target: "engine", "mod script {src} loaded"),
+                    // A broken mod script must not take the engine down; it is reported in script.errors.
+                    Err(e) => log::error!(target: "engine", "mod script {src}: {e}"),
+                }
+            }
+        }
+        let scene = match self.scene.take() {
+            Some(s) if s == "none" => None,
+            Some(s) => Some(s),
+            None => start,
+        };
+        if let Some(scene) = scene {
+            if self.app.api.info("scene.load").is_none() {
+                return Err(format!("scene {scene}: no scene.load method (scene loading is not available in this build)"));
+            }
+            self.app.call("scene.load", json!({ "path": scene })).map_err(|e| format!("scene {scene}: {e}"))?;
+            log::info!(target: "engine", "scene {scene} requested");
+        }
+        gv_physics::prefetch_collider_assets(&self.app.world);
+        Ok(())
     }
 
     /// One frame: control → (startup, scene) → loading gate → update (or a fast batch) → exits.
@@ -237,18 +295,14 @@ impl Engine {
             return Step::Exit(code);
         }
         self.app.startup();
-        if let Some(scene) = self.scene.take() {
-            if self.app.api.info("scene.load").is_none() {
-                log::error!(target: "engine", "--scene={scene}: no scene.load method (scene loading is not available in this build)");
+        if !self.booted && packages_mounted(&self.app) {
+            self.booted = true;
+            if let Err(e) = self.boot_content() {
+                log::error!(target: "engine", "{e}");
                 return Step::Exit(exit::LOADING);
             }
-            if let Err(e) = self.app.call("scene.load", json!({ "path": scene })) {
-                log::error!(target: "engine", "--scene={scene}: {e}");
-                return Step::Exit(exit::LOADING);
-            }
-            log::info!(target: "engine", "scene {scene} loaded");
         }
-        let pending = sim_pending(&self.app);
+        let pending = sim_pending(&self.app) + usize::from(!self.booted);
         if let Some(mut c) = self.app.world.runtime_mut::<EngineCtl>() {
             c.loading = pending;
         }
@@ -357,6 +411,7 @@ impl Engine {
             gv_audio::detach_output(&mut self.app);
         }
         log::info!(target: "engine", "exit {code} at tick {} after {} frames", self.app.world.tick, self.frames);
+        self.hub.shutdown();
         code
     }
 
@@ -394,7 +449,9 @@ impl FrameHandler for WindowedHandler {
         let e = &mut self.engine;
         let fb = gv_platform::framebuffer_size();
         input::set_viewport(&mut e.app, fb[0] as f32, fb[1] as f32);
-        e.gfx = Some(gv_gfx::Gfx::new(&gv_gfx::GfxDesc { sample_count: e.cfg.msaa as i32, ..Default::default() }));
+        let mut gfx = gv_gfx::Gfx::new(&gv_gfx::GfxDesc { sample_count: e.cfg.msaa as i32, ..Default::default() });
+        gfx.attach(&mut e.app);
+        e.gfx = Some(gfx);
         e.set_gpu(true);
         e.start_audio();
         gv_platform::web::set_status("running");
@@ -458,7 +515,13 @@ fn run_windowless(mut engine: Engine) -> i32 {
         };
         let left = budget - (gv_core::perf::now() - t);
         if left > 0.0 {
-            std::thread::sleep(std::time::Duration::from_secs_f64(left));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(left);
+            if engine.hub.enabled() {
+                // serve agent requests while idle: sub-millisecond control latency
+                engine.hub.pump_until(&mut engine.app, deadline);
+            } else {
+                std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+            }
         }
     }
 }

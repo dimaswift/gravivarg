@@ -467,6 +467,7 @@ pub(crate) fn register(app: &mut App) {
                 "components": app.world.component_counts(),
                 "resources": app.world.registry().resource_names().collect::<Vec<_>>(),
                 "orphans": app.world.orphan_names(),
+            "orphan_resources": app.world.orphan_resource_names(),
             }))
         },
     );

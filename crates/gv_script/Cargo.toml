@@ -11,9 +11,7 @@ gv_core.workspace = true
 gv_assets.workspace = true
 mlua.workspace = true
 serde.workspace = true
-# float_roundtrip: exact float parsing, so JSON snapshots holding script vars (f64) re-import bit
-# for bit (serde_json's default parser can be off by one ulp).
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json.workspace = true
 erased-serde.workspace = true
 schemars.workspace = true
 log.workspace = true

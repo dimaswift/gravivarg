@@ -44,6 +44,10 @@ impl ApiError {
     pub fn hint(self, hint: impl Into<String>) -> Self {
         self.with("hint", json!(hint.into()))
     }
+    /// The `data.hint` text, if any.
+    pub fn hint_text(&self) -> Option<&str> {
+        self.data.get("hint").and_then(Value::as_str)
+    }
     pub fn with(mut self, key: &str, v: Value) -> Self {
         if !self.data.is_object() {
             self.data = json!({});

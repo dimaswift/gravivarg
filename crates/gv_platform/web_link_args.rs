@@ -10,7 +10,9 @@
 //   too late; pre-declare them.
 // - Every `crates/*/js/*.js` is linked as a --js-library (sorted; unused functions cost nothing).
 //   Convention: a crate that needs browser glue puts it in `crates/<crate>/js/<name>.js`.
-// - `-lidbfs.js` (gv_persist saves), `-lnodefs.js` for node-run test binaries.
+// - `-lidbfs.js` (gv_persist saves) and `-lnodefs.js` (node runs mount the host working dir via
+//   gv_platform::web::mount_host_cwd, so `node gravivarg.js --mode=nogpu` reads packages/ like
+//   the native binary). `for_node_tests` is kept for test-only flags.
 // ALLOW_MEMORY_GROWTH / STACK_SIZE come from .cargo/config.toml for every wasm artifact.
 #[allow(dead_code)]
 fn gv_web_link_args(workspace_root: &std::path::Path, for_node_tests: bool) -> Vec<String> {
@@ -19,10 +21,9 @@ fn gv_web_link_args(workspace_root: &std::path::Path, for_node_tests: bool) -> V
         "-sMAX_WEBGL_VERSION=2".into(),
         "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$withStackSave,$stringToUTF8OnStack,$findCanvasEventTarget".into(),
         "-lidbfs.js".into(),
+        "-lnodefs.js".into(),
     ];
-    if for_node_tests {
-        args.push("-lnodefs.js".into());
-    }
+    let _ = for_node_tests;
     let mut libs = Vec::new();
     if let Ok(crates) = std::fs::read_dir(workspace_root.join("crates")) {
         for c in crates.flatten() {
