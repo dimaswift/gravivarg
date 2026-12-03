@@ -145,6 +145,9 @@ pub struct Shared {
     pub renders: AtomicU64,
     /// Wall time spent in `render` (ns, monotonic clock).
     pub render_ns: AtomicU64,
+    /// Voice-end events lost because the event ring and the overflow were full. Stays 0: the
+    /// main thread drains events before every command it queues (see `AudioRuntime::send`).
+    pub events_dropped: AtomicU64,
 }
 
 impl Shared {
@@ -247,12 +250,16 @@ impl Mixer {
     }
 
     fn emit(&mut self, ev: Event) {
-        if let Err(ev) = self.events.push(ev)
-            && self.grave.len() < self.grave.capacity()
-        {
-            self.grave.push(ev);
+        if let Err(ev) = self.events.push(ev) {
+            if self.grave.len() < self.grave.capacity() {
+                self.grave.push(ev);
+            } else {
+                // Cannot happen while the main thread drains before queueing commands (at most
+                // queued commands + live voices = 1088 events are in flight; ring + grave hold
+                // 1280). If it did, the Arc would be freed here, on the audio thread.
+                self.shared.events_dropped.fetch_add(1, Relaxed);
+            }
         }
-        // else: dropped here; the main thread's sound bank still holds the Arc, so this does not free.
     }
 
     fn flush_grave(&mut self) {

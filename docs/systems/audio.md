@@ -32,6 +32,10 @@ The callback **never allocates or locks**:
   the voice-end `Event`.
 - If the event ring is full, the Arc waits in a pre-allocated 256-slot "grave".
 - At most 512 commands are applied per render call.
+- No voice end is ever lost. The main thread drains the event ring before it queues each
+  command, so the events in flight never exceed the queued commands plus the live voices
+  (1024 + 64). The ring plus the grave hold 1280. `audio.status` reports
+  `mixer.events_dropped`, which stays 0.
 
 ## Components / resources
 
@@ -51,6 +55,23 @@ the state hash.
 - `<package>:/<path>.wav|.ogg|.qoa`: loaded through gv_assets (`Priority::Normal`, never
   gating the simulation) and decoded on the main thread.
 - Keys registered by the game with `insert_sound(app, key, SoundData)`.
+
+**The sound bank is bounded and follows its assets:**
+
+- Some sounds are dropped after 600 frames without a play, load or emitter reference:
+  synthesized sounds that no voice plays (they are rendered again on the next play), and
+  failed sounds. Past 64 MiB of synthesized PCM, the least recently used idle synth sounds are
+  dropped at the next frame. A sound a voice still plays is never dropped. A sound is dropped
+  only on the main thread, after the voice-end events are drained. Asset-backed and
+  `insert_sound` sounds are kept.
+- Asset-backed sounds remember the asset generation they were decoded from. When the asset
+  changes, the next frame or the next play/load decodes them again: a hot reload or
+  `insert_bytes`, or a failed asset that is loading again after `assets.reload {path}`.
+  Voices already playing keep the old data.
+- `audio.load` also retries a sound that failed. It requests the asset again, so a missing
+  file that now exists is picked up.
+- Playing a sound that failed to load is a `bad_state` error carrying the load `error`. It is
+  not `not_found`.
 
 | Synth kind | Parameters (default) | Character |
 |---|---|---|
@@ -87,10 +108,10 @@ All methods are in group `audio`. None of them changes simulation state, so none
 | `audio.set_voice` | `voice`, any of `volume` / `pan` / `pitch` (smoothed, about 4 ms) | updated voice |
 | `audio.voices` | `bus?` | `{count, voices: [{voice, sound, state, bus, volume, pan, pitch, loop, duration_s, elapsed_s, entity}]}` |
 | `audio.set_bus` | `bus` master\|sfx\|music\|ui, `volume` 0..4 | bus gains |
-| `audio.status` | – | `output {backend, sample_rate, channels, suspended}`, `mixer_rate`, `buses`, `voices`, `pending`, `max_voices`, `sounds {ready, loading, failed, bytes}`, `mixer {frames_rendered, seconds_rendered, active_voices, peak, clipped, callbacks, cpu_load}`, `stats {played, finished, stopped, stolen, rejected, emitter_plays, emitter_merged, emitter_dropped, load_failures, queue_full}`, `warnings` (distinct, first 32; each also logged once at target `audio`) |
+| `audio.status` | – | `output {backend, sample_rate, channels, suspended}`, `mixer_rate`, `buses`, `voices`, `pending`, `max_voices`, `sounds {ready, loading, failed, bytes, synth_bytes}`, `mixer {frames_rendered, seconds_rendered, active_voices, peak, clipped, events_dropped, callbacks, cpu_load}`, `stats {played, finished, stopped, stolen, rejected, emitter_plays, emitter_merged, emitter_dropped, load_failures, queue_full, sounds_evicted, sounds_reloaded}`, `warnings` (distinct, first 32; each also logged once at target `audio`) |
 | `audio.sounds` | – | bank: `ready` / `loading` / `failed` with format, channels, rate, duration and bytes |
 | `audio.synths` | – | kinds and parameters |
-| `audio.load` | `sounds: [...]` (max 256) | preloads or synthesizes so the first play is instant; per-sound entry (a failure is reported in place with `error` + `hint`, the call itself succeeds) |
+| `audio.load` | `sounds: [...]` (max 256) | preloads or synthesizes so the first play is instant, and retries sounds that failed; per-sound entry (a failure is reported in place with `error` + `hint`, the call itself succeeds) |
 | `audio.render_offline` | `seconds` (0, 60], `channels` 1\|2, `sample_rate?` 8000..192000, `wav` (≤ 10 s) | **control-only.** Renders from the unattached mixer and returns `{frames, sample_rate, channels, peak, rms, clipped, hash, voices_before, voices_after, wav_base64?}`. `hash` is FNV-1a of the f32 output bits. It is a `bad_state` error while a live device owns the mixer. |
 
 **Errors** are structured `ApiError`s, each with a `hint`. Examples:
@@ -108,7 +129,7 @@ All methods are in group `audio`. None of them changes simulation state, so none
 | Stage | Order | System | What it does |
 |---|---|---|---|
 | PostTick | `i32::MAX - 100` (before events are cleared at `i32::MAX`) | `audio.emitters` | Reads this tick's `core::Signal`s, matches them against `audio.Emitter`s and computes volume (`volume_from`, spatial falloff, `min_volume`), pan and pitch (+ jitter). It merges plays of the same sound and bus within a tick, keeping the loudest, caps them at 16 plays per tick, and sends them to the mixer. Plays are skipped (and counted as dropped) while the output is suspended. |
-| Frame | -900 | `audio.update` | Every 60 frames it preloads emitter sounds. Every frame it polls asset loads (decode, then start pending voices; an emitter play still pending after 30 frames is dropped), advances the in-process mixer on the virtual clock, drains voice-end events, and sets the perf gauge `audio.voices`. |
+| Frame | -900 | `audio.update` | Every 60 frames it preloads (and marks as used) the emitter sounds. Every frame it polls asset loads and changed assets (decode, then start pending voices; an emitter play still pending after 30 frames is dropped), advances the in-process mixer on the virtual clock, drains voice-end events, drops idle bank entries (every 60 frames, or at once over the synth budget), and sets the perf gauge `audio.voices`. |
 
 The mixer works in 256-frame blocks:
 
@@ -172,8 +193,8 @@ The live device natively is CoreAudio at 48 kHz with 2048-frame buffers.
 ## Tests
 
 ```
-cargo test  -p gv_audio    # 21 unit + 11 integration
-cargo wtest -p gv_audio    # 20 unit + 11 integration under node (cross_thread_order_preserved needs threads); same golden hash
+cargo test  -p gv_audio    # 21 unit + 15 integration
+cargo wtest -p gv_audio    # 20 unit + 15 integration under node (cross_thread_order_preserved needs threads); same golden hash
 ```
 
 - **Unit tests:**
@@ -195,7 +216,11 @@ cargo wtest -p gv_audio    # 20 unit + 11 integration under node (cross_thread_o
   - suspended output skips emitter sounds;
   - audio never changes the simulation state hash (including across a snapshot round trip);
   - the virtual output advances on the clock;
-  - `insert_sound` with custom keys.
+  - `insert_sound` with custom keys;
+  - idle synth sounds are evicted (budget and TTL) and rendered again, while playing ones stay;
+  - a burst of 3000 plays loses no voice end (exact counters, no ghost voices);
+  - replaced/hot-reloaded and fixed sounds are decoded again, including a missing file that is
+    created and reloaded through `assets.reload`.
 
 ## Known limits
 
