@@ -1,7 +1,7 @@
 //! gravivarg — the game executable. Native: `cargo run -p gravivarg -- [--mode=windowed|headless|nogpu]
 //! [--ticks=N] [--print-hash] ...` (`--help` lists everything). Web: the same binary built for
 //! wasm32-unknown-emscripten, served with web/index.html; URL params become arguments.
-mod sandbox;
+use gravivarg::sandbox;
 
 fn main() {
     let cfg = match gv_engine::EngineConfig::from_env() {

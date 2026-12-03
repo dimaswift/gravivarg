@@ -139,9 +139,9 @@ The sandbox adds these:
 
 | Stage | Order | System |
 |---|---|---|
-| Startup | 0 | `sandbox.setup`: spinner, player with an `audio.Emitter`, ears with an `audio.Listener`, and the banner |
+| Startup | 0 | `sandbox.setup`: `render.settings` for the centimetre-scale start scene, the player marker with an `audio.Emitter`, and the banner. The start scene (`core:/scenes/sandbox.scene.json`, physics.md "Showcase") brings the machine, camera, lights and the `audio.Listener` |
 | Tick | 200 | `sandbox.player`: moves the player with the arrow keys or WASD; sends a `bump` signal on the tick the edge is reached and a `jump` signal on space |
-| Tick | 210 | `sandbox.spin`: rotates the spinner, wrapping the angle without `fmod` |
+| Tick | 210 | `sandbox.spin`: rotates entities with `sandbox.Spinner` (none by default), wrapping the angle without `fmod` |
 
 The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed, bounds}`.
 
@@ -153,17 +153,18 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
   - `input_injection_record_and_replay` checks that an API-driven session gives the same hash
     when re-run from a snapshot, when replayed by name, and when replayed inline in a fresh
     engine.
-  - Golden `GOLDEN_INPUT_HASH = 4a928fd28cafa8ab`.
+  - Golden `GOLDEN_INPUT_HASH = a692d57bf1a6bf55`.
 - **Fast mode** ticks with the fixed `dt` only. The batch size and the control pump between
   batches do not change results.
-  - Golden `GOLDEN_RUN_HASH = 0f786b1751d770c2` (nogpu, 300 ticks, seed 42).
+  - Golden `GOLDEN_RUN_HASH = 6cd03fdadc197e52` (nogpu, 300 ticks, seed 42).
   - Both golden hashes are identical natively and under wasm/node.
 - **Real-time mode** turns `real_dt` into a whole number of fixed ticks through the accumulator.
   Wall time changes *when* ticks happen, never what a tick computes.
 - **Loading gate:** no tick runs while `Priority::Critical` assets are pending, so IO timing
   cannot change results.
 - **Sandbox:** `gravivarg --mode=nogpu --ticks=600 --print-hash` gives
-  `{"tick":600,"hash":"03dc39c41f5811cc"}` natively, under node, and in Chrome.
+  `{"tick":600,"hash":"dcacc780f238268a"}` natively and under node (1200 ticks and details:
+  physics.md "Showcase").
 
 ## Web shell (`web/`)
 
@@ -190,7 +191,7 @@ exposed for tests.
 ```
 cargo build --target wasm32-unknown-emscripten -p gravivarg
 node web/smoke.mjs                                                       # windowed sandbox banner
-node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"03dc39c41f5811cc"'
+node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"dcacc780f238268a"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
 ```

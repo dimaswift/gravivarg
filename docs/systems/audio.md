@@ -64,6 +64,17 @@ the state hash.
 `audio.synths` returns every parameter with its range and doc string. Out-of-range or unknown
 parameters are errors with a hint, and are never clamped silently.
 
+**Example: the start scene.** In `core:/scenes/sandbox.scene.json`, the `motor` joint entity
+carries an `audio.Emitter` with two sounds:
+
+- `hum` plays `synth:motor?rpm=1500&teeth=12&load=0.4&gain=0.5`;
+- `reverse` plays `synth:clank?freq=380&decay=0.3`.
+
+Its script (`motor_reverser.lua`) signals `hum` every 60 ticks. Emitter voices never loop, so
+the 1 s motor sound restarts each second as a continuous hum. The `camera` entity carries the
+`audio.Listener`. The sandbox plugin gives the player marker a spatial emitter for `bump` and
+`jump`.
+
 ## API
 
 All methods are in group `audio`. None of them changes simulation state, so none is

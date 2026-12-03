@@ -3,11 +3,13 @@
 //! - Queries (raycast, query_point, query_aabb, contacts, body, joint, stats, debug_shapes) are
 //!   read-only and deterministic: they test every collider in entity order against its body's
 //!   current pose (no stale broad-phase), ties broken by entity id.
-//! - Mutations (apply_impulse, set_velocity, set_gravity, joint_motor) first run the ECS → rapier
-//!   sync, so they also work on entities spawned earlier in the same tick / control batch.
+//! - Mutations (apply_impulse, set_velocity, set_gravity, settings, joint_motor) first run the
+//!   ECS → rapier sync, so they also work on entities spawned earlier in the same tick / control
+//!   batch.
 use crate::{
     components::{BodyKind, Collider, Joint, JointKind, MotorModel, RigidBody, Velocity, check},
     debug::{self, Outline},
+    settings::Settings,
     shapes::v2,
     state::{ColState, PhysicsRuntime, PhysicsState},
     sync,
@@ -326,6 +328,38 @@ pub struct BodyParams {
 #[serde(deny_unknown_fields)]
 pub struct StatsParams {}
 
+/// physics.settings params: every field is optional; omitted fields keep their value. With no
+/// field (and no `reset`) the call only reads the settings.
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsParams {
+    /// Size of a typical object in metres (> 0; rapier `length_unit`, default 1). ~0.05 for
+    /// centimetre CAD parts. Scales prediction distance, allowed penetration, sleep thresholds.
+    #[serde(default)]
+    pub length_unit: Option<f32>,
+    /// Solver iterations per step (1..=64, default 4).
+    #[serde(default)]
+    pub num_solver_iterations: Option<u32>,
+    /// PGS sweeps per solver iteration (1..=16, default 1).
+    #[serde(default)]
+    pub num_internal_pgs_iterations: Option<u32>,
+    /// Stabilization sweeps per solver iteration (0..=16, default 1).
+    #[serde(default)]
+    pub num_internal_stabilization_iterations: Option<u32>,
+    /// Max CCD substeps (0..=16, default 1; 0 disables CCD).
+    #[serde(default)]
+    pub max_ccd_substeps: Option<u32>,
+    /// Warm-start joint impulses (default false).
+    #[serde(default)]
+    pub warmstart_joints: Option<bool>,
+    /// Recycle contacts of pairs that barely moved (default true).
+    #[serde(default)]
+    pub contact_recycling: Option<bool>,
+    /// Start from rapier's defaults (then apply the given fields).
+    #[serde(default)]
+    pub reset: bool,
+}
+
 /// physics.debug_shapes params.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -544,6 +578,52 @@ fn set_gravity(app: &mut App, p: SetGravityParams) -> Result<serde_json::Value, 
         st.world.wake_up_all(true);
     }
     Ok(json!({"gravity": p.gravity, "previous": previous}))
+}
+
+fn settings(app: &mut App, p: SettingsParams) -> Result<serde_json::Value, ApiError> {
+    let previous = app.world.resource::<Settings>().clone();
+    let mut next = if p.reset { Settings::default() } else { previous.clone() };
+    if let Some(v) = p.length_unit {
+        next.length_unit = v;
+    }
+    if let Some(v) = p.num_solver_iterations {
+        next.num_solver_iterations = v;
+    }
+    if let Some(v) = p.num_internal_pgs_iterations {
+        next.num_internal_pgs_iterations = v;
+    }
+    if let Some(v) = p.num_internal_stabilization_iterations {
+        next.num_internal_stabilization_iterations = v;
+    }
+    if let Some(v) = p.max_ccd_substeps {
+        next.max_ccd_substeps = v;
+    }
+    if let Some(v) = p.warmstart_joints {
+        next.warmstart_joints = v;
+    }
+    if let Some(v) = p.contact_recycling {
+        next.contact_recycling = v;
+    }
+    next.validate().map_err(|e| {
+        ApiError::invalid(format!("physics.settings: {}", e.message))
+            .hint(e.hint)
+            .with("field", json!(e.field))
+            .with("current", json!(previous))
+    })?;
+    let changed = next != previous;
+    if changed {
+        *app.world.resource_mut::<Settings>() = next.clone();
+    }
+    // Apply now (the sync copies the resource into rapier and wakes bodies on a change).
+    sync::sync_world(&mut app.world);
+    let st = app.world.resource::<PhysicsState>();
+    let ip = &st.world.integration_parameters;
+    Ok(json!({
+        "settings": next,
+        "previous": previous,
+        "changed": changed,
+        "derived": Settings::derived_json(ip),
+    }))
 }
 
 fn joint_component(world: &World, j: Entity) -> Result<Joint, ApiError> {
@@ -788,6 +868,9 @@ fn stats(app: &mut App, _: StatsParams) -> Result<serde_json::Value, ApiError> {
     }
     let joint_errors: Vec<_> = st.joints.iter().filter_map(|(e, j)| j.error.as_ref().map(|m| json!({"joint": e, "error": m}))).collect();
     let contacts = st.world.narrow_phase.contact_pairs().filter(|p| p.has_any_active_contact()).count();
+    let settings = app.world.try_resource::<Settings>().map(|s| s.clone());
+    let ip = &st.world.integration_parameters;
+    let applied = Settings::from_params(ip);
     let rt = app.world.runtime::<PhysicsRuntime>();
     let timing = rt.as_ref().map(|rt| {
         json!({
@@ -815,6 +898,9 @@ fn stats(app: &mut App, _: StatsParams) -> Result<serde_json::Value, ApiError> {
         "collider_errors": col_errors,
         "joint_errors": joint_errors,
         "rebuilt_from_components": st.rebuilt,
+        "settings": settings,
+        "settings_pending": settings.as_ref().is_some_and(|s| *s != applied),
+        "integration": {"applied": applied, "derived": Settings::derived_json(ip)},
         "timing": timing,
     }))
 }
@@ -926,6 +1012,13 @@ pub(crate) fn register(app: &mut App) {
         "physics.set_gravity",
         spec("physics", "Set world gravity (m/s²); wakes sleeping bodies").mutates().example(json!({"gravity": [0.0, -9.81]})),
         set_gravity,
+    );
+    api.add(
+        "physics.settings",
+        spec("physics", "Read or set physics.Settings (length_unit, solver iterations, CCD substeps, ...); applied at once")
+            .mutates()
+            .example(json!({"length_unit": 0.05, "num_solver_iterations": 8})),
+        settings,
     );
     api.add(
         "physics.joint_motor",

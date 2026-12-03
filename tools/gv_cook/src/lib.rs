@@ -13,6 +13,8 @@
 //!   └─ mass     : CAD volume/COM/inertia (or closed-mesh integrals, or the 2D polygon) + density
 //!   └─ anchors  : hole centres named after the CAD features that cut them, plus cook.toml points
 //!   └─ part     : PartDef → <name>.part.json (with provenance + hashes in `source`)
+//!   └─ prefab   : prefabs/parts/<name>.prefab.json (Transform2D, Visual, RigidBody, Collider,
+//!                 MassProps; vars x/y/rot/z/kind/layer/mask/name; anchors), from the part.json
 //! ```
 //!
 //! Everything below the CLI is deterministic: the same GLB + results JSON + settings give
@@ -27,6 +29,7 @@ pub mod glb;
 pub mod inspect;
 pub mod mass;
 pub mod mesh;
+pub mod prefab;
 pub mod raster;
 
 use std::fmt;

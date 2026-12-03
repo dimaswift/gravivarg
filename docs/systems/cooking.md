@@ -1,8 +1,9 @@
 # Asset cooking: SolidCraft designs → engine parts (`tools/gv_cook`)
 
 `gv_cook` turns parametric SolidCraft designs (`.sc`) into the cooked files the engine loads:
-a render mesh (`.gvmesh`), an exact 2D collider (`.gvcol`) and a part manifest
-(`.part.json`, `gv_assets::PartDef`) with mass, centre of mass, inertia and named anchors.
+a render mesh (`.gvmesh`), an exact 2D collider (`.gvcol`), a part manifest
+(`.part.json`, `gv_assets::PartDef`) with mass, centre of mass, inertia and named anchors, and
+a scene prefab (`.prefab.json`) that spawns the part as a physical, rendered entity.
 It is a native-only tool. The engine never runs it. Cooked outputs are deterministic and
 committed, so a checkout works without SolidCraft installed.
 
@@ -16,11 +17,13 @@ packages/<pkg>/src/parts/<name>.sc  +  <name>.cook.toml  (+ [variants.*])
  └─ mass     CAD exact mass/COM/inertia (or per-body CAD volume + mesh, mesh, polygon)
  └─ anchors  hole centres named after the CAD features that cut them + cook.toml points
  └─ part     PartDef + provenance/hashes → packages/<pkg>/parts/<name>.part.json
+ └─ prefab   from the part.json → packages/<pkg>/prefabs/parts/<name>.prefab.json
 ```
 
 ## Commands
 
 ```sh
+cargo xtask cook                                  # = cargo run -p gv_cook (cook is the default command)
 cargo run -p gv_cook -- cook                      # cook everything that is out of date
 cargo run -p gv_cook -- cook --only spur_gear     # one design (base part + its variants) or one part
 cargo run -p gv_cook -- cook --package core --force   # re-convert even if up to date (cached CAD run)
@@ -32,8 +35,8 @@ cargo run -p gv_cook -- inspect packages/core/colliders/spur_gear.gvcol --json
 
 | command | what it does |
 |---|---|
-| `cook [--package ID] [--only NAME] [--force] [--no-cache] [--json] [--root DIR] [--solidcraft CLI]` | Cooks every `packages/<pkg>/src/parts/*.cook.toml`. Skips parts whose `part.json` records the current `cook_hash` and whose outputs still match their recorded SHA-256. A failing part does not stop the others. Exit 1 if any part failed. `--json` prints a per-part report: status, timings, mesh/collider/mass reports and warnings. |
-| `check [--package ID] [--only NAME] [--json]` | Recomputes the hashes **without SolidCraft**, using the SolidCraft version recorded in each part.json. Then it verifies the output SHA-256, decodes each file and checks its asset paths. Status per part is `ok`, `stale` (with the reason: design, params, settings or converter changed), `missing` or `invalid`. It warns about orphan outputs and about a different installed SolidCraft. Exit 1 unless all are ok. |
+| `[cook] [--package ID] [--only NAME] [--force] [--no-cache] [--json] [--root DIR] [--solidcraft CLI]` | The default command (no command, or options first). Cooks every `packages/<pkg>/src/parts/*.cook.toml`. Skips parts whose `part.json` records the current `cook_hash` and whose outputs still match their recorded SHA-256; their prefab is still (re)written if it is missing or differs (no SolidCraft needed). A failing part does not stop the others. Exit 1 if any part failed. `--json` prints a per-part report: status, timings, mesh/collider/mass reports and warnings. |
+| `check [--package ID] [--only NAME] [--json]` | Recomputes the hashes **without SolidCraft**, using the SolidCraft version recorded in each part.json. Then it verifies the output SHA-256, decodes each file and checks its asset paths. Then it compares the prefab with the one the part.json gives. Status per part is `ok`, `stale` (with the reason: design, params, settings or converter changed, or a prefab that does not match), `missing` (part.json or prefab) or `invalid`. It warns about orphan outputs (meshes, colliders, parts, prefabs) and about a different installed SolidCraft. Exit 1 unless all are ok. |
 | `inspect FILE [--json] [--png OUT] [--lod N] [--size PX]` | Prints stats for a `.gvmesh`, `.gvcol`, `.part.json` or `.glb`: triangles per LOD, aabb, submesh materials, convex parts, vertices, outer loops, holes (each with fitted centre and radius), area, z range, mass, COM, inertia and anchors. `--png` renders an image: for a part, a shaded front view with the collider outline (red) next to the convex parts in distinct colours with anchors (blue crosses). A grey cross marks the origin and the black bar is 10 mm. |
 
 `cargo test -p gv_cook` includes `committed_assets_are_up_to_date`, which runs `check` on the
@@ -67,6 +70,7 @@ SolidCraft works in mm with Z up. The engine uses metres, Y up and Z toward the 
 | `packages/<pkg>/meshes/<part>.gvmesh` | `GVMESH01` followed by postcard `MeshData`: `Vertex{pos, normal}` f32 in metres, u32 indices, `lods[lod][submesh]{first_index, index_count, material}`, aabb. All LODs share one vertex buffer and index into one index buffer. LOD0 comes first. Submeshes are per material, sorted by name. |
 | `packages/<pkg>/colliders/<part>.gvcol` | `GVCOL001` followed by postcard `Collider2D`: `convex_parts` (CCW, metres, part-local XY), `outlines` (outer loops CCW, holes CW), `z_range` (engine z extent or slab), `area` (m², sum of convex parts). |
 | `packages/<pkg>/parts/<part>.part.json` | `PartDef`: `name`, `mesh`/`collider` asset paths (`core:/meshes/<part>.gvmesh`), `mass` (kg), `center_of_mass` (m, part-local XY), `inertia` (kg·m² about Z through the COM), `anchors` (m), `source` (provenance, below). Pretty JSON with keys in declaration order, `source` keys sorted, and a trailing newline. |
+| `packages/<pkg>/prefabs/parts/<part>.prefab.json` | Scene prefab generated from the part.json (see below). Sorted keys, shortest f32 number text, trailing newline. |
 | `.gravivarg/cook-cache/<cli_key>/` | `script.json`, `model.glb`, `results.json` of one SolidCraft run, plus `bodies-<key>.json` body listings. Gitignored and safe to delete. |
 
 `source` in part.json holds: `design`, `design_sha256`, `cook_toml`, `variant`, `params` (the
@@ -76,6 +80,34 @@ cook.toml overrides), `parameters` (every user parameter's resolved `{value, uni
 `density_kg_m3`, `volume_m3` and `collider_layer`. `material_params` maps each material key
 the mesh uses to the glTF PBR factors of its SolidCraft appearance: `base_color` (linear RGBA),
 `metallic`, `roughness` and, when present, `emissive`. The renderer can build materials from it.
+
+### Part prefabs
+
+Every cooked part gets `prefabs/parts/<part>.prefab.json` (a gv_assets prefab, see
+[assets.md](assets.md)). Instantiate it from a scene:
+
+```json
+{"prefab": "core:/prefabs/parts/spur_gear_z12.prefab.json", "name": "pinion",
+ "vars": {"x": 0.0, "y": 0.1, "kind": "dynamic", "layer": 2, "mask": 2},
+ "components": {"render.Visual": {"material": "pm/steel_painted"}}}
+```
+
+| component | value |
+|---|---|
+| `core.Transform2D` | `{pos: ["{{x}}", "{{y}}"], rot: "{{rot}}"}` |
+| `render.Visual` | `{mesh: "<pkg>:/meshes/<part>.gvmesh", z: "{{z}}"}`; materials come from the mesh |
+| `physics.RigidBody` | `{kind: "{{kind}}"}` |
+| `physics.Collider` | `{shape: {asset: {path: "<pkg>:/colliders/<part>.gvcol"}}, layer: "{{layer}}", mask: "{{mask}}"}` (only with a collider) |
+| `physics.MassProps` | `{mass, center, inertia}` from the CAD (replaces the collider-density mass) |
+
+- Vars and defaults: `name` (the part name), `x`, `y`, `rot` = 0, `z` = 0 (render depth
+  offset), `kind` = `"dynamic"`, `layer` = cook.toml `[collider] layer` (default 1), `mask` =
+  `[collider] mask` (default all bits).
+- `"anchors"` and the `"doc"` list the part's anchors in part-local XY metres (the hole centres
+  to use as `physics.Joint` `anchor_a` / `anchor_b`), e.g. `bore [0, 0]`.
+- The prefab is a pure function of the part.json and the collider settings, so it is up to date
+  exactly when the part is, and `check` reports a hand-edited prefab as `stale`. Override fields
+  in scenes (merge patch over the root), not in the file.
 
 ### Hashes, cache, determinism
 
@@ -124,7 +156,8 @@ sagitta_mm = 0.05                # max arc ↔ polyline deviation (holes circums
 simplify_mm = 0.02               # RDP tolerance on boundary runs that are not arcs
 hole_clearance_mm = 0.0          # enlarge circular holes (and concave arcs) by this radius
 slab_mm = [-3.0, 3.0]            # only geometry with engine z in this range (z = -CAD y); default all
-layer = 1                        # collision layer bits (recorded in part.json source.collider_layer)
+layer = 1                        # collision layer bits (part.json source.collider_layer; prefab `layer` var)
+mask = 0xFFFFFFFF                # collision filter bits: the prefab's `mask` default (unset = all; not hashed when unset)
 max_part_vertices = 0            # cap vertices per convex part (0 = no cap)
 arc_tolerance_mm = 0.001         # max vertex distance from a fitted circle to count as an arc
 
@@ -237,9 +270,10 @@ The match is made from `model.faces`, with feature ids mapped to names through
    - anchors sit on the hole centres;
    - the mass is plausible (`mass_source` should be `cad_exact`).
 5. `cargo run -p gv_cook -- check` and `cargo test -p gv_cook`. Then commit the `.sc`, the
-   cook.toml (and the build script), and the cooked `meshes/`, `colliders/` and `parts/`
-   files together.
-6. Reference the part from scenes or scripts as `"<pkg>:/parts/<name>.part.json"`.
+   cook.toml (and the build script), and the cooked `meshes/`, `colliders/`, `parts/` and
+   `prefabs/parts/` files together.
+6. Spawn the part from scenes with `"prefab": "<pkg>:/prefabs/parts/<name>.prefab.json"` (or
+   `scene.spawn` from scripts); the part manifest is `"<pkg>:/parts/<name>.part.json"`.
 
 ## Parts in `packages/core`
 
@@ -281,6 +315,9 @@ The generated script does not use `inspect.measure`: it repeats the B-rep integr
   - `geom`: circle fit, moments, RDP/clean.
   - `mass`: box mass, COM and inertia vs analytic; open mesh falls back to the polygon.
   - `config`: parse, variants, unknown keys and conflicts.
+  - `prefab`: vars, components and anchors of a generated prefab (parsed as a gv_assets
+    `PrefabFile`), shortest-f32 numbers, layer/mask from cook.toml, parts without a collider or
+    mass, and that an unset `mask` keeps the settings hash.
 - **`tests/convert.rs`** (synthetic SolidCraft-like GLBs):
   - axis and unit conversion: aabb, normals, area, z range, mass, COM, inertia;
   - **hole preservation**: the hole centre and every point at r − 1 µm are outside every
@@ -294,7 +331,10 @@ The generated script does not use `inspect.measure`: it repeats the B-rep integr
   - slab selection on a stepped L-shaped part;
   - body selection, anchor and parse errors.
 - **`tests/cook_real.rs`**:
-  - `committed_assets_are_up_to_date`: `check` on the repo; no SolidCraft needed.
+  - `committed_assets_are_up_to_date`: `check` on the repo (including the prefabs); no
+    SolidCraft needed.
+  - `prefabs_follow_part_json`: a deleted or hand-edited prefab is `missing` / `stale`, and
+    `cook` rewrites it without SolidCraft.
   - `cook_real_part_with_solidcraft`: cooks a copy of the crank with the real CLI. It verifies
     CAD-exact mass, three holes, exact anchors and that Ø6.2/Ø4.2 pins fit, and compares bytes
     with the committed files. It also covers up-to-date detection, a stale cook.toml →
@@ -306,7 +346,8 @@ The generated script does not use `inspect.measure`: it repeats the B-rep integr
 - **Not cooked yet:**
   - assemblies and joints (SolidCraft `assembly.*` joints → engine joints with the angle flip);
   - multi-material physics;
-  - collider layers beyond recording `layer` in `source` (`Collider2D` has no layer field).
+  - collider layers in the `.gvcol` itself (`Collider2D` has no layer field): `layer` / `mask`
+    reach physics through the prefab vars.
 - Mesh vertices are f32 (no quantisation): `MeshData` is the contract.
 - Anchors come only from full circular holes along the depth axis, plus explicit points. Slots,
   bosses and non-circular mounts need `[anchors.points]`.

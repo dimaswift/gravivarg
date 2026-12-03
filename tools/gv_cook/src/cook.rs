@@ -1,5 +1,5 @@
 //! `gv_cook cook` / `gv_cook check`: discovery, the SolidCraft run cache, up-to-date checks and
-//! writing the cooked files.
+//! writing the cooked files (mesh, collider, part.json and the part's scene prefab).
 //!
 //! Hashes (all SHA-256 over canonical JSON, recorded in `part.json` → `source`):
 //! - `cli_key` = (design bytes, `[params]`, generated script incl. bodies + quality, SolidCraft
@@ -10,6 +10,7 @@
 use crate::cad::{self, CadData, SolidCraft};
 use crate::config::{CookToml, PartConfig};
 use crate::convert::{ConvertReport, ConvertSettings, convert};
+use crate::prefab::prefab_text;
 use crate::{CONVERTER_VERSION, CookError, GV_COOK_VERSION, Result, canonical_json, json_hash, sha256_hex};
 use gv_assets::PartDef;
 use serde::Serialize;
@@ -388,6 +389,8 @@ fn cook_part(root: &Path, cli: &mut Cli, part: &PartConfig, opts: &Options) -> R
         && recorded("cook_hash").as_deref() == Some(hash.as_str())
         && verify_outputs(part, ex).is_none()
     {
+        // The prefab is derived from the part.json: (re)write it if it is missing or old.
+        write_if_changed(&part.prefab_file(), prefab_text(part, ex).as_bytes(), &mut out.files_written)?;
         return Ok(out);
     }
     let sc = cli.get()?;
@@ -406,6 +409,7 @@ fn cook_part(root: &Path, cli: &mut Cli, part: &PartConfig, opts: &Options) -> R
         write_if_changed(&part.collider_file(), cb, &mut out.files_written)?;
     }
     write_if_changed(&part.part_file(), part_json_text(&conv.part).as_bytes(), &mut out.files_written)?;
+    write_if_changed(&part.prefab_file(), prefab_text(part, &conv.part).as_bytes(), &mut out.files_written)?;
     out.status = "cooked";
     out.warnings = conv.report.warnings.clone();
     out.report = Some(conv.report);
@@ -498,7 +502,18 @@ fn check_part(part: &PartConfig) -> (&'static str, Option<String>) {
     if let Some(e) = verify_outputs(part, &ex) {
         return ("invalid", Some(format!("{e}; run `gv_cook cook --only {} --force`", part.name)));
     }
-    ("ok", None)
+    match std::fs::read_to_string(part.prefab_file()) {
+        Err(_) => ("missing", Some(format!("{} does not exist; run `gv_cook cook --only {}`", part.prefab_file().display(), part.name))),
+        Ok(t) if t != prefab_text(part, &ex) => (
+            "stale",
+            Some(format!(
+                "{} does not match the part.json (edited by hand?); run `gv_cook cook --only {}`",
+                part.prefab_file().display(),
+                part.name
+            )),
+        ),
+        Ok(_) => ("ok", None),
+    }
 }
 
 /// Verify that every cooked asset is up to date (no SolidCraft needed).
@@ -529,7 +544,7 @@ pub fn check(opts: &Options) -> Result<CheckReport> {
     if opts.only.is_none() {
         for pkg in packages(&root)?.iter().filter(|k| opts.package.as_ref().is_none_or(|p| &k.id == p)) {
             let known: BTreeSet<&str> = parts.iter().filter(|p| p.package == pkg.id).map(|p| p.name.as_str()).collect();
-            for (sub, ext) in [("meshes", ".gvmesh"), ("colliders", ".gvcol"), ("parts", ".part.json")] {
+            for (sub, ext) in [("meshes", ".gvmesh"), ("colliders", ".gvcol"), ("parts", ".part.json"), ("prefabs/parts", ".prefab.json")] {
                 for f in read_dir_sorted(&pkg.dir.join(sub)) {
                     let fname = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     if let Some(stem) = fname.strip_suffix(ext)

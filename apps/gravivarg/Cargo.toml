@@ -11,6 +11,7 @@ build = "build.rs"
 gv_core.workspace = true
 gv_engine.workspace = true
 gv_audio.workspace = true
+gv_render.workspace = true
 gv_platform.workspace = true
 log.workspace = true
 serde.workspace = true

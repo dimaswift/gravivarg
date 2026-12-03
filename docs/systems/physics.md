@@ -133,6 +133,31 @@ A joint whose body is missing (entity without physics, despawned body, `a == b`,
 axis) is kept with an error (`physics.joint` → `active: false, error`; `physics.stats.joint_errors`)
 and becomes active as soon as the problem is fixed.
 
+## `physics.Settings` (resource) — rapier integration parameters
+
+A serialized resource (snapshots, state hash) with rapier's names and defaults; `{}` = rapier
+defaults. Set it by NAME (`world.set_resource`, a scene's `"resources"` section, Lua
+`gv.call("world.set_resource", …)`) or with `physics.settings` (validates with hints and applies at
+once). Writes are validated: unknown fields, `length_unit <= 0` and out-of-range counts are rejected.
+
+| field | default | meaning |
+|---|---|---|
+| `length_unit` | 1 | size of a typical object in metres (> 0). Scales every length tolerance: prediction distance 0.02×, allowed penetration 0.005×, max corrective velocity 3×/s, contact-recycle distance 0.05×, sleep threshold 0.05×/s. **Use ~0.05 for centimetre CAD parts**: with 1, gears with 4 mm teeth get contacts predicted 2 cm early, recycled across whole teeth, and slow parts fall asleep (< 0.1 m/s counts as "at rest") |
+| `num_solver_iterations` | 4 | constraint solver iterations per step, 1..=64 (machinery: 8..12) |
+| `num_internal_pgs_iterations` | 1 | PGS sweeps per solver iteration, 1..=16 |
+| `num_internal_stabilization_iterations` | 1 | relax sweeps per solver iteration, 0..=16 |
+| `max_ccd_substeps` | 1 | CCD substeps, 0..=16 (0 disables all CCD) |
+| `warmstart_joints` | false | warm-start joint impulses (stiff joint assemblies converge faster) |
+| `contact_recycling` | true | reuse contacts of pairs that moved less than the recycle distance |
+
+Application: `physics.sync` (Tick 490) copies the resource into the rapier world's
+`IntegrationParameters` whenever they differ (first sync, after an edit, after a restore or JSON
+import, after a rebuild from components) and then wakes every body (sleep thresholds depend on
+`length_unit`). Pure assignments, so it is deterministic. A snapshot taken between an edit and the
+next sync holds both values and continues identically. `physics.stats` reports `settings`,
+`settings_pending` (edited but not yet synced) and `integration {applied, derived}` (the values
+rapier steps with, plus the derived tolerances in metres).
+
 ## Resource and runtime state
 
 - `physics.World` (`PhysicsState`, INSPECT = false): the whole rapier `PhysicsWorld` (bodies,
@@ -193,15 +218,16 @@ current poses (each collider is tested in entity order; ties go to the smaller e
 | `physics.apply_impulse` | yes | `entity`, `impulse` ([0,0], N·s world), `point?` (world; default COM), `angular_impulse?` | `{entity, linvel, angvel}` |
 | `physics.set_velocity` | yes | `entity`, `linvel?`, `angvel?` (at least one) | `{entity, linvel, angvel}` |
 | `physics.set_gravity` | yes | `gravity` (default world `[0, -9.81]`); wakes sleeping bodies | `{gravity, previous}` |
+| `physics.settings` | yes | any `physics.Settings` field (omitted = unchanged), `reset` (false: start from rapier defaults); no field = read | `{settings, previous, changed, derived {prediction_distance, allowed_linear_error, max_corrective_velocity, contact_recycle_distance}}`; applied immediately (syncs) |
 | `physics.joint_motor` | yes | `joint`, `target_vel?`, `target_pos?`, `stiffness?`, `damping?`, `max_force?`, `model?`, `remove` (false) — edits the motor inside the `physics.Joint` component (creating one with defaults) and applies it immediately | same as `physics.joint` |
 | `physics.joint` | no | `joint` | `{joint, kind, a, b, active, error, position, velocity, limits, motor, impulse {motor, limit}, anchors_world, contacts_enabled}`; position = relative angle (revolute) or translation along the axis (prismatic) |
 | `physics.contacts` | no | `entity?` (then it is always `a`), `include_sensors` (true), `limit` (256) | `{contacts: [{a, b, sensor, point, normal (a→b), impulse, points}], count, truncated}` |
 | `physics.body` | no | `entity` | kind, implicit, pos, angle, rot, linvel, angvel, sleeping, enabled, mass, inertia, center_of_mass (world), local_center_of_mass, gravity_scale, damping, ccd, can_sleep, lock_rotation, collider {status ready\|pending\|error\|none, message, handle, sensor, aabb, mass}, mass_props, joints, handles |
-| `physics.stats` | no | — | rapier version, steps, dt, gravity, bodies (+ by kind), awake, sleeping, colliders, joints, contact_pairs, pending_colliders, collider_errors, joint_errors, rebuilt_from_components, timing {step_ms {last, avg, max}, sync_ms, writeback_ms, signals} |
+| `physics.stats` | no | — | rapier version, steps, dt, gravity, bodies (+ by kind), awake, sleeping, colliders, joints, contact_pairs, pending_colliders, collider_errors, joint_errors, rebuilt_from_components, settings, settings_pending, integration {applied, derived}, timing {step_ms {last, avg, max}, sync_ms, writeback_ms, signals} |
 | `physics.debug_shapes` | no | `min?` + `max?` (region), `limit` (4096), `joints` (true) | `{shapes: [{entity, body, sleeping, sensor, outlines: [{type: "circle", center, radius, angle} \| {type: "polyline", points, closed}]}], joints: [{joint, kind, a, b, anchor_a, anchor_b, body_a, body_b}], count, truncated}` (world space; for the render debug overlay) |
 
 Error codes: `INVALID_PARAMS` (bad/unknown fields, zero `dir`, `min > max`, `mask: 0`, nothing to
-change), `NOT_FOUND` (dead entity), `BAD_STATE` (entity without a body, body not created yet,
+change, invalid settings: `data.field` names the field, `data.current` shows the current settings), `NOT_FOUND` (dead entity), `BAD_STATE` (entity without a body, body not created yet,
 impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity without
 `physics.Joint`), `UNSUPPORTED` (motor on a fixed joint).
 
@@ -227,8 +253,81 @@ impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity with
   limit, a convex_parts washer with a hole that one ball falls THROUGH while another rests on it,
   a captive ball inside a falling closed ring, a sensor, a kinematic pusher, plus scripted
   despawns, a teleport, a joint break, a gravity change, an impulse and a motor reversal) for 360
-  ticks; the state hash (components + rapier world + folded signal log) is `81d78cd813b25792`
+  ticks; the state hash (components + rapier world + folded signal log) is `b70fcba87c49c168`
   natively and under wasm/node.
+
+## Showcase
+
+The start scene `core:/scenes/sandbox.scene.json` is a working machine made of cooked SolidCraft
+part prefabs (`core:/prefabs/parts/*`, see cooking.md) and joints. Screenshots are in
+[render.md](render.md#the-start-scene-mechanical-showcase). Lengths below are in mm, with world
+y up.
+
+- **Settings.** `"resources": {"physics.Settings": {"length_unit": 0.05,
+  "num_solver_iterations": 8}}`. The parts are a few centimetres across. With the default
+  `length_unit` 1, the contact tolerances are larger than the 4 mm teeth (see the table above).
+- **Frame.** `frame` is a fixed body at the origin with no collider. Every joint to it puts its
+  `anchor_a` at the axle's world position.
+- **Gear train:**
+  - `motor` is a revolute joint from the frame to the brass `spur_gear_z12` pinion at (−84, 120).
+    Its motor is force-model, `target_vel` 6 rad/s, `max_force` 0.2, `damping` 0.05.
+  - `crank_gear_axle` is a free revolute joint from the frame to the `spur_gear_z32` at (−40, 120).
+  - The centre distance is 44 mm = m·(12+32)/2 with m = 2.
+  - The gears touch only through their involute asset colliders, on layer 2 with mask 2. The
+    pinion starts rotated by π/12 (half a tooth pitch), so one of its teeth sits in a tooth gap
+    of the z32.
+- **Slider-crank:**
+  - A `crank_arm` is welded (`fixed` joint) to the z32 at its axle. The crank radius is 40 mm.
+  - A `perforated_beam_11` con-rod (100 mm between its end holes) is pinned to the crank by
+    `crank_pin` and to the slider by `wrist_pin`.
+  - The `perforated_beam_5` slider runs on the prismatic `slider_rail` (axis x, y = 120). Its
+    limits are ±50 mm around x = 60, so they never engage over the 80 mm stroke (x 20..100).
+  - The linkage parts are on layer 4 with mask 0: they collide with nothing, and the joints
+    carry them.
+- **Script.** `core:/scripts/motor_reverser.lua` sits on the `motor` joint entity. It reverses
+  the motor through `gv.call("physics.joint_motor", …)` every 240 ticks. It also signals `hum`
+  every 60 ticks and `reverse` on each reversal, which the joint's `audio.Emitter` plays.
+- **Loose parts.** A z20 `spur_gear`, a z12 and three perforated beams are dropped from
+  6–20 cm onto the `bench`, a fixed cuboid with friction 0.8 between two stops. They are on
+  layer 1, separate from the machine, with damping overrides so they settle.
+
+**Verified by `cargo test -p gravivarg --test showcase`.** This native test drives a paused
+nogpu engine with the repo packages and the sandbox plugin through `sim.step`. It reads state
+with `physics.body`, `physics.joint`, `physics.stats` and `entity.get`. It checks:
+
+- the scene's settings are applied (`length_unit` 0.05, 8 iterations), with no collider or
+  joint errors;
+- on every tick of 1200:
+  - joint anchors stay < 1 mm apart, and the axles drift < 0.5 mm;
+  - no part moves faster than 1 m/s (no explosion);
+  - the slider stays on its rail (|y − 120| < 0.5) and inside its stroke ± 2;
+- in each 4 s motor phase, from 30 ticks after a reversal until 10 ticks before the next:
+  - the pinion averages the commanded ±6 rad/s within 10 %;
+  - −Δgear/Δpinion = 12/32 within 1 % (no tooth skipping);
+  - the gear counter-rotates;
+- the slider covers the full stroke (both ends within 2 mm) and turns around ≥ 8 times;
+- the script reversed the motor 5 times;
+- the loose parts rest on the bench between the stops (no tunnelling);
+- two runs, and a snapshot restored mid-run, give identical hashes.
+
+A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) shows:
+
+- **Phase averages:** the pinion at ±6 rad/s and the gear at ∓2.25 rad/s (6 × 12/32).
+- **Instantaneous scatter:** tooth impacts spread single samples to 4.6–6.9 rad/s for the
+  pinion and 1.3–2.7 rad/s for the gear.
+- **Joint anchors:** 0.08–0.15 mm apart.
+- **Axle drift:** below 0.08 mm, peaking at the reversals.
+- **Slider:** between x 20.2 and 100 mm.
+
+**Game hashes.** These are nogpu runs of the start scene with the sandbox plugin and no input:
+
+| command | `--ticks=600` | `--ticks=1200` |
+|---|---|---|
+| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `dcacc780f238268a` | `c866354a6d63e514` |
+| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `dcacc780f238268a` | `c866354a6d63e514` |
+
+They change whenever the scene, the cooked parts, the scripts or the simulation change. They
+are recorded here, not asserted by a test; the engine e2e goldens use no packages.
 
 ## Performance
 
@@ -252,9 +351,10 @@ per tick, not for thousands. Snapshots are ≈ 1.3 KiB per body.
 
 | command | what |
 |---|---|
-| `cargo test -p gv_physics` | 26 API/behaviour tests (`tests/api.rs`) + 7 determinism tests (`tests/determinism.rs`) |
+| `cargo test -p gv_physics` | 28 API/behaviour tests (`tests/api.rs`) + 7 determinism tests (`tests/determinism.rs`) |
 | `cargo wtest -p gv_physics` | the same under wasm32/node; the golden hash must match |
 | `cargo test -p gv_physics --test perf --release -- --ignored --nocapture` | perf numbers above |
+| `cargo test -p gravivarg --test showcase` | the start scene as a machine over 1200 ticks (see Showcase); native only |
 
 Covered: documented defaults of minimal JSON, component validation, rest/sleep, teleport via
 `entity.patch` on `core.Transform2D`, non-finite transforms, Velocity read/write, MassProps
@@ -280,8 +380,9 @@ rebuilds from components.
 - Only impulse joints (no multibody joints), no joint springs other than the motor's servo, no
   rope/distance joint, no one-way platforms or contact modification hooks, no character
   controller, no per-collider contact-force events.
-- Integration parameters (solver iterations, prediction distance, CCD substeps) use rapier
-  defaults and are not exposed.
+- Only the integration parameters listed in `physics.Settings` are exposed; contact softness,
+  prediction distance and the other tolerances follow `length_unit` (rapier's normalized
+  defaults).
 - A compact JSON import (`physics.World` = `"<opaque>"`) rebuilds the world from components:
   bodies keep pose/velocity (where a Velocity component exists), but contacts, joint warm-start,
   sleeping state and a non-default gravity are lost (see Integration).

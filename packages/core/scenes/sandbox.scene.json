@@ -1,12 +1,127 @@
 {
   "format": "gv-scene/1",
-  "doc": "Default start scene: an origin marker, markers placed via the marker prefab, and a pair.",
+  "doc": "Showcase (start scene): a motorised brass z12 pinion meshes with a z32 steel gear through their real involute colliders (centre distance module*(12+32)/2 = 44 mm, gear layer 2); a crank arm welded to the z32 drives a perforated-beam con-rod and a slider on a prismatic rail (slider-crank, stroke 80 mm). A script reverses the motor every 4 s; loose parts are dropped on the bench. All parts are cooked SolidCraft prefabs (core:/prefabs/parts). Lengths in metres; physics.Settings.length_unit 0.05 suits these centimetre parts.",
+  "resources": {
+    "physics.Settings": { "length_unit": 0.05, "num_solver_iterations": 8 }
+  },
   "entities": [
-    { "name": "origin", "components": { "core.Transform2D": { "pos": [0.0, 0.0] } } },
-    { "prefab": "/prefabs/marker.prefab.json", "name": "left", "vars": { "x": -4.0, "y": 0.5 } },
-    { "prefab": "/prefabs/marker.prefab.json", "name": "right", "vars": { "x": 4.0, "y": 0.5 } },
-    { "prefab": "/prefabs/marker.prefab.json", "name": "top", "vars": { "y": 3.0 },
-      "components": { "core.Transform2D": { "rot": 0.25 } } },
-    { "prefab": "/prefabs/pair.prefab.json", "vars": { "label": "pair", "gap": 2.0 } }
+    { "name": "bench",
+      "components": {
+        "core.Transform2D": { "pos": [0.0, -0.01] },
+        "physics.RigidBody": { "kind": "fixed" },
+        "physics.Collider": { "shape": { "cuboid": { "half_extents": [0.26, 0.01] } }, "friction": 0.8, "layer": 1, "mask": 1 },
+        "render.Visual": { "mesh": "builtin:/prim/box?w=0.52&h=0.02&d=0.06&bevel=0.002", "material": "pm/wood" } } },
+    { "name": "stop_left",
+      "components": {
+        "core.Transform2D": { "pos": [-0.25, 0.03] },
+        "physics.RigidBody": { "kind": "fixed" },
+        "physics.Collider": { "shape": { "cuboid": { "half_extents": [0.01, 0.03] } }, "layer": 1, "mask": 1 },
+        "render.Visual": { "mesh": "builtin:/prim/box?w=0.02&h=0.06&d=0.06&bevel=0.002", "material": "pm/wood" } } },
+    { "name": "stop_right",
+      "components": {
+        "core.Transform2D": { "pos": [0.25, 0.03] },
+        "physics.RigidBody": { "kind": "fixed" },
+        "physics.Collider": { "shape": { "cuboid": { "half_extents": [0.01, 0.03] } }, "layer": 1, "mask": 1 },
+        "render.Visual": { "mesh": "builtin:/prim/box?w=0.02&h=0.06&d=0.06&bevel=0.002", "material": "pm/wood" } } },
+
+    { "name": "frame",
+      "components": {
+        "core.Transform2D": { "pos": [0.0, 0.0] },
+        "physics.RigidBody": { "kind": "fixed" },
+        "render.Visual": { "mesh": "builtin:/prim/plate?w=0.27&h=0.14&t=0.004&holes=9x4&hole_r=0.003",
+                           "material": "pm/aluminium", "offset": [0.013, 0.12], "z": -0.006 } } },
+    { "name": "post_left",
+      "components": {
+        "core.Transform2D": { "pos": [-0.09, 0.025] },
+        "render.Visual": { "mesh": "builtin:/prim/box?w=0.012&h=0.05&d=0.012&bevel=0.001", "material": "pm/steel_brushed", "z": -0.006 } } },
+    { "name": "post_right",
+      "components": {
+        "core.Transform2D": { "pos": [0.115, 0.025] },
+        "render.Visual": { "mesh": "builtin:/prim/box?w=0.012&h=0.05&d=0.012&bevel=0.001", "material": "pm/steel_brushed", "z": -0.006 } } },
+    { "name": "axle_pinion",
+      "components": {
+        "core.Transform2D": { "pos": [-0.084, 0.12] },
+        "render.Visual": { "mesh": "builtin:/prim/cylinder?r=0.004&h=0.016&seg=24&bevel=0.0005", "material": "pm/steel_brushed", "z": 0.0 } } },
+    { "name": "axle_crank",
+      "components": {
+        "core.Transform2D": { "pos": [-0.04, 0.12] },
+        "render.Visual": { "mesh": "builtin:/prim/cylinder?r=0.004&h=0.02&seg=24&bevel=0.0005", "material": "pm/steel_brushed", "z": 0.002 } } },
+    { "name": "rail_top",
+      "components": {
+        "core.Transform2D": { "pos": [0.07, 0.1265] },
+        "render.Visual": { "mesh": "builtin:/prim/box?w=0.15&h=0.003&d=0.004&bevel=0.0005", "material": "pm/steel_cast", "z": 0.0055 } } },
+    { "name": "rail_bottom",
+      "components": {
+        "core.Transform2D": { "pos": [0.07, 0.1135] },
+        "render.Visual": { "mesh": "builtin:/prim/box?w=0.15&h=0.003&d=0.004&bevel=0.0005", "material": "pm/steel_cast", "z": 0.0055 } } },
+
+    { "prefab": "core:/prefabs/parts/spur_gear_z12.prefab.json", "name": "pinion",
+      "vars": { "x": -0.084, "y": 0.12, "rot": 0.2617994, "layer": 2, "mask": 2 },
+      "components": { "render.Visual": { "material": "pm/brass" } } },
+    { "prefab": "core:/prefabs/parts/spur_gear_z32.prefab.json", "name": "crank_gear",
+      "vars": { "x": -0.04, "y": 0.12, "layer": 2, "mask": 2 } },
+    { "prefab": "core:/prefabs/parts/crank_arm.prefab.json", "name": "crank",
+      "vars": { "x": -0.04, "y": 0.12, "z": 0.0055, "layer": 4, "mask": 0 } },
+    { "prefab": "core:/prefabs/parts/perforated_beam_11.prefab.json", "name": "conrod",
+      "vars": { "x": 0.05, "y": 0.12, "z": 0.0095, "layer": 4, "mask": 0 },
+      "components": { "render.Visual": { "material": "pm/aluminium" } } },
+    { "prefab": "core:/prefabs/parts/perforated_beam_5.prefab.json", "name": "slider",
+      "vars": { "x": 0.1, "y": 0.12, "z": 0.0055, "layer": 4, "mask": 0 },
+      "components": { "render.Visual": { "material": "pm/copper" } } },
+
+    { "name": "motor",
+      "components": {
+        "physics.Joint": { "a": "@frame", "b": "@pinion",
+          "kind": { "revolute": { "anchor_a": [-0.084, 0.12], "anchor_b": [0.0, 0.0],
+                                  "motor": { "target_vel": 6.0, "damping": 0.05, "max_force": 0.2, "model": "force" } } } },
+        "script.Script": { "src": "core:/scripts/motor_reverser.lua", "vars": { "speed": 6.0, "period": 240, "hum_every": 60 } },
+        "audio.Emitter": { "sounds": { "hum": "synth:motor?rpm=1500&teeth=12&load=0.4&gain=0.5",
+                                        "reverse": "synth:clank?freq=380&decay=0.3" },
+                           "volume": 0.5 } } },
+    { "name": "crank_gear_axle",
+      "components": {
+        "physics.Joint": { "a": "@frame", "b": "@crank_gear",
+          "kind": { "revolute": { "anchor_a": [-0.04, 0.12], "anchor_b": [0.0, 0.0] } } } } },
+    { "name": "crank_weld",
+      "components": {
+        "physics.Joint": { "a": "@crank_gear", "b": "@crank", "kind": { "fixed": { "anchor_a": [0.0, 0.0], "anchor_b": [0.0, 0.0] } } } } },
+    { "name": "crank_pin",
+      "components": {
+        "physics.Joint": { "a": "@crank", "b": "@conrod", "kind": { "revolute": { "anchor_a": [0.04, 0.0], "anchor_b": [-0.05, 0.0] } } } } },
+    { "name": "wrist_pin",
+      "components": {
+        "physics.Joint": { "a": "@conrod", "b": "@slider", "kind": { "revolute": { "anchor_a": [0.05, 0.0], "anchor_b": [0.0, 0.0] } } } } },
+    { "name": "slider_rail",
+      "components": {
+        "physics.Joint": { "a": "@frame", "b": "@slider",
+          "kind": { "prismatic": { "axis": [1.0, 0.0], "anchor_a": [0.06, 0.12], "anchor_b": [0.0, 0.0], "limits": [-0.05, 0.05] } } } } },
+
+    { "prefab": "core:/prefabs/parts/spur_gear.prefab.json", "name": "loose_gear",
+      "vars": { "x": -0.205, "y": 0.06, "rot": 0.2 },
+      "components": { "physics.RigidBody": { "angular_damping": 1.5, "linear_damping": 0.2 } } },
+    { "prefab": "core:/prefabs/parts/perforated_beam.prefab.json", "name": "loose_beam",
+      "vars": { "x": -0.155, "y": 0.11, "rot": 0.5 },
+      "components": { "physics.RigidBody": { "angular_damping": 0.5 }, "render.Visual": { "material": "pm/aluminium" } } },
+    { "prefab": "core:/prefabs/parts/perforated_beam_5.prefab.json", "name": "loose_beam_5",
+      "vars": { "x": 0.165, "y": 0.08, "rot": -0.3 },
+      "components": { "physics.RigidBody": { "angular_damping": 0.5 }, "render.Visual": { "material": "pm/aluminium" } } },
+    { "prefab": "core:/prefabs/parts/spur_gear_z12.prefab.json", "name": "loose_pinion",
+      "vars": { "x": 0.215, "y": 0.16 },
+      "components": { "physics.RigidBody": { "angular_damping": 1.5, "linear_damping": 0.2 }, "render.Visual": { "material": "pm/brass" } } },
+    { "prefab": "core:/prefabs/parts/perforated_beam_11.prefab.json", "name": "loose_beam_11",
+      "vars": { "x": 0.17, "y": 0.2, "rot": 0.35 },
+      "components": { "physics.RigidBody": { "angular_damping": 0.5 }, "render.Visual": { "material": "pm/aluminium" } } },
+
+    { "name": "camera",
+      "components": {
+        "core.Transform2D": { "pos": [0.0, 0.11] },
+        "render.Camera": { "projection": { "perspective": { "fov_y": 0.6 } }, "position": [0.0, 0.17, 0.45], "target": [0.0, 0.1, 0.0] },
+        "audio.Listener": { "range": 5.0, "inner": 1.0, "pan_width": 0.5 } } },
+    { "name": "key_light",
+      "components": { "render.Light": { "kind": { "directional": { "dir": [0.42, -0.62, -0.66] } },
+                                        "color": [1.0, 0.95, 0.88], "intensity": 3.2, "cast_shadows": true } } },
+    { "name": "fill_light",
+      "components": { "render.Light": { "kind": { "directional": { "dir": [-0.75, -0.2, -0.62] } },
+                                        "color": [0.72, 0.82, 1.0], "intensity": 0.9 } } }
   ]
 }

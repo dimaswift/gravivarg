@@ -225,6 +225,39 @@ The output is top-left-first RGBA8 (tested).
 
 Errors also complete the token: an invalid size, or an unwritable path with a hint.
 
+## The start scene (mechanical showcase)
+
+`core:/scenes/sandbox.scene.json` is the game's start scene and the reference for what the
+renderer is meant to show. It is a working machine built from cooked SolidCraft part prefabs
+(physics and verification: [physics.md "Showcase"](physics.md#showcase)).
+
+![Showcase: brass z12 pinion driving a z32 gear, crank, beam con-rod and copper slider on an aluminium frame; loose parts on a wooden bench](../img/showcase_overview.png)
+
+![Close-up of the gear mesh and the slider-crank](../img/showcase_mechanism.png)
+
+- **All in data.** The scene holds:
+  - a perspective `render.Camera` (`fov_y` 0.6, at [0, 0.17, 0.45], looking at [0, 0.1, 0]);
+  - a warm directional key light with `cast_shadows` (intensity 3.2) and a cool fill light
+    (0.9);
+  - material presets per part (`pm/brass`, `pm/aluminium`, `pm/copper`, `pm/wood`,
+    `pm/steel_*`);
+  - `builtin:/prim/plate|box|cylinder` primitives for the perforated frame plate, the posts,
+    axles and slider rails.
+
+  Depth is ordered by `render.Visual.z`: the plate is at −6 mm, the gears at 0, the crank and
+  slider at +5.5 mm, and the con-rod at +9.5 mm.
+- **Centimetre scale.** The sandbox plugin (apps/gravivarg) calls
+  `render.settings {"backdrop_z": -0.04, "grid_spacing": 0.05}` at startup. With the default
+  backdrop, 0.6 m behind the parts, the shadows of 5 cm parts land far off-screen.
+- **How the images were made:**
+  - The overview is `cargo run -p gravivarg -- --mode=headless --ticks=600 --audio=off
+    --screenshot=docs/img/showcase_overview.png` (1280×720).
+  - The close-up is the same scene at tick 330 with the camera at [0.06, 0.2, 0.25] looking at
+    [0.012, 0.12, 0]. It was rendered from a copy of the scene in a throwaway package:
+    `--packages=packages,<dir> --scene=<pkg>:/scenes/<copy>.scene.json`.
+- These images are documentation, not goldens. Pixel tests stay in gv_gfx. The machine's
+  behaviour is tested through the API in `apps/gravivarg/tests/showcase.rs`.
+
 ## Determinism notes
 
 - Only `render.Visual`, `render.Camera` and `render.Light` are simulation state. They are
@@ -325,3 +358,6 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
   - The maximum offscreen size is 8192².
 - **Windowed screenshots** re-render offscreen after the swapchain frame (one extra
   `sg::commit` per request).
+- **Cooked beam meshes name an unknown material.** The perforated beam meshes bake SolidCraft's
+  appearance name `pm/aluminum_anodized`, which is not a preset. They draw with the magenta
+  fallback unless `render.Visual.material` overrides it; the showcase uses `pm/aluminium`.

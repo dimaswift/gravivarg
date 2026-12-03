@@ -2,10 +2,10 @@
 //! atomicity, in-tick use, and a golden state hash that must match natively and in wasm.
 mod common;
 use common::*;
-use gv_core::{App, Component, Entity, JsonSchema, Stage, Transform2D, codes, json};
+use gv_core::{App, Component, Entity, JsonSchema, Resource, Stage, Transform2D, codes, json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 /// A test component holding entity references (core has none).
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -176,6 +176,156 @@ fn scene_failures_leave_the_world_unchanged() {
     assert_eq!(app.world.get::<Link>(linked).unwrap().target, anchor);
 }
 
+/// A JSON-settable test resource: nested map (merge patch), an entity reference ("@name").
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Tuning {
+    gain: f32,
+    #[serde(default)]
+    focus: Option<Entity>,
+    #[serde(default)]
+    tags: BTreeMap<String, f32>,
+    #[serde(default)]
+    mode: String,
+}
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning { gain: 1.0, focus: None, tags: BTreeMap::from([("a".into(), 1.0), ("b".into(), 2.0)]), mode: "idle".into() }
+    }
+}
+impl Resource for Tuning {
+    const NAME: &'static str = "test.Tuning";
+}
+/// Sorts after test.Tuning: a failure here must roll test.Tuning back.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+struct Zeta {
+    level: u32,
+}
+impl Resource for Zeta {
+    const NAME: &'static str = "test.Zeta";
+}
+/// Opaque (not JSON-settable), like the rapier world.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+struct Blob {
+    bytes: Vec<u8>,
+}
+impl Resource for Blob {
+    const NAME: &'static str = "test.Blob";
+    const INSPECT: bool = false;
+}
+
+fn with_resources(mut app: App) -> App {
+    app.world.register_resource::<Tuning>("test: tuning");
+    app.world.register_resource::<Zeta>("test: zeta");
+    app.world.register_resource::<Blob>("test: opaque blob");
+    app
+}
+fn tuning(app: &App) -> Tuning {
+    app.world.resource::<Tuning>().clone()
+}
+
+#[test]
+fn scene_resources_are_merge_patched_atomically_and_saved() {
+    let root = tmp_dir("scene_resources");
+    let d = package(&root, "game", "1.0.0", "");
+    let cam = json!([{"name": "cam", "components": {"core.Transform2D": {"pos": [1, 2]}}}]);
+    let scene = |res: Value, ents: Value| json!({"format": "gv-scene/1", "resources": res, "entities": ents}).to_string();
+    write(
+        &d,
+        "scenes/res.scene.json",
+        scene(json!({"test.Tuning": {"gain": 2.5, "focus": "@cam", "tags": {"b": null, "c": 3}}}), cam.clone()),
+    );
+    write(&d, "scenes/set.scene.json", scene(json!({"test.Tuning": {"gain": 2.5, "focus": "@cam", "tags": {"c": 3}}}), cam.clone()));
+    write(&d, "scenes/two.scene.json", scene(json!({"test.Zeta": {"level": 7}, "test.Tuning": {"mode": "run"}}), json!([])));
+    write(&d, "scenes/unknown.scene.json", scene(json!({"test.Tunnig": {"gain": 3}}), json!([{"name": "x"}])));
+    write(&d, "scenes/opaque.scene.json", scene(json!({"test.Blob": {"bytes": [1]}}), json!([{"name": "x"}])));
+    write(
+        &d,
+        "scenes/badvalue.scene.json",
+        scene(json!({"test.Tuning": {"gain": 9}, "test.Zeta": {"level": "high"}}), json!([{"name": "x"}])),
+    );
+    write(&d, "scenes/unresolved.scene.json", scene(json!({"test.Tuning": {"gain": 9, "focus": "@ghost"}}), json!([{"name": "x"}])));
+    write(&d, "scenes/world_ref.scene.json", scene(json!({"test.Tuning": {"focus": "@anchor"}}), json!([])));
+    write(&d, "scenes/notobject.scene.json", r#"{"resources": [1], "entities": []}"#);
+
+    // Merge patch onto the current value: set, delete (null), add; untouched fields stay.
+    let mut app = with_resources(app_with(vec![root.clone()]));
+    let r = app.call("scene.load", json!({"path": "/scenes/res.scene.json"})).unwrap();
+    assert_eq!(r["resources"], json!(["test.Tuning"]), "{r:#}");
+    let t = tuning(&app);
+    assert_eq!(t.gain, 2.5);
+    assert_eq!(t.focus, Some(find(&app, "cam")), "'@name' resolves to the scene's entity");
+    assert_eq!(t.tags, BTreeMap::from([("a".into(), 1.0), ("c".into(), 3.0)]));
+    assert_eq!(t.mode, "idle");
+    // Several resources (applied in NAME order); a scene without resources reports none.
+    let r = app.call("scene.load", json!({"path": "/scenes/two.scene.json"})).unwrap();
+    assert_eq!(r["resources"], json!(["test.Tuning", "test.Zeta"]));
+    assert_eq!(app.world.resource::<Zeta>().level, 7);
+    assert_eq!(tuning(&app).mode, "run");
+    assert_eq!(tuning(&app).gain, 2.5, "a later patch keeps earlier values");
+
+    // Failures leave entities AND resources exactly as they were (also with clear).
+    let anchor = app.world.spawn_named("anchor");
+    // (Entity generations may advance on failure, so the state hash is not compared.)
+    let (before, zeta, count) = (tuning(&app), app.world.resource::<Zeta>().clone(), app.world.entity_count());
+    for (file, needle) in [
+        ("unknown", "test.Tunnig"),
+        ("opaque", "opaque"),
+        ("badvalue", "test.Zeta"),
+        ("unresolved", "@ghost"),
+        ("notobject", "not a scene"),
+    ] {
+        for clear in [false, true] {
+            let e = app.call("scene.load", json!({"path": format!("/scenes/{file}.scene.json"), "clear": clear})).unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{file}: {e:?}");
+            assert!(e.message.contains(needle), "{file}: {e:?}");
+            assert!(e.data["hint"].is_string(), "{file}: {e:?}");
+            assert_eq!(app.world.entity_count(), count, "{file} (clear={clear}) left entities behind");
+            assert_eq!(tuning(&app), before, "{file} (clear={clear}) changed test.Tuning");
+            assert_eq!(*app.world.resource::<Zeta>(), zeta, "{file} (clear={clear}) changed test.Zeta");
+        }
+    }
+    let e = app.call("scene.load", json!({"path": "/scenes/unknown.scene.json"})).unwrap_err();
+    assert!(e.data["similar"].as_array().unwrap().iter().any(|s| s == "test.Tuning"), "{e:?}");
+    let e = app.call("scene.load", json!({"path": "/scenes/badvalue.scene.json"})).unwrap_err();
+    assert_eq!(e.data["resource"], "test.Zeta", "{e:?}");
+
+    // References may target uniquely named world entities, but not the ones being cleared.
+    app.call("scene.load", json!({"path": "/scenes/world_ref.scene.json"})).unwrap();
+    assert_eq!(tuning(&app).focus, Some(anchor));
+    let e = app.call("scene.load", json!({"path": "/scenes/world_ref.scene.json", "clear": true})).unwrap_err();
+    assert!(e.message.contains("@anchor"), "{e:?}");
+    assert!(app.world.is_alive(anchor));
+    // A successful clear load sets the resource and replaces the entities.
+    let r = app.call("scene.load", json!({"path": "/scenes/res.scene.json", "clear": true})).unwrap();
+    assert_eq!(r["cleared"], json!(count));
+    assert_eq!(app.world.entity_count(), 1);
+    assert_eq!(tuning(&app).focus, Some(find(&app, "cam")));
+
+    // scene.save includes chosen resources (full value, entity refs as "@name") and round-trips.
+    // (A saved value is a merge patch too: map keys deleted since the default would come back.)
+    let mut app = with_resources(app_with(vec![root.clone()]));
+    app.call("scene.load", json!({"path": "/scenes/set.scene.json"})).unwrap();
+    let hash_loaded = app.state_hash();
+    let r = app.call("scene.save", json!({"path": "game:/scenes/out.scene.json", "dry_run": true})).unwrap();
+    assert!(r["scene"].get("resources").is_none(), "no resources unless asked: {r:#}");
+    let r = app.call("scene.save", json!({"path": "game:/scenes/out.scene.json", "resources": ["test.Tuning"]})).unwrap();
+    assert_eq!(r["written"], true);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(root.join("game/scenes/out.scene.json")).unwrap()).unwrap();
+    assert_eq!(saved["resources"]["test.Tuning"]["focus"], "@cam", "{saved:#}");
+    assert_eq!(saved["resources"]["test.Tuning"]["gain"], json!(2.5));
+    let mut app2 = with_resources(app_with(vec![root.clone()]));
+    app2.call("scene.load", json!({"path": "game:/scenes/out.scene.json"})).unwrap();
+    assert_eq!(tuning(&app2), tuning(&app));
+    assert_eq!(app2.state_hash(), hash_loaded, "save -> load reproduces entities and resources");
+    let e = app.call("scene.save", json!({"path": "game:/scenes/x.scene.json", "resources": ["test.Tunig"], "dry_run": true})).unwrap_err();
+    assert_eq!(e.code, codes::INVALID_PARAMS);
+    assert!(e.data["similar"].as_array().unwrap().iter().any(|s| s == "test.Tuning"), "{e:?}");
+    let e = app.call("scene.save", json!({"path": "game:/scenes/x.scene.json", "resources": ["test.Blob"], "dry_run": true})).unwrap_err();
+    assert!(e.message.contains("opaque") && e.data["hint"].is_string(), "{e:?}");
+}
+
 #[test]
 fn prefab_vars_placement_and_nesting() {
     let root = tmp_dir("prefabs");
@@ -241,17 +391,34 @@ fn prefab_vars_placement_and_nesting() {
     assert_eq!(app.world.entity_count(), count);
 }
 
+/// The former start scene (core components and core prefabs only), now test content: the repo
+/// start scene is the mechanical showcase, which needs the physics/render/audio/script plugins.
+const PLAIN_SCENE: &str = r#"{"format": "gv-scene/1", "entities": [
+  {"name": "origin", "components": {"core.Transform2D": {"pos": [0.0, 0.0]}}},
+  {"prefab": "/prefabs/marker.prefab.json", "name": "left", "vars": {"x": -4.0, "y": 0.5}},
+  {"prefab": "/prefabs/marker.prefab.json", "name": "right", "vars": {"x": 4.0, "y": 0.5}},
+  {"prefab": "/prefabs/marker.prefab.json", "name": "top", "vars": {"y": 3.0}, "components": {"core.Transform2D": {"rot": 0.25}}},
+  {"prefab": "/prefabs/pair.prefab.json", "vars": {"label": "pair", "gap": 2.0}}]}"#;
+
+/// The repo packages plus an "extra" package with `/scenes/plain.scene.json`.
+fn plain_roots(name: &str) -> Vec<std::path::PathBuf> {
+    let root = tmp_dir(name);
+    let d = package(&root, "extra", "1.0.0", "[dependencies]\ncore = \"*\"\n");
+    write(&d, "scenes/plain.scene.json", PLAIN_SCENE);
+    vec![repo_packages(), root]
+}
+
 #[test]
 fn prefabs_spawn_inside_ticks_scenes_do_not() {
-    let mut app = app_with(vec![repo_packages()]);
+    let mut app = app_with(plain_roots("in_tick"));
     let results: Rc<RefCell<Vec<Result<Value, gv_core::ApiError>>>> = Rc::default();
     let out = results.clone();
     app.add_system(Stage::Tick, "test.spawner", 100, move |app| {
         if app.world.tick == 2 {
             out.borrow_mut()
                 .push(app.call("scene.spawn", json!({"prefab": "/prefabs/marker.prefab.json", "vars": {"label": "from_tick"}})));
-            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/sandbox.scene.json"})));
-            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/sandbox.scene.json", "clear": true})));
+            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/plain.scene.json"})));
+            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/plain.scene.json", "clear": true})));
             out.borrow_mut().push(app.call("assets.enable_package", json!({"id": "test_mod"})));
         }
     });
@@ -267,12 +434,12 @@ fn prefabs_spawn_inside_ticks_scenes_do_not() {
     find(&app, "from_tick");
 
     // Once requested (loaded) outside the tick, a scene can be instantiated from inside one.
-    app.call("assets.request", json!({"path": "/scenes/sandbox.scene.json", "priority": "critical", "wait": true})).unwrap();
+    app.call("assets.request", json!({"path": "/scenes/plain.scene.json", "priority": "critical", "wait": true})).unwrap();
     results.borrow_mut().clear();
     let out = results.clone();
     app.add_system(Stage::Tick, "test.loader", 100, move |app| {
         if app.world.tick == 5 {
-            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/sandbox.scene.json"})));
+            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/plain.scene.json"})));
         }
     });
     app.step(2);
@@ -285,7 +452,16 @@ fn scene_list_and_start_scene() {
     let l = app.call("scene.list", json!({})).unwrap();
     assert_eq!(l["start_scene"], "core:/scenes/sandbox.scene.json");
     let prefabs: Vec<&str> = l["prefabs"].as_array().unwrap().iter().map(|p| p["path"].as_str().unwrap()).collect();
-    assert_eq!(prefabs, ["/prefabs/marker.prefab.json", "/prefabs/pair.prefab.json"]);
+    assert_eq!(prefabs[..2], ["/prefabs/marker.prefab.json", "/prefabs/pair.prefab.json"]);
+    // gv_cook writes one prefab per cooked part (they parse as prefabs; spawning them needs the
+    // physics and render plugins).
+    for part in ["crank_arm", "perforated_beam_11", "spur_gear_z12", "spur_gear_z32"] {
+        let p = format!("/prefabs/parts/{part}.prefab.json");
+        assert!(prefabs.contains(&p.as_str()), "{prefabs:?}");
+        let text = std::fs::read_to_string(repo_packages().join("core").join(&p[1..])).unwrap();
+        let pf: gv_assets::scene::PrefabFile = serde_json::from_str(&text).unwrap();
+        assert!(pf.components.contains_key("physics.MassProps") && !pf.anchors.is_empty(), "{p}");
+    }
     assert_eq!(l["pending_loads"], json!([]));
     let l = app.call("scene.list", json!({"prefix": "core:/scenes/"})).unwrap();
     assert_eq!(l["scenes"][0]["path"], "core:/scenes/sandbox.scene.json");
@@ -343,16 +519,39 @@ fn golden_scene_state_hash_matches_across_platforms() {
 }
 const GOLDEN: &str = "e53979676a93ae4a";
 
+/// The repo start scene (the mechanical showcase) is valid data: it parses, sets physics.Settings,
+/// and every prefab it uses resolves. Without the physics plugin its load fails atomically.
+/// (apps/gravivarg/tests/showcase.rs runs it as a machine.)
 #[test]
-fn repo_start_scene_loads() {
+fn repo_start_scene_is_valid_and_needs_its_plugins() {
     let mut app = app_with(vec![repo_packages()]);
     let start = app.world.runtime::<gv_assets::Assets>().unwrap().start_scene().unwrap();
-    let r = app.call("scene.load", json!({"path": start})).unwrap();
+    assert_eq!(start, "core:/scenes/sandbox.scene.json");
+    let text = std::fs::read_to_string(repo_packages().join("core/scenes/sandbox.scene.json")).unwrap();
+    let scene: gv_assets::scene::SceneFile = serde_json::from_str(&text).unwrap();
+    assert_eq!(scene.resources["physics.Settings"]["length_unit"], json!(0.05), "centimetre parts");
+    let prefabs: Vec<&String> = scene.entities.iter().filter_map(|e| e.prefab.as_ref()).collect();
+    assert!(prefabs.len() >= 5, "{prefabs:?}");
+    for p in prefabs {
+        let info = app.call("assets.info", json!({"path": p})).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(info["resolution"]["canonical"].as_str().unwrap().starts_with("core:/prefabs/parts/"), "{info:#}");
+    }
+    let count = app.world.entity_count();
+    let e = app.call("scene.load", json!({"path": start})).unwrap_err();
+    assert_eq!(e.code, codes::INVALID_PARAMS);
+    assert!(e.message.contains("physics.Settings"), "resources are checked first: {e:?}");
+    assert_eq!(app.world.entity_count(), count);
+}
+
+#[test]
+fn overridden_prefabs_apply_to_scenes() {
+    let mut app = app_with(plain_roots("overrides"));
+    let r = app.call("scene.load", json!({"path": "/scenes/plain.scene.json"})).unwrap();
     assert_eq!(r["count"], 6, "{r:#}");
     assert!(near(pos(&app, "pair_end"), [2.0, 0.0]));
     // With test_mod enabled the same scene picks up the overridden prefabs.
     app.call("assets.enable_package", json!({"id": "test_mod"})).unwrap();
-    let r = app.call("scene.load", json!({"path": "/scenes/sandbox.scene.json", "clear": true})).unwrap();
+    let r = app.call("scene.load", json!({"path": "/scenes/plain.scene.json", "clear": true})).unwrap();
     assert_eq!(r["cleared"], 6);
     assert!(near(pos(&app, "pair_end"), [2.0, 0.0]), "gap var given explicitly");
     assert!((app.world.get::<Transform2D>(find(&app, "left")).unwrap().rot - 0.1).abs() < 1e-7, "test_mod marker tilts");

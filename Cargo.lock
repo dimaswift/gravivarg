@@ -504,6 +504,7 @@ dependencies = [
  "gv_core",
  "gv_engine",
  "gv_platform",
+ "gv_render",
  "log",
  "schemars",
  "serde",
