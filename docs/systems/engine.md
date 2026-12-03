@@ -64,7 +64,9 @@ env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_CONTROL_URL, GV_CONTROL_TOKEN (ex
 control.pump        gv_control::Hub::pump; while paused it keeps serving queued requests for up to 4 ms
 quit check          engine.quit / window close
 startup             app.startup() (first frame only), then --scene via scene.load {"path": …}
-loading gate        Assets::sim_pending() > 0 → no ticks; Frame stage only; accumulator reset
+loading gate        app.loading_total() > 0 (every gate: "assets" mount/critical loads/scenes,
+                    "boot" content not applied yet, game gates) → no ticks; Frame stage only;
+                    accumulator reset; engine.wait_ready waiters answered or timed out
 update              real time: app.update(real_dt) → 0..N fixed ticks + Frame
                     fast: up to 64 ticks (stops at the target, a pause, or a new critical load) + Frame
 exit checks         quit, --ticks reached, --exit-after, panic with no agent
@@ -150,7 +152,8 @@ keys they are written `"mouse_left"` and so on.
 | `input.set_mouse` | mutates | at most one of `screen [0..1]` / `world [m]`, plus `buttons?` and `wheel?` | At least one field is required. `buttons` replaces the set of held buttons. `world` is converted through the active camera now; behind the camera / far off-screen is an error. |
 | `input.record` | | `action: start\|stop`, `name?` (default `last`), `include?` | `stop` saves the recording under its name and returns `{saved: {name, start_tick, ticks, frames}, recording}`. `recording` is the full object if `include` is set, else null. Recordings are runtime data: they outlive `restore` but are not part of snapshots. |
 | `input.replay` | mutates | `name` or `recording` (inline object), or `stop: true` | Starts at the next tick and returns `end_tick`. Live input is refused while a replay runs. |
-| `engine.mode` | | – | `{mode, platform, gpu, fast, ticks_target, tick, paused, timescale, loading, window, audio, args}` |
+| `engine.mode` | | – | `{mode, platform, gpu, fast, ticks_target, tick, paused, timescale, loading, loading_gates, window, audio, args}`; `loading` = total pending over all gates, `loading_gates` = `{gate: n}` for the gates that hold |
+| `engine.wait_ready` | control-only, deferred | `timeout_s` (default 60, (0, 3600]) | Replies `{ready: true, tick, paused, entities, waited_ms}` once the content is booted and every loading gate is open (at once if nothing loads); after `timeout_s`, BAD_STATE with `data.loading`. gv-mcp's `engine_launch` calls it, so a launched engine is ready to step. |
 | `engine.quit` | control-only | `code` (default 0) | The process exits after this frame with `code`. |
 
 Every params struct uses `deny_unknown_fields`. Every error carries a `hint`, and unknown keys
@@ -193,8 +196,14 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
     (`cargo wtest -p gv_engine`).
 - **Real-time mode** turns `real_dt` into a whole number of fixed ticks through the accumulator.
   Wall time changes *when* ticks happen, never what a tick computes.
-- **Loading gate:** no tick runs while `Priority::Critical` assets are pending, so IO timing
-  cannot change results.
+- **Loading gate:** no tick runs while any loading gate (`App::add_loading_gate`) reports
+  pending work, so IO timing cannot change results. This covers API ticks too: `sim.step` and
+  `sim.step_until` are refused with BAD_STATE (`data.loading`, hint: `engine.wait_ready`) while
+  content loads, because the native thread pool and the browser finish loads at
+  timing-dependent moments. Gates: `"assets"` (gv_assets: mounting, Critical assets, pending
+  scene loads), `"boot"` (gv_engine: package content not applied yet; only while an `Engine`
+  drives the app), plus any a game registers. `App::step` itself is not gated (tests drive it
+  directly).
 - **Sandbox:** `gravivarg --mode=nogpu --ticks=600 --print-hash` gives
   `{"tick":600,"hash":"a16903a7f99f28d2"}` natively, under node, and in Chrome (packages
   fetched over HTTP). 1200 ticks and the showcase's physical checks: physics.md "Showcase".
@@ -299,9 +308,11 @@ Manual checks:
 
 ## Known limits
 
-- **Loading gate:** natively and under node, loads are synchronous and nothing stays pending;
-  only the browser (HTTP fetches) exercises it. It is covered by the web smoke (nogpu hash in
-  Chrome equal to native), not by a unit test.
+- **Loading gate:** under node loads are synchronous; natively the thread pool loads
+  asynchronously (the showcase's colliders stay pending for a few frames) and the browser
+  fetches over HTTP. `loading_gate_and_wait_ready` (e2e) covers the gate and `engine.wait_ready`;
+  the web smoke (nogpu hash in Chrome equal to native) and the MCP real-engine session cover the
+  real loads.
 - **Headless screenshots** need Metal (`gv_gfx::headless`); without it headless falls back to
   no GPU and `--screenshot` exits 3. Meshes load asynchronously and are not gated, so a fast
   run (`--ticks`) may screenshot before they are drawn; use `--exit-after` for pictures.

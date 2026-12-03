@@ -338,6 +338,25 @@ pub fn eval_condition(app: &App, c: &Condition) -> Result<bool, ApiError> {
     })
 }
 
+fn loading_json(app: &App) -> Value {
+    Value::Object(app.loading().into_iter().map(|(name, n)| (name.to_string(), json!(n))).collect())
+}
+
+/// Refuse API ticks while a loading gate holds the simulation (see `App::add_loading_gate`).
+fn gate_open(app: &App, method: &str) -> Result<(), ApiError> {
+    let loading = app.loading();
+    if loading.is_empty() {
+        return Ok(());
+    }
+    let total: usize = loading.iter().map(|(_, n)| n).sum();
+    let list = loading.iter().map(|(g, n)| format!("{g}: {n}")).collect::<Vec<_>>().join(", ");
+    Err(ApiError::bad_state(format!(
+        "{method}: {total} simulation-critical load(s) still pending ({list}); ticking now would make the result depend on IO timing"
+    ))
+    .hint("call engine.wait_ready (replies once loading is done), or retry after the next frame; sim.status shows `loading`")
+    .with("loading", loading_json(app)))
+}
+
 fn status(app: &App, hash: bool) -> Value {
     let mut v = json!({
         "tick": app.world.tick,
@@ -346,6 +365,7 @@ fn status(app: &App, hash: bool) -> Value {
         "dt": app.world.resource::<Time>().dt,
         "entities": app.world.entity_count(),
         "last_panic": app.last_panic,
+        "loading": loading_json(app),
     });
     if hash {
         v["hash"] = json!(app.state_hash_hex());
@@ -372,9 +392,11 @@ pub(crate) fn register(app: &mut App) {
     api.add("app.systems", spec("app", "Ordered list of systems per stage (what runs each tick)"), |app, _: NoParams| Ok(app.systems()));
 
     // ---------------------------------------------------------------- sim
-    api.add("sim.status", spec("sim", "Tick, paused, timescale, dt, entity count, last system panic"), |app, p: StatusParams| {
-        Ok(status(app, p.hash))
-    });
+    api.add(
+        "sim.status",
+        spec("sim", "Tick, paused, timescale, dt, entity count, last system panic, loading gates"),
+        |app, p: StatusParams| Ok(status(app, p.hash)),
+    );
     api.add("sim.pause", spec("sim", "Pause real-time ticking (sim.step still works)").mutates().control_only(), |app, _: NoParams| {
         app.control.paused = true;
         Ok(status(app, false))
@@ -387,12 +409,13 @@ pub(crate) fn register(app: &mut App) {
     });
     api.add(
         "sim.step",
-        spec("sim", "Run N fixed ticks now (works while paused). Stops early if a system panics")
+        spec("sim", "Run N fixed ticks now (works while paused; refused while content loads). Stops early if a system panics")
             .mutates()
             .control_only()
             .example(json!({"ticks": 60, "hash": true})),
         |app, p: StepParams| {
             not_in_stage(app, "sim.step")?;
+            gate_open(app, "sim.step")?;
             if p.ticks > 100_000 {
                 return Err(ApiError::invalid("ticks must be <= 100000 per call").hint("call sim.step repeatedly"));
             }
@@ -412,6 +435,7 @@ pub(crate) fn register(app: &mut App) {
             .example(json!({"until": {"entity": "3v0", "component": "core.Transform2D", "pointer": "/pos/1", "op": "lt", "value": 0.5}, "max_ticks": 600})),
         |app, p: StepUntilParams| {
             not_in_stage(app, "sim.step_until")?;
+            gate_open(app, "sim.step_until")?;
             let start = app.world.tick;
             let mut met = eval_condition(app, &p.until)?;
             while !met && app.world.tick - start < p.max_ticks {

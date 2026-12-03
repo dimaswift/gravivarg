@@ -381,3 +381,40 @@ fn unloaded_mod_resources_survive_and_compact_json_keeps_opaque() {
     assert_eq!(a.world.resource::<Blob>().x, 99);
     assert_eq!(a.state_hash_hex(), h);
 }
+
+/// Pending work for the test loading gate (a runtime resource: gate fns cannot capture).
+struct Pending(usize);
+
+#[test]
+fn loading_gates_refuse_api_ticks_until_open() {
+    let mut app = App::new();
+    app.world.insert_runtime(Pending(2));
+    app.add_loading_gate("test", |a| a.world.runtime::<Pending>().map_or(0, |p| p.0));
+    assert_eq!(app.loading(), vec![("test", 2)]);
+    assert_eq!(app.loading_total(), 2);
+
+    let e = app.call("sim.step", json!({"ticks": 5})).unwrap_err();
+    assert_eq!(e.code, codes::BAD_STATE, "{e}");
+    assert_eq!(e.data["loading"]["test"], 2, "{e}");
+    assert!(e.hint_text().is_some_and(|h| h.contains("engine.wait_ready")), "{e}");
+    let e = app
+        .call(
+            "sim.step_until",
+            json!({"until": {"entity": "0v0", "component": "core.Transform2D", "pointer": "/pos/0", "op": "gt", "value": 1}}),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, codes::BAD_STATE, "{e}");
+    assert_eq!(app.world.tick, 0, "a refused step must not tick");
+    assert_eq!(app.call("sim.status", json!({})).unwrap()["loading"], json!({"test": 2}));
+
+    app.world.runtime_mut::<Pending>().unwrap().0 = 0;
+    assert!(app.loading().is_empty());
+    let r = app.call("sim.step", json!({"ticks": 5})).unwrap();
+    assert_eq!(r["ticks_run"], 5);
+    assert_eq!(r["loading"], json!({}));
+
+    // Re-registering a name replaces the gate.
+    app.add_loading_gate("test", |_| 1);
+    assert_eq!(app.loading(), vec![("test", 1)]);
+    assert_eq!(app.control.gates.len(), 1);
+}

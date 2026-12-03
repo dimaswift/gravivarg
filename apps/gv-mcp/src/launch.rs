@@ -460,8 +460,11 @@ async fn start_web(b: &Arc<Bridge>, id: &str, r: &Request, url: &str, log: &Path
     Ok(())
 }
 
-/// Wait for the launched engine to connect; report build/start failures with the log tail.
+/// Wait for the launched engine to connect, then for its content to boot (`engine.wait_ready`:
+/// packages mounted, start scene and critical assets loaded), so `sim.step` works as soon as
+/// the launch returns. Reports build/start failures with the log tail.
 async fn wait_ready(b: &Arc<Bridge>, id: &str, timeout: Duration) -> Result<Value, Value> {
+    let t0 = tokio::time::Instant::now();
     let want = id.to_string();
     b.wait_until(timeout, |engines| {
         engines.iter().find(|e| e.id == want).filter(|e| e.state != EngineState::Launching).map(|e| e.id.clone())
@@ -472,8 +475,27 @@ async fn wait_ready(b: &Arc<Bridge>, id: &str, timeout: Duration) -> Result<Valu
     let log_rel: Vec<String> = logs.iter().map(|p| b.show(p)).collect();
     match state {
         EngineState::Connected => {
+            // Engines without content gates (e.g. the echo engine) do not have engine.wait_ready.
+            let left = timeout.saturating_sub(t0.elapsed()).max(Duration::from_secs(5));
+            let wait = json!({"timeout_s": left.as_secs_f64().clamp(1.0, 3600.0)});
+            let content = match b.call(Some(id), "engine.wait_ready", wait, left + Duration::from_secs(5)).await {
+                Ok((_, v)) => Some(v),
+                Err(e) if e["code"] == codes::METHOD_NOT_FOUND => None,
+                Err(e) => {
+                    let status = b.call(Some(id), "sim.status", json!({}), Duration::from_secs(10)).await.ok().map(|(_, v)| v);
+                    return Ok(json!({
+                        "engine": b.summary(id),
+                        "ready": false,
+                        "state": "loading",
+                        "content": e,
+                        "status": status,
+                        "logs": log_rel,
+                        "hint": "connected, but content is still loading (sim.step is refused until it is done); call engine.wait_ready again, log.tail shows asset errors",
+                    }));
+                }
+            };
             let status = b.call(Some(id), "sim.status", json!({}), Duration::from_secs(10)).await.ok().map(|(_, v)| v);
-            Ok(json!({"engine": b.summary(id), "status": status, "logs": log_rel}))
+            Ok(json!({"engine": b.summary(id), "status": status, "content": content, "logs": log_rel}))
         }
         EngineState::Launching => Ok(json!({
             "engine": id,

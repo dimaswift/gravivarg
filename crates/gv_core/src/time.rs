@@ -81,9 +81,23 @@ pub struct SimControl {
     pub accumulator: f64,
     /// Spiral-of-death guard: at most this many ticks per `App::update`.
     pub max_ticks_per_update: u32,
+    /// Loading gates ([`App::add_loading_gate`]): while any reports pending work, API ticks
+    /// (`sim.step`, `sim.step_until`) are refused and engine drivers hold real-time ticks.
+    pub gates: Vec<LoadingGate>,
 }
 impl Default for SimControl {
     fn default() -> Self {
-        SimControl { paused: false, timescale: 1.0, accumulator: 0.0, max_ticks_per_update: 8 }
+        SimControl { paused: false, timescale: 1.0, accumulator: 0.0, max_ticks_per_update: 8, gates: Vec::new() }
     }
+}
+
+/// A named source of simulation-critical work in flight (package mounting, critical asset
+/// loads, pending scene loads, content boot). Ticking while it reports `> 0` would make the
+/// result depend on IO timing, so nothing ticks until every gate reports 0.
+#[derive(Clone, Copy, Debug)]
+pub struct LoadingGate {
+    /// Shown in errors and `sim.status` (`"assets"`, `"boot"`).
+    pub name: &'static str,
+    /// Number of pending items; 0 = open.
+    pub pending: fn(&crate::App) -> usize,
 }

@@ -28,7 +28,8 @@ gv-mcp drives gravivarg engines (native, browser or node) through their JSON-RPC
 Start: engine_launch {mode:\"nogpu\"} (simulation only, starts paused) | \"headless\" (offscreen rendering, \
 screenshots, starts paused) | \"node\" (the wasm build under node, starts paused: native vs wasm hash checks) \
 | \"windowed\" | \"web\" (wasm in headless Chrome). An engine started by hand with --control=auto shows up via \
-engine_attach. Engines boot the packages/ content (mod scripts, start scene): world.query lists the entities.
+engine_attach. Engines boot the packages/ content (mod scripts, start scene); engine_launch returns once it \
+is loaded (sim.step is refused while content loads: call engine.wait_ready). world.query lists the entities.
 Then discover once (no args: one line per method; {group} or {method}: params schemas) and use call / batch.
 Lua: call script.eval {code} runs Luau now; scripts reach the same methods through gv.call(method, params).
 Prefer batch for several reads/writes: one round trip at one frame boundary; atomic:true rolls back on failure.

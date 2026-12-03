@@ -211,9 +211,12 @@ frame:  control.pump (agent requests run here, between ticks)
 3. Start scene: `--scene=<asset path>`, else the topmost package's `[scenes] start`
    (`core:/scenes/sandbox.scene.json` today); `--scene=none` starts empty. It is requested
    through `scene.load`, and collider assets are prefetched.
-4. Loading gate: no tick runs until all of that is ready (`engine.mode.loading` counts what is
-   pending); fast modes give up after 60 s with exit code 4. IO timing therefore never changes
-   the simulation.
+4. Loading gate: no tick runs until all of that is ready — not in the frame loop and not via
+   `sim.step` (refused with a hint while loading). `engine.mode.loading_gates` shows what is
+   pending, `engine.wait_ready` replies once it is done (gv-mcp's `engine_launch` waits for it);
+   fast modes give up after 60 s with exit code 4. IO timing therefore never changes the
+   simulation. Gates are pluggable (`App::add_loading_gate`): gv_assets registers `"assets"`,
+   gv_engine `"boot"`.
 
 Input is deterministic: platform events go into a pending buffer; at the start of each tick the
 engine copies them into the serialized `input.*` resource, so recorded inputs replay exactly.

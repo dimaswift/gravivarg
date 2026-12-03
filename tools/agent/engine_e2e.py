@@ -233,8 +233,13 @@ def session(m, a, state):
         assert e["client_name"].startswith("gravivarg") and e["target"] == "native", e
         assert {"physics", "script", "persist", "render", "assets"} <= set(e["plugins"]), e["plugins"]
         assert r["status"]["paused"] is True and r["status"]["tick"] == 0, r["status"]
+        # engine_launch waited for engine.wait_ready: the start scene and its colliders are loaded.
+        assert r["content"]["ready"] is True, r
         mode = m.call("call", method="engine.mode")
         assert mode["mode"] == "nogpu" and mode["gpu"] is False and mode["loading"] == 0, mode
+        assert mode["loading_gates"] == {}, mode
+        again = m.call("call", method="engine.wait_ready", params={"timeout_s": 5})
+        assert again["ready"] is True and again["tick"] == 0, again
         assert "<token>" in json.dumps(mode) or "control-token" not in json.dumps(mode), "token redacted"
         return e["id"]
     native = boot()
@@ -480,11 +485,26 @@ def headless(m, a, ref):
         assert got["hashes"] == ref["hashes"], f"headless {got['hashes']} != nogpu {ref['hashes']}"
         png1, cap1 = m.screenshot(engine=eid, width=320, height=180)
         assert cap1["tick"] == got["tick"] and os.path.isfile(cap1["path"]), cap1
-        w, h, before = png_decode(png0)
-        w1, h1, after = png_decode(png1)
-        assert (w, h) == (w1, h1) == (320, 180), (w, h, w1, h1)
+        w0, h0, start = png_decode(png0)
+        w, h, _ = png_decode(png1)
+        assert (w0, h0) == (w, h) == (320, 180), (w0, h0, w, h)
+        assert colours(start) > 16, "a rendered frame, not a single colour"
+        # Content-agnostic: the start scene's camera frames whatever the package shows, so the
+        # agent adds its own camera on its bodies (highest priority wins) -- as an agent would.
+        pos = m.call("call", method="entity.get", engine=eid, params={"entity": got["ball"]})["components"]["core.Transform2D"]["pos"]
+        m.call("call", method="entity.spawn", engine=eid, params={"name": "agent_camera", "components": {
+            "render.Camera": {"projection": {"ortho": {"height": 8.0}}, "position": [pos[0], pos[1] + 1.0, 12.0],
+                              "target": [pos[0], pos[1] + 1.0, 0.0], "priority": 1000}}})
+        png1, _ = m.screenshot(engine=eid, width=320, height=180)
+        m.call("call", method="entity.patch", engine=eid,
+               params={"entity": got["ball"], "component": "render.Visual", "pointer": "/visible", "value": False})
+        png2, _ = m.screenshot(engine=eid, width=320, height=180)
+        m.call("call", method="entity.patch", engine=eid,
+               params={"entity": got["ball"], "component": "render.Visual", "pointer": "/visible", "value": True})
+        _, _, after = png_decode(png1)
+        _, _, before = png_decode(png2)
         assert colours(after) > 16, "a rendered frame, not a single colour"
-        assert before != after, "spawning visible bodies changed the image"
+        assert before != after, "hiding the ball changed the image"
         p = m.call("call", method="render.project", engine=eid,
                    params={"entities": [got["ball"]], "width": 320, "height": 180})["points"][0]
         assert p["on_screen"], p

@@ -52,7 +52,7 @@ pub use entity::{Allocator, Entity};
 pub use events::{Events, Signal};
 pub use registry::{Component, ComponentInfo, Registry, Resource, ResourceInfo};
 pub use store::{ErasedStore, Store};
-pub use time::{Rng, SimControl, Time};
+pub use time::{LoadingGate, Rng, SimControl, Time};
 pub use world::{ReflectError, World};
 
 pub use schemars::JsonSchema;

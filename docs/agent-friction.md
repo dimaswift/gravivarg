@@ -57,13 +57,11 @@ that fixed it.
 7. **`engine.mode.args` echoes `--control-token=<token>`.** gv-mcp now redacts it, but any other
    client (a Lua script, a log) sees the secret. Proposal: redact `--control-token=*` in
    `EngineCtl.args` at startup (gv_engine).
-8. **No "content booted" signal.** `EngineCtl.loading` starts at 0 and only becomes
-   `sim_pending + !booted` after the first frame, so a request served in the first pump sees
-   `loading:0` before packages, mods and the start scene are in. Natively and under node the
-   mount is synchronous and the e2e never hit it; in the browser it is async (`index.json`,
-   then each package over `fetch`), so the window is real for `engine_launch web`. Proposal:
-   initialise `loading` to 1, add `booted` and `scene` to `engine.mode`, and have gv-mcp's
-   `engine_launch` wait for `loading == 0` before returning.
+8. ~~**No "content booted" signal.**~~ Fixed: loading gates (`App::add_loading_gate`;
+   `"assets"`, `"boot"`) count from `Engine::new`, `sim.step`/`sim.step_until` are refused
+   while any gate holds (BAD_STATE, hint `engine.wait_ready`), `engine.mode` shows
+   `loading_gates`, the deferred `engine.wait_ready` replies once content is in, and gv-mcp's
+   `engine_launch` waits for it (the showcase's async colliders made this real natively too).
 9. **Every node call costs a frame (≈16 ms p50 vs 0.5 ms natively).** The wasm main loop runs on
    a 16 ms timer and the hub pumps once per frame. Proposal: in nogpu under node, wake the loop
    from the WebSocket `onmessage` (or run frames with `setImmediate` while requests are queued)

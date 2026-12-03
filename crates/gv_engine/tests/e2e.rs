@@ -438,3 +438,60 @@ fn camera_follow_input_record_and_replay() {
 
     assert_eq!(h1, GOLDEN_CAMERA_INPUT_HASH, "camera input session hash changed (native vs wasm drift?)");
 }
+
+/// Pending work for a game-registered loading gate (runtime resource; gate fns cannot capture).
+struct GamePending(usize);
+
+/// A game gate holds API ticks; `engine.wait_ready` replies once every gate is open, or times
+/// out with what is still loading; it answers at once when nothing loads.
+#[test]
+fn loading_gate_and_wait_ready() {
+    use gv_core::{Reply, codes};
+    let mut e = Engine::new(nogpu(&["--paused"]), |app| {
+        app.add_plugin(TestGame);
+        app.world.insert_runtime(GamePending(3));
+        app.add_loading_gate("game", |a| a.world.runtime::<GamePending>().map_or(0, |p| p.0));
+    });
+    // Before the first frame the content is not booted yet: both gates hold.
+    let err = e.app.call("sim.step", json!({"ticks": 1})).unwrap_err();
+    assert_eq!(err.code, codes::BAD_STATE, "{err}");
+    assert_eq!(err.data["loading"], json!({"boot": 1, "game": 3}), "{err}");
+
+    let Reply::Deferred(waiting) = e.app.dispatch("engine.wait_ready", json!({}), true) else {
+        panic!("wait_ready must defer while loading")
+    };
+    let Reply::Deferred(short) = e.app.dispatch("engine.wait_ready", json!({"timeout_s": 1e-6}), true) else { panic!("defer") };
+    let Reply::Now(Err(bad)) = e.app.dispatch("engine.wait_ready", json!({"timeout_s": -1}), true) else {
+        panic!("bad timeout must fail now")
+    };
+    assert_eq!(bad.code, codes::INVALID_PARAMS);
+    assert!(bad.hint_text().is_some());
+
+    assert_eq!(e.frame(0.016), Step::Continue);
+    let done = e.app.api.take_completed();
+    assert_eq!(done.len(), 1, "only the short wait times out: {done:?}");
+    assert_eq!(done[0].0, short);
+    let err = done[0].1.as_ref().unwrap_err();
+    assert_eq!(err.code, codes::BAD_STATE);
+    assert_eq!(err.data["loading"], json!({"game": 3}), "booted after the first frame: {err}");
+    let mode = call(&mut e.app, "engine.mode", json!({}));
+    assert_eq!(mode["loading"], 3);
+    assert_eq!(mode["loading_gates"], json!({"game": 3}));
+    assert_eq!(e.app.world.tick, 0);
+
+    e.app.world.runtime_mut::<GamePending>().unwrap().0 = 0;
+    assert_eq!(e.frame(0.016), Step::Continue);
+    let done = e.app.api.take_completed();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].0, waiting);
+    let v = done[0].1.as_ref().unwrap();
+    assert_eq!(v["ready"], true, "{v}");
+    assert_eq!(v["tick"], 0, "paused: waiting never ticks");
+
+    // Nothing loading: the reply is immediate (completed during dispatch), and sim.step works.
+    let Reply::Deferred(now) = e.app.dispatch("engine.wait_ready", json!({}), true) else { panic!("defer") };
+    let done = e.app.api.take_completed();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].0, now);
+    assert_eq!(call(&mut e.app, "sim.step", json!({"ticks": 2}))["ticks_run"], 2);
+}

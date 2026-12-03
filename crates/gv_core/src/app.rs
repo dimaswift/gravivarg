@@ -307,6 +307,25 @@ impl App {
         hash_hex(self.state_hash())
     }
 
+    /// Register a loading gate: `pending(app)` counts simulation-critical work in flight. While
+    /// any gate reports `> 0`, `sim.step` / `sim.step_until` refuse to tick (BAD_STATE with a
+    /// hint) and engine drivers hold real-time ticks, so results never depend on IO timing.
+    /// Re-registering a name replaces the previous gate.
+    pub fn add_loading_gate(&mut self, name: &'static str, pending: fn(&App) -> usize) {
+        self.control.gates.retain(|g| g.name != name);
+        self.control.gates.push(crate::LoadingGate { name, pending });
+    }
+
+    /// Gates that currently hold the simulation, with their pending counts (registration order).
+    pub fn loading(&self) -> Vec<(&'static str, usize)> {
+        self.control.gates.iter().map(|g| (g.name, (g.pending)(self))).filter(|(_, n)| *n > 0).collect()
+    }
+
+    /// Total pending simulation-critical work over all gates (0 = ticks may run).
+    pub fn loading_total(&self) -> usize {
+        self.control.gates.iter().map(|g| (g.pending)(self)).sum()
+    }
+
     /// Re-seed the deterministic RNG.
     pub fn seed(&mut self, seed: u64) {
         *self.world.resource_mut::<Rng>() = Rng::seeded(seed);

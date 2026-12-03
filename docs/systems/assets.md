@@ -163,8 +163,11 @@ gv_assets::pump(&mut app);                 // poll IO + apply pending scene load
 if gv_assets::sim_pending(&app) == 0 { app.update(dt) } else { /* render the loading screen */ }
 ```
 
-The `assets.poll` Frame system calls `pump` too, so apps that always run `update` still make
-progress. If a tick runs while the gate is closed (for example `sim.step` during loading), the
+The plugin registers this count as the `"assets"` loading gate (`App::add_loading_gate`), so
+`sim.step` / `sim.step_until` refuse to tick while it is non-zero (BAD_STATE, hint:
+`engine.wait_ready`), and gv_engine's frame loop holds ticks on it. The `assets.poll` Frame
+system calls `pump` too, so apps that always run `update` still make progress. If a tick still
+runs while the gate is closed (`App::step` / `App::update` called directly), the
 `assets.gate_check` PreTick system warns once.
 
 Prefabs are preloaded right after mounting, as Critical and synchronously on sync backends, so

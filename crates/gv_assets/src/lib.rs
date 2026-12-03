@@ -74,6 +74,8 @@ impl Plugin for AssetsPlugin {
         app.world.insert_runtime(GateWarned(false));
         app.add_system(Stage::Frame, "assets.poll", -1000, pump);
         app.add_system(Stage::PreTick, "assets.gate_check", i32::MIN, gate_check);
+        // Mounting, critical asset loads and pending scene loads hold API ticks (sim.step).
+        app.add_loading_gate("assets", sim_pending);
         api::register(app);
         scene::register(app);
     }

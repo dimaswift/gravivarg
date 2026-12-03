@@ -3,7 +3,7 @@ use crate::{
     config::{AudioMode, EngineConfig, RunMode},
     input,
 };
-use gv_core::{ApiError, App, Deserialize, JsonSchema, Plugin, Stage, json, spec};
+use gv_core::{ApiError, App, Deserialize, JsonSchema, Plugin, ReplyToken, Stage, json, spec};
 use gv_platform::{FrameHandler, InputEvent, audio::AudioDevice};
 use std::path::Path;
 
@@ -29,8 +29,45 @@ pub struct EngineCtl {
     pub gpu: bool,
     pub ticks_target: Option<u64>,
     pub quit: Option<i32>,
+    /// Simulation-critical work pending at the last frame (all loading gates).
     pub loading: usize,
     pub args: Vec<String>,
+    /// Package content (mod main scripts, start scene) has been applied. False from
+    /// `Engine::new` until the packages are mounted and booted; true when no Engine drives the
+    /// app (nothing to boot). The "boot" loading gate reports `!booted`.
+    pub booted: bool,
+    /// `engine.wait_ready` requests waiting for every loading gate to open.
+    pub ready_waiters: Vec<ReadyWaiter>,
+}
+
+/// A pending `engine.wait_ready` reply.
+#[derive(Clone, Debug)]
+pub struct ReadyWaiter {
+    pub tok: ReplyToken,
+    /// `gv_core::perf::now()` deadline (control plane only, never simulation state).
+    pub deadline: f64,
+    pub since: f64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WaitReadyParams {
+    /// Give up after this many seconds with a BAD_STATE error listing what is still loading
+    /// (default 60, max 3600).
+    #[serde(default = "default_wait_ready_timeout")]
+    pub timeout_s: f64,
+}
+fn default_wait_ready_timeout() -> f64 {
+    60.0
+}
+
+/// The "boot" loading gate: package content not applied yet.
+fn boot_gate(app: &App) -> usize {
+    app.world.runtime::<EngineCtl>().map_or(0, |c| usize::from(!c.booted))
+}
+
+fn ready_json(app: &App, waited_s: f64) -> serde_json::Value {
+    json!({"ready": true, "tick": app.world.tick, "paused": app.control.paused, "entities": app.world.entity_count(), "waited_ms": (waited_s * 1e4).round() / 10.0})
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -66,7 +103,33 @@ impl Plugin for EnginePlugin {
             quit: None,
             loading: 0,
             args: self.args.clone(),
+            booted: true,
+            ready_waiters: Vec::new(),
         });
+        app.add_loading_gate("boot", boot_gate);
+        app.api.add_deferred(
+            "engine.wait_ready",
+            spec("engine", "Reply once content is booted and nothing simulation-critical is loading (sim.step is refused until then)")
+                .control_only()
+                .example(json!({"timeout_s": 30})),
+            |app, p: WaitReadyParams, tok| {
+                if !(p.timeout_s > 0.0 && p.timeout_s <= 3600.0) {
+                    return Err(ApiError::invalid(format!("timeout_s must be within (0, 3600], got {}", p.timeout_s))
+                        .hint("omit it for the 60 s default"));
+                }
+                if app.loading_total() == 0 {
+                    let v = ready_json(app, 0.0);
+                    app.api.complete(tok, Ok(v));
+                    return Ok(());
+                }
+                let now = gv_core::perf::now();
+                let mut ctl = app.world.runtime_mut::<EngineCtl>().ok_or_else(|| {
+                    ApiError::unsupported("no engine driver in this app").hint("engine.wait_ready works in apps started by gv_engine::run")
+                })?;
+                ctl.ready_waiters.push(ReadyWaiter { tok, deadline: now + p.timeout_s, since: now });
+                Ok(())
+            },
+        );
         app.api.add(
             "engine.quit",
             spec("engine", "Quit the engine after this frame (process exit code)").control_only().example(json!({"code": 0})),
@@ -94,7 +157,8 @@ impl Plugin for EnginePlugin {
                 "tick": app.world.tick,
                 "paused": app.control.paused,
                 "timescale": app.control.timescale,
-                "loading": ctl.loading,
+                "loading": app.loading_total(),
+                "loading_gates": app.loading().into_iter().map(|(g, n)| (g.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
                 "window": if ctl.mode == RunMode::Windowed { json!({"framebuffer": gv_platform::framebuffer_size(), "dpi_scale": gv_platform::dpi_scale()}) } else { json!(null) },
                 "audio": audio,
                 "args": ctl.args,
@@ -122,14 +186,7 @@ pub struct Engine {
     started: Option<f64>,
     gate_since: Option<f64>,
     scene: Option<String>,
-    /// Package content (mod main scripts, start scene) applied once the packages are mounted.
-    booted: bool,
     frames: u64,
-}
-
-/// Critical assets still loading + pending scene loads (the loading gate).
-fn sim_pending(app: &App) -> usize {
-    gv_assets::sim_pending(app)
 }
 
 fn packages_mounted(app: &App) -> bool {
@@ -146,6 +203,9 @@ impl Engine {
         }
         // browser: build_app installs the HTTP fetch backend (packages/index.json)
         let mut app = crate::build_app(&cfg);
+        if let Some(mut c) = app.world.runtime_mut::<EngineCtl>() {
+            c.booted = false; // this driver boots package content once the packages are mounted
+        }
         game(&mut app);
         match cfg.log.as_deref() {
             Some("off") => gv_core::log::set_echo(None),
@@ -168,8 +228,38 @@ impl Engine {
             started: None,
             gate_since: None,
             scene,
-            booted: false,
             frames: 0,
+        }
+    }
+
+    /// Package content has been applied (see [`EngineCtl::booted`]).
+    pub fn booted(&self) -> bool {
+        self.app.world.runtime::<EngineCtl>().is_none_or(|c| c.booted)
+    }
+
+    /// Answer `engine.wait_ready` requests: ready when every gate is open, else time out.
+    fn resolve_ready_waiters(&mut self, pending: usize, now: f64) {
+        let waiters = match self.app.world.runtime_mut::<EngineCtl>() {
+            Some(mut c) if !c.ready_waiters.is_empty() => std::mem::take(&mut c.ready_waiters),
+            _ => return,
+        };
+        let mut keep = Vec::new();
+        for w in waiters {
+            if pending == 0 {
+                let v = ready_json(&self.app, now - w.since);
+                self.app.api.complete(w.tok, Ok(v));
+            } else if now >= w.deadline {
+                let loading = self.app.loading();
+                let err = ApiError::bad_state(format!("engine.wait_ready: still loading after {:.1} s: {loading:?}", now - w.since))
+                    .hint("log.tail shows asset errors; assets.stats / physics.stats (pending_colliders) show what is stuck")
+                    .with("loading", json!(loading.iter().map(|(g, n)| (g.to_string(), json!(n))).collect::<serde_json::Map<_, _>>()));
+                self.app.api.complete(w.tok, Err(err));
+            } else {
+                keep.push(w);
+            }
+        }
+        if let Some(mut c) = self.app.world.runtime_mut::<EngineCtl>() {
+            c.ready_waiters.extend(keep);
         }
     }
 
@@ -290,17 +380,22 @@ impl Engine {
             return Step::Exit(code);
         }
         self.app.startup();
-        if !self.booted && packages_mounted(&self.app) {
-            self.booted = true;
+        if !self.booted() && packages_mounted(&self.app) {
+            if let Some(mut c) = self.app.world.runtime_mut::<EngineCtl>() {
+                c.booted = true;
+            }
             if let Err(e) = self.boot_content() {
                 log::error!(target: "engine", "{e}");
                 return Step::Exit(exit::LOADING);
             }
         }
-        let pending = sim_pending(&self.app) + usize::from(!self.booted);
+        // Every loading gate: package mount + critical assets + pending scenes ("assets"),
+        // content boot ("boot"), and whatever games register.
+        let pending = self.app.loading_total();
         if let Some(mut c) = self.app.world.runtime_mut::<EngineCtl>() {
             c.loading = pending;
         }
+        self.resolve_ready_waiters(pending, now);
         if pending > 0 {
             // loading gate: no ticks while simulation-critical assets load
             let since = *self.gate_since.get_or_insert(now);
@@ -318,7 +413,7 @@ impl Engine {
                 while n < FAST_BATCH && self.app.world.tick < target && !self.app.control.paused {
                     self.app.tick();
                     n += 1;
-                    if sim_pending(&self.app) > 0 {
+                    if self.app.loading_total() > 0 {
                         break;
                     }
                 }
