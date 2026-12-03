@@ -4,6 +4,20 @@ use gv_cook::{CookError, inspect};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+/// stdout printing that ignores a closed pipe (`gv_cook inspect … | head`) instead of panicking.
+macro_rules! out {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout(), $($t)*);
+    }};
+}
+macro_rules! outln {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+
 const USAGE: &str = "\
 gv_cook — cook SolidCraft designs into engine assets (docs/systems/cooking.md)
 
@@ -75,12 +89,12 @@ fn run_cook(a: &Args) -> ExitCode {
     };
     let failed = outcomes.iter().filter(|o| o.status == "failed").count();
     if a.json {
-        println!("{}", serde_json::to_string_pretty(&outcomes).unwrap_or_default());
+        outln!("{}", serde_json::to_string_pretty(&outcomes).unwrap_or_default());
     } else {
         for o in &outcomes {
             match o.status {
                 "failed" => eprintln!("FAILED  {}\n  error: {}", o.name, o.error.as_deref().unwrap_or("?")),
-                "up_to_date" => println!("ok      {} (up to date)", o.name),
+                "up_to_date" => outln!("ok      {} (up to date)", o.name),
                 _ => {
                     let r = o.report.as_ref();
                     let tris: Vec<String> = r.map(|r| r.mesh.lods.iter().map(|l| l.triangles.to_string()).collect()).unwrap_or_default();
@@ -89,7 +103,7 @@ fn run_cook(a: &Args) -> ExitCode {
                         .map(|c| format!("{} convex parts, {} holes", c.convex_parts, c.holes))
                         .unwrap_or("no collider".into());
                     let mass = r.map(|r| format!("{:.5} kg [{}]", r.mass.mass, r.mass.source)).unwrap_or_default();
-                    println!(
+                    outln!(
                         "cooked  {}: tris [{}], {}, {}, cli {:.2}s ({}), convert {:.3}s",
                         o.name,
                         tris.join("/"),
@@ -100,7 +114,7 @@ fn run_cook(a: &Args) -> ExitCode {
                         o.convert_seconds
                     );
                     for f in &o.files_written {
-                        println!("  wrote {f}");
+                        outln!("  wrote {f}");
                     }
                 }
             }
@@ -109,7 +123,7 @@ fn run_cook(a: &Args) -> ExitCode {
             }
         }
         let cooked = outcomes.iter().filter(|o| o.status == "cooked").count();
-        println!("{} part(s): {cooked} cooked, {} up to date, {failed} failed", outcomes.len(), outcomes.len() - cooked - failed);
+        outln!("{} part(s): {cooked} cooked, {} up to date, {failed} failed", outcomes.len(), outcomes.len() - cooked - failed);
     }
     if failed > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS }
 }
@@ -120,19 +134,19 @@ fn run_check(a: &Args) -> ExitCode {
         Err(e) => return fail(&e),
     };
     if a.json {
-        println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+        outln!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
     } else {
         for i in &rep.items {
             match &i.reason {
-                Some(r) => println!("{:<8}{}: {r}", i.status, i.name),
-                None => println!("{:<8}{}", i.status, i.name),
+                Some(r) => outln!("{:<8}{}: {r}", i.status, i.name),
+                None => outln!("{:<8}{}", i.status, i.name),
             }
         }
         for w in &rep.warnings {
             eprintln!("warning: {w}");
         }
         let bad = rep.items.iter().filter(|i| i.status != "ok").count();
-        println!("{} part(s) checked, {bad} need cooking", rep.items.len());
+        outln!("{} part(s) checked, {bad} need cooking", rep.items.len());
     }
     if rep.ok() { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
@@ -148,9 +162,9 @@ fn run_inspect(a: &Args) -> ExitCode {
     };
     let stats = inspect::stats(&asset);
     if a.json {
-        println!("{}", serde_json::to_string_pretty(&stats).unwrap_or_default());
+        outln!("{}", serde_json::to_string_pretty(&stats).unwrap_or_default());
     } else {
-        print!("{}", inspect::text(&stats));
+        out!("{}", inspect::text(&stats));
     }
     if let Some(png) = &a.png {
         match inspect::render(&asset, a.lod, a.size) {
@@ -159,7 +173,7 @@ fn run_inspect(a: &Args) -> ExitCode {
                     return fail(&CookError::new(format!("write {}: {e}", png.display())));
                 }
                 if !a.json {
-                    println!("wrote {}", png.display());
+                    outln!("wrote {}", png.display());
                 }
             }
             Err(e) => return fail(&e),
@@ -186,7 +200,7 @@ fn main() -> ExitCode {
         "check" => run_check(&a),
         "inspect" => run_inspect(&a),
         "help" | "-h" | "--help" => {
-            println!("{USAGE}");
+            outln!("{USAGE}");
             ExitCode::SUCCESS
         }
         other => {

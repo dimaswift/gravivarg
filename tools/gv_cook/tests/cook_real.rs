@@ -113,5 +113,15 @@ fn cook_real_part_with_solidcraft() {
     fs::write(pkg.join("meshes/crank_arm.gvmesh"), b"junk").unwrap();
     let rep = cook::check(&opts).unwrap();
     assert_eq!(rep.items[0].status, "invalid", "{:?}", rep.items);
+
+    // no `bodies` in the cook.toml: the design's bodies are listed by SolidCraft
+    fs::write(pkg.join("src/parts/crank_default.cook.toml"), "design = \"crank_arm.sc\"\n").unwrap();
+    let only = Options { only: Some("crank_default".into()), ..opts.clone() };
+    let out = cook::cook(&only).unwrap();
+    assert_eq!(out[0].status, "cooked", "{:?}", out[0].error);
+    let part: PartDef = serde_json::from_str(&fs::read_to_string(pkg.join("parts/crank_default.part.json")).unwrap()).unwrap();
+    assert_eq!(part.source["bodies"], serde_json::json!(["Crank"]));
+    assert_eq!(part.anchors["pivot"], [0.0, 0.0]);
+    assert!(cook::check(&only).unwrap().ok());
     let _ = fs::remove_dir_all(&tmp);
 }

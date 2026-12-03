@@ -164,6 +164,11 @@ pub fn collider_stats(c: &Collider2D) -> Value {
     })
 }
 
+/// f32 metres → mm rounded to 1e-5 mm (10 nm) for display (hides f32 representation noise).
+fn mm(x: f32) -> f64 {
+    (x as f64 * 1e8).round() / 1e5 + 0.0
+}
+
 pub fn stats(a: &Asset) -> Value {
     match a {
         Asset::Mesh(m) => mesh_stats(m),
@@ -174,9 +179,9 @@ pub fn stats(a: &Asset) -> Value {
             "mesh": p.part.mesh,
             "collider": p.part.collider,
             "mass_kg": p.part.mass,
-            "center_of_mass_mm": p.part.center_of_mass.map(|c| [c[0] as f64 * 1e3, c[1] as f64 * 1e3]),
+            "center_of_mass_mm": p.part.center_of_mass.map(|c| [mm(c[0]), mm(c[1])]),
             "inertia_kg_m2": p.part.inertia,
-            "anchors_mm": p.part.anchors.iter().map(|(k, v)| (k.clone(), json!([v[0] as f64 * 1e3, v[1] as f64 * 1e3]))).collect::<serde_json::Map<_, _>>(),
+            "anchors_mm": p.part.anchors.iter().map(|(k, v)| (k.clone(), json!([mm(v[0]), mm(v[1])]))).collect::<serde_json::Map<_, _>>(),
             "source": p.part.source,
             "mesh_stats": p.mesh.as_ref().map(mesh_stats),
             "collider_stats": p.collider.as_ref().map(collider_stats),
