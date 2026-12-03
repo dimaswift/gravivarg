@@ -986,7 +986,13 @@ pub(crate) fn register(app: &mut App) {
                 files
                     .iter()
                     .filter(|f| f.path.ends_with(suffix))
-                    .map(|f| json!({"path": f.path, "package": f.package, "overrides": f.shadows}))
+                    .map(|f| {
+                        let mut row = json!({"path": f.path, "package": f.package, "overrides": f.shadows});
+                        if let Some(to) = &f.redirected_to {
+                            row["redirected_to"] = json!(to);
+                        }
+                        row
+                    })
                     .collect()
             };
             let scenes = pick(".scene.json");

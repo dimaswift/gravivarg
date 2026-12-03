@@ -289,3 +289,89 @@ fn hidden_and_symlinked_files_stay_out_of_packages() {
         assert!(d.join("scenes/ok.scene.json").is_file());
     }
 }
+
+/// assets-6: an archive whose manifest id differs from its file name fails (it cannot replace
+/// another package under an unrelated name), and same-root shadowing says why.
+#[test]
+fn archives_cannot_impersonate_other_packages() {
+    let src = tmp_dir("spoof_src");
+    let spoof = package(&src, "game", "9.9.9", "");
+    write(&spoof, "data/who.txt", "from_spoofed_archive");
+    let root = tmp_dir("spoof_root");
+    let g = package(&root, "game", "1.0.0", "");
+    write(&g, "data/who.txt", "from_folder");
+    std::fs::write(root.join("zzz_unrelated_mod.gvpk"), gvpk::pack_dir(&spoof).unwrap()).unwrap();
+    let mut app = app_with(vec![root.clone()]);
+    let p = statuses(&mut app);
+    assert_eq!(p["load_order"], json!(["game@1.0.0"]), "{p:#}");
+    let spoofed = p["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["location"].as_str().unwrap().ends_with("zzz_unrelated_mod.gvpk"))
+        .unwrap_or_else(|| panic!("{p:#}"));
+    assert_eq!(spoofed["state"], "failed", "{p:#}");
+    assert!(spoofed["error"].as_str().unwrap().contains("archive 'zzz_unrelated_mod.gvpk' contains package id 'game'"), "{p:#}");
+    assert!(spoofed["hint"].as_str().unwrap().contains("rename the archive to 'game.gvpk'"), "{p:#}");
+    assert_eq!(read_str(&app, "/data/who.txt"), "from_folder");
+
+    // A correctly named archive with the same id in the same root shadows the folder, and the
+    // hint says why (not "a later root").
+    std::fs::remove_file(root.join("zzz_unrelated_mod.gvpk")).unwrap();
+    std::fs::write(root.join("game.gvpk"), gvpk::pack_dir(&spoof).unwrap()).unwrap();
+    let mut app = app_with(vec![root.clone()]);
+    let p = statuses(&mut app);
+    assert_eq!(p["load_order"], json!(["game@9.9.9"]), "{p:#}");
+    let folder = p["packages"].as_array().unwrap().iter().find(|s| s["state"] == "shadowed").unwrap_or_else(|| panic!("{p:#}"));
+    assert!(folder["hint"].as_str().unwrap().contains("same root"), "{p:#}");
+}
+
+/// assets-10: a bare "/x" override declared by a package below the topmost provider of "/x" does
+/// not beat that provider (load order wins, as for "pkg:/x" rules), and `assets.list` /
+/// `scene.list` report the package `assets.info` resolves to.
+#[test]
+fn bare_overrides_respect_load_order_and_listings_agree_with_info() {
+    let root = tmp_dir("override_order");
+    let g = package(&root, "game", "1.0.0", "");
+    write(&g, "data/x.txt", "from_game");
+    write(&g, "data/y.txt", "y_from_game");
+    let a = package(
+        &root,
+        "amod",
+        "1.0.0",
+        "load_after = [\"game\"]\n[overrides]\n\"/data/x.txt\" = \"data/x_a.txt\"\n\"/data/y.txt\" = \"data/y_a.txt\"\n",
+    );
+    write(&a, "data/x_a.txt", "from_amod_override");
+    write(&a, "data/y_a.txt", "y_from_amod_override");
+    let b = package(&root, "bmod", "1.0.0", "load_after = [\"amod\"]\n");
+    write(&b, "data/x.txt", "from_bmod");
+    let mut app = app_with(vec![root.clone()]);
+    let p = statuses(&mut app);
+    assert_eq!(p["load_order"], json!(["game@1.0.0", "amod@1.0.0", "bmod@1.0.0"]), "{p:#}");
+    assert_eq!(read_str(&app, "/data/x.txt"), "from_bmod", "bmod is above the package that declared the rule");
+    assert_eq!(read_str(&app, "/data/y.txt"), "y_from_amod_override", "the rule still beats lower packages");
+
+    let rows = app.call("assets.list", json!({"prefix": "/data/"})).unwrap();
+    let rows = rows["items"].as_array().cloned().unwrap_or_else(|| panic!("{rows:#}"));
+    for row in &rows {
+        let info = app.call("assets.info", json!({"path": row["path"]})).unwrap();
+        assert_eq!(row["package"], info["resolution"]["package"], "list and info agree: {row:#} vs {info:#}");
+    }
+    let y = rows.iter().find(|r| r["path"] == "/data/y.txt").unwrap();
+    assert_eq!(y["package"], "amod");
+    assert_eq!(y["redirected_to"], "amod:/data/y_a.txt");
+    assert_eq!(y["overrides"], json!(["game"]));
+    let x = rows.iter().find(|r| r["path"] == "/data/x.txt").unwrap();
+    assert_eq!(x["package"], "bmod");
+    assert!(x.get("redirected_to").is_none(), "{x:#}");
+
+    // The repo's test_mod: a "core:/x" rule shows up in scene.list too.
+    let mut app = app_with(vec![repo_packages()]);
+    app.call("assets.enable_package", json!({"id": "test_mod"})).unwrap();
+    let l = app.call("scene.list", json!({})).unwrap();
+    let pair = l["prefabs"].as_array().unwrap().iter().find(|p| p["path"] == "/prefabs/pair.prefab.json").unwrap();
+    assert_eq!(pair["package"], "test_mod", "{pair:#}");
+    assert_eq!(pair["redirected_to"], "test_mod:/prefabs/long_pair.prefab.json");
+    let l = app.call("scene.list", json!({"prefix": "core:/prefabs/pair"})).unwrap();
+    assert_eq!(l["prefabs"][0]["redirected_to"], "test_mod:/prefabs/long_pair.prefab.json", "{l:#}");
+}

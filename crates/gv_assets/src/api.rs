@@ -191,6 +191,9 @@ pub(crate) fn register(app: &mut App) {
                         if !f.shadows.is_empty() {
                             row["overrides"] = json!(f.shadows);
                         }
+                        if let Some(to) = &f.redirected_to {
+                            row["redirected_to"] = json!(to);
+                        }
                         if let Some(i) = info {
                             row["generation"] = json!(i.generation);
                         }

@@ -48,10 +48,12 @@ Unknown keys are rejected, with an error that names the key.
 **Resolution** (`package::resolve`) is deterministic. It depends only on the root order and on
 the order in which packages are discovered (sorted by name inside each root). The steps are:
 
-1. Packages are scanned. A broken `package.toml`, or an `id` that differs from the folder name,
-   makes that package **failed**.
-2. When the same id appears in more than one root, the later root wins. The earlier package is
-   marked **shadowed**.
+1. Packages are scanned. A broken `package.toml`, or an `id` that differs from the folder name
+   or the archive's file name (`<id>.gvpk`), makes that package **failed**. An archive can
+   therefore not replace another package under an unrelated file name.
+2. When the same id appears more than once, the later one wins: a later root, or within one
+   root the archive (archives are scanned after folders). The other is marked **shadowed**, and
+   its hint says which case applied.
 3. The `enabled` flag comes from the config (`AssetsConfig::packages` or
    `assets.enable_package`), falling back to the manifest. A disabled package is **disabled**.
    A package that does not meet the engine requirement is **failed**.
@@ -74,7 +76,12 @@ the start scene and the main scripts.
   so a mod that ships `/prefabs/marker.prefab.json` replaces core's copy (an implicit
   override).
 - `[overrides]` adds explicit redirects. A rule keyed on `"core:/x"` also applies to `"/x"`
-  whenever core is the topmost provider of `/x`. Rules can chain up to 8 hops, and loops are cut.
+  whenever core is the topmost provider of `/x`. A rule keyed on a bare `"/x"` applies unless a
+  package loaded *after* the rule's author ships `/x` itself: load order wins for both kinds of
+  rule. Rules can chain up to 8 hops, and loops are cut.
+- `assets.list` and `scene.list` report the package that actually serves each path (the same
+  answer as `assets.info`). A redirected path also has `redirected_to` (the served
+  package-qualified file), and the providers it hides are in `overrides`.
 - `assets.info {path}` shows how a path resolves: the canonical path, the providing package and
   its version, the source (`dir` or `archive`), the location and byte range, the overrides
   applied, and every package that provides the path.
