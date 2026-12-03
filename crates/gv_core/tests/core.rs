@@ -192,6 +192,35 @@ fn step_until_condition() {
 }
 
 #[test]
+fn host_methods_are_flagged_and_not_scriptable() {
+    let mut app = demo_app();
+    for m in [
+        "perf.stats",
+        "perf.reset",
+        "log.tail",
+        "log.mark",
+        "snapshot.list",
+        "snapshot.diff",
+        "snapshot.export",
+        "snapshot.hash",
+        "engine.info",
+        "sim.status",
+    ] {
+        let i = app.api.info(m).unwrap_or_else(|| panic!("{m} registered"));
+        assert!(i.host && !i.scriptable, "{m}: host={} scriptable={}", i.host, i.scriptable);
+    }
+    for m in ["world.query", "entity.get", "entity.set", "world.set_resource", "sim.seed"] {
+        let i = app.api.info(m).unwrap();
+        assert!(i.scriptable && !i.host, "{m} stays scriptable");
+    }
+    // control_only wins: never reported as host.
+    let i = app.api.info("sim.step").unwrap();
+    assert!(!i.scriptable && !i.host);
+    let d = app.call("rpc.discover", json!({"method": "perf.stats"})).unwrap();
+    assert_eq!(d["methods"][0]["host"], true, "rpc.discover shows the flag: {d}");
+}
+
+#[test]
 fn system_panic_pauses_and_reports() {
     let mut app = demo_app();
     app.add_system(Stage::Tick, "test.bomb", 0, |app| {

@@ -126,8 +126,13 @@ pub struct MethodInfo {
     pub mutates: bool,
     /// Reply may arrive frames later (not usable inside rpc.batch or from Lua).
     pub deferred: bool,
-    /// Usable from Lua `gv.call` (false for control-plane-only methods like sim.step).
+    /// Usable from Lua hooks and mod code through `gv.call` (false for control-plane-only
+    /// methods like sim.step, and for `host` methods).
     pub scriptable: bool,
+    /// Reads or writes host state outside the simulation (wall clock, files, saves, settings,
+    /// platform, runtime diagnostics). Refused from script hooks and top-level code, which must
+    /// depend only on simulation state; allowed from `script.eval` and the control plane.
+    pub host: bool,
     pub params: Value,
     #[serde(skip_serializing_if = "Value::is_null")]
     pub example: Value,
@@ -138,13 +143,16 @@ pub struct MethodSpec {
     pub group: &'static str,
     pub summary: &'static str,
     pub mutates: bool,
+    /// False after [`MethodSpec::control_only`].
     pub scriptable: bool,
+    /// Set by [`MethodSpec::host`].
+    pub host: bool,
     pub example: Value,
 }
 
 /// Start a method spec: `spec("physics", "Cast a ray").example(json!({...}))`.
 pub fn spec(group: &'static str, summary: &'static str) -> MethodSpec {
-    MethodSpec { group, summary, mutates: false, scriptable: true, example: Value::Null }
+    MethodSpec { group, summary, mutates: false, scriptable: true, host: false, example: Value::Null }
 }
 impl MethodSpec {
     pub fn mutates(mut self) -> Self {
@@ -154,6 +162,14 @@ impl MethodSpec {
     /// Control-plane only: not callable from Lua (e.g. stepping the sim from inside a tick).
     pub fn control_only(mut self) -> Self {
         self.scriptable = false;
+        self
+    }
+    /// Touches host state outside the simulation: wall clock or timings, files, saves, settings,
+    /// the platform, or runtime-only diagnostics. Script hooks may not call it (a simulation that
+    /// read it would differ between runs, machines and native/web); `script.eval` and the control
+    /// plane may.
+    pub fn host(mut self) -> Self {
+        self.host = true;
         self
     }
     pub fn example(mut self, v: Value) -> Self {
@@ -209,7 +225,8 @@ impl Api {
             summary: s.summary,
             mutates: s.mutates,
             deferred: false,
-            scriptable: s.scriptable,
+            scriptable: s.scriptable && !s.host,
+            host: s.host && s.scriptable,
             params: schema_of::<P>(),
             example: s.example,
         };
@@ -237,6 +254,7 @@ impl Api {
             mutates: s.mutates,
             deferred: true,
             scriptable: false,
+            host: false,
             params: schema_of::<P>(),
             example: s.example,
         };

@@ -392,7 +392,7 @@ pub(crate) fn register(app: &mut App) {
     let api = &mut app.api;
 
     // ---------------------------------------------------------------- engine / app
-    api.add("engine.info", spec("engine", "Engine version, protocol, platform, plugins, method count"), |app, _: NoParams| {
+    api.add("engine.info", spec("engine", "Engine version, protocol, platform, plugins, method count").host(), |app, _: NoParams| {
         Ok(json!({
             "engine_version": crate::ENGINE_VERSION,
             "protocol": crate::app::PROTOCOL,
@@ -402,12 +402,14 @@ pub(crate) fn register(app: &mut App) {
             "tick": app.world.tick,
         }))
     });
-    api.add("app.systems", spec("app", "Ordered list of systems per stage (what runs each tick)"), |app, _: NoParams| Ok(app.systems()));
+    api.add("app.systems", spec("app", "Ordered list of systems per stage (what runs each tick)").host(), |app, _: NoParams| {
+        Ok(app.systems())
+    });
 
     // ---------------------------------------------------------------- sim
     api.add(
         "sim.status",
-        spec("sim", "Tick, paused, timescale, dt, entity count, last system panic, loading gates"),
+        spec("sim", "Tick, paused, timescale, dt, entity count, last system panic, loading gates").host(),
         |app, p: StatusParams| Ok(status(app, p.hash)),
     );
     api.add("sim.pause", spec("sim", "Pause real-time ticking (sim.step still works)").mutates().control_only(), |app, _: NoParams| {
@@ -715,9 +717,11 @@ pub(crate) fn register(app: &mut App) {
     });
 
     // ---------------------------------------------------------------- snapshot
-    api.add("snapshot.hash", spec("snapshot", "FNV-1a hash of the full simulation state (determinism checks)"), |app, _: NoParams| {
-        Ok(json!({"tick": app.world.tick, "hash": app.state_hash_hex()}))
-    });
+    api.add(
+        "snapshot.hash",
+        spec("snapshot", "FNV-1a hash of the full simulation state (determinism checks)").host(),
+        |app, _: NoParams| Ok(json!({"tick": app.world.tick, "hash": app.state_hash_hex()})),
+    );
     api.add("snapshot.save", spec("snapshot", "Save current state into an in-memory slot").control_only(), |app, p: SlotParams| {
         let bytes = app.snapshot()?;
         let info = slot_info(app, &p.slot, &bytes);
@@ -730,7 +734,7 @@ pub(crate) fn register(app: &mut App) {
         app.restore(&bytes)?;
         Ok(status(app, true))
     });
-    api.add("snapshot.list", spec("snapshot", "In-memory snapshot slots"), |app, _: NoParams| {
+    api.add("snapshot.list", spec("snapshot", "In-memory snapshot slots").host(), |app, _: NoParams| {
         let slots: Vec<(String, Vec<u8>)> =
             app.world.runtime::<SnapshotSlots>().map(|s| s.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
         Ok(slots.iter().map(|(k, v)| slot_info(app, k, v)).collect::<Vec<_>>())
@@ -742,6 +746,7 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "snapshot.diff",
         spec("snapshot", "What changed between two slots (or a slot and 'current')")
+            .host()
             .example(json!({"a": "before", "b": "current", "eps": 1e-6})),
         |app, p: DiffParams| {
             let load = |app: &App, name: &str| -> Result<Option<crate::World>, ApiError> {
@@ -760,7 +765,7 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "snapshot.export",
-        spec("snapshot", "Export current state or a slot as JSON (readable) or postcard (base64, exact)"),
+        spec("snapshot", "Export current state or a slot as JSON (readable) or postcard (base64, exact)").host(),
         |app, p: ExportParams| {
             let w = match &p.slot {
                 Some(s) => Some(app.world.decode_postcard(&get_slot(app, s)?)?),
@@ -814,18 +819,20 @@ pub(crate) fn register(app: &mut App) {
     // ---------------------------------------------------------------- log / perf
     api.add(
         "log.tail",
-        spec("log", "Recent log records (cursor-based; pass the returned cursor as `after`)").example(json!({"after": 0, "level": "warn"})),
+        spec("log", "Recent log records (cursor-based; pass the returned cursor as `after`)")
+            .host()
+            .example(json!({"after": 0, "level": "warn"})),
         |_app, p: TailParams| {
             let lvl = crate::log::parse_level(&p.level).ok_or_else(|| ApiError::invalid("level must be error|warn|info|debug|trace"))?;
             Ok(crate::log::tail(p.after, p.limit.clamp(1, 1000), lvl, p.target.as_deref()))
         },
     );
-    api.add("log.mark", spec("log", "Write a marker line into the log (target 'agent')"), |app, p: MarkParams| {
+    api.add("log.mark", spec("log", "Write a marker line into the log (target 'agent')").host(), |app, p: MarkParams| {
         log::info!(target: "agent", "{}", p.text);
         Ok(json!({"tick": app.world.tick, "cursor": crate::log::cursor()}))
     });
-    api.add("perf.stats", spec("perf", "Tick/frame/system timings (ms) and gauges"), |app, _: NoParams| Ok(app.perf.to_json()));
-    api.add("perf.reset", spec("perf", "Reset timing stats (keeps gauges)"), |app, _: NoParams| {
+    api.add("perf.stats", spec("perf", "Tick/frame/system timings (ms) and gauges").host(), |app, _: NoParams| Ok(app.perf.to_json()));
+    api.add("perf.reset", spec("perf", "Reset timing stats (keeps gauges)").host(), |app, _: NoParams| {
         app.perf.reset();
         Ok(json!({"reset": true}))
     });
