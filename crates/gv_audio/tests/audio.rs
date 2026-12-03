@@ -140,6 +140,13 @@ fn decoders_read_test_files() {
     let e = err(&mut app, "audio.play", json!({"sound": "test:/bad.wav"}));
     assert_eq!(e.code, gv_core::codes::BAD_STATE);
     assert!(e.message.contains("failed to load") && e.data["error"].is_string(), "{e}");
+    // gap-hints: the hint names the exact calls for this file
+    let hint = e.data["hint"].as_str().unwrap();
+    assert!(hint.contains(r#"assets.reload {"path": "test:/bad.wav"}"#) && hint.contains(r#"assets.info {"path": "test:/bad.wav"}"#), "{hint}");
+    assert!(l[2]["hint"].as_str().unwrap().contains(r#"assets.reload {"path": "test:/bad.wav"}"#), "{l}");
+    let sounds = call(&mut app, "audio.sounds", json!({}));
+    let bad = sounds.as_array().unwrap().iter().find(|s| s["sound"] == "test:/bad.wav").unwrap();
+    assert!(bad["hint"].as_str().unwrap().contains("assets.reload"), "{bad}");
 }
 
 #[test]
@@ -396,7 +403,10 @@ fn missing_sound_file_loads_after_it_is_fixed() {
         assert!(t0.elapsed().as_secs() < 10, "{}", call(&mut app, "audio.sounds", json!({})));
         app.update(0.0);
     }
-    assert_eq!(err(&mut app, "audio.play", json!({"sound": "game:/sfx/late.wav"})).code, gv_core::codes::BAD_STATE);
+    let e = err(&mut app, "audio.play", json!({"sound": "game:/sfx/late.wav"}));
+    assert_eq!(e.code, gv_core::codes::BAD_STATE);
+    // the hint is the fix that follows
+    assert!(e.data["hint"].as_str().unwrap().contains(r#"assets.reload {"path": "game:/sfx/late.wav"}"#), "{e}");
     std::fs::write(pkg.join("sfx/late.wav"), sine_wav(22_050, 440.0, 0.5)).unwrap();
     call(&mut app, "assets.reload", json!({"path": "game:/sfx/late.wav"}));
     let t0 = std::time::Instant::now();
