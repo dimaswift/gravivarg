@@ -81,7 +81,10 @@ nogpu, with a deterministic `echo.Spin` component. It runs natively, under node,
   session, and follows gv-mcp across restarts. On web, the page shell resolves `control=auto`
   through the dev server (`/__gv/bridge`) before it starts the module (see tooling.md).
 - `GV_CONTROL_TOKEN` is the preferred way to pass the token: unlike `--control-token`, it does
-  not show in `ps`. gv-mcp uses it for the engines it launches.
+  not show in `ps`. gv-mcp uses it for the engines it launches, native and node (a wasm build
+  under node sees it once the app has called `gv_platform::web::import_node_env`, as
+  apps/gravivarg does first thing; platform.md). A page gets it through `Module.arguments`
+  from its dev server (`/__gv/launch-token`, tooling.md).
 - `GV_CONTROL_PARENT_PID`: gv-mcp sets it to its own pid. When the engine's parent at startup
   has that pid and the parent later changes (for example, gv-mcp was SIGKILLed), the native
   transport stops reconnecting and the hub latches `quit_requested()`. Engines started by hand

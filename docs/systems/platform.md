@@ -34,7 +34,8 @@ input:  InputEvent, Key (from_name / name / names / similar), MouseButton, Modif
 audio:  AudioDevice::start(rate, channels, render) -> Result<AudioDevice, String>;
         sample_rate / channels / buffer_frames / suspended / backend / stats() / stop()
 web:    args(), url_args(), parse_query_args(q), url_query(), page_visible(), set_status(&str), set_progress(f32),
-        notify_ready(), report_error(&str), notify_exit(i32), main_loop(FnMut() -> bool)
+        notify_ready(), report_error(&str), notify_exit(i32), main_loop(FnMut() -> bool),
+        import_node_env() -> Vec<String>, parse_env_block(&str)
 ```
 
 ### Lifecycle facts
@@ -100,6 +101,12 @@ web:    args(), url_args(), parse_query_args(q), url_query(), page_visible(), se
 - It is linked with `--js-library`.
 - It provides URL query access, page visibility and the `Module.gv*` page hooks. The hooks are
   optional, so the same build runs under node (tests, `--mode=nogpu`) with no `document`.
+- **Node environment.** Emscripten gives the program its own fixed environment, not node's.
+  `web::import_node_env()` copies node's `GV_*` variables (names `GV_[A-Z0-9_]+`, through
+  `gv_platform_node_env`) into `std::env`, keeping any variable that is already set, and
+  returns the names it set. It is a no-op natively and in a browser. apps/gravivarg calls it
+  first thing in `main`, so `GV_CONTROL_TOKEN` (and every other `GV_*` setting) works under node
+  as natively: gv-mcp passes the token there instead of in argv.
 - Conventions for every engine JS library are written at the top of the file:
   - JS calls into Rust go through `#[no_mangle] extern "C"` exports listed in `__deps`.
   - Never cache `HEAPU8` across a call into wasm.
@@ -147,9 +154,11 @@ All measurements are on an Apple Silicon Mac, macOS 26, with a debug build unles
 ## Tests
 
 ```
-cargo test  -p gv_platform        # 10 tests: key names/aliases/serde, event mapping (keys, mouse, wheel,
-                                  #   chars, touch, resize, lifecycle, zero framebuffer), URL args, no-op hooks
-cargo wtest -p gv_platform        # 9 of them under node (native_web_hooks_are_harmless is native-only)
+cargo test  -p gv_platform        # 12 tests: key names/aliases/serde, event mapping (keys, mouse, wheel,
+                                  #   chars, touch, resize, lifecycle, zero framebuffer), URL args, no-op hooks,
+                                  #   the node env block (GV_* names only)
+cargo wtest -p gv_platform        # 11 of them under node (native_web_hooks_are_harmless is native-only);
+                                  #   node_env_reaches_std_env sets process.env.GV_* and reads it back
 ```
 
 The window and the device are exercised end to end by `cargo run -p gravivarg -- --exit-after=2`

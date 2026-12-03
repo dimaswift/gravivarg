@@ -2,7 +2,8 @@
 //!
 //! Native modes run `cargo run -p gravivarg -- --mode=<m> --control=<url>` (or a prebuilt
 //! binary from `bin` / `$GV_ENGINE_BIN`) in the project root. The token travels in the
-//! `GV_CONTROL_TOKEN` environment variable (not argv, which other local users can read).
+//! `GV_CONTROL_TOKEN` environment variable (not argv, which other local users can read); node
+//! engines get it the same way (gravivarg imports `GV_*` from `process.env`).
 //! stdout is discarded, stderr goes to `<state>/logs/<id>.log` (state = `.gravivarg` by default).
 //! A prebuilt `bin` must be a build output (under `<root>/target` or `$CARGO_TARGET_DIR`) or
 //! exactly `$GV_ENGINE_BIN` (see [`resolve_bin`]): the tool never runs an arbitrary program.
@@ -10,10 +11,13 @@
 //! Web runs `cargo xtask web --serve --port 0` (build + static server, log in
 //! `<state>/logs/<id>-web.log`, output in `<state>/web/<id>`; the server writes the port it bound
 //! to `<state>/web/<id>.port`), then Chrome with an isolated profile on
-//! `http://127.0.0.1:N/index.html?control=<url>&<args>#control-token=<token>`; the page shell maps
-//! `?k=v` to `--k=v` engine arguments and takes the token from the fragment (never sent to a
-//! server, never in Chrome's console `source:` lines). Chrome's stderr (including console lines)
-//! goes to the engine log.
+//! `http://127.0.0.1:N/index.html?control=<url>&<args>`; the page shell maps `?k=v` to `--k=v`
+//! engine arguments. The token is in no URL and no argv: gv-mcp writes it to the server's stdin
+//! (`launch-token <t>`), and the page fetches it once from its own server
+//! (`GET /__gv/launch-token`). Chrome runs in its own process group, which gv-mcp also reports to
+//! the server (`browser <pid>`): when gv-mcp dies, even by SIGKILL, the server sees stdin EOF and
+//! kills that group before it exits. Chrome's stderr (including console lines) goes to the engine
+//! log.
 //!
 //! The launch id is part of the control URL path (`/engine/<id>[/paused]`), so the bridge can
 //! match the connection to this launch whatever process tree `cargo` or Chrome builds.
@@ -268,28 +272,22 @@ fn node_engine_js(root: &Path, release: bool) -> PathBuf {
     root.join(target).join(WASM_TARGET).join(if release { "release" } else { "debug" }).join("gravivarg.js")
 }
 
-/// `node <js> --mode=nogpu --control=<url>?parent_pid=<gv-mcp pid> --control-token=<t> <args>` in
-/// the project root.
+/// `node <js> --mode=nogpu --control=<url>?parent_pid=<gv-mcp pid> <args>` in the project root,
+/// with the token in the environment (`GV_CONTROL_TOKEN`), never in argv.
 ///
 /// Under node the wasm engine mounts the working directory (NODEFS) and reads `packages/` like the
-/// native binary. Emscripten does not expose node's environment to the program, so the token goes
-/// in argv here (unlike native launches): visible to local `ps`, valid only for this bridge. For
-/// the same reason the launcher pid (native: `GV_CONTROL_PARENT_PID`) travels in the control URL,
-/// so the engine quits when gv-mcp is gone instead of retrying forever.
-fn node_command(r: &Request, js: &Path, url: &str, token: &str) -> (PathBuf, Vec<String>) {
+/// native binary, and imports `GV_*` from `process.env` (gv_platform `import_node_env`). The
+/// launcher pid travels in the control URL (native: `GV_CONTROL_PARENT_PID`), so the engine quits
+/// when gv-mcp is gone instead of retrying forever.
+fn node_command(r: &Request, js: &Path, url: &str) -> (PathBuf, Vec<String>) {
     let node = std::env::var_os("GV_NODE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("node"));
-    let mut argv = vec![
-        js.display().to_string(),
-        "--mode=nogpu".to_string(),
-        format!("--control={url}?parent_pid={}", std::process::id()),
-        format!("--control-token={token}"),
-    ];
+    let mut argv = vec![js.display().to_string(), "--mode=nogpu".to_string(), format!("--control={url}?parent_pid={}", std::process::id())];
     argv.extend(r.args.iter().filter(|a| arg_key(a) != "mode").cloned());
     (node, argv)
 }
 
 fn spawn_node(b: &Arc<Bridge>, id: &str, r: &Request, js: &Path, url: &str, log: &Path) -> Result<(), Value> {
-    let (node, argv) = node_command(r, js, url, &b.token);
+    let (node, argv) = node_command(r, js, url);
     let file = util::private_file(log, true)
         .map_err(|e| launch_failed(format!("cannot open {}: {e}", log.display()), "check permissions of .gravivarg/logs"))?;
     let child = Command::new(&node)
@@ -403,12 +401,27 @@ pub fn page_query(control_url: &str, args: &[String]) -> String {
     q.join("&")
 }
 
-/// The page Chrome opens: `index.html?<page_query>#control-token=<t>`. The token rides in the
-/// fragment, which the browser never sends to a server and Chrome leaves out of its console
-/// `source:` lines (the engine log); the page shell turns it into `--control-token` and scrubs
-/// it from the address bar. It is still in Chrome's argv (local `ps`), like a node launch's.
-pub fn page_url(port: u16, control_url: &str, token: &str, args: &[String]) -> String {
-    format!("http://127.0.0.1:{port}/index.html?{}#control-token={}", page_query(control_url, args), util::url_encode(token))
+/// The page Chrome opens: `index.html?<page_query>`, without the token. Chrome's argv is
+/// readable by every local user (`ps`), so the page fetches the token from its own dev server
+/// instead (`GET /__gv/launch-token`, answered once with what gv-mcp wrote to the server's stdin;
+/// the page shells do this when `control` is a URL and no token is given).
+pub fn page_url(port: u16, control_url: &str, args: &[String]) -> String {
+    format!("http://127.0.0.1:{port}/index.html?{}", page_query(control_url, args))
+}
+
+/// A line for a dev server started with `GV_EXIT_ON_STDIN_EOF` (tooling.md, "dev server
+/// control"): `launch-token <t>` or `browser <pid>`.
+async fn tell_server(stdin: &mut Option<tokio::process::ChildStdin>, line: &str) -> Result<(), Value> {
+    use tokio::io::AsyncWriteExt as _;
+    let Some(s) = stdin.as_mut() else {
+        return Err(launch_failed("the web server has no stdin pipe", "this is a gv-mcp bug; please report it"));
+    };
+    let r = async {
+        s.write_all(format!("{line}\n").as_bytes()).await?;
+        s.flush().await
+    }
+    .await;
+    r.map_err(|e| launch_failed(format!("cannot talk to the web server: {e}"), "the server exited; logs {source:\"stderr\"} shows why"))
 }
 
 pub fn find_chrome() -> Option<PathBuf> {
@@ -462,7 +475,7 @@ async fn start_web(b: &Arc<Bridge>, id: &str, r: &Request, url: &str, log: &Path
     if let Ok(extra) = std::env::var("GV_WEB_XTASK_ARGS") {
         argv.extend(extra.split_whitespace().map(str::to_string));
     }
-    let server = Command::new(cargo())
+    let mut server = Command::new(cargo())
         .args(&argv)
         .current_dir(&b.root)
         .stdin(Stdio::piped()) // with GV_EXIT_ON_STDIN_EOF the server exits when gv-mcp goes away
@@ -474,11 +487,15 @@ async fn start_web(b: &Arc<Bridge>, id: &str, r: &Request, url: &str, log: &Path
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| launch_failed(format!("cannot run cargo xtask web: {e}"), "is cargo on PATH for gv-mcp?"))?;
+    // The pipe stays open as long as this launch (kept in it below): its EOF is how the server
+    // learns that gv-mcp is gone. The token waits in it until the server reads it.
+    let mut ctl = server.stdin.take();
     b.with_launch(id, |l| {
         l.extra_logs.push(web_log.clone());
         l.command = format!("cargo {}", argv.join(" "));
     });
     b.adopt_child(id, "server", server);
+    tell_server(&mut ctl, &format!("launch-token {}", b.token)).await?;
 
     // Wait for the build + server (a cold wasm build can take minutes).
     let deadline = tokio::time::Instant::now() + r.timeout;
@@ -516,7 +533,7 @@ async fn start_web(b: &Arc<Bridge>, id: &str, r: &Request, url: &str, log: &Path
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
 
-    let page = page_url(port, url, &b.token, &r.args);
+    let page = page_url(port, url, &r.args);
     let profile = b.state.join(format!("chrome/{id}"));
     let _ = std::fs::remove_dir_all(&profile);
     let _ = util::private_dir(&profile);
@@ -545,19 +562,22 @@ async fn start_web(b: &Arc<Bridge>, id: &str, r: &Request, url: &str, log: &Path
         flags.insert(0, "--headless=new".into());
     }
     flags.push(page.clone());
-    let browser = Command::new(&chrome)
-        .args(&flags)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(file))
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            launch_failed(format!("cannot start {}: {e}", chrome.display()), "set GV_CHROME to a working Chrome/Chromium binary")
-        })?;
+    let mut cmd = Command::new(&chrome);
+    cmd.args(&flags).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(file)).kill_on_drop(true);
+    // Its own process group (Chrome's helpers join it), so the server can end all of it.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let browser = cmd.spawn().map_err(|e| {
+        launch_failed(format!("cannot start {}: {e}", chrome.display()), "set GV_CHROME to a working Chrome/Chromium binary")
+    })?;
+    let browser_pid = browser.id();
     let shown_page = page.replace(&b.token, "<token>");
     b.with_launch(id, |l| l.page_url = Some(shown_page));
     b.adopt_child(id, "browser", browser);
+    if let Some(pid) = browser_pid {
+        tell_server(&mut ctl, &format!("browser {pid}")).await?;
+    }
+    b.with_launch(id, |l| l.server_stdin = ctl);
     Ok(())
 }
 
@@ -670,11 +690,11 @@ mod tests {
     }
 
     #[test]
-    fn the_token_rides_in_the_page_fragment_only() {
-        let u = page_url(8080, "ws://127.0.0.1:1/engine/e2", "s3cret", &["--seed=7".into()]);
-        assert_eq!(u, "http://127.0.0.1:8080/index.html?control=ws://127.0.0.1:1/engine/e2&seed=7#control-token=s3cret");
-        let (before_fragment, _) = u.split_once('#').unwrap();
-        assert!(!before_fragment.contains("s3cret"), "never in the query: servers and Chrome's console source lines see it");
+    fn the_token_is_in_no_page_url() {
+        // Chrome's argv (the page URL) is readable through `ps`: the page fetches the token from
+        // its own dev server instead (GET /__gv/launch-token).
+        let u = page_url(8080, "ws://127.0.0.1:1/engine/e2", &["--seed=7".into()]);
+        assert_eq!(u, "http://127.0.0.1:8080/index.html?control=ws://127.0.0.1:1/engine/e2&seed=7");
     }
 
     #[test]
@@ -746,9 +766,10 @@ mod tests {
             visible: false,
             timeout: Duration::from_secs(1),
         };
-        let (_, argv) = node_command(&r, Path::new("/x/gravivarg.js"), "ws://127.0.0.1:1/engine/e1/paused", "tok");
+        let (_, argv) = node_command(&r, Path::new("/x/gravivarg.js"), "ws://127.0.0.1:1/engine/e1/paused");
         let parent = format!("--control=ws://127.0.0.1:1/engine/e1/paused?parent_pid={}", std::process::id());
-        assert_eq!(argv, ["/x/gravivarg.js", "--mode=nogpu", parent.as_str(), "--control-token=tok", "--seed=7"]);
+        // The token goes in GV_CONTROL_TOKEN (spawn_node), never in argv.
+        assert_eq!(argv, ["/x/gravivarg.js", "--mode=nogpu", parent.as_str(), "--seed=7"]);
         assert!(node_engine_js(Path::new("/r"), true).ends_with("wasm32-unknown-emscripten/release/gravivarg.js"));
     }
 }

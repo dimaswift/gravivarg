@@ -139,8 +139,8 @@ The source text is `tools.rs::INSTRUCTIONS`, and a unit test keeps it between 8 
 | `nogpu` | `cargo run -p gravivarg [--release] -- --mode=nogpu --control=<url>` (or `bin`) | yes |
 | `headless` | the same command with `--mode=headless` (offscreen rendering, screenshots) | yes |
 | `windowed` | the same command with `--mode=windowed` | no |
-| `web` | `cargo xtask web --serve --port 0 --profile web-dev\|web-size --dist .gravivarg/web/<id>` (the server writes the port it bound to `web/<id>.port`, `GV_SERVE_PORT_FILE`), then Chrome (`--headless=new` unless `visible`) on `index.html?control=<url>&<args as k=v>#control-token=<t>` | no |
-| `node` | `cargo build -p gravivarg --target wasm32-unknown-emscripten [--release]` (output in the engine log), then `node <target>/wasm32-unknown-emscripten/<debug\|release>/gravivarg.js --mode=nogpu --control=<url>?parent_pid=<gv-mcp pid> --control-token=<t> <args>` in the project root; with `bin`, node runs that `.js` at once | yes |
+| `web` | `cargo xtask web --serve --port 0 --profile web-dev\|web-size --dist .gravivarg/web/<id>` (the server writes the port it bound to `web/<id>.port`, `GV_SERVE_PORT_FILE`), then Chrome (`--headless=new` unless `visible`, in its own process group) on `index.html?control=<url>&<args as k=v>` (no token: the page fetches it once from its dev server) | no |
+| `node` | `cargo build -p gravivarg --target wasm32-unknown-emscripten [--release]` (output in the engine log), then `node <target>/wasm32-unknown-emscripten/<debug\|release>/gravivarg.js --mode=nogpu --control=<url>?parent_pid=<gv-mcp pid> <args>` in the project root, with the token in `GV_CONTROL_TOKEN`; with `bin`, node runs that `.js` at once | yes |
 
 - The control URL is `ws://127.0.0.1:<port>/engine/<id>[/paused]`. The launch id ties the
   connection to the process, and the path segment survives being nested in a page URL.
@@ -151,13 +151,16 @@ The source text is `tools.rs::INSTRUCTIONS`, and a unit test keeps it between 8 
   Anything else (a mod's `packages/…/fix.js`, `/usr/bin/true`) is BAD_ARGS with
   `data.build_dirs`; a missing file is LAUNCH_FAILED (build it first). The check runs before
   anything is created or started; `$GV_ENGINE_BIN` itself goes through it when `bin` is omitted.
-- The token goes in the environment (`GV_CONTROL_TOKEN`), not in argv, for native engines.
-  Node is the exception: emscripten does not expose node's environment to the program, so the
-  token is passed as `--control-token` (visible to local `ps`; valid only for this bridge run).
-  A web page gets it in the URL **fragment** (`#control-token=`): browsers never send a fragment
-  to a server, and Chrome's console lines in the engine log (`source: <url>`) leave it out
-  (checked with Chrome 158). The page (`gv_platform.js`, or the fallback shell) turns it into
-  `--control-token` and removes it from the address bar. It is still in Chrome's argv.
+- The token is in no process's argv (`ps` shows argv to every local user):
+  - native and node engines get it in the environment (`GV_CONTROL_TOKEN`). Under node the
+    engine copies node's `GV_*` variables into its own environment first thing
+    (`gv_platform::web::import_node_env`, platform.md), so gv_control reads it as natively;
+  - a web launch writes `launch-token <t>` to its dev server's stdin. The page (web/index.html,
+    or the fallback shell) sees `?control=ws…` without a `control-token`, fetches
+    `GET /__gv/launch-token` once (200 `{token}`, then 410; 404 when none was set) and passes
+    `--control-token` through `Module.arguments`. Neither Chrome's argv nor the page URL holds
+    it. A reload of that page has no token any more (the bridge refuses it with 401):
+    `engine_stop` and relaunch.
   `GV_CONTROL_URL` is removed from the child's environment.
 - The engine exits when gv-mcp dies: native engines get `GV_CONTROL_PARENT_PID`, node engines
   `?parent_pid=<pid>` in the control URL (no environment under emscripten); either is honoured
@@ -179,8 +182,11 @@ The source text is `tools.rs::INSTRUCTIONS`, and a unit test keeps it between 8 
   - the process exits: LAUNCH_FAILED with the exit status, the log tail and the recent events,
     which shows the compile error when a build fails;
   - the timeout runs out: it returns `ready:false`, and the engine may still connect later.
-- The web server child gets `GV_EXIT_ON_STDIN_EOF=1` and a pipe as stdin, so it exits when
-  gv-mcp exits. The page URL shown to the agent has the token redacted. The server binds any
+- The web server child gets `GV_EXIT_ON_STDIN_EOF=1` and a pipe as stdin (a line protocol:
+  `launch-token <t>`, `browser <pid>`; tooling.md). Chrome is started in its own process group
+  and gv-mcp sends `browser <chrome pid>`. When stdin closes (gv-mcp exited, or was SIGKILLed)
+  the server SIGTERMs that group, SIGKILLs what is left after 2 s, and exits: neither the server
+  nor Chrome (with its renderer and GPU helpers) outlives gv-mcp. The server binds any
   free port itself and gv-mcp waits for `web/<id>.port`: no port is chosen in advance, so no
   other process can take it during a cold build and receive the page (and its token).
 
@@ -277,7 +283,7 @@ the noise, apart from that downscale (best p50 190 ms).
 
 - `cargo test -p gv-mcp`:
   - 27 unit tests: authorization rules, launch ids, token randomness, token redaction in tool
-    text, URL encoding, page-query building, the token in the page fragment only, `--control*`
+    text, URL encoding, page-query building, the token in no page URL and no node argv, `--control*`
     in any spelling, `bin` must be a build output (symlinks, mod files, node layout), the
     default pause per mode, the node command line (`parent_pid`), PNG extraction and
     downscaling, garbage replies, a reply `path` is never read, a big shot is read only from
@@ -326,22 +332,27 @@ the noise, apart from that downscale (best p50 190 ms).
     scene entities: they are discovered, and its own bodies are called `agent_*`. By hand:
     `python3 tools/agent/engine_e2e.py --gv-mcp target/debug/gv-mcp [--engine-bin
     target/debug/gravivarg] [--node-js …/gravivarg.js] [--no-headless] [--no-node]`.
-  - `mcp_e2e.py`, the echo engine session (bridge mechanics), with 18 checks. It uses the
+  - `mcp_e2e.py`, the echo engine session (bridge mechanics), with 19 checks. It uses the
     prebuilt native echo engine and the node wasm build attached by hand (native == wasm hash),
     and covers a killed engine (logs fall back to the bridge buffer and stderr), bad launches
     (`/usr/bin/false` as `bin` is refused; a failing script under `target/` reports its exit
-    code), `engine_launch web` in headless Chrome, latency, and a clean shutdown. `--no-web`
-    skips Chrome.
+    code), `engine_launch web` in headless Chrome (the token in no page URL and no `ps` argv),
+    latency, a clean shutdown, and a second gv-mcp that is SIGKILLed with a node engine and a
+    web launch running: its node engine, dev server and every Chrome process exit within 30 s
+    (they did in 6 s). `--no-web` skips Chrome and that last check.
 
 ## Known limits
 
 - One gv-mcp per state dir. A second instance takes over `bridge.json`, so `--control=auto`
   engines attach to the newest one. Engines launched by the first instance stay with it.
 - If gv-mcp is SIGKILLed, native and node engines it launched exit on their own (the parent-pid
-  check), but a web launch's Chrome and dev server can outlive it. The dev server exits on stdin
-  EOF; Chrome does not (its page keeps retrying the dead bridge).
-- The token is in local argv for node engines (`--control-token`) and for Chrome (the page URL's
-  fragment): readable by other local users through `ps`. It is valid only for this gv-mcp run.
+  check, a few seconds), and a web launch's dev server ends Chrome's process group and exits
+  (stdin EOF). `mcp_e2e.py` checks all of them with a SIGKILL. A Chrome that a user started by
+  hand for `?control=auto` is not gv-mcp's and keeps running.
+- The launch token is handed out once to whatever asks the dev server first. Another local
+  process that polls `/__gv/launch-token` during the launch could take it (the page then fails
+  to connect, visibly); `/__gv/bridge` (for `?control=auto`) serves the bridge token to any local
+  process on request, as before.
 - A timed-out request cannot be cancelled; its late reply is reported, not undone.
 - `screenshot` needs an engine that renders (headless, windowed or web). On a nogpu or node
   engine the engine's error (UNSUPPORTED or METHOD_NOT_FOUND) comes back with a `tool_hint`.

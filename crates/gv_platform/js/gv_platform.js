@@ -49,10 +49,11 @@ addToLibrary({
   },
 
   // Copy the page query (UTF-8, NUL-terminated) into buf if it fits; returns its byte length.
-  // It is location.search plus `control-token` from the fragment (`#control-token=<t>`, how
-  // gv-mcp passes the bridge token: a fragment is never sent to a server nor shown in Chrome's
-  // console `source:` lines). The token is then removed from the address bar; the result is
-  // cached because Rust calls this twice (length, then copy).
+  // It is location.search plus `control-token` from the fragment (`#control-token=<t>`, for a
+  // URL typed by hand: a fragment is never sent to a server nor shown in Chrome's console
+  // `source:` lines; gv-mcp launches get the token from /__gv/launch-token instead, see
+  // web/index.html). The token is then removed from the address bar; the result is cached
+  // because Rust calls this twice (length, then copy).
   gv_platform_url_query__deps: ['$GVPlatform', '$stringToUTF8', '$lengthBytesUTF8'],
   gv_platform_url_query: (buf, cap) => {
     if (GVPlatform.query === undefined) {
@@ -68,6 +69,27 @@ addToLibrary({
     const q = GVPlatform.query;
     const n = lengthBytesUTF8(q);
     if (buf && cap > n) stringToUTF8(q, buf, cap);
+    return n;
+  },
+
+  // Node only: the host's GV_* environment variables (process.env) as `K=V` entries separated by
+  // NUL bytes; copied into buf (UTF-8, NUL-terminated) if it fits; returns the byte length (0 in
+  // a browser). Emscripten gives the program its own environment, so std::env never sees
+  // process.env (gv_platform::web::import_node_env). The block is built on the length call
+  // (buf == 0) and reused by the copy call that follows.
+  gv_platform_node_env__deps: ['$GVPlatform', '$stringToUTF8', '$lengthBytesUTF8'],
+  gv_platform_node_env: (buf, cap) => {
+    if (!buf || GVPlatform.nodeEnv === undefined) {
+      let s = '';
+      if ((typeof ENVIRONMENT_IS_NODE != 'undefined') && ENVIRONMENT_IS_NODE && typeof process != 'undefined' && process.env) {
+        s = Object.keys(process.env).filter((k) => /^GV_[A-Z0-9_]+$/.test(k)).sort()
+          .map((k) => k + '=' + process.env[k]).join('\0');
+      }
+      GVPlatform.nodeEnv = s;
+    }
+    const s = GVPlatform.nodeEnv;
+    const n = lengthBytesUTF8(s);
+    if (buf && cap > n) stringToUTF8(s, buf, cap);
     return n;
   },
 

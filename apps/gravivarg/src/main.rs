@@ -4,6 +4,8 @@
 use gravivarg::sandbox;
 
 fn main() {
+    // Node (wasm): GV_* from process.env (GV_CONTROL_TOKEN, GV_DATA_DIR, GV_SEED…), as natively.
+    gv_platform::web::import_node_env();
     let cfg = match gv_engine::EngineConfig::from_env() {
         Ok(c) => c,
         Err(e) if e.help => {

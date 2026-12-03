@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<link rel="icon" href="data:,">
 <title>gravivarg</title>
 <!--
   Page shell for the wasm build (cargo build --target wasm32-unknown-emscripten -p gravivarg).
@@ -14,6 +15,9 @@
   GET /__gv/bridge) for the gv-mcp bridge and passes --control=ws://127.0.0.1:<port>/engine and
   --control-token through Module.arguments before the engine starts; an explicit URL wins over
   the URL's own `auto` in the engine (gv_engine config).
+  ?control=ws://… without a control-token (a gv-mcp web launch, whose URL is in Chrome's argv):
+  the token comes from this page's own dev server, once (GET /__gv/launch-token), and goes in
+  through Module.arguments.
   Hooks the engine calls (crates/gv_platform/js/gv_platform.js): Module.gvStatus(text),
   Module.gvProgress(0..1), Module.gvReady(), Module.gvError(text), Module.gvExit(code).
   When the wasm runtime aborts (or traps), the shell closes every WebSocket of the page (code
@@ -171,7 +175,22 @@
     document.body.appendChild(s);
   }
   // ?control=auto (or a bare ?control): resolve the gv-mcp bridge through the dev server first
-  const control = new URLSearchParams(location.search).get('control');
+  const params = new URLSearchParams(location.search);
+  const control = params.get('control');
+  const hasToken = params.has('control-token') || new URLSearchParams(location.hash.slice(1)).has('control-token');
+  if (control !== null && control.startsWith('ws') && !hasToken) {
+    // a gv-mcp web launch: the token is in no URL (Chrome's argv); the dev server hands it out once
+    setStatus('connecting…');
+    fetch('/__gv/launch-token', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((t) => {
+        if (t && t.token) window.Module.arguments.push('--control-token=' + t.token);
+        else console.warn('control: no launch token from the dev server (a reload has none); the bridge will refuse this page');
+      })
+      .catch((e) => console.warn('control: ' + e))
+      .then(load);
+    return;
+  }
   if (control === null || (control !== '' && control.toLowerCase() !== 'auto')) {
     load();
     return;

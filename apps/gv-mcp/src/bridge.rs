@@ -131,11 +131,25 @@ pub struct Launch {
     /// Dropping a sender kills its child.
     kills: Vec<oneshot::Sender<()>>,
     pub alive: usize,
+    /// Web: the dev server's stdin, held open while the launch exists (its EOF tells the server
+    /// that gv-mcp is gone: it then kills the browser's process group and exits).
+    pub server_stdin: Option<tokio::process::ChildStdin>,
 }
 
 impl Launch {
     pub fn new(mode: &str, command: String, log: PathBuf, paused: bool) -> Launch {
-        Launch { mode: mode.into(), command, log, extra_logs: Vec::new(), pid: None, page_url: None, paused, kills: Vec::new(), alive: 0 }
+        Launch {
+            mode: mode.into(),
+            command,
+            log,
+            extra_logs: Vec::new(),
+            pid: None,
+            page_url: None,
+            paused,
+            kills: Vec::new(),
+            alive: 0,
+            server_stdin: None,
+        }
     }
 }
 
