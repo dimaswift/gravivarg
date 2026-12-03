@@ -242,6 +242,7 @@ pub fn run(args: &[String]) -> Result<(), Fail> {
     let serve_it = a.flag("--serve");
     let open = a.flag("--open");
     let smoke = a.flag("--smoke");
+    let allow_errors = a.flag("--allow-errors");
     let no_build = a.flag("--no-build");
     let profile = a.opt("--profile")?.unwrap_or_else(|| if release { "web-size" } else { "web-dev" }.into());
     let port: u16 = a.opt("--port")?.map(|p| p.parse().map_err(|_| Fail::usage(format!("bad --port '{p}'")))).transpose()?.unwrap_or(8080);
@@ -266,7 +267,7 @@ pub fn run(args: &[String]) -> Result<(), Fail> {
     }
     let dist = assemble(&art, &dist)?;
     if smoke {
-        smoke_test(&dist, &query_from_args(&smoke_args), expect.as_deref(), Duration::from_secs_f64(timeout.max(1.0)))?;
+        smoke_test(&dist, &query_from_args(&smoke_args), expect.as_deref(), Duration::from_secs_f64(timeout.max(1.0)), allow_errors)?;
     }
     if serve_it || open {
         serve_forever(&dist, port, open)?;
@@ -286,9 +287,19 @@ pub fn serve_cmd(args: &[String]) -> Result<(), Fail> {
     serve_forever(&dir, port, open)
 }
 
+/// What makes a smoke run fail: an uncaught error, an abort or a Rust panic, and (unless
+/// `allow_errors`) any `console.error`, which is how the page shells report fatal engine errors
+/// (`gvError`, a non-zero `gvExit` code, a failed download).
+fn page_failure(ev: &[serve::PageEvent], allow_errors: bool) -> Option<String> {
+    ev.iter()
+        .find(|e| e.kind == "uncaught" || e.msg.contains("panicked at") || (!allow_errors && e.kind == "error"))
+        .map(|e| format!("page {}: {}", if e.kind == "uncaught" { "error" } else { e.kind.as_str() }, e.msg))
+}
+
 /// Boot check in headless Chrome: the page must initialise the emscripten runtime, print
-/// `expect` (if given) and raise no uncaught error, abort or Rust panic.
-pub fn smoke_test(dist: &Path, query: &str, expect: Option<&str>, timeout: Duration) -> Result<(), Fail> {
+/// `expect` (if given) and raise no uncaught error, abort, Rust panic or (unless
+/// `allow_errors`) `console.error` (fatal engine errors, non-zero exit codes).
+pub fn smoke_test(dist: &Path, query: &str, expect: Option<&str>, timeout: Duration, allow_errors: bool) -> Result<(), Fail> {
     let chrome =
         util::find_chrome().ok_or_else(|| Fail::new("Chrome not found; install it or set GV_CHROME (cargo xtask bootstrap --check)"))?;
     let (port, log) = serve::start(0, serve::Config { dir: dist.to_path_buf(), project_root: util::root(), dev: true, echo: false })?;
@@ -330,8 +341,8 @@ pub fn smoke_test(dist: &Path, query: &str, expect: Option<&str>, timeout: Durat
     let settle = Duration::from_millis(1500);
     let verdict: Result<String, String> = loop {
         let ev = log.snapshot();
-        if let Some(bad) = ev.iter().find(|e| e.kind == "uncaught" || e.msg.contains("panicked at")) {
-            break Err(format!("page error: {}", bad.msg));
+        if let Some(bad) = page_failure(&ev, allow_errors) {
+            break Err(bad);
         }
         if booted_at.is_none() && ev.iter().any(|e| e.kind == "boot") {
             booted_at = Some(Instant::now());
@@ -389,5 +400,33 @@ mod tests {
         let a = Artifact { package: "gv_control".into(), example: Some("echo_engine".into()), bin: None, profile: "dev".into() };
         assert!(a.out_dir().ends_with("wasm32-unknown-emscripten/debug/examples"));
         assert_eq!(a.name(), "echo_engine");
+    }
+
+    /// engine_tools-10: console.error (gvError, gvExit != 0) fails the smoke unless allowed.
+    #[test]
+    fn smoke_fails_on_page_errors() {
+        let ev = |kind: &str, msg: &str| serve::PageEvent { kind: kind.into(), msg: msg.into() };
+        let ok = [ev("boot", "runtime initialized"), ev("log", "scene x: spawned 3 entities"), ev("warn", "audio: virtual")];
+        assert_eq!(page_failure(&ok, false), None);
+        let exit4 = [ev("boot", "main called"), ev("error", "engine exited with code 4 (see the console / log)")];
+        assert!(page_failure(&exit4, false).is_some_and(|m| m.contains("code 4")));
+        assert_eq!(page_failure(&exit4, true), None, "--allow-errors");
+        let panic = [ev("warn", "panicked at src/x.rs:1:1: boom")];
+        assert!(page_failure(&panic, true).is_some(), "panics fail even with --allow-errors");
+        assert!(page_failure(&[ev("uncaught", "abort: OOM")], true).is_some());
+    }
+
+    /// docs_tests-9 / security-9 / gap3-8: the game's shell resolves `?control=auto` through the
+    /// dev server and closes the control socket when the runtime dies. (Checked in Chrome by
+    /// hand; this keeps the pieces from being dropped.)
+    #[test]
+    fn game_shell_resolves_control_auto_and_closes_sockets_on_abort() {
+        let html = std::fs::read_to_string(util::root().join("web/index.html")).expect("web/index.html");
+        assert!(
+            html.contains("fetch('/__gv/bridge'") && html.contains("Module.arguments.push('--control=ws://127.0.0.1:'"),
+            "control=auto"
+        );
+        assert!(!html.contains("<script async src=\"gravivarg.js\">"), "gravivarg.js must load after the bridge lookup");
+        assert!(html.contains("s.close(4011") && html.contains("WebAssembly.RuntimeError"), "abort closes sockets");
     }
 }

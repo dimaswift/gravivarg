@@ -300,7 +300,7 @@ under wasm/node; changing it on purpose is called out in the commit message.
 | unit/contract | `cargo test -p <crate>` | API behaviour, error shapes, invariants |
 | wasm parity | `cargo wtest -p <crate>` | same results (golden hashes) in wasm |
 | golden images | `cargo test -p gv_gfx` (macOS) | renderer output vs `tests/golden/*.png` (tolerance) |
-| golden hashes | `cargo xtask golden [--update]` | every golden test natively and under wasm (update only after both agree) |
+| golden hashes | `cargo xtask golden [--update]` | every test named `*golden*` natively and under wasm. `--update` rewrites file goldens in the native pass only (gv_gfx images, the gv_control hub transcript); hash constants in test sources are edited by hand once native and wasm fail with the same new value |
 | cooked assets | `cargo xtask cook check` | committed meshes/colliders/parts match their designs and cook settings |
 | engine e2e | `cargo xtask test e2e` | gv-mcp bridge e2e, nogpu replay hashes, echo engine parity |
 | web smoke | `cargo xtask web --smoke` | wasm build boots in headless Chrome, renders, hash matches |

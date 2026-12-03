@@ -248,20 +248,23 @@ pub fn cook(args: &[String]) -> Result<(), Fail> {
     util::run(util::cargo_cmd().args(["run", "--quiet", "-p", "gv_cook", "--"]).args(args))
 }
 
+/// Every test whose name contains `golden`, natively and as wasm under node. `--update` sets
+/// `GV_UPDATE_GOLDEN=1` for the native pass only: that rewrites the file goldens of native-only
+/// tests (gv_gfx images, the gv_control hub transcript). The wasm pass never writes; it checks
+/// the shared goldens, rewritten files included, against the wasm build. Hash constants in test
+/// sources (gv_engine e2e, gv_physics, the game hash) are never rewritten: edit them by hand once
+/// the native and the wasm pass fail with the same new value.
 pub fn golden(args: &[String]) -> Result<(), Fail> {
     let mut a = Args::new(args);
     let update = a.flag("--update");
     a.finish()?;
     let mut s = Steps::new();
-    let env = |c: &mut Command| {
-        if update {
-            c.env("GV_UPDATE_GOLDEN", "1");
-        }
-    };
     s.run("golden (native)", || {
         let mut c = util::cargo_cmd();
         c.args(["test", "--workspace", "golden"]);
-        env(&mut c);
+        if update {
+            c.env("GV_UPDATE_GOLDEN", "1");
+        }
         util::run(&mut c)
     });
     s.run("golden (wasm)", || {
@@ -269,11 +272,15 @@ pub fn golden(args: &[String]) -> Result<(), Fail> {
         c.args(["test", "--target", web::TARGET]);
         with_packages(&mut c, &wasm_crates());
         c.arg("golden");
-        env(&mut c);
+        // verify only: a value is accepted when native and wasm agree, never written by wasm
+        c.env_remove("GV_UPDATE_GOLDEN");
         util::run(&mut c)
     });
     if update {
-        eprintln!("golden values rewritten where tests support GV_UPDATE_GOLDEN=1; review `git diff` before committing");
+        eprintln!(
+            "file goldens rewritten by the native pass (GV_UPDATE_GOLDEN=1); hash constants in test sources are never \
+             rewritten: edit them by hand when native and wasm fail with the same value. Review `git diff` before committing."
+        );
     }
     s.finish("golden")
 }
@@ -332,5 +339,38 @@ mod tests {
             let c = wasm_crates();
             assert!(c.contains(&"gv_core".to_string()) && c.contains(&"gv_control".to_string()), "{c:?}");
         }
+    }
+
+    /// `cargo xtask golden` selects tests by the name filter `golden`: every assertion against a
+    /// `GOLDEN*` value must sit in a test whose name contains it (engine_tools-11).
+    #[test]
+    fn golden_asserts_are_in_golden_tests() {
+        let root = util::root();
+        let mut files = Vec::new();
+        for group in ["crates", "apps"] {
+            for krate in std::fs::read_dir(root.join(group)).into_iter().flatten().flatten() {
+                for f in std::fs::read_dir(krate.path().join("tests")).into_iter().flatten().flatten() {
+                    if f.path().extension().is_some_and(|e| e == "rs") {
+                        files.push(f.path());
+                    }
+                }
+            }
+        }
+        assert!(files.iter().any(|f| f.ends_with("gv_engine/tests/e2e.rs")), "{files:?}");
+        let mut bad = Vec::new();
+        for f in &files {
+            let src = std::fs::read_to_string(f).unwrap();
+            let mut func = String::new();
+            for (i, line) in src.lines().enumerate() {
+                if let Some(rest) = line.strip_prefix("fn ").or_else(|| line.strip_prefix("async fn ")) {
+                    func = rest.split('(').next().unwrap_or("").to_string();
+                }
+                let golden_value = line.replace("GV_UPDATE_GOLDEN", "").contains("GOLDEN");
+                if line.trim_start().starts_with("assert") && golden_value && !func.contains("golden") {
+                    bad.push(format!("{}:{} in fn {func}", f.display(), i + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "golden assertions outside a *golden* test (invisible to `cargo xtask golden`): {bad:?}");
     }
 }
