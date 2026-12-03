@@ -49,7 +49,10 @@ impl Resource for Rng {
         if self.inc % 2 == 1 {
             Ok(())
         } else {
-            Err(format!("core.Rng.inc must be odd (PCG32 stream), got {}; use sim.seed {{seed}} to reseed instead of writing the state", self.inc))
+            Err(format!(
+                "core.Rng.inc must be odd (PCG32 stream), got {}; use sim.seed {{seed}} to reseed instead of writing the state",
+                self.inc
+            ))
         }
     }
 }

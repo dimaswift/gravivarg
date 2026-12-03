@@ -5,7 +5,9 @@
 //! format such as postcard depends on, including the field order that JSON schemas lose.
 //! Sequences, maps and options are explored with one element, enums with their first variant (the
 //! schema covers the others); depth and size are capped, so recursive types terminate.
-use serde::de::{self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess, Visitor};
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess, Visitor,
+};
 use std::fmt;
 
 const MAX_DEPTH: usize = 12;

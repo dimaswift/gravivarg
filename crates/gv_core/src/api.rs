@@ -155,6 +155,10 @@ pub struct MethodInfo {
     pub deferred: bool,
     /// Usable from Lua `gv.call` (false for control-plane-only methods like sim.step).
     pub scriptable: bool,
+    /// Has effects outside the simulation state (files, input queue, settings, loaded
+    /// packages/scripts, process exit) that a snapshot restore cannot undo: refused inside an
+    /// atomic `rpc.batch`.
+    pub no_rollback: bool,
     pub params: Value,
     #[serde(skip_serializing_if = "Value::is_null")]
     pub example: Value,
@@ -166,14 +170,21 @@ pub struct MethodSpec {
     pub summary: &'static str,
     pub mutates: bool,
     pub scriptable: bool,
+    pub no_rollback: bool,
     pub example: Value,
 }
 
 /// Start a method spec: `spec("physics", "Cast a ray").example(json!({...}))`.
 pub fn spec(group: &'static str, summary: &'static str) -> MethodSpec {
-    MethodSpec { group, summary, mutates: false, scriptable: true, example: Value::Null }
+    MethodSpec { group, summary, mutates: false, scriptable: true, no_rollback: false, example: Value::Null }
 }
 impl MethodSpec {
+    /// Effects a snapshot restore cannot undo (files, input queue, settings, loaded content,
+    /// process exit): the method is refused inside an atomic `rpc.batch`.
+    pub fn no_rollback(mut self) -> Self {
+        self.no_rollback = true;
+        self
+    }
     pub fn mutates(mut self) -> Self {
         self.mutates = true;
         self
@@ -213,13 +224,64 @@ pub fn schema_of<P: JsonSchema>() -> Value {
     s
 }
 
-fn parse_params<P: DeserializeOwned + JsonSchema>(name: &str, params: Value) -> Result<P, ApiError> {
+/// The text between the first pair of backticks after `prefix` in a serde message
+/// ("unknown field `tiks`, expected ...").
+fn quoted_after<'a>(msg: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = &msg[msg.find(prefix)? + prefix.len()..];
+    let rest = rest.strip_prefix('`')?;
+    Some(&rest[..rest.find('`')?])
+}
+
+/// Parse typed params. On failure the error names the offending top-level field (`data.field`):
+/// an unknown field gets `data.similar` and the full `params_schema` (to see what exists); a
+/// known field gets only its own schema (`data.field_schema`); otherwise the full schema.
+pub(crate) fn parse_params<P: DeserializeOwned + JsonSchema>(name: &str, params: Value) -> Result<P, ApiError> {
     let params = if params.is_null() { json!({}) } else { params };
-    serde_json::from_value::<P>(params).map_err(|e| {
-        ApiError::invalid(format!("{name}: {e}"))
-            .with("params_schema", schema_of::<P>())
-            .hint(format!("fix params to match params_schema (rpc.discover {{\"method\":\"{name}\"}})"))
-    })
+    let e = match serde_json::from_value::<P>(params.clone()) {
+        Ok(p) => return Ok(p),
+        Err(e) => e.to_string(),
+    };
+    let schema = schema_of::<P>();
+    let props = schema.get("properties").and_then(Value::as_object);
+    let err = ApiError::invalid(format!("{name}: {e}"));
+    let hint = format!("fix params to match the schema (rpc.discover {{\"method\":\"{name}\"}} shows all of it)");
+    if let Some(f) = quoted_after(&e, "unknown field ") {
+        let names = props.map(|p| p.keys().map(String::as_str).collect::<Vec<_>>()).unwrap_or_default();
+        return Err(err
+            .with("field", json!(f))
+            .with("similar", json!(crate::registry::similar(f, names.into_iter())))
+            .with("params_schema", schema)
+            .hint(hint));
+    }
+    // The field at fault: named by serde ("missing field `x`"), or the one whose removal changes
+    // the error (a wrong type or value).
+    let field = quoted_after(&e, "missing field ").map(str::to_string).or_else(|| {
+        let obj = params.as_object()?;
+        obj.keys()
+            .take(32)
+            .find(|k| {
+                let mut o = obj.clone();
+                o.remove(*k);
+                match serde_json::from_value::<P>(Value::Object(o)) {
+                    Ok(_) => true,
+                    Err(e2) => e2.to_string() != e,
+                }
+            })
+            .cloned()
+    });
+    let field_schema = field.as_deref().and_then(|f| props?.get(f)).cloned();
+    match (field, field_schema) {
+        (Some(f), Some(mut fs)) => {
+            // Keep the definitions the field refers to, so its schema stands alone.
+            if fs.to_string().contains("\"$ref\"") {
+                if let (Some(defs), Some(o)) = (schema.get("$defs").cloned(), fs.as_object_mut()) {
+                    o.insert("$defs".into(), defs);
+                }
+            }
+            Err(err.with("field", json!(f)).with("field_schema", fs).hint(hint))
+        }
+        _ => Err(err.with("params_schema", schema).hint(hint)),
+    }
 }
 
 impl Api {
@@ -237,6 +299,7 @@ impl Api {
             mutates: s.mutates,
             deferred: false,
             scriptable: s.scriptable,
+            no_rollback: s.no_rollback,
             params: schema_of::<P>(),
             example: s.example,
         };
@@ -264,6 +327,7 @@ impl Api {
             mutates: s.mutates,
             deferred: true,
             scriptable: false,
+            no_rollback: s.no_rollback,
             params: schema_of::<P>(),
             example: s.example,
         };
@@ -363,7 +427,7 @@ impl App {
     /// Handler panics are caught (where unwinding is available) and returned as errors.
     pub fn dispatch(&mut self, method: &str, params: Value, allow_deferred: bool) -> Reply {
         match method {
-            "rpc.discover" => return Reply::Now(Ok(self.discover(&params))),
+            "rpc.discover" => return Reply::Now(self.discover(params)),
             "rpc.batch" => return Reply::Now(self.batch(params)),
             _ => {}
         }
@@ -381,6 +445,7 @@ impl App {
         let tok = self.api.new_token();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(self, params, tok)));
         match result {
+            Ok(Reply::Now(Err(e))) => Reply::Now(Err(self.suggest_entity(e))),
             Ok(r) => r,
             Err(p) => {
                 let msg = panic_message(p.as_ref());
@@ -388,6 +453,21 @@ impl App {
                 Reply::Now(Err(ApiError::new(codes::PANIC, format!("'{method}' panicked: {msg}"))
                     .hint("this is an engine bug; check log.tail for the location and report/fix it")))
             }
+        }
+    }
+
+    /// A NOT_FOUND error about a dead entity id gets `data.similar`: the live entity with the same
+    /// index (usually the id the caller meant, from before a respawn or a restore).
+    fn suggest_entity(&self, e: ApiError) -> ApiError {
+        if e.code != codes::NOT_FOUND || e.data.get("similar").is_some() {
+            return e;
+        }
+        let Some(ent) = e.data.get("entity").and_then(Value::as_str).and_then(|s| s.parse::<crate::Entity>().ok()) else {
+            return e;
+        };
+        match self.world.live_at(ent.index) {
+            Some(live) if live != ent => e.with("similar", json!([live.to_string()])),
+            _ => e,
         }
     }
 
@@ -419,78 +499,246 @@ impl App {
 
     /// Summary-first discovery. No params: one line per method + type names.
     /// `{method}` or `{group}`: full schemas. `{types:true}`: component/resource schemas too.
-    fn discover(&self, p: &Value) -> Value {
-        let want_method = p.get("method").and_then(Value::as_str);
-        let want_group = p.get("group").and_then(Value::as_str);
-        let full = want_method.is_some() || want_group.is_some();
-        let methods: Vec<Value> =
+    fn discover(&self, params: Value) -> Result<Value, ApiError> {
+        let p: DiscoverParams = parse_params("rpc.discover", params)?;
+        let builtins = builtin_infos();
+        let all = || self.api.infos().chain(builtins.iter());
+        let mut groups: Vec<&str> = all().map(|i| i.group).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        if let Some(m) = &p.method {
+            if !all().any(|i| i.name == m) {
+                return Err(ApiError::new(codes::METHOD_NOT_FOUND, format!("rpc.discover: no method named '{m}'"))
+                    .with("similar", json!(crate::registry::similar(m, all().map(|i| i.name))))
+                    .hint("rpc.discover with no params lists every method (one line each) and the groups"));
+            }
+        }
+        if let Some(g) = &p.group {
+            if !groups.contains(&g.as_str()) {
+                return Err(ApiError::invalid(format!("rpc.discover: no group named '{g}'"))
+                    .with("field", json!("group"))
+                    .with("similar", json!(crate::registry::similar(g, groups.iter().copied())))
+                    .hint("rpc.discover with no params lists the groups"));
+            }
+        }
+        let methods: Vec<Value> = if p.method.is_some() || p.group.is_some() {
+            all()
+                .filter(|i| p.method.as_ref().is_none_or(|m| m == i.name) && p.group.as_ref().is_none_or(|g| g == i.group))
+                .map(|i| serde_json::to_value(i).unwrap_or_default())
+                .collect()
+        } else {
+            // One line per method; flags only when set (they are the exceptions).
             self.api
                 .infos()
-                .filter(|i| want_method.is_none_or(|m| m == i.name) && want_group.is_none_or(|g| g == i.group))
                 .map(|i| {
-                    if full {
-                        serde_json::to_value(i).unwrap()
-                    } else {
-                        json!({"name": i.name, "summary": i.summary, "mutates": i.mutates})
+                    let mut v = json!({"name": i.name, "summary": i.summary, "mutates": i.mutates});
+                    if !i.scriptable {
+                        v["control_only"] = json!(true);
                     }
+                    if i.deferred {
+                        v["deferred"] = json!(true);
+                    }
+                    if i.no_rollback {
+                        v["no_rollback"] = json!(true);
+                    }
+                    v
                 })
-                .collect();
-        let mut groups: Vec<&str> = self.api.infos().map(|i| i.group).collect();
-        groups.dedup();
+                .collect()
+        };
         let mut out = json!({
             "protocol": crate::app::PROTOCOL,
             "groups": groups,
             "builtins": [
-                "rpc.discover {method?, group?, types?} - this listing",
-                "rpc.batch {calls:[{method, params}], stop_on_error=true, atomic=false} - run calls in order; atomic restores state on failure"
+                "rpc.discover {method?, group?, types?} - this listing ({\"group\":\"rpc\"}: the built-ins' schemas)",
+                "rpc.batch {calls:[{method, params}], stop_on_error=true, atomic=false} - run calls in order; atomic undoes all of them if one fails",
+                "flags: control_only = not callable from Lua; deferred = replies later, not in rpc.batch; no_rollback = effects a restore cannot undo, refused in an atomic rpc.batch"
             ],
             "methods": methods,
         });
-        if p.get("types").and_then(Value::as_bool) == Some(true) {
+        if p.types {
             out["components"] = self.world.registry().schemas_json(None, false);
         } else {
             out["component_names"] = json!(self.world.registry().names().collect::<Vec<_>>());
             out["resource_names"] = json!(self.world.registry().resource_names().collect::<Vec<_>>());
         }
-        out
+        Ok(out)
     }
 
-    fn batch(&mut self, p: Value) -> Result<Value, ApiError> {
-        #[derive(serde::Deserialize)]
-        struct Call {
-            method: String,
-            #[serde(default)]
-            params: Value,
-        }
-        let calls: Vec<Call> = serde_json::from_value(p.get("calls").cloned().unwrap_or(Value::Null))
-            .map_err(|e| ApiError::invalid(format!("rpc.batch: 'calls' must be [{{method, params}}]: {e}")))?;
-        let stop = p.get("stop_on_error").and_then(Value::as_bool).unwrap_or(true);
-        let atomic = p.get("atomic").and_then(Value::as_bool).unwrap_or(false);
-        let before = if atomic { Some(self.snapshot().map_err(|e| ApiError::internal(e.to_string()))?) } else { None };
-        let mut results = Vec::with_capacity(calls.len());
-        let mut failed = 0;
-        for (i, c) in calls.into_iter().enumerate() {
+    fn batch(&mut self, params: Value) -> Result<Value, ApiError> {
+        let p: BatchParams = parse_params("rpc.batch", params)?;
+        // Refused up front, before anything runs: a batch either runs as asked or not at all.
+        for (i, c) in p.calls.iter().enumerate() {
+            let refuse = |e: ApiError| Err(e.with("index", json!(i)).with("method", json!(c.method)));
             if c.method == "rpc.batch" {
-                return Err(ApiError::invalid("rpc.batch cannot be nested"));
+                return refuse(
+                    ApiError::invalid(format!("calls[{i}]: rpc.batch cannot be nested"))
+                        .hint("put the inner calls into this batch's `calls` (nothing was run)"),
+                );
             }
+            let Some(info) = self.api.info(&c.method) else { continue }; // unknown: that call fails
+            if info.deferred {
+                return refuse(
+                    ApiError::bad_state(format!("calls[{i}]: '{}' replies asynchronously and cannot run inside rpc.batch", c.method))
+                        .hint("call it on its own, before or after the batch (nothing was run)"),
+                );
+            }
+            if p.atomic && info.no_rollback {
+                return refuse(
+                    ApiError::invalid(format!(
+                        "calls[{i}]: '{}' has effects a rollback cannot undo (files, input, settings, loaded content or process exit), so an atomic batch cannot contain it",
+                        c.method
+                    ))
+                    .hint("call it outside the atomic batch, or use atomic:false (nothing was run)"),
+                );
+            }
+        }
+        let before = if p.atomic { Some(Rollback::capture(self)?) } else { None };
+        let mut results = Vec::with_capacity(p.calls.len());
+        let (mut ok, mut failed) = (0, 0);
+        for (i, c) in p.calls.into_iter().enumerate() {
             match self.dispatch(&c.method, c.params, false) {
-                Reply::Now(Ok(v)) => results.push(json!({"i": i, "method": c.method, "ok": true, "result": v})),
+                Reply::Now(Ok(v)) => {
+                    ok += 1;
+                    results.push(json!({"i": i, "method": c.method, "ok": true, "result": v}));
+                }
                 Reply::Now(Err(e)) => {
                     failed += 1;
                     results.push(json!({"i": i, "method": c.method, "ok": false, "error": e}));
-                    if stop || atomic {
+                    if p.stop_on_error || p.atomic {
                         break;
                     }
                 }
-                Reply::Deferred(_) => unreachable!(),
+                Reply::Deferred(_) => unreachable!("dispatch(allow_deferred=false) never defers"),
             }
         }
-        let rolled_back = if let (Some(bytes), true) = (before, failed > 0) {
-            self.restore(&bytes).map_err(|e| ApiError::internal(format!("atomic rollback failed: {e}")))?;
-            true
-        } else {
-            false
+        let rolled_back = match before {
+            Some(b) if failed > 0 => {
+                b.apply(self, ok > 0)?;
+                true
+            }
+            _ => false,
         };
         Ok(json!({"tick": self.world.tick, "failed": failed, "rolled_back": rolled_back, "results": results}))
     }
+}
+
+/// What an atomic `rpc.batch` puts back when a call fails: the simulation state (a snapshot) and
+/// the control-plane state its calls can change (sim control, `last_panic`, snapshot slots).
+/// Methods with other lasting effects are `no_rollback` and refused before the batch runs.
+struct Rollback {
+    world: Vec<u8>,
+    paused: bool,
+    timescale: f64,
+    accumulator: f64,
+    max_ticks_per_update: u32,
+    last_panic: Option<String>,
+    slots: crate::builtin::SnapshotSlots,
+}
+
+impl Rollback {
+    fn capture(app: &App) -> Result<Self, ApiError> {
+        let c = &app.control;
+        Ok(Rollback {
+            world: app.snapshot().map_err(|e| ApiError::internal(format!("rpc.batch: cannot snapshot for rollback: {e}")))?,
+            paused: c.paused,
+            timescale: c.timescale,
+            accumulator: c.accumulator,
+            max_ticks_per_update: c.max_ticks_per_update,
+            last_panic: app.last_panic.clone(),
+            slots: app.world.runtime::<crate::builtin::SnapshotSlots>().map(|s| s.clone()).unwrap_or_default(),
+        })
+    }
+
+    /// Put everything back. The world is restored (PostRestore runs) unless no call succeeded
+    /// and the state is byte-identical, so a batch whose first call fails disturbs nothing.
+    fn apply(self, app: &mut App, any_ok: bool) -> Result<(), ApiError> {
+        if any_ok || app.snapshot().map_or(true, |now| now != self.world) {
+            app.restore(&self.world).map_err(|e| ApiError::internal(format!("atomic rollback failed: {e}")))?;
+        }
+        let c = &mut app.control;
+        c.paused = self.paused;
+        c.timescale = self.timescale;
+        c.accumulator = self.accumulator;
+        c.max_ticks_per_update = self.max_ticks_per_update;
+        app.last_panic = self.last_panic;
+        app.world.insert_runtime(self.slots);
+        Ok(())
+    }
+}
+
+/// `rpc.discover` params.
+#[derive(serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DiscoverParams {
+    /// One method's full entry (params schema, example), e.g. "entity.spawn".
+    #[serde(default)]
+    method: Option<String>,
+    /// Full entries of every method in this group, e.g. "physics" ("rpc": the built-ins).
+    #[serde(default)]
+    group: Option<String>,
+    /// Add every component's JSON schema (large; world.schemas {names} shows a few).
+    #[serde(default)]
+    types: bool,
+}
+
+/// `rpc.batch` params.
+#[derive(serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BatchParams {
+    /// Calls to run in order, in this one request (no ticks run in between unless a call steps).
+    calls: Vec<BatchCall>,
+    /// Stop at the first failing call (default true); false runs the rest anyway.
+    #[serde(default = "default_true")]
+    stop_on_error: bool,
+    /// All or nothing: if a call fails, undo every call of the batch (simulation state, sim
+    /// control, last_panic, snapshot slots) and report `rolled_back: true`. Methods marked
+    /// `no_rollback` (files, input, settings, loaded content, quitting) are refused up front.
+    #[serde(default)]
+    atomic: bool,
+}
+
+/// One call of an `rpc.batch`.
+#[derive(serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BatchCall {
+    /// Method name, e.g. "entity.spawn" (not rpc.batch; deferred methods are refused).
+    method: String,
+    /// The method's params, as for a single call.
+    #[serde(default)]
+    params: Value,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Entries for the built-ins, so `rpc.discover {method:"rpc.batch"}` shows their params.
+fn builtin_infos() -> [MethodInfo; 2] {
+    [
+        MethodInfo {
+            name: "rpc.batch",
+            group: "rpc",
+            summary: "Run calls in order in one request; atomic:true undoes all of them if one fails",
+            mutates: true,
+            deferred: false,
+            scriptable: false,
+            no_rollback: false,
+            params: schema_of::<BatchParams>(),
+            example: json!({"atomic": true, "calls": [
+                {"method": "entity.spawn", "params": {"name": "probe"}},
+                {"method": "sim.step", "params": {"ticks": 10}}
+            ]}),
+        },
+        MethodInfo {
+            name: "rpc.discover",
+            group: "rpc",
+            summary: "This listing: one line per method, or full schemas for {method} / {group}",
+            mutates: false,
+            deferred: false,
+            scriptable: true,
+            no_rollback: false,
+            params: schema_of::<DiscoverParams>(),
+            example: json!({"group": "entity"}),
+        },
+    ]
 }

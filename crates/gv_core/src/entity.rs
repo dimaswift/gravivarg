@@ -93,6 +93,11 @@ impl Allocator {
         let i = e.index as usize;
         i < self.alive.len() && self.alive[i] && self.generations[i] == e.generation
     }
+    /// The live entity with this index, whatever its generation.
+    pub fn live_at(&self, index: u32) -> Option<Entity> {
+        let i = index as usize;
+        (*self.alive.get(i)?).then(|| Entity { index, generation: self.generations[i] })
+    }
     pub fn free(&mut self, e: Entity) -> bool {
         if !self.is_alive(e) {
             return false;

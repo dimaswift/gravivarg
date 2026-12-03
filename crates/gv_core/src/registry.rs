@@ -122,7 +122,8 @@ pub fn schema_fingerprint(schema: &Schema) -> u64 {
 }
 
 /// Schema keywords that do not describe the data layout.
-const DOC_KEYWORDS: &[&str] = &["$schema", "$id", "$comment", "title", "description", "default", "examples", "deprecated", "readOnly", "writeOnly"];
+const DOC_KEYWORDS: &[&str] =
+    &["$schema", "$id", "$comment", "title", "description", "default", "examples", "deprecated", "readOnly", "writeOnly"];
 
 fn canon_schema<'a>(v: &'a Value, root: &'a Value, stack: &mut Vec<&'a str>, out: &mut Vec<u8>) {
     match v {
@@ -141,7 +142,8 @@ fn canon_schema<'a>(v: &'a Value, root: &'a Value, stack: &mut Vec<&'a str>, out
                     return;
                 }
             }
-            let mut keys: Vec<&String> = m.keys().filter(|k| !DOC_KEYWORDS.contains(&k.as_str()) && *k != "$defs" && *k != "definitions").collect();
+            let mut keys: Vec<&String> =
+                m.keys().filter(|k| !DOC_KEYWORDS.contains(&k.as_str()) && *k != "$defs" && *k != "definitions").collect();
             keys.sort();
             out.push(b'{');
             for k in keys {

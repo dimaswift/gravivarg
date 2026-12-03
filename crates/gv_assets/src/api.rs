@@ -309,6 +309,7 @@ pub(crate) fn register(app: &mut App) {
         "assets.reload",
         spec("assets", "Reload one asset, or rescan packages and reload changed files (force=true: all)")
             .mutates()
+            .no_rollback()
             .example(json!({"path": "core:/prefabs/marker.prefab.json"})),
         |app, p: ReloadParams| {
             let mut a = assets_mut(app)?;
@@ -339,6 +340,7 @@ pub(crate) fn register(app: &mut App) {
         "assets.enable_package",
         spec("assets", "Enable or disable a package (remounts; assets that resolve differently are reloaded)")
             .mutates()
+            .no_rollback()
             .control_only()
             .example(json!({"id": "test_mod", "enabled": true})),
         |app, p: EnableParams| {

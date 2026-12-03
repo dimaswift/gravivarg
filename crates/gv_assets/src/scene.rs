@@ -1173,6 +1173,7 @@ pub(crate) fn register(app: &mut App) {
             "Write entities (all, or `with` components) and chosen resources as a *.scene.json into a package folder; dry_run returns it",
         )
         .mutates()
+        .no_rollback()
         .example(json!({"path": "core:/scenes/my_level.scene.json", "resources": ["physics.Settings"], "dry_run": true})),
         |app, p: SaveParams| {
             let ap = parse_path(&p.path)?;

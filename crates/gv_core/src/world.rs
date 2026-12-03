@@ -21,16 +21,36 @@ use std::{
 /// expected and list valid alternatives.
 #[derive(Debug, Clone)]
 pub enum ReflectError {
-    UnknownComponent { name: String, similar: Vec<String> },
-    UnknownResource { name: String, known: Vec<String> },
+    UnknownComponent {
+        name: String,
+        similar: Vec<String>,
+    },
+    UnknownResource {
+        name: String,
+        known: Vec<String>,
+    },
     NoSuchEntity(Entity),
-    MissingComponent { entity: Entity, name: String },
-    Deserialize { name: String, msg: String },
+    MissingComponent {
+        entity: Entity,
+        name: String,
+    },
+    Deserialize {
+        name: String,
+        msg: String,
+    },
     /// The value deserialized but breaks an invariant of the type (`check_invariants`).
-    Invalid { name: String, msg: String },
+    Invalid {
+        name: String,
+        msg: String,
+    },
     /// `reason` says which step failed; `valid` lists the pointers that exist at the deepest
     /// existing prefix.
-    BadPointer { name: String, pointer: String, reason: String, valid: Vec<String> },
+    BadPointer {
+        name: String,
+        pointer: String,
+        reason: String,
+        valid: Vec<String>,
+    },
     Opaque(String),
     /// A snapshot or save image that is malformed or does not fit this build (agent/user input).
     Snapshot(Box<SnapshotError>),
@@ -241,7 +261,9 @@ impl World {
                     Ok(v) => value = Some(v),
                     Err(e) => {
                         // Never drop saved data: keep it (written back on save) and say so.
-                        let msg = format!("saved resource '{key}' could not be adopted ({e}); it starts from Default and the saved data is kept as orphan data");
+                        let msg = format!(
+                            "saved resource '{key}' could not be adopted ({e}); it starts from Default and the saved data is kept as orphan data"
+                        );
                         log::error!(target: "core", "{msg}");
                         self.notes.push(msg);
                         self.orphan_resources.insert(key, o);
@@ -319,6 +341,10 @@ impl World {
     }
     pub fn is_alive(&self, e: Entity) -> bool {
         self.alloc.is_alive(e)
+    }
+    /// The live entity with this index (any generation): what a stale id most likely meant.
+    pub fn live_at(&self, index: u32) -> Option<Entity> {
+        self.alloc.live_at(index)
     }
     /// Removes all components of `e` and frees the id (generation bumps; stale handles go dead).
     pub fn despawn(&mut self, e: Entity) -> bool {

@@ -76,6 +76,7 @@ pub(crate) fn register(app: &mut App) {
         "save.write",
         spec("save", "Save the game to a named slot (header + snapshot); inside a tick it is written at the end of that tick")
             .mutates()
+            .no_rollback()
             .example(json!({"name": "slot1", "label": "before the bridge"})),
         |app, p: WriteParams| {
             crate::validate_name(&p.name)?;
@@ -147,18 +148,23 @@ pub(crate) fn register(app: &mut App) {
             Ok(v)
         },
     );
-    api.add("save.delete", spec("save", "Delete a save slot").mutates().example(json!({"name": "slot1"})), |app, p: NameParams| {
-        let existed = crate::delete_save(app, &p.name)?;
-        if !existed {
-            let ps = persist(app)?;
-            return Err(crate::not_found(&ps, &p.name));
-        }
-        Ok(json!({"name": p.name, "deleted": true}))
-    });
+    api.add(
+        "save.delete",
+        spec("save", "Delete a save slot").mutates().no_rollback().example(json!({"name": "slot1"})),
+        |app, p: NameParams| {
+            let existed = crate::delete_save(app, &p.name)?;
+            if !existed {
+                let ps = persist(app)?;
+                return Err(crate::not_found(&ps, &p.name));
+            }
+            Ok(json!({"name": p.name, "deleted": true}))
+        },
+    );
     api.add(
         "save.autosave",
         spec("save", "Get/set the autosave policy (every N ticks, slots kept); now=true writes one immediately")
             .mutates()
+            .no_rollback()
             .example(json!({"every_ticks": 3600, "keep": 3})),
         |app, p: AutosaveParams| {
             {
@@ -201,6 +207,7 @@ pub(crate) fn register(app: &mut App) {
         "settings.set",
         spec("settings", "Set a user setting (dotted key, any JSON; null removes) and persist settings.json")
             .mutates()
+            .no_rollback()
             .example(json!({"key": "audio.master_volume", "value": 0.8})),
         |app, p: SettingsSetParams| {
             let old = crate::set_setting(app, &p.key, p.value.clone())?;

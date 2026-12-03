@@ -8,7 +8,7 @@ use crate::{
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 // ------------------------------------------------------------------------------------------ params
 
@@ -294,9 +294,10 @@ pub struct MarkParams {
 
 // ------------------------------------------------------------------------------------------ runtime
 
-/// In-memory snapshot slots (runtime, not serialized).
-#[derive(Default)]
-pub struct SnapshotSlots(pub BTreeMap<String, Vec<u8>>);
+/// In-memory snapshot slots (runtime, not serialized). Cheap to clone: an atomic `rpc.batch`
+/// keeps a copy to roll back to.
+#[derive(Default, Clone)]
+pub struct SnapshotSlots(pub BTreeMap<String, Rc<Vec<u8>>>);
 
 #[derive(Serialize)]
 struct SlotInfo {
@@ -311,7 +312,7 @@ fn slot_info(app: &App, slot: &str, bytes: &[u8]) -> SlotInfo {
     SlotInfo { slot: slot.into(), tick, bytes: bytes.len(), hash: hash_hex(fnv1a(bytes)) }
 }
 
-fn get_slot(app: &App, slot: &str) -> Result<Vec<u8>, ApiError> {
+fn get_slot(app: &App, slot: &str) -> Result<Rc<Vec<u8>>, ApiError> {
     let slots = app.world.runtime::<SnapshotSlots>();
     match slots.as_ref().and_then(|s| s.0.get(slot)) {
         Some(b) => Ok(b.clone()),
@@ -337,7 +338,11 @@ fn not_in_stage(app: &App, what: &str) -> Result<(), ApiError> {
 /// (unless the op is `missing`).
 pub fn check_condition(app: &App, c: &Condition) -> Result<(), ApiError> {
     if app.world.registry().info(&c.component).is_none() {
-        return Err(crate::ReflectError::UnknownComponent { name: c.component.clone(), similar: app.world.registry().similar_components(&c.component) }.into());
+        return Err(crate::ReflectError::UnknownComponent {
+            name: c.component.clone(),
+            similar: app.world.registry().similar_components(&c.component),
+        }
+        .into());
     }
     if !c.pointer.is_empty() && !c.pointer.starts_with('/') {
         return Err(ApiError::invalid(format!("pointer '{}' must be empty (whole value) or start with '/'", c.pointer))
@@ -817,7 +822,7 @@ pub(crate) fn register(app: &mut App) {
     api.add("snapshot.save", spec("snapshot", "Save current state into an in-memory slot").control_only(), |app, p: SlotParams| {
         let bytes = app.snapshot()?;
         let info = slot_info(app, &p.slot, &bytes);
-        app.world.runtime_or_default::<SnapshotSlots>().0.insert(p.slot, bytes);
+        app.world.runtime_or_default::<SnapshotSlots>().0.insert(p.slot, Rc::new(bytes));
         Ok(info)
     });
     api.add("snapshot.load", spec("snapshot", "Restore state from an in-memory slot").mutates().control_only(), |app, p: SlotParams| {
@@ -827,7 +832,7 @@ pub(crate) fn register(app: &mut App) {
         Ok(restored(app))
     });
     api.add("snapshot.list", spec("snapshot", "In-memory snapshot slots"), |app, _: NoParams| {
-        let slots: Vec<(String, Vec<u8>)> =
+        let slots: Vec<(String, Rc<Vec<u8>>)> =
             app.world.runtime::<SnapshotSlots>().map(|s| s.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
         Ok(slots.iter().map(|(k, v)| slot_info(app, k, v)).collect::<Vec<_>>())
     });
@@ -891,7 +896,7 @@ pub(crate) fn register(app: &mut App) {
                             let bytes = w.to_postcard()?;
                             let mut info = serde_json::to_value(slot_info(app, &slot, &bytes)).unwrap_or_default();
                             info["notes"] = json!(w.restore_notes());
-                            app.world.runtime_or_default::<SnapshotSlots>().0.insert(slot, bytes);
+                            app.world.runtime_or_default::<SnapshotSlots>().0.insert(slot, Rc::new(bytes));
                             Ok(info)
                         }
                         None => {
@@ -909,7 +914,7 @@ pub(crate) fn register(app: &mut App) {
                     let w = app.world.decode_postcard(&bytes)?; // validate
                     let mut info = serde_json::to_value(slot_info(app, &slot, &bytes)).unwrap_or_default();
                     info["notes"] = json!(w.restore_notes());
-                    app.world.runtime_or_default::<SnapshotSlots>().0.insert(slot, bytes);
+                    app.world.runtime_or_default::<SnapshotSlots>().0.insert(slot, Rc::new(bytes));
                     Ok(info)
                 }
                 None => {

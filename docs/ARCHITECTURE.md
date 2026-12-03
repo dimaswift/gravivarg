@@ -118,12 +118,22 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
   `rpc.discover` and `rpc.batch`: about 120 methods in the full engine (`rpc.discover` is
   authoritative).
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `deferred` (reply arrives
-  frames later, e.g. `render.screenshot`).
-- Errors are structured (`code`, `message`, `data.hint`, `data.similar`, `data.params_schema`):
-  an agent can always tell what to do next. Unknown names get "did you mean".
-- `rpc.batch {calls, stop_on_error, atomic}` — `atomic` snapshots first and restores on failure.
+  frames later, e.g. `render.screenshot`), `no_rollback` (effects a restore cannot undo: files,
+  the input queue, settings, mounted packages, quitting; e.g. `save.write`, `input.press`). The
+  discover summary shows the last three only when set.
+- Errors are structured (`code`, `message`, `data.hint`, `data.similar`): an agent can always
+  tell what to do next. Unknown names get "did you mean". A params error names the field
+  (`data.field`) with only its schema (`data.field_schema`); an unknown field gets `similar` and
+  the whole `data.params_schema`. A NOT_FOUND for a dead entity id suggests the live entity with
+  the same index.
+- `rpc.batch {calls, stop_on_error, atomic}` (typed like every method). Nested batches and
+  deferred methods are refused before anything runs, and so are `no_rollback` methods in an
+  atomic batch. `atomic` snapshots first; if a call fails it restores the world and puts back
+  sim control (paused, timescale, max_ticks_per_update), `last_panic` and the snapshot slots
+  (`rolled_back: true`). Render and audio settings are presentation and are not rolled back.
 - Discovery is summary-first (one line per method); `rpc.discover {group}` / `{method}` gives
-  full schemas; `world.schemas` gives component schemas.
+  full schemas (`{group:"rpc"}`: the built-ins); unknown names and keys are errors with
+  `similar`; `world.schemas` gives component schemas.
 
 Built-in groups (gv_core): `engine.info`, `app.systems`, `sim.status|pause|resume|step|
 step_until|set|seed`, `world.stats|schemas|resource|set_resource|query`, `entity.spawn|despawn|

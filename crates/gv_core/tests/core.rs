@@ -773,7 +773,12 @@ fn orphan_rows_of_despawned_entities_do_not_become_ghosts() {
 
     let mut later = demo_app();
     later.world.register::<Fuel>("fuel");
-    let r = later.call("snapshot.import", json!({"format": "postcard", "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &saved)})).unwrap();
+    let r = later
+        .call(
+            "snapshot.import",
+            json!({"format": "postcard", "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &saved)}),
+        )
+        .unwrap();
     assert!(r["notes"].to_string().contains("mod.Fuel"), "{r}");
     assert!(!later.world.has::<Fuel>(reused), "no ghost component on the reused entity");
     assert_eq!(later.world.store::<Fuel>().len(), 0);
@@ -896,7 +901,8 @@ fn resource_writes_cannot_break_time_or_rng() {
 fn step_until_refuses_impossible_conditions_and_is_bounded() {
     let mut app = demo_app();
     let e = app.world.find_by_name("b0")[0];
-    let until = |op: &str, value: Value| json!({"entity": e, "component": "core.Transform2D", "pointer": "/pos/0", "op": op, "value": value});
+    let until =
+        |op: &str, value: Value| json!({"entity": e, "component": "core.Transform2D", "pointer": "/pos/0", "op": op, "value": value});
     let call = |app: &mut App, p: Value| app.call("sim.step_until", p);
 
     let r = call(&mut app, json!({"until": until("ge", json!(0.5)), "max_ticks": 1u64 << 40}));
@@ -1008,4 +1014,165 @@ fn app_systems_is_complete_inside_a_stage() {
     app.step(1);
     assert!(outside > 0);
     assert_eq!(seen.get(), outside, "the same list inside a stage");
+}
+
+type Counter = std::rc::Rc<std::cell::Cell<u32>>;
+
+/// An app with a no_rollback method (counts its effects), a deferred one, and a count of
+/// PostRestore runs.
+fn batch_app() -> (App, Counter, Counter) {
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct NoParams {}
+    let mut app = demo_app();
+    let written = Counter::default();
+    let w = written.clone();
+    app.api.add("test.write_file", gv_core::spec("test", "An effect outside the world").mutates().no_rollback(), move |_, _: NoParams| {
+        w.set(w.get() + 1);
+        Ok(json!({}))
+    });
+    app.api.add_deferred("test.later", gv_core::spec("test", "Replies later"), |_, _: NoParams, _| Ok(()));
+    let restores = Counter::default();
+    let r = restores.clone();
+    app.add_system(Stage::PostRestore, "test.count_restores", 0, move |_| r.set(r.get() + 1));
+    (app, written, restores)
+}
+
+/// core-8, docs_tests-4, core-9: rpc.batch params are typed, and a batch it cannot run (nested,
+/// deferred, or an atomic batch with a method a rollback cannot undo) is refused before anything
+/// runs.
+#[test]
+fn rpc_batch_refuses_up_front_what_it_cannot_run_or_undo() {
+    let (mut app, written, _) = batch_app();
+    let h = app.state_hash();
+    let spawn = json!({"method": "entity.spawn", "params": {"name": "probe"}});
+    let refused = |app: &mut App, p: Value| app.call("rpc.batch", p).expect_err("refused");
+
+    let e = refused(&mut app, json!({"atomic": true, "calls": [spawn, {"method": "rpc.batch", "params": {"calls": []}}]}));
+    assert_eq!((e.code, e.data["index"].clone()), (codes::INVALID_PARAMS, json!(1)), "{e:?}");
+    assert!(e.hint_text().unwrap().contains("nothing was run"), "{e:?}");
+    let e = refused(&mut app, json!({"calls": [spawn, {"method": "test.later"}]}));
+    assert_eq!((e.code, e.data["index"].clone()), (codes::BAD_STATE, json!(1)), "{e:?}");
+    let e = refused(&mut app, json!({"atomic": true, "calls": [spawn, {"method": "test.write_file"}]}));
+    assert_eq!((e.code, e.data["method"].clone()), (codes::INVALID_PARAMS, json!("test.write_file")), "{e:?}");
+    assert!(e.message.contains("rollback cannot undo"), "{e:?}");
+
+    // Typos and wrong types are errors, not silently non-atomic batches.
+    let e = refused(&mut app, json!({"atomc": true, "calls": [spawn]}));
+    assert_eq!((e.code, e.data["field"].clone()), (codes::INVALID_PARAMS, json!("atomc")), "{e:?}");
+    assert_eq!(e.data["similar"], json!(["atomic"]), "{e:?}");
+    let e = refused(&mut app, json!({"atomic": "true", "calls": [spawn]}));
+    assert_eq!(e.data["field"], "atomic", "{e:?}");
+    let e = refused(&mut app, json!({"calls": [{"method": "entity.spawn", "parms": {}}]}));
+    assert_eq!(e.code, codes::INVALID_PARAMS, "{e:?}");
+
+    assert_eq!(written.get(), 0);
+    assert!(app.world.find_by_name("probe").is_empty(), "no call ran");
+    assert_eq!(app.state_hash(), h);
+
+    // Outside an atomic batch the method runs; unknown methods stay per-call failures.
+    let r =
+        app.call("rpc.batch", json!({"stop_on_error": false, "calls": [{"method": "test.write_file"}, {"method": "nope.nope"}]})).unwrap();
+    assert_eq!((written.get(), r["failed"].clone()), (1, json!(1)), "{r}");
+}
+
+/// core-10, docs_tests-1: an atomic rollback also undoes sim control, last_panic and snapshot
+/// slots; a batch whose first call fails does not even restore (PostRestore does not run).
+#[test]
+fn atomic_rollback_undoes_control_state_and_slots() {
+    let (mut app, _, restores) = batch_app();
+    app.call("snapshot.save", json!({"slot": "keep"})).unwrap();
+    let slots = app.call("snapshot.list", json!({})).unwrap();
+    app.last_panic = Some("an earlier panic".into());
+    let (paused, timescale, max_ticks) = (app.control.paused, app.control.timescale, app.control.max_ticks_per_update);
+    let h = app.state_hash();
+    let r = app
+        .call(
+            "rpc.batch",
+            json!({"atomic": true, "calls": [
+                {"method": "sim.set", "params": {"timescale": 0.0, "max_ticks_per_update": 1}},
+                {"method": "sim.resume"},
+                {"method": "sim.pause"},
+                {"method": "snapshot.delete", "params": {"slot": "keep"}},
+                {"method": "snapshot.save", "params": {"slot": "new"}},
+                {"method": "sim.step", "params": {"ticks": 3}},
+                {"method": "entity.get", "params": {"entity": "999v0"}}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!((r["failed"].clone(), r["rolled_back"].clone()), (json!(1), json!(true)), "{r}");
+    assert_eq!(app.state_hash(), h);
+    assert_eq!((app.control.paused, app.control.timescale, app.control.max_ticks_per_update), (paused, timescale, max_ticks));
+    assert_eq!(app.last_panic.as_deref(), Some("an earlier panic"));
+    assert_eq!(app.call("snapshot.list", json!({})).unwrap(), slots, "slot 'keep' is back, 'new' is gone");
+    assert_eq!(restores.get(), 1);
+
+    let r = app.call("rpc.batch", json!({"atomic": true, "calls": [{"method": "entity.get", "params": {"entity": "999v0"}}]})).unwrap();
+    assert_eq!(r["rolled_back"], true);
+    assert_eq!(restores.get(), 1, "nothing ran, so nothing was restored");
+}
+
+/// X-friction-3, core-9: the discover summary shows the exceptional flags; unknown names and
+/// keys are errors with suggestions; the built-ins have schemas too.
+#[test]
+fn discover_flags_errors_and_builtins() {
+    let (mut app, _, _) = batch_app();
+    let d = app.call("rpc.discover", json!({})).unwrap();
+    let entry = |name: &str| d["methods"].as_array().unwrap().iter().find(|m| m["name"] == name).cloned().unwrap();
+    assert_eq!(entry("sim.step")["control_only"], true);
+    assert_eq!(entry("test.later")["deferred"], true);
+    assert_eq!(entry("test.write_file")["no_rollback"], true);
+    let get = entry("entity.get");
+    assert!(get.get("control_only").is_none() && get.get("deferred").is_none() && get.get("no_rollback").is_none(), "{get}");
+    assert!(d["groups"].as_array().unwrap().iter().any(|g| g == "rpc"));
+
+    let e = app.call("rpc.discover", json!({"method": "entity.spawm"})).unwrap_err();
+    assert_eq!(e.code, codes::METHOD_NOT_FOUND);
+    assert!(e.data["similar"].as_array().unwrap().iter().any(|s| s == "entity.spawn"), "{e:?}");
+    let e = app.call("rpc.discover", json!({"group": "entty"})).unwrap_err();
+    assert_eq!((e.code, e.data["similar"].clone()), (codes::INVALID_PARAMS, json!(["entity"])), "{e:?}");
+    let e = app.call("rpc.discover", json!({"grup": "entity"})).unwrap_err();
+    assert_eq!((e.code, e.data["field"].clone()), (codes::INVALID_PARAMS, json!("grup")), "{e:?}");
+
+    let b = app.call("rpc.discover", json!({"method": "rpc.batch"})).unwrap();
+    assert!(b["methods"][0]["params"]["properties"]["atomic"]["description"].is_string(), "{b}");
+    let rpc = app.call("rpc.discover", json!({"group": "rpc"})).unwrap();
+    assert_eq!(rpc["methods"].as_array().unwrap().len(), 2);
+}
+
+/// X-friction-5: a wrong or missing field is named with only its own schema (plus the
+/// definitions it refers to); an unknown field keeps the full schema and gets suggestions.
+#[test]
+fn param_errors_name_the_field() {
+    let mut app = demo_app();
+    let e = app.call("sim.step", json!({"ticks": "many"})).unwrap_err();
+    assert_eq!((e.code, e.data["field"].clone()), (codes::INVALID_PARAMS, json!("ticks")), "{e:?}");
+    assert!(e.data["field_schema"].is_object() && e.data.get("params_schema").is_none(), "{e:?}");
+
+    let e = app.call("sim.step", json!({"tiks": 3})).unwrap_err();
+    assert_eq!((e.data["field"].clone(), e.data["similar"].clone()), (json!("tiks"), json!(["ticks"])), "{e:?}");
+
+    let e = app.call("entity.get", json!({})).unwrap_err();
+    assert_eq!(e.data["field"], "entity", "{e:?}");
+
+    let bad_op = json!({"until": {"entity": "0v0", "component": "core.Transform2D", "pointer": "/pos/0", "op": "below", "value": 1}});
+    let e = app.call("sim.step_until", bad_op).unwrap_err();
+    assert_eq!(e.data["field"], "until", "{e:?}");
+    assert!(e.data["field_schema"]["$defs"].is_object(), "the field's schema stands alone: {e:?}");
+    assert!(e.hint_text().unwrap().contains("rpc.discover {\"method\":\"sim.step_until\"}"), "{e:?}");
+}
+
+/// X-friction-2: a NOT_FOUND for a dead id suggests the live entity with the same index.
+#[test]
+fn not_found_entity_errors_suggest_the_live_id() {
+    let mut app = demo_app();
+    let old = app.call("entity.spawn", json!({"name": "a"})).unwrap()["entity"].clone();
+    app.call("entity.despawn", json!({"entity": old})).unwrap();
+    let new = app.call("entity.spawn", json!({"name": "a"})).unwrap()["entity"].clone();
+    assert_ne!(old, new);
+    let e = app.call("entity.get", json!({"entity": old})).unwrap_err();
+    assert_eq!((e.code, e.data["similar"].clone()), (codes::NOT_FOUND, json!([new])), "{e:?}");
+    assert!(e.hint_text().unwrap().contains("entity.find"), "{e:?}");
+    let e = app.call("entity.get", json!({"entity": "99999v0"})).unwrap_err();
+    assert!(e.data.get("similar").is_none(), "{e:?}");
 }

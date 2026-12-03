@@ -101,7 +101,9 @@ fn check_schema(part: &'static str, name: &str, saved: Option<u64>, ours: Option
                 "was saved with a different layout of '{name}' (fingerprint {s:016x}, this build {o:016x}): a field or variant was added, removed, reordered, renamed or retyped since; {REEXPORT}"
             ),
         )),
-        (Some(_), None) => Err(serr(part, name, format!("was saved by a Rust type but '{name}' is a runtime-defined (Lua) component in this build"))),
+        (Some(_), None) => {
+            Err(serr(part, name, format!("was saved by a Rust type but '{name}' is a runtime-defined (Lua) component in this build")))
+        }
         _ => Ok(()),
     }
 }
@@ -118,20 +120,40 @@ pub(crate) fn load_column_bin(
     let mut store = (info.new_store)();
     let mut de = postcard::Deserializer::from_bytes(bytes);
     let dropped = store.load_column(&mut <dyn erased_serde::Deserializer>::erase(&mut de), alloc).map_err(|e| {
-        ReflectError::Snapshot(Box::new(SnapshotError { part: "column", name: Some(name.into()), row: e.row, entity: e.entity, msg: e.msg }))
+        ReflectError::Snapshot(Box::new(SnapshotError {
+            part: "column",
+            name: Some(name.into()),
+            row: e.row,
+            entity: e.entity,
+            msg: e.msg,
+        }))
     })?;
     let rest = de.finalize().map_err(|e| serr("column", name, e.to_string()))?;
     if !rest.is_empty() {
-        return Err(serr("column", name, format!("{} bytes left over after the last row: it was written with a different layout", rest.len())));
+        return Err(serr(
+            "column",
+            name,
+            format!("{} bytes left over after the last row: it was written with a different layout", rest.len()),
+        ));
     }
     Ok((store, dropped))
 }
 
 /// Decode a JSON column (`[[entity, value], ...]`) into a fresh store.
-pub(crate) fn load_column_json(info: &ComponentInfo, v: Value, alloc: &Allocator) -> Result<(Box<dyn ErasedStore>, Vec<Entity>), ReflectError> {
+pub(crate) fn load_column_json(
+    info: &ComponentInfo,
+    v: Value,
+    alloc: &Allocator,
+) -> Result<(Box<dyn ErasedStore>, Vec<Entity>), ReflectError> {
     let mut store = (info.new_store)();
     let dropped = store.load_column(&mut <dyn erased_serde::Deserializer>::erase(v), alloc).map_err(|e| {
-        ReflectError::Snapshot(Box::new(SnapshotError { part: "column", name: Some(info.name.to_string()), row: e.row, entity: e.entity, msg: e.msg }))
+        ReflectError::Snapshot(Box::new(SnapshotError {
+            part: "column",
+            name: Some(info.name.to_string()),
+            row: e.row,
+            entity: e.entity,
+            msg: e.msg,
+        }))
     })?;
     Ok((store, dropped))
 }
@@ -141,10 +163,15 @@ pub(crate) fn decode_resource_bin(info: &ResourceInfo, bytes: &[u8], schema: Opt
     let name = info.name;
     check_schema("resource", name, schema, Some(info.schema_fingerprint()))?;
     let mut de = postcard::Deserializer::from_bytes(bytes);
-    let r = (info.de)(&mut <dyn erased_serde::Deserializer>::erase(&mut de)).map_err(|e| serr("resource", name, format!("does not decode: {e}")))?;
+    let r = (info.de)(&mut <dyn erased_serde::Deserializer>::erase(&mut de))
+        .map_err(|e| serr("resource", name, format!("does not decode: {e}")))?;
     let rest = de.finalize().map_err(|e| serr("resource", name, e.to_string()))?;
     if !rest.is_empty() {
-        return Err(serr("resource", name, format!("{} bytes left over after decoding: it was written with a different layout", rest.len())));
+        return Err(serr(
+            "resource",
+            name,
+            format!("{} bytes left over after decoding: it was written with a different layout", rest.len()),
+        ));
     }
     (info.check)(r.as_ref()).map_err(|m| serr("resource", name, m))?;
     Ok(r)
@@ -152,8 +179,9 @@ pub(crate) fn decode_resource_bin(info: &ResourceInfo, bytes: &[u8], schema: Opt
 
 /// Decode a JSON resource value, checking invariants.
 pub(crate) fn decode_resource_json(info: &ResourceInfo, v: Value) -> Result<Box<dyn Any>, ReflectError> {
-    let r = (info.de)(&mut <dyn erased_serde::Deserializer>::erase(v))
-        .map_err(|e| serr("resource", info.name, format!("does not match its schema: {e} (world.schemas / world.resource show the shape)")))?;
+    let r = (info.de)(&mut <dyn erased_serde::Deserializer>::erase(v)).map_err(|e| {
+        serr("resource", info.name, format!("does not match its schema: {e} (world.schemas / world.resource show the shape)"))
+    })?;
     (info.check)(r.as_ref()).map_err(|m| serr("resource", info.name, m))?;
     Ok(r)
 }
@@ -186,7 +214,13 @@ impl Orphan {
 
 /// `{"schema": hex|null, "postcard": base64}` or `{"json": value}` (see [`Orphan::to_json`]).
 fn orphan_from_json(part: &'static str, key: &str, v: &Value) -> Result<Orphan, ReflectError> {
-    let bad = || serr(part, key, "orphan data must be {\"schema\": hex or null, \"postcard\": base64} or {\"json\": value}, as snapshot.export writes it");
+    let bad = || {
+        serr(
+            part,
+            key,
+            "orphan data must be {\"schema\": hex or null, \"postcard\": base64} or {\"json\": value}, as snapshot.export writes it",
+        )
+    };
     let o = v.as_object().ok_or_else(bad)?;
     if let Some(j) = o.get("json") {
         return if o.len() == 1 { Ok(Orphan::Json(j.clone())) } else { Err(bad()) };
@@ -195,7 +229,8 @@ fn orphan_from_json(part: &'static str, key: &str, v: &Value) -> Result<Orphan, 
         return Err(bad());
     }
     let b64 = o.get("postcard").and_then(Value::as_str).ok_or_else(bad)?;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| serr(part, key, format!("postcard is not base64: {e}")))?;
+    let bytes =
+        base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| serr(part, key, format!("postcard is not base64: {e}")))?;
     let schema = match o.get("schema") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(u64::from_str_radix(s, 16).map_err(|_| bad())?),
@@ -440,16 +475,23 @@ impl World {
     /// world's value when the image's `opaque` hash says it is the same value, and are reset to
     /// `Default` (their plugin rebuilds them, see `notes`) otherwise.
     pub fn decode_json(&self, v: &Value) -> Result<World, ReflectError> {
-        let obj = v.as_object().ok_or_else(|| envelope("a JSON snapshot image must be an object, as snapshot.export {\"format\":\"json\"} writes it"))?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| envelope("a JSON snapshot image must be an object, as snapshot.export {\"format\":\"json\"} writes it"))?;
         if let Some(k) = obj.keys().find(|k| !JSON_KEYS.contains(&k.as_str())) {
             return Err(envelope(format!("unknown key '{k}'; a JSON image has {}", JSON_KEYS.join(", "))));
         }
         match obj.get("format").and_then(Value::as_u64) {
             Some(f) if (MIN_FORMAT_VERSION as u64..=FORMAT_VERSION as u64).contains(&f) => {}
-            Some(f) => return Err(envelope(format!("format {f} is not supported (this build reads {MIN_FORMAT_VERSION}..={FORMAT_VERSION})"))),
+            Some(f) => {
+                return Err(envelope(format!("format {f} is not supported (this build reads {MIN_FORMAT_VERSION}..={FORMAT_VERSION})")));
+            }
             None => return Err(envelope("missing or non-integer 'format' (snapshot.export writes it)")),
         }
-        let tick = obj.get("tick").and_then(Value::as_u64).ok_or_else(|| ReflectError::snapshot("tick", None, "missing or not a non-negative integer"))?;
+        let tick = obj
+            .get("tick")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ReflectError::snapshot("tick", None, "missing or not a non-negative integer"))?;
         let alloc: Allocator = serde_json::from_value(obj.get("alloc").cloned().unwrap_or(Value::Null))
             .map_err(|e| ReflectError::snapshot("alloc", None, format!("{e} (expected {{generations, alive, free}})")))?;
         let section = |k: &str| -> Result<Option<&serde_json::Map<String, Value>>, ReflectError> {
@@ -477,8 +519,11 @@ impl World {
             match self.registry.res_by_name.get(name.as_str()) {
                 Some(&i) if val.as_str() == Some("<opaque>") => {
                     let info = &self.registry.resources[i];
-                    let cur = self.resources[i].as_ref().map(|c| postcard::to_stdvec((info.ser)(c.borrow().as_ref()))).transpose().map_err(fe)?;
-                    let same = cur.as_ref().is_some_and(|b| opaque.and_then(|o| o.get(name)).and_then(Value::as_str) == Some(hash_hex(fnv1a(b)).as_str()));
+                    let cur =
+                        self.resources[i].as_ref().map(|c| postcard::to_stdvec((info.ser)(c.borrow().as_ref()))).transpose().map_err(fe)?;
+                    let same = cur
+                        .as_ref()
+                        .is_some_and(|b| opaque.and_then(|o| o.get(name)).and_then(Value::as_str) == Some(hash_hex(fnv1a(b)).as_str()));
                     match cur {
                         Some(bytes) if same => w.resources[i] = Some(RefCell::new(decode_resource_bin(info, &bytes, None)?)),
                         _ => w.notes.push(format!(

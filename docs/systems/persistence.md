@@ -112,14 +112,14 @@ it asynchronously. To keep that window short and observable:
 
 | method | flags | summary |
 |---|---|---|
-| `save.write {name, label?, thumbnail?}` | mutates | Write a save: header + snapshot (+ a base64 PNG thumbnail, or the last `set_thumbnail`). The reply includes `persistent` and `durable`. Called from a tick (scripts), it is **queued** and written at the end of that tick; the reply has `queued: true`. `autosave*` names are reserved; labels are at most 1024 characters. |
+| `save.write {name, label?, thumbnail?}` | mutates, no_rollback | Write a save: header + snapshot (+ a base64 PNG thumbnail, or the last `set_thumbnail`). The reply includes `persistent` and `durable`. Called from a tick (scripts), it is **queued** and written at the end of that tick; the reply has `queued: true`. `autosave*` names are reserved; labels are at most 1024 characters. |
 | `save.load {name}` | mutates, control-only | Restore a save. Returns the tick, the hash, `missing_packages`, `version_mismatches`, `added_packages`, `orphans`, `orphan_resources`, `notes`, `warnings` and `ms`. |
 | `save.list {}` | read | Saves, newest first (name, kind, label, tick, time, bytes, packages, entities, has_thumbnail), plus the backend, its location, `persistent`, `flushed`, queued saves, the autosave policy and stats. |
 | `save.info {name, thumbnail?}` | read | One save's header. `thumbnail: true` adds the PNG as base64. |
-| `save.delete {name}` | mutates | Delete a slot. `NOT_FOUND` lists the existing saves. |
-| `save.autosave {every_ticks?, keep?, now?}` | mutates | Get or set the autosave policy. `now: true` writes an autosave immediately, or at the end of the tick when called inside one. |
+| `save.delete {name}` | mutates, no_rollback | Delete a slot. `NOT_FOUND` lists the existing saves. |
+| `save.autosave {every_ticks?, keep?, now?}` | mutates, no_rollback | Get or set the autosave policy. `now: true` writes an autosave immediately, or at the end of the tick when called inside one. |
 | `settings.get {key?}` | read | The whole settings object, or one dotted key such as `audio.master_volume`. |
-| `settings.set {key, value}` | mutates | Set a dotted key (`null` removes it), write `settings.json` atomically, and return the old value. |
+| `settings.set {key, value}` | mutates, no_rollback | Set a dotted key (`null` removes it), write `settings.json` atomically, and return the old value. |
 
 Names are 1 to 64 characters from `[A-Za-z0-9_-]`. Names that differ only in letter case are
 one file on macOS and Windows but two in memory and IndexedDB, so every backend behaves the

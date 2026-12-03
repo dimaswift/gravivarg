@@ -176,7 +176,11 @@ impl<'de, V: Deserialize<'de>> DeserializeSeed<'de> for RowsSeed<'_, V> {
 
 fn read_rows<V: DeserializeOwned>(d: &mut dyn erased_serde::Deserializer) -> Result<Vec<(Entity, V)>, ColumnError> {
     let row = Cell::new(None);
-    RowsSeed::<V> { row: &row, _v: PhantomData }.deserialize(d).map_err(|e| ColumnError { row: row.get(), entity: None, msg: e.to_string() })
+    RowsSeed::<V> { row: &row, _v: PhantomData }.deserialize(d).map_err(|e| ColumnError {
+        row: row.get(),
+        entity: None,
+        msg: e.to_string(),
+    })
 }
 
 /// Check decoded rows against the snapshot's allocator before anything touches a sparse array:

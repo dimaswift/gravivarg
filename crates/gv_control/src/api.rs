@@ -69,7 +69,10 @@ pub fn register_api(app: &mut App) {
     );
     app.api.add(
         "control.quit",
-        spec("control", "Ask the engine process to exit cleanly (replies first, then the driver stops)").mutates().control_only(),
+        spec("control", "Ask the engine process to exit cleanly (replies first, then the driver stops)")
+            .mutates()
+            .control_only()
+            .no_rollback(),
         |app, _: NoParams| {
             let mut s = app
                 .world
