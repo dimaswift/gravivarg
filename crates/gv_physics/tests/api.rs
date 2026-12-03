@@ -1154,6 +1154,81 @@ fn velocity_component_is_zeroed_when_the_body_becomes_fixed() {
     }
 }
 
+/// agent-friction #12: physics.contacts lags core.Transform2D by one step because rapier finds
+/// contacts at the start of its step, from the poses before the step moves the bodies (see
+/// physics.md "Contacts are one step behind the poses"). Pinned here with teleports between ticks.
+#[test]
+fn contacts_are_one_step_behind_the_poses() {
+    let mut app = app();
+    zero_g(&mut app);
+    let g = ground(&mut app); // top face at y = 0
+    let ball = spawn(
+        &mut app,
+        "ball",
+        json!({"core.Transform2D": {"pos": [0.0, 0.49]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
+    );
+    let pairs = |app: &mut App| -> Vec<(Entity, Entity)> {
+        let c = app.call("physics.contacts", json!({})).unwrap();
+        c["contacts"].as_array().unwrap().iter().map(|p| (ent(&p["a"]), ent(&p["b"]))).collect()
+    };
+    assert!(pairs(&mut app).is_empty(), "no step yet: no narrow phase");
+    run(&mut app, 1);
+    assert_eq!(pairs(&mut app), vec![(g, ball)], "the first step starts with them touching");
+    // teleported far away between ticks: the pose moved, the contact list is from the last step
+    app.call("entity.set", json!({"entity": ball, "components": {"core.Transform2D": {"pos": [0.0, 10.0]}}})).unwrap();
+    assert_eq!(pairs(&mut app), vec![(g, ball)], "still the pair the last step found");
+    run(&mut app, 1);
+    assert!(pairs(&mut app).is_empty(), "the next step starts with them apart");
+    // and back: listed again only after the next step
+    app.call("entity.set", json!({"entity": ball, "components": {"core.Transform2D": {"pos": [3.0, 0.49]}}})).unwrap();
+    assert!(pairs(&mut app).is_empty());
+    run(&mut app, 1);
+    assert_eq!(pairs(&mut app), vec![(g, ball)]);
+}
+
+/// physics-8 edge: a non-zero physics.Velocity written to a body that is already fixed used to
+/// stay in the component (the body did not move, the component said it did). It is reset to zero
+/// at the next sync, with a warning; edits that make the body movable in the same tick apply.
+#[test]
+fn velocity_written_to_a_fixed_body_is_reset() {
+    let mut app = app();
+    zero_g(&mut app);
+    let e = spawn(
+        &mut app,
+        "post",
+        json!({"core.Transform2D": {"pos": [2.0, 1.0]}, "physics.RigidBody": {"kind": "fixed"}, "physics.Velocity": {},
+               "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
+    );
+    let implicit = spawn(
+        &mut app,
+        "wall",
+        json!({"core.Transform2D": {"pos": [-2.0, 1.0]}, "physics.Velocity": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
+    );
+    run(&mut app, 2);
+    let cursor = gv_core::log::cursor();
+    for x in [e, implicit] {
+        app.call("entity.set", json!({"entity": x, "components": {"physics.Velocity": {"linvel": [3.0, 0.0], "angvel": 1.0}}})).unwrap();
+    }
+    run(&mut app, 5);
+    for (x, at) in [(e, [2.0, 1.0]), (implicit, [-2.0, 1.0])] {
+        assert_eq!(app.world.get_cloned::<gv_physics::Velocity>(x).unwrap(), gv_physics::Velocity::default(), "{x}");
+        assert_eq!(pos(&app, x), at, "a fixed body does not move");
+        assert_eq!(v2(&body(&mut app, x)["linvel"]), [0.0, 0.0]);
+    }
+    let warn = app.call("log.tail", json!({"after": cursor, "level": "warn", "target": "physics", "limit": 1000})).unwrap();
+    let msgs: Vec<&str> = warn["records"].as_array().unwrap().iter().filter_map(|r| r["msg"].as_str()).collect();
+    for x in [e, implicit] {
+        let ours = format!("entity {x}: physics.Velocity");
+        assert!(msgs.iter().any(|m| m.starts_with(&ours) && m.contains("fixed body was reset to zero")), "{x}: {msgs:?}");
+    }
+    // writing zero again is quiet; becoming dynamic in the same tick as the write applies it
+    app.call("entity.patch", json!({"entity": e, "component": "physics.RigidBody", "pointer": "/kind", "value": "dynamic"})).unwrap();
+    app.call("entity.patch", json!({"entity": e, "component": "physics.Velocity", "pointer": "/linvel", "value": [1.0, 0.0]})).unwrap();
+    run(&mut app, 60);
+    assert!((pos(&app, e)[0] - 3.0).abs() < 1e-3, "moved 1 m in 1 s: {:?}", pos(&app, e));
+    assert_eq!(app.world.get_cloned::<gv_physics::Velocity>(e).unwrap().linvel, [1.0, 0.0]);
+}
+
 /// Huge but finite direction vectors are normalized, not turned into zero vectors by an f32
 /// overflow of x² + y².
 #[test]

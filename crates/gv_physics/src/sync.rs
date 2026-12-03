@@ -290,14 +290,27 @@ fn update_body(
         }
     }
     // External write of physics.Velocity.
-    match (vel.map(|v| *v), entry.vel) {
+    match (vel.as_deref().copied(), entry.vel) {
         (Some(v), prev) if Some(v) != prev => {
             let body = &mut cx.pw.bodies[entry.body];
             if !body.is_fixed() {
                 body.set_linvel(v2(v.linvel), true);
                 body.set_angvel(v.angvel, true);
+                entry.vel = Some(v);
+            } else {
+                // A fixed body never moves: zero the component (as rapier's velocity is) rather
+                // than keep a value that looks applied but is not.
+                if v != Velocity::default() {
+                    log::warn!(
+                        target: "physics",
+                        "entity {e}: physics.Velocity {v:?} written to a fixed body was reset to zero (fixed bodies do not move; make it physics.RigidBody {{\"kind\": \"dynamic\"}} or \"kinematic_velocity\" to move it)"
+                    );
+                }
+                if let Some(c) = vel {
+                    *c = Velocity::default();
+                }
+                entry.vel = Some(Velocity::default());
             }
-            entry.vel = Some(v);
             edited = true;
         }
         (None, Some(_)) => entry.vel = None,
