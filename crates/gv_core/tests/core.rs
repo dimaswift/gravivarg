@@ -855,3 +855,36 @@ fn compact_import_does_not_keep_a_foreign_opaque_resource() {
     assert_eq!(b.world.resource::<Blob>().x, 0, "reset to Default, not b's own value");
     assert!(r["notes"].to_string().contains("test.Blob"), "{r}");
 }
+
+/// core-14, agent_ux-9, docs_tests-12, core-3: world.set_resource (and Lua, scenes, imports)
+/// enforce the same invariants as sim.set / sim.seed: no dt of 0, negative, milliseconds or
+/// non-finite, and no core.Rng state that makes Rng::below loop forever.
+#[test]
+fn resource_writes_cannot_break_time_or_rng() {
+    let mut app = demo_app();
+    let h = app.state_hash_hex();
+    for dt in [json!(0.0), json!(-0.01), json!(16.6), json!(1e30)] {
+        let e = app.call("world.set_resource", json!({"name": "core.Time", "pointer": "/dt", "value": dt})).unwrap_err();
+        assert_eq!(e.code, codes::INVALID_PARAMS, "{e}");
+        assert!(e.message.contains("milliseconds") && e.hint_text().is_some(), "{e}");
+    }
+    let e = app.call("world.set_resource", json!({"name": "core.Rng", "value": {"state": 0, "inc": 0}})).unwrap_err();
+    assert_eq!(e.code, codes::INVALID_PARAMS, "{e}");
+    assert!(e.message.contains("sim.seed"), "{e}");
+    assert_eq!(app.state_hash_hex(), h, "refused writes change nothing");
+    // The same checks guard snapshot imports.
+    let mut j = app.call("snapshot.export", json!({"format": "json"})).unwrap();
+    j["resources"]["core.Time"]["dt"] = json!(0.0);
+    assert_eq!(err_code(app.call("snapshot.import", json!({"format": "json", "data": j}))), codes::INVALID_PARAMS);
+    // sim.set is all-or-nothing and says what it expects.
+    let e = app.call("sim.set", json!({"timescale": 2.0, "dt": 16.0})).unwrap_err();
+    assert!(e.message.contains("milliseconds"), "{e}");
+    assert_eq!(app.control.timescale, 1.0);
+    // Valid writes still work; a degenerate generator can no longer hang below().
+    app.call("world.set_resource", json!({"name": "core.Time", "pointer": "/dt", "value": 0.008})).unwrap();
+    let mut rng = Rng::seeded(1);
+    assert_eq!(rng.below(0), 0);
+    let mut stuck: Rng = serde_json::from_value(json!({"state": 0, "inc": 0})).unwrap();
+    let _ = stuck.below(7); // terminates (bounded rejection loop)
+    assert!(app.alpha().is_finite());
+}

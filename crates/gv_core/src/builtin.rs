@@ -494,16 +494,20 @@ pub(crate) fn register(app: &mut App) {
         "sim.set",
         spec("sim", "Set timescale / dt / max_ticks_per_update").mutates().control_only().example(json!({"timescale": 0.25})),
         |app, p: SimSetParams| {
+            // Validate everything first: a refused call changes nothing.
             if let Some(t) = p.timescale {
                 if !(0.0..=16.0).contains(&t) {
-                    return Err(ApiError::invalid("timescale must be within 0..=16"));
+                    return Err(ApiError::invalid(format!("timescale must be within 0..=16, got {t}"))
+                        .hint("1 = real time, 0.25 = quarter speed; sim.pause stops real-time ticking"));
                 }
+            }
+            if let Some(dt) = p.dt {
+                crate::time::check_dt(dt).map_err(|m| ApiError::invalid(m).hint("sim.status shows the current dt"))?;
+            }
+            if let Some(t) = p.timescale {
                 app.control.timescale = t;
             }
             if let Some(dt) = p.dt {
-                if !(dt > 0.0 && dt <= 0.1) {
-                    return Err(ApiError::invalid("dt must be within (0, 0.1] seconds"));
-                }
                 app.world.resource_mut::<Time>().dt = dt;
             }
             if let Some(m) = p.max_ticks_per_update {

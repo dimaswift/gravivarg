@@ -340,6 +340,9 @@ impl App {
     /// Fraction of a tick accumulated but not yet simulated (for render interpolation).
     pub fn alpha(&self) -> f32 {
         let dt = self.world.resource::<Time>().dt as f64;
+        if !(dt > 0.0) {
+            return 0.0;
+        }
         (self.control.accumulator / dt).clamp(0.0, 1.0) as f32
     }
 
