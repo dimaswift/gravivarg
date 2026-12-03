@@ -100,6 +100,9 @@ pub struct EngineConfig {
     pub msaa: u32,
     /// `--log=error|warn|info|debug|trace|off`: stderr echo level (env `GV_LOG`).
     pub log: Option<String>,
+    /// `--hot-reload=on|off` (env `GV_HOT_RELOAD`): watch package files and reload edits. None =
+    /// [`EngineConfig::hot_reload`]'s default (interactive native debug runs only).
+    pub hot_reload: Option<bool>,
     /// The arguments this config was parsed from.
     pub args: Vec<String>,
 }
@@ -126,6 +129,7 @@ impl Default for EngineConfig {
             fullscreen: false,
             msaa: 4,
             log: None,
+            hot_reload: None,
             args: Vec::new(),
         }
     }
@@ -181,6 +185,11 @@ const OPTS: &[Opt] = &[
     Opt { name: "fullscreen", value: None, doc: "start fullscreen" },
     Opt { name: "msaa", value: Some("1|2|4|8"), doc: "window MSAA sample count (default 4)" },
     Opt { name: "log", value: Some("LEVEL|off"), doc: "stderr log echo: error|warn|info|debug|trace|off (env GV_LOG)" },
+    Opt {
+        name: "hot-reload",
+        value: Some("on|off"),
+        doc: "reload edited package files between ticks (default on only in interactive native debug runs; env GV_HOT_RELOAD)",
+    },
     Opt { name: "help", value: None, doc: "this text" },
 ];
 
@@ -221,7 +230,9 @@ impl EngineConfig {
         let mut cfg = EngineConfig::default();
         // environment first, arguments override
         let mut pairs: Vec<(String, Option<String>, &'static str)> = Vec::new();
-        for (var, key) in [("GV_MODE", "mode"), ("GV_SEED", "seed"), ("GV_PACKAGES", "packages"), ("GV_LOG", "log")] {
+        for (var, key) in
+            [("GV_MODE", "mode"), ("GV_SEED", "seed"), ("GV_PACKAGES", "packages"), ("GV_LOG", "log"), ("GV_HOT_RELOAD", "hot-reload")]
+        {
             if let Some(v) = env(var).filter(|v| !v.trim().is_empty()) {
                 pairs.push((key.to_string(), Some(v), "env"));
             }
@@ -339,6 +350,13 @@ impl EngineConfig {
                     }
                     cfg.log = Some(l);
                 }
+                "hot-reload" => {
+                    cfg.hot_reload = Some(match v.trim().to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" | "yes" => true,
+                        "off" | "false" | "0" | "no" => false,
+                        _ => return Err(bad(format!("--hot-reload={v}: expected on or off"))),
+                    })
+                }
                 _ => {}
             }
         }
@@ -357,6 +375,22 @@ impl EngineConfig {
     /// Headless/nogpu with `--ticks`: run ticks as fast as possible instead of in real time.
     pub fn fast(&self) -> bool {
         self.mode != RunMode::Windowed && self.ticks.is_some()
+    }
+
+    /// Effective hot reload: `--hot-reload`, else on only for a person editing files while the
+    /// game runs: a native debug build, not fast (`--ticks`), not `--paused`, no agent bridge
+    /// (`--control`) and no `--exit-after`. An edit lands at whatever tick the file watcher sees
+    /// it, so hashed, scripted and agent runs keep it off unless asked (`assets.reload` reloads
+    /// on demand, between ticks).
+    pub fn hot_reload(&self) -> bool {
+        self.hot_reload.unwrap_or(
+            cfg!(debug_assertions)
+                && !cfg!(target_os = "emscripten")
+                && !self.fast()
+                && !self.paused
+                && self.control.url.is_none()
+                && self.exit_after.is_none(),
+        )
     }
 }
 

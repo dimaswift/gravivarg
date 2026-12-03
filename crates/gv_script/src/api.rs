@@ -438,14 +438,17 @@ pub(crate) fn register(app: &mut App) {
                     .hint("a mod's main script must live in its own package"));
             }
             let r = with_vm(app, |app, vm| runtime::compile_mod_src(app, vm, &p.package, &p.src)).ok_or_else(vm_busy)?;
+            // A source still loading (requested Critical: the loading gate holds ticks) is
+            // registered anyway; it compiles and runs on_load at the first tick after it arrives.
             let chunk = match r {
                 Ok(ChunkState::Ready(c)) => {
                     runtime::reenable_package_entities(app, &p.package);
-                    c
+                    Some(c)
                 }
-                Ok(_) => {
-                    return Err(ApiError::bad_state(format!("'{}' is still loading", p.src))
-                        .hint("retry after the next frame (assets load asynchronously)"));
+                Ok(ChunkState::Pending) => None,
+                Ok(ChunkState::Failed) => {
+                    return Err(ApiError::bad_state(format!("'{}' failed to compile", p.src))
+                        .hint("script.errors shows why; fix it and call script.load_mod again"));
                 }
                 Err(f) => return Err(failure_error("script.load_mod", &f, None)),
             };
@@ -479,7 +482,14 @@ pub(crate) fn register(app: &mut App) {
                     false
                 }
             };
-            Ok(json!({"package": p.package, "src": p.src, "hooks": chunk.hook_names(), "reloaded": reloaded}))
+            let hooks = chunk.as_ref().map(|c| c.hook_names()).unwrap_or_default();
+            let mut out = json!({"package": p.package, "src": p.src, "hooks": hooks, "reloaded": reloaded, "pending": chunk.is_none()});
+            if out["pending"] == true {
+                out["note"] = json!(
+                    "the source is still loading; on_load runs at the first tick after it arrives (the loading gate holds ticks until then)"
+                );
+            }
+            Ok(out)
         },
     );
 

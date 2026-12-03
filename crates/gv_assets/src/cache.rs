@@ -36,9 +36,12 @@ pub struct AssetsConfig {
     pub hot_reload: bool,
     /// Seconds between hot-reload mtime sweeps.
     pub hot_reload_interval_s: f64,
-    /// Preload every `*.prefab.json` of loaded packages as `Critical` after mounting, so
-    /// `scene.spawn` works inside ticks (scripts) identically on every platform.
-    pub preload_prefabs: bool,
+    /// After every mount, load every simulation-relevant file of the loaded packages
+    /// ([`PRELOAD_SUFFIXES`]: scripts, colliders, parts, scenes, prefabs) as `Critical` and
+    /// pinned: synchronously on sync backends (native, node), through the loading gate on the
+    /// browser. A tick that first uses a package file then finds it in memory on every platform,
+    /// whatever this process loaded before (cache warmth never changes results).
+    pub preload: bool,
     /// Package id -> enabled, overriding each manifest's `enabled` default.
     pub packages: BTreeMap<String, bool>,
 }
@@ -51,10 +54,27 @@ impl Default for AssetsConfig {
             max_in_flight: 0,
             hot_reload: cfg!(debug_assertions) && !cfg!(target_os = "emscripten"),
             hot_reload_interval_s: 0.5,
-            preload_prefabs: true,
+            preload: true,
             packages: BTreeMap::new(),
         }
     }
+}
+
+/// Package files the simulation reads inside ticks (`AssetsConfig::preload`): Luau sources,
+/// cooked colliders, part definitions, scenes and prefabs. Small (≈ 70 KB for packages/core).
+pub const PRELOAD_SUFFIXES: &[&str] = &[".lua", ".gvcol", ".part.json", ".scene.json", ".prefab.json"];
+
+/// Is `path` a file [`AssetsConfig::preload`] loads at mount?
+pub fn is_preloaded_kind(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    PRELOAD_SUFFIXES.iter().any(|s| l.ends_with(s))
+}
+
+/// Result of a synchronous resolve + read + decode ([`Assets::read_sync`]).
+struct SyncRead {
+    resolved: Option<Resolved>,
+    stamp: Option<FileStamp>,
+    result: Result<AssetData, AssetError>,
 }
 
 /// Error from [`Assets`] operations that agents see (mapped to `ApiError` by the API layer).
@@ -424,6 +444,9 @@ impl Assets {
         let loaded = self.vfs.mounts.len();
         log::info!(target: "assets", "mounted {loaded} package(s) via {}: {}", self.io.name(),
             self.vfs.mounts.iter().map(|m| format!("{}@{}", m.id, m.version())).collect::<Vec<_>>().join(", "));
+        let sync = self.io.is_sync();
+        // Critical entries to (re)load synchronously below (sync backends).
+        let mut load_sync: Vec<AssetId> = Vec::new();
         // Re-resolve what we have.
         let ids: Vec<AssetId> = self.entries.keys().copied().collect();
         for id in ids {
@@ -433,11 +456,28 @@ impl Assets {
             }
             match self.vfs.resolve(&e.req) {
                 Ok(r) => {
-                    let changed =
-                        e.resolved.as_ref().is_some_and(|old| old.location != r.location || old.range != r.range || old.hash != r.hash);
+                    let changed = match &e.resolved {
+                        Some(old) => old.location != r.location || old.range != r.range || old.hash != r.hash,
+                        None => true,
+                    };
                     if e.state == LoadState::Ready && changed && !e.reloading {
                         log::info!(target: "assets", "'{}' now resolves to {} (packages changed); reloading", e.path, r.canonical);
-                        Self::start_reload_entry(&mut self.queue, e);
+                        if sync && e.priority == Priority::Critical {
+                            load_sync.push(id);
+                        } else {
+                            Self::start_reload_entry(&mut self.queue, e);
+                        }
+                    } else if matches!(e.state, LoadState::Failed(_)) && changed {
+                        // A failed load is retried when the packages change what it resolves to
+                        // (a mod providing a missing file), never on a plain re-request.
+                        log::info!(target: "assets", "'{}' now resolves to {} (packages changed); retrying the failed load", e.path, r.canonical);
+                        if sync && e.priority == Priority::Critical {
+                            load_sync.push(id);
+                        } else {
+                            e.state = LoadState::Queued;
+                            e.started = now();
+                            self.queue.insert((Reverse(e.priority), e.seq, id));
+                        }
                     }
                 }
                 Err(err) => {
@@ -448,43 +488,201 @@ impl Assets {
                         e.size = 0;
                         e.error = Some(err.message);
                         e.hint = Some(err.hint);
+                        e.resolved = None;
                     }
                 }
             }
         }
-        if self.config.preload_prefabs {
-            let prefabs: Vec<String> = self
-                .vfs
-                .mounts
-                .iter()
-                .flat_map(|m| m.files.keys().filter(|p| p.ends_with(".prefab.json")).map(move |p| format!("{}:{p}", m.id)))
-                .collect();
-            for p in prefabs {
-                // Sync backends (native, node): ready right away. Async (browser): Critical, so
-                // the loading gate holds ticks until scripts can spawn them deterministically.
-                if self.io.is_sync() {
-                    if let Err(e) = self.load_now(&p) {
-                        log::warn!(target: "assets", "preloading prefab {p} failed: {}", e.message);
-                    }
-                    if let Some(e) = self.entries.get_mut(&AssetPath::parse(&p).expect("valid").id()) {
-                        e.pinned = true;
-                    }
-                } else {
-                    let _ = self.request(&p, Priority::Critical);
-                }
-            }
+        for id in load_sync {
+            self.load_entry_sync(id);
+        }
+        if self.config.preload {
+            self.preload_packages();
         }
         self.pump_queue();
     }
 
+    /// [`AssetsConfig::preload`]: every simulation-relevant file of the loaded packages becomes
+    /// a pinned `Critical` entry. Sync backends (native, node) load it right here, recording
+    /// failures (a corrupt collider is `Failed` from the start, it never holds the gate); the
+    /// browser requests it, and the loading gate holds ticks until it is ready or failed.
+    fn preload_packages(&mut self) {
+        let t0 = now();
+        let files: Vec<String> = self
+            .vfs
+            .mounts
+            .iter()
+            .flat_map(|m| m.files.keys().filter(|p| is_preloaded_kind(p)).map(move |p| format!("{}:{p}", m.id)))
+            .collect();
+        let sync = self.io.is_sync();
+        let (mut failed, mut bytes) = (0, 0usize);
+        for path in &files {
+            let Ok(p) = AssetPath::parse(path) else { continue };
+            let id = p.id();
+            match self.entries.get_mut(&id) {
+                Some(e) => {
+                    if e.memory {
+                        continue;
+                    }
+                    if e.priority < Priority::Critical {
+                        self.queue.remove(&(Reverse(e.priority), e.seq, id));
+                        e.priority = Priority::Critical;
+                        if e.state == LoadState::Queued || (e.reloading && e.io.is_none()) {
+                            self.queue.insert((Reverse(e.priority), e.seq, id));
+                        }
+                    }
+                    e.pinned = true;
+                    // Loads already started elsewhere finish now on sync backends.
+                    if sync && (matches!(e.state, LoadState::Queued | LoadState::Loading) || e.reloading) {
+                        self.load_entry_sync(id);
+                    }
+                }
+                None if sync => {
+                    self.ensure_entry(&p, Priority::Critical);
+                    self.load_entry_sync(id);
+                }
+                None => {
+                    let _ = self.request(path, Priority::Critical);
+                }
+            }
+            match self.state(id) {
+                LoadState::Failed(_) => failed += 1,
+                LoadState::Ready => bytes += self.entries.get(&id).map_or(0, |e| e.size),
+                _ => {}
+            }
+        }
+        if sync {
+            log::info!(target: "assets", "preloaded {} simulation file(s) ({} KiB decoded, {failed} failed) in {:.1} ms",
+                files.len(), bytes / 1024, (now() - t0) * 1000.0);
+        } else {
+            log::info!(target: "assets", "preloading {} simulation file(s) (the loading gate holds ticks until they arrive)", files.len());
+        }
+    }
+
+    /// Resolve, read and decode `p` synchronously (sync backends only).
+    fn read_sync(&mut self, p: &AssetPath) -> SyncRead {
+        let r = match self.resolve_fresh(p) {
+            Ok(r) => r,
+            Err(e) => return SyncRead { resolved: None, stamp: None, result: Err(e) },
+        };
+        let stamp = if r.range.is_none() { self.io.stamp(&r.location) } else { None };
+        let bytes = match self.io.read_now(&r.location, r.range) {
+            Ok(b) => b,
+            Err(e) => {
+                let err = AssetError::new(e.to_string(), "check the file exists and is readable; assets.reload {path} retries");
+                return SyncRead { resolved: Some(r), stamp, result: Err(err) };
+            }
+        };
+        if let Some(h) = r.hash
+            && gv_core::snapshot::fnv1a(&bytes) != h
+        {
+            let err = AssetError::new(format!("hash mismatch reading {}", r.location), "re-pack the archive");
+            return SyncRead { resolved: Some(r), stamp, result: Err(err) };
+        }
+        self.stats.bytes_read_total += bytes.len() as u64;
+        let result = decode_guarded(DecodeKind::for_path(&p.path), bytes)
+            .map_err(|e| AssetError::new(format!("{p}: {e}"), "fix the file; assets.info shows details, assets.reload {path} retries"));
+        SyncRead { resolved: Some(r), stamp, result }
+    }
+
+    /// Create the entry for `p` (state `Queued`, in the queue) without starting IO. With
+    /// [`AssetsConfig::preload`], simulation files ([`is_preloaded_kind`]) are always `Critical`
+    /// whoever asks first (e.g. `load_now` for a stack path), so their reloads are gated too.
+    fn ensure_entry(&mut self, p: &AssetPath, priority: Priority) -> AssetId {
+        let id = p.id();
+        if self.entries.contains_key(&id) {
+            return id;
+        }
+        let priority = if self.config.preload && is_preloaded_kind(&p.path) { Priority::Critical } else { priority };
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let clock = self.tick_clock();
+        self.entries.insert(
+            id,
+            Entry {
+                path: p.to_string(),
+                req: p.clone(),
+                kind: DecodeKind::for_path(&p.path),
+                state: LoadState::Queued,
+                data: None,
+                size: 0,
+                priority,
+                pinned: priority == Priority::Critical,
+                memory: false,
+                resolved: None,
+                io: None,
+                reloading: false,
+                error: None,
+                hint: None,
+                similar: vec![],
+                stamp: None,
+                last_used: Cell::new(clock),
+                seq,
+                started: now(),
+                load_ms: None,
+                loads: 0,
+            },
+        );
+        self.queue.insert((Reverse(priority), seq, id));
+        id
+    }
+
+    /// Load an existing (non-memory) entry synchronously and record the outcome like an IO
+    /// completion: `Ready`, or `Failed` with the reason (a failed reload keeps the old data).
+    fn load_entry_sync(&mut self, id: AssetId) {
+        let Some(e) = self.entries.get(&id) else { return };
+        if e.memory {
+            return;
+        }
+        let req = e.req.clone();
+        let read = self.read_sync(&req);
+        let e = self.entries.get_mut(&id).expect("checked");
+        if let Some(io) = e.io.take() {
+            self.inflight.remove(&io);
+            self.io.cancel(io);
+        }
+        self.queue.remove(&(Reverse(e.priority), e.seq, id));
+        self.decodes.retain(|d| d.id != id);
+        if e.state == LoadState::Ready {
+            e.reloading = true;
+        } else if !e.reloading {
+            e.state = LoadState::Loading;
+        }
+        e.started = now();
+        if read.resolved.is_some() {
+            e.resolved = read.resolved;
+        }
+        match read.result {
+            Ok(data) => self.finish(id, Ok(data), read.stamp),
+            Err(err) => {
+                e.hint = Some(err.hint);
+                e.similar = err.similar;
+                self.finish(id, Err(err.message), read.stamp);
+            }
+        }
+    }
+
+    /// Does the IO backend have synchronous helpers (native thread pool, node)? Then package
+    /// files load at mount and `load_now` works; the browser's fetch backend has none.
+    pub fn has_sync_io(&self) -> bool {
+        self.io.is_sync()
+    }
+
     // ------------------------------------------------------------------ requests
 
-    /// Start loading (no-op if known; raises priority; retries failed ones). Returns the id
-    /// immediately; check [`Assets::state`]. `Err` only for malformed paths.
+    /// Start loading (no-op if known; raises priority). Returns the id immediately; check
+    /// [`Assets::state`]. `Err` only for malformed paths.
+    ///
+    /// A `Failed` entry stays failed: requesting it again (every frame, by a prefetcher) neither
+    /// re-reads the file nor logs again. It is retried by [`Assets::reload`] (`assets.reload`),
+    /// the hot-reload sweep or `assets.reload {}` when its file changed, a remount that changes
+    /// what it resolves to, or an insert.
+    ///
+    /// A new stack path (`"/x"`) whose provider's package-qualified entry is ready (e.g.
+    /// preloaded) starts ready with the same data, so it never waits for IO.
     pub fn request(&mut self, path: &str, priority: Priority) -> Result<AssetId, String> {
         let p = AssetPath::parse(path)?;
         let id = p.id();
-        let seq = self.next_seq;
         let clock = self.tick_clock();
         match self.entries.get_mut(&id) {
             Some(e) => {
@@ -498,50 +696,52 @@ impl Assets {
                         self.queue.insert((Reverse(priority), e.seq, id));
                     }
                 }
-                if let LoadState::Failed(_) = e.state
-                    && !e.memory
-                {
-                    e.state = LoadState::Queued;
-                    e.error = None;
-                    e.started = now();
-                    self.queue.insert((Reverse(e.priority), e.seq, id));
-                }
                 e.last_used.set(clock);
             }
             None => {
-                self.next_seq += 1;
-                let kind = DecodeKind::for_path(&p.path);
-                self.entries.insert(
-                    id,
-                    Entry {
-                        path: p.to_string(),
-                        req: p,
-                        kind,
-                        state: LoadState::Queued,
-                        data: None,
-                        size: 0,
-                        priority,
-                        pinned: priority == Priority::Critical,
-                        memory: false,
-                        resolved: None,
-                        io: None,
-                        reloading: false,
-                        error: None,
-                        hint: None,
-                        similar: vec![],
-                        stamp: None,
-                        last_used: Cell::new(clock),
-                        seq,
-                        started: now(),
-                        load_ms: None,
-                        loads: 0,
-                    },
-                );
-                self.queue.insert((Reverse(priority), seq, id));
+                self.ensure_entry(&p, priority);
+                self.alias_ready(id);
             }
         }
         self.pump_queue();
         Ok(id)
+    }
+
+    /// A just-created entry whose path resolves to a ready (or failed), file-backed entry under
+    /// another key (stack path vs package-qualified path) takes over its outcome instead of
+    /// reading the same file again (and logging the same failure twice).
+    fn alias_ready(&mut self, id: AssetId) {
+        let Some(e) = self.entries.get(&id) else { return };
+        let Ok(r) = self.vfs.resolve(&e.req) else { return };
+        let cid = r.canonical.id();
+        if cid == id {
+            return;
+        }
+        let Some(c) = self.entries.get(&cid) else { return };
+        let same_file = c.resolved.as_ref().is_some_and(|cr| cr.location == r.location && cr.range == r.range && cr.hash == r.hash);
+        let failed = matches!(c.state, LoadState::Failed(_));
+        if !(c.state == LoadState::Ready || failed) || c.memory || c.reloading || !same_file {
+            return;
+        }
+        let (state, data, size, stamp) = (c.state.clone(), c.data.clone(), c.size, c.stamp);
+        let (error, hint, similar) = (c.error.clone(), c.hint.clone(), c.similar.clone());
+        if !failed {
+            self.bump_generation(id);
+        }
+        let e = self.entries.get_mut(&id).expect("checked");
+        self.queue.remove(&(Reverse(e.priority), e.seq, id));
+        e.state = state;
+        e.data = data;
+        e.size = size;
+        e.stamp = stamp;
+        e.error = error;
+        e.hint = hint;
+        e.similar = similar;
+        e.resolved = Some(r);
+        if !failed {
+            e.load_ms = Some(0.0);
+            e.loads += 1;
+        }
     }
 
     fn tick_clock(&self) -> u64 {
@@ -574,7 +774,12 @@ impl Assets {
         if e.memory {
             return Err(AssetError::new(format!("'{}' was inserted from memory and has no file to reload", e.path), "insert it again"));
         }
+        let now_sync = self.io.is_sync() && e.priority == Priority::Critical;
         match e.state {
+            LoadState::Ready | LoadState::Failed(_) if now_sync => {
+                self.load_entry_sync(id);
+                return Ok(());
+            }
             LoadState::Ready => Self::start_reload_entry(&mut self.queue, e),
             LoadState::Failed(_) => {
                 e.state = LoadState::Queued;
@@ -591,10 +796,13 @@ impl Assets {
     pub fn reload_all(&mut self, force: bool) -> usize {
         self.remount();
         let mut n = 0;
+        let sync = self.io.is_sync();
+        let mut load_sync: Vec<AssetId> = Vec::new();
         let ids: Vec<AssetId> = self.entries.keys().copied().collect();
         for id in ids {
             let e = self.entries.get_mut(&id).expect("listed");
-            if e.memory || e.state != LoadState::Ready || e.reloading {
+            let failed = matches!(e.state, LoadState::Failed(_));
+            if e.memory || !(e.state == LoadState::Ready || failed) || e.reloading {
                 if e.reloading {
                     n += 1;
                 }
@@ -605,9 +813,21 @@ impl Assets {
                 _ => false,
             };
             if force || changed {
-                Self::start_reload_entry(&mut self.queue, e);
+                if sync && e.priority == Priority::Critical {
+                    load_sync.push(id); // simulation files: now, between ticks
+                } else if failed {
+                    // retry a failed load whose file changed (or every one with force)
+                    e.state = LoadState::Queued;
+                    e.started = now();
+                    self.queue.insert((Reverse(e.priority), e.seq, id));
+                } else {
+                    Self::start_reload_entry(&mut self.queue, e);
+                }
                 n += 1;
             }
+        }
+        for id in load_sync {
+            self.load_entry_sync(id);
         }
         self.pump_queue();
         n
@@ -636,24 +856,12 @@ impl Assets {
         if !self.is_mounted() {
             return Err(AssetError::new("packages are still mounting", "call again after the next frame"));
         }
-        let r = self.resolve_fresh(&p)?;
-        let bytes =
-            self.io.read_now(&r.location, r.range).map_err(|e| AssetError::new(e.to_string(), "check the file exists and is readable"))?;
-        if let Some(h) = r.hash
-            && gv_core::snapshot::fnv1a(&bytes) != h
-        {
-            return Err(AssetError::new(format!("hash mismatch reading {}", r.location), "re-pack the archive"));
-        }
-        self.stats.bytes_read_total += bytes.len() as u64;
-        let kind = DecodeKind::for_path(&p.path);
-        let data =
-            decode_guarded(kind, bytes).map_err(|e| AssetError::new(format!("{path}: {e}"), "fix the file; assets.info shows details"))?;
-        let stamp = if r.range.is_none() { self.io.stamp(&r.location) } else { None };
+        let read = self.read_sync(&p);
+        let data = read.result?;
+        let (r, stamp) = (read.resolved.expect("read ok"), read.stamp);
         // Make sure an entry exists, then finish it like an IO completion.
-        if !self.entries.contains_key(&id) {
-            self.request(path, Priority::Normal).map_err(|e| AssetError::new(e, ""))?;
-        }
-        let e = self.entries.get_mut(&id).expect("just requested");
+        self.ensure_entry(&p, Priority::Normal);
+        let e = self.entries.get_mut(&id).expect("just created");
         if let Some(io) = e.io.take() {
             self.inflight.remove(&io);
             self.io.cancel(io);
@@ -1017,6 +1225,9 @@ impl Assets {
                     e.error = Some(msg);
                     e.data = None;
                     e.size = 0;
+                    // the stamp of the broken file: hot reload / `assets.reload {}` retry only
+                    // when it changes
+                    e.stamp = stamp.or(e.resolved.as_ref().and_then(|r| r.stamp));
                 }
             }
         }
@@ -1085,8 +1296,10 @@ impl Assets {
             return 0;
         }
         let mut n = 0;
-        for e in self.entries.values_mut() {
-            if e.memory || e.reloading || e.state != LoadState::Ready {
+        let mut load_sync: Vec<AssetId> = Vec::new();
+        for (id, e) in self.entries.iter_mut() {
+            let failed = matches!(e.state, LoadState::Failed(_));
+            if e.memory || e.reloading || !(e.state == LoadState::Ready || failed) {
                 continue;
             }
             let Some(r) = &e.resolved else { continue };
@@ -1097,9 +1310,22 @@ impl Assets {
             if cur.is_some() && cur != e.stamp {
                 log::info!(target: "assets", "hot reload: {} changed on disk", e.path);
                 e.stamp = cur;
-                Self::start_reload_entry(&mut self.queue, e);
+                if e.priority == Priority::Critical {
+                    // simulation files reload right here, between ticks (poll runs in Frame)
+                    load_sync.push(*id);
+                } else if failed {
+                    // a failed load is retried once its file changes
+                    e.state = LoadState::Queued;
+                    e.started = now();
+                    self.queue.insert((Reverse(e.priority), e.seq, *id));
+                } else {
+                    Self::start_reload_entry(&mut self.queue, e);
+                }
                 n += 1;
             }
+        }
+        for id in load_sync {
+            self.load_entry_sync(id);
         }
         if n > 0 {
             self.pump_queue();

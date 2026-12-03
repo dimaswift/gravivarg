@@ -267,7 +267,12 @@ pub(crate) fn register(app: &mut App) {
                 a.request(&p.path, p.priority).map_err(ApiError::invalid)?;
                 a.load_now(&p.path).map_err(asset_err)?
             } else {
-                a.request(&p.path, p.priority).map_err(ApiError::invalid)?
+                let id = a.request(&p.path, p.priority).map_err(ApiError::invalid)?;
+                // An explicit request retries a failed load (internal re-requests never do).
+                if matches!(a.state(id), LoadState::Failed(_)) {
+                    a.reload(id).map_err(asset_err)?;
+                }
+                id
             };
             let info = a.info(id);
             let mut out = json!({"id": format!("{:016x}", id.0), "entry": info, "sim_pending": a.sim_pending()});

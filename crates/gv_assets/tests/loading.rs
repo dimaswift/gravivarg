@@ -252,7 +252,10 @@ fn sim_pending_gates_ticks() {
         encode_collider(&Collider2D { convex_parts: vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]], ..Default::default() }),
     );
     write(&d, "music.bin", vec![7u8; 4096]);
-    let mut app = app_with_backend(vec![root], Box::new(SyncBackend::new()));
+    // Without mount-time preload (the browser's view of a file nobody preloaded): a Critical
+    // request is asynchronous and holds the gate until it completes.
+    let cfg = AssetsConfig { preload: false, ..config() };
+    let mut app = app_with_assets(Assets::with_backend(vec![root], Box::new(SyncBackend::new()), cfg));
     let ticks = Rc::new(Cell::new(0u32));
     let t = ticks.clone();
     app.add_system(Stage::Tick, "test.count", 0, move |_| t.set(t.get() + 1));

@@ -132,8 +132,8 @@ impl Plugin for ScriptPlugin {
             }
         }
 
-        app.add_system(Stage::Startup, "script.prefetch", 0, runtime::prefetch_system);
-        app.add_system(Stage::Frame, "script.prefetch", -1100, runtime::prefetch_system);
+        // Requested before every gate check (API ticks, each tick of a batch, engine frames).
+        app.add_prefetch("script", runtime::prefetch);
         app.add_system(Stage::Tick, "script.tick", 100, runtime::tick_system);
         app.add_system(Stage::PostTick, "script.signals", 900, runtime::signal_system);
         // A snapshot taken without this plugin (or an older one) may lack our resources.

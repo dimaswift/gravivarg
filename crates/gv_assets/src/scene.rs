@@ -117,8 +117,10 @@ fn file_err(path: &str, what: &str, e: impl std::fmt::Display) -> ApiError {
 
 // ------------------------------------------------------------------------------------------ fetching
 
-/// Bytes of a scene/prefab: from the cache, a synchronous read (control plane, native) or a
-/// Critical request (pending). Inside a tick only the cache is used.
+/// Bytes of a scene/prefab: from the cache, a synchronous read (control plane, sync backends)
+/// or a Critical request (`Ok(None)` = pending; browser, or packages still mounting). Inside a
+/// tick only the cache is used. A read that failed is an error, never "pending": the caller
+/// reports it instead of holding the loading gate forever.
 fn fetch(app: &App, path: &str, in_tick: bool) -> Result<Option<Arc<[u8]>>, ApiError> {
     let mut a = assets_mut(app)?;
     if let Some(b) = a.ready_bytes(path) {
@@ -126,27 +128,31 @@ fn fetch(app: &App, path: &str, in_tick: bool) -> Result<Option<Arc<[u8]>>, ApiE
     }
     if in_tick {
         return Err(ApiError::bad_state(format!("'{path}' is not loaded; inside a tick only already-loaded files can be used"))
-            .hint("load it before ticking (assets.request {\"path\": ..., \"priority\": \"critical\"}); *.prefab.json files are preloaded automatically"));
+            .hint("load it before ticking (assets.request {\"path\": ..., \"priority\": \"critical\"}); package scenes and prefabs are preloaded at mount"));
     }
-    if a.load_now(path).is_ok() {
-        return Ok(a.ready_bytes(path));
+    let not_found = |msg: &str, hint: Option<String>, similar: &[String]| {
+        let mut e = ApiError::not_found("file", format!("'{path}'"))
+            .with("reason", json!(msg))
+            .hint(hint.unwrap_or_else(|| "scene.list shows available scenes/prefabs; assets.reload {path} retries a failed read".into()));
+        if !similar.is_empty() {
+            e = e.with("similar", json!(similar));
+        }
+        e
+    };
+    if a.has_sync_io() && a.is_mounted() {
+        // A synchronous read is final: it either has the bytes or the reason they are missing.
+        return match a.load_now(path) {
+            Ok(_) => Ok(a.ready_bytes(path)),
+            Err(e) => Err(not_found(&e.message, Some(e.hint.clone()).filter(|h| !h.is_empty()), &e.similar)),
+        };
     }
-    // Async backend (browser) or a real error: request and let the caller decide.
+    // Async backend (browser) or packages still mounting: request; pending until it arrives.
     let id = a.request(path, crate::Priority::Critical).map_err(ApiError::invalid)?;
     if let crate::LoadState::Failed(msg) = a.state(id) {
-        let mut e = ApiError::not_found("file", format!("'{path}'")).with("reason", json!(msg));
-        if let Some(en) = a.entry(id) {
-            e = e.hint(en.hint.clone().unwrap_or_else(|| "scene.list shows available scenes/prefabs".into()));
-            if !en.similar.is_empty() {
-                e = e.with("similar", json!(en.similar));
-            }
-        }
-        return Err(e);
+        let (hint, similar) = a.entry(id).map(|en| (en.hint.clone(), en.similar.clone())).unwrap_or_default();
+        return Err(not_found(&msg, hint, &similar));
     }
-    if a.load_now(path).is_ok() {
-        return Ok(a.ready_bytes(path));
-    }
-    Ok(None)
+    Ok(a.ready_bytes(path))
 }
 
 // ------------------------------------------------------------------------------------------ expansion
@@ -675,7 +681,8 @@ pub fn spawn_prefab(
     spawn_specs(app, specs, &scopes, Some((at.unwrap_or_default(), root)), &[]).map(Some)
 }
 
-/// Pending scene loads (async backends), applied by [`apply_pending`].
+/// Pending scene loads (async backends), applied by [`apply_pending`]. Control-plane state:
+/// a restore (snapshot.load/import, save.load, rpc.batch rollback) drops them.
 #[derive(Default)]
 pub struct PendingScenes(pub Vec<(String, bool)>);
 
@@ -683,7 +690,25 @@ pub(crate) fn pending_count(app: &App) -> usize {
     app.world.runtime::<PendingScenes>().map_or(0, |p| p.0.len())
 }
 
-/// Retry pending scene loads whose files have arrived (called by [`crate::pump`]).
+/// A pending scene load that failed when its files arrived (or could not be read).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SceneLoadError {
+    pub path: String,
+    pub error: String,
+    pub hint: Option<String>,
+}
+
+/// Failed pending scene loads: the most recent ones (shown by `scene.list` as `failed_loads`)
+/// and a running total, so engine drivers can react to new failures (`total` grows).
+#[derive(Default)]
+pub struct SceneErrors {
+    pub recent: Vec<SceneLoadError>,
+    pub total: u64,
+}
+const RECENT_SCENE_ERRORS: usize = 16;
+
+/// Retry pending scene loads whose files have arrived (called by [`crate::pump`]). A load that
+/// fails is dropped, logged and recorded in [`SceneErrors`].
 pub fn apply_pending(app: &mut App) {
     let list = match app.world.runtime_mut::<PendingScenes>() {
         Some(mut p) if !p.0.is_empty() => std::mem::take(&mut p.0),
@@ -694,12 +719,32 @@ pub fn apply_pending(app: &mut App) {
         match load_scene(app, &path, clear) {
             Ok(SceneLoad::Pending(_)) => keep.push((path, clear)),
             Ok(SceneLoad::Done { .. }) => {}
-            Err(e) => log::error!(target: "assets", "pending scene load {path} failed: {e}"),
+            Err(e) => {
+                log::error!(target: "assets", "pending scene load {path} failed: {e}");
+                if let Some(mut errs) = app.world.runtime_mut::<SceneErrors>() {
+                    errs.total += 1;
+                    let hint = e.data.get("hint").and_then(Value::as_str).map(String::from);
+                    errs.recent.push(SceneLoadError { path, error: e.message.clone(), hint });
+                    let n = errs.recent.len();
+                    if n > RECENT_SCENE_ERRORS {
+                        errs.recent.drain(..n - RECENT_SCENE_ERRORS);
+                    }
+                }
+            }
         }
     }
     if let Some(mut p) = app.world.runtime_mut::<PendingScenes>() {
         keep.append(&mut p.0);
         p.0 = keep;
+    }
+}
+
+/// `PostRestore`: pending scene loads belong to the state that was replaced; applying them
+/// later would spawn (or with `clear`, wipe) on top of the restored world.
+pub(crate) fn drop_pending_on_restore(app: &mut App) {
+    let Some(mut p) = app.world.runtime_mut::<PendingScenes>() else { return };
+    for (path, clear) in std::mem::take(&mut p.0) {
+        log::warn!(target: "assets", "restore: dropped the pending scene load {path} (clear: {clear}); call scene.load again if it is still wanted");
     }
 }
 
@@ -911,6 +956,8 @@ fn spawned_json(s: &Spawned) -> Value {
 
 pub(crate) fn register(app: &mut App) {
     app.world.insert_runtime(PendingScenes::default());
+    app.world.insert_runtime(SceneErrors::default());
+    app.add_system(gv_core::Stage::PostRestore, "assets.drop_pending_scenes", 0, drop_pending_on_restore);
     let api = &mut app.api;
     api.add(
         "scene.load",
@@ -974,7 +1021,7 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "scene.list",
-        spec("scene", "Scenes and prefabs available through the VFS (+ start scene, pending loads)"),
+        spec("scene", "Scenes and prefabs available through the VFS (+ start scene, pending and recently failed loads)"),
         |app, p: ListParams| {
             let a = assets_mut(app)?;
             let files = a.vfs().list(&p.prefix);
@@ -991,7 +1038,8 @@ pub(crate) fn register(app: &mut App) {
             drop(a);
             let pending: Vec<String> =
                 app.world.runtime::<PendingScenes>().map(|p| p.0.iter().map(|x| x.0.clone()).collect()).unwrap_or_default();
-            Ok(json!({"scenes": scenes, "prefabs": prefabs, "start_scene": start, "pending_loads": pending}))
+            let failed: Vec<SceneLoadError> = app.world.runtime::<SceneErrors>().map(|e| e.recent.clone()).unwrap_or_default();
+            Ok(json!({"scenes": scenes, "prefabs": prefabs, "start_scene": start, "pending_loads": pending, "failed_loads": failed}))
         },
     );
 }

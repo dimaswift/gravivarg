@@ -9,7 +9,8 @@ use std::path::Path;
 
 /// Ticks per batch in fast mode (between batches: control pump + Frame stage).
 pub const FAST_BATCH: u64 = 64;
-/// Fast mode gives up when Critical assets stay pending this long (seconds).
+/// Fast mode gives up when Critical assets stay pending this long (seconds); real-time runs
+/// log a warning (once per episode) and keep waiting.
 pub const GATE_TIMEOUT_S: f64 = 60.0;
 
 /// Exit codes of the engine process.
@@ -38,6 +39,11 @@ pub struct EngineCtl {
     pub booted: bool,
     /// `engine.wait_ready` requests waiting for every loading gate to open.
     pub ready_waiters: Vec<ReadyWaiter>,
+    /// A restore (snapshot.load/import, save.load) happened before content boot: the restored
+    /// state is authoritative, so boot skips the start scene and the mod main scripts.
+    pub restored_before_boot: bool,
+    /// Package files are watched and edits reloaded (`--hot-reload`).
+    pub hot_reload: bool,
 }
 
 /// A pending `engine.wait_ready` reply.
@@ -105,8 +111,17 @@ impl Plugin for EnginePlugin {
             args: self.args.clone(),
             booted: true,
             ready_waiters: Vec::new(),
+            restored_before_boot: false,
+            hot_reload: app.world.runtime::<gv_assets::Assets>().is_some_and(|a| a.config().hot_reload),
         });
         app.add_loading_gate("boot", boot_gate);
+        app.add_system(Stage::PostRestore, "engine.restore_before_boot", 0, |app| {
+            if let Some(mut c) = app.world.runtime_mut::<EngineCtl>()
+                && !c.booted
+            {
+                c.restored_before_boot = true;
+            }
+        });
         app.api.add_deferred(
             "engine.wait_ready",
             spec("engine", "Reply once content is booted and nothing simulation-critical is loading (sim.step is refused until then)")
@@ -117,6 +132,8 @@ impl Plugin for EnginePlugin {
                     return Err(ApiError::invalid(format!("timeout_s must be within (0, 3600], got {}", p.timeout_s))
                         .hint("omit it for the 60 s default"));
                 }
+                // what the control plane just introduced (spawned scripts, colliders) counts too
+                app.prefetch();
                 if app.loading_total() == 0 {
                     let v = ready_json(app, 0.0);
                     app.api.complete(tok, Ok(v));
@@ -159,6 +176,7 @@ impl Plugin for EnginePlugin {
                 "timescale": app.control.timescale,
                 "loading": app.loading_total(),
                 "loading_gates": app.loading().into_iter().map(|(g, n)| (g.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
+                "hot_reload": ctl.hot_reload,
                 "window": if ctl.mode == RunMode::Windowed { json!({"framebuffer": gv_platform::framebuffer_size(), "dpi_scale": gv_platform::dpi_scale()}) } else { json!(null) },
                 "audio": audio,
                 "args": ctl.args,
@@ -185,7 +203,13 @@ pub struct Engine {
     render_each_frame: bool,
     started: Option<f64>,
     gate_since: Option<f64>,
+    /// The real-time gate warning was logged for the current gate episode.
+    gate_warned: bool,
     scene: Option<String>,
+    /// The start scene while its load is pending (async backends): its failure ends the run.
+    boot_scene: Option<String>,
+    /// `gv_assets::scene::SceneErrors::total` already handled.
+    scene_errors_seen: u64,
     frames: u64,
 }
 
@@ -227,7 +251,10 @@ impl Engine {
             render_each_frame: false,
             started: None,
             gate_since: None,
+            gate_warned: false,
             scene,
+            boot_scene: None,
+            scene_errors_seen: 0,
             frames: 0,
         }
     }
@@ -339,12 +366,20 @@ impl Engine {
 
     /// Once packages are mounted: load mod main scripts (`[scripts] main`, load order), then the
     /// scene (`--scene`, else the topmost package's `[scenes] start`; `--scene=none` skips it),
-    /// then prefetch collider assets so the loading gate covers them.
+    /// then run the prefetchers so the loading gate covers the scripts and colliders they use.
+    /// After a restore that came first (an agent's save.load), the restored state stands: no
+    /// mods, no scene.
     fn boot_content(&mut self) -> Result<(), String> {
         let (mods, start) = match self.app.world.runtime::<gv_assets::Assets>() {
             Some(a) => (a.main_scripts(), a.start_scene()),
             None => (Vec::new(), None),
         };
+        if self.app.world.runtime::<EngineCtl>().is_some_and(|c| c.restored_before_boot) {
+            self.scene = None;
+            log::info!(target: "engine", "state was restored before content boot: keeping it (no start scene, no mod main scripts)");
+            self.app.prefetch();
+            return Ok(());
+        }
         if self.cfg.mods && self.app.api.info("script.load_mod").is_some() {
             for (package, src) in mods {
                 match self.app.call("script.load_mod", json!({ "package": package, "src": src })) {
@@ -363,11 +398,50 @@ impl Engine {
             if self.app.api.info("scene.load").is_none() {
                 return Err(format!("scene {scene}: no scene.load method (scene loading is not available in this build)"));
             }
-            self.app.call("scene.load", json!({ "path": scene })).map_err(|e| format!("scene {scene}: {e}"))?;
+            let r = self.app.call("scene.load", json!({ "path": scene })).map_err(|e| format!("scene {scene}: {e}"))?;
             log::info!(target: "engine", "scene {scene} requested");
+            if r["pending"] == true {
+                self.boot_scene = Some(scene);
+            }
         }
-        gv_physics::prefetch_collider_assets(&self.app.world);
+        self.app.prefetch();
         Ok(())
+    }
+
+    /// Pending scene loads that failed since the last frame (`gv_assets::scene::SceneErrors`):
+    /// the start scene failing ends every run (`exit::LOADING`, as a synchronous failure does);
+    /// another scene ends a non-interactive run nobody is attached to. Otherwise the failure is
+    /// logged and listed by `scene.list` (`failed_loads`).
+    fn check_scene_errors(&mut self) -> Option<i32> {
+        let (total, recent) = {
+            let e = self.app.world.runtime::<gv_assets::scene::SceneErrors>()?;
+            if e.total == self.scene_errors_seen {
+                return None;
+            }
+            (e.total, e.recent.clone())
+        };
+        let new = (total - self.scene_errors_seen) as usize;
+        self.scene_errors_seen = total;
+        let fresh = &recent[recent.len().saturating_sub(new)..];
+        if let Some(boot) = &self.boot_scene
+            && let Some(f) = fresh.iter().find(|f| &f.path == boot)
+        {
+            log::error!(target: "engine", "start scene {boot} failed to load: {}", f.error);
+            return Some(exit::LOADING);
+        }
+        if self.non_interactive() && !self.hub.connected() {
+            for f in fresh {
+                log::error!(target: "engine", "scene {} failed to load: {}", f.path, f.error);
+            }
+            return Some(exit::LOADING);
+        }
+        None
+    }
+
+    /// Runs that end by themselves (`--ticks` fast runs, `--exit-after`): nobody may be there to
+    /// look at a failure, so failures end them with an error code.
+    fn non_interactive(&self) -> bool {
+        self.cfg.fast() || self.cfg.exit_after.is_some()
     }
 
     /// One frame: control → (startup, scene) → loading gate → update (or a fast batch) → exits.
@@ -389,6 +463,17 @@ impl Engine {
                 return Step::Exit(exit::LOADING);
             }
         }
+        if let Some(code) = self.check_scene_errors() {
+            return Step::Exit(code);
+        }
+        if let Some(boot) = &self.boot_scene
+            && !self.app.world.runtime::<gv_assets::scene::PendingScenes>().is_some_and(|p| p.0.iter().any(|(s, _)| s == boot))
+        {
+            self.boot_scene = None; // loaded (or dropped by a restore)
+        }
+        // Whatever the control plane changed this frame (spawns, restores, scene loads) is
+        // requested before the gate is read, so it is covered before the next tick.
+        self.app.prefetch();
         // Every loading gate: package mount + critical assets + pending scenes ("assets"),
         // content boot ("boot"), and whatever games register.
         let pending = self.app.loading_total();
@@ -399,23 +484,27 @@ impl Engine {
         if pending > 0 {
             // loading gate: no ticks while simulation-critical assets load
             let since = *self.gate_since.get_or_insert(now);
-            if self.cfg.fast() && now - since > GATE_TIMEOUT_S {
-                log::error!(target: "engine", "{pending} critical assets still loading after {GATE_TIMEOUT_S} s; giving up");
-                return Step::Exit(exit::LOADING);
+            if now - since > GATE_TIMEOUT_S {
+                let loading = self.app.loading();
+                if self.cfg.fast() {
+                    log::error!(target: "engine", "simulation-critical loads still pending after {GATE_TIMEOUT_S} s: {loading:?}; giving up");
+                    return Step::Exit(exit::LOADING);
+                }
+                if !self.gate_warned {
+                    self.gate_warned = true;
+                    log::warn!(target: "engine", "simulation held for {GATE_TIMEOUT_S} s by loads that never finish: {loading:?} (assets.stats / log.tail show what is stuck; assets.reload {{path}} retries)");
+                }
             }
             self.app.control.accumulator = 0.0;
             self.app.run_stage(Stage::Frame);
         } else {
             self.gate_since = None;
+            self.gate_warned = false;
             if self.cfg.fast() {
                 let target = self.cfg.ticks.unwrap_or(u64::MAX);
-                let mut n = 0;
-                while n < FAST_BATCH && self.app.world.tick < target && !self.app.control.paused {
-                    self.app.tick();
-                    n += 1;
-                    if self.app.loading_total() > 0 {
-                        break;
-                    }
+                if !self.app.control.paused {
+                    // ends early at a tick that starts a critical load (same ticks as any driver)
+                    self.app.step_checked(FAST_BATCH.min(target.saturating_sub(self.app.world.tick)));
                 }
                 self.app.run_stage(Stage::Frame);
             } else {
@@ -425,19 +514,19 @@ impl Engine {
         if let Some(code) = self.quit_requested() {
             return Step::Exit(code);
         }
-        if let Some(t) = self.cfg.ticks
-            && self.app.world.tick >= t
-        {
-            return Step::Exit(exit::OK);
-        }
-        if let Some(s) = self.cfg.exit_after
-            && now - started >= s
-        {
-            return Step::Exit(exit::OK);
-        }
-        if self.cfg.fast() && self.app.control.paused && self.app.last_panic.is_some() && !self.hub.connected() {
+        // A panic (not cleared by sim.resume) decides the exit code of a run that ends by
+        // itself: at once when nobody is attached to resume it, else when the run ends.
+        if self.non_interactive() && self.app.last_panic.is_some() && self.app.control.paused && !self.hub.connected() {
             log::error!(target: "engine", "simulation paused by a panic ({}); no agent connected to resume it", self.app.last_panic.as_deref().unwrap_or("?"));
             return Step::Exit(exit::PANIC);
+        }
+        let ended = self.cfg.ticks.is_some_and(|t| self.app.world.tick >= t) || self.cfg.exit_after.is_some_and(|s| now - started >= s);
+        if ended {
+            if let Some(p) = &self.app.last_panic {
+                log::error!(target: "engine", "run ended after an unresolved panic ({p})");
+                return Step::Exit(exit::PANIC);
+            }
+            return Step::Exit(exit::OK);
         }
         Step::Continue
     }

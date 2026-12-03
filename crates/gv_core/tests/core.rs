@@ -418,3 +418,205 @@ fn loading_gates_refuse_api_ticks_until_open() {
     assert_eq!(app.loading(), vec![("test", 1)]);
     assert_eq!(app.control.gates.len(), 1);
 }
+
+/// A component naming a simulation-critical "file" the entity needs (test loader below).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+struct Needs {
+    file: String,
+    /// Ticks this entity ran with its file loaded.
+    #[serde(default)]
+    used: u32,
+    /// Ticks it ran without (a determinism leak if drivers disagree).
+    #[serde(default)]
+    missed: u32,
+}
+impl Component for Needs {
+    const NAME: &'static str = "test.Needs";
+}
+
+/// Fake asset loader: requests complete only in [`io_poll`] (between frames/calls), like
+/// gv_assets completions in `poll`.
+#[derive(Default)]
+struct Loader {
+    requested: std::collections::BTreeSet<String>,
+    ready: std::collections::BTreeSet<String>,
+}
+
+fn io_poll(app: &App) {
+    let mut l = app.world.runtime_mut::<Loader>().unwrap();
+    let r = std::mem::take(&mut l.requested);
+    l.ready.extend(r);
+}
+
+/// Uses `Needs` files inside ticks (requesting missing ones, like a lazy in-tick load), spawns
+/// one entity with a never-used file in the PostTick of tick 3 (the 4th tick), and registers the loader's gate and
+/// prefetcher.
+fn loader_app() -> App {
+    gv_core::log::set_echo(None);
+    let mut app = App::new();
+    app.world.register::<Needs>("test: needs a file");
+    app.world.insert_runtime(Loader::default());
+    app.add_loading_gate("loader", |a| a.world.runtime::<Loader>().map_or(0, |l| l.requested.len()));
+    app.add_prefetch("loader", |a| {
+        let files: Vec<String> = a.world.store::<Needs>().iter().map(|(_, n)| n.file.clone()).collect();
+        let mut l = a.world.runtime_mut::<Loader>().unwrap();
+        for f in files {
+            if !l.ready.contains(&f) {
+                l.requested.insert(f);
+            }
+        }
+    });
+    app.add_system(Stage::Tick, "test.use", 0, |app| {
+        let ents: Vec<Entity> = app.world.store::<Needs>().entities().to_vec();
+        for e in ents {
+            let file = app.world.get::<Needs>(e).unwrap().file.clone();
+            let ready = app.world.runtime::<Loader>().unwrap().ready.contains(&file);
+            if !ready {
+                app.world.runtime_mut::<Loader>().unwrap().requested.insert(file);
+            }
+            let mut n = app.world.get_mut::<Needs>(e).unwrap();
+            if ready { n.used += 1 } else { n.missed += 1 }
+        }
+    });
+    app.add_system(Stage::PostTick, "test.spawner", 0, |app| {
+        if app.world.tick == 3 {
+            let e = app.world.spawn_named("late");
+            app.world.insert(e, Needs { file: "late.bin".into(), ..Default::default() });
+        }
+    });
+    let e = app.world.spawn_named("early");
+    app.world.insert(e, Needs { file: "early.bin".into(), ..Default::default() });
+    app
+}
+
+/// Drive `app` to tick `n` with `sim.step {ticks}` calls of at most `chunk`, polling IO whenever
+/// a step is refused or stops early (what an agent does with engine.wait_ready). Returns the
+/// early stops.
+fn drive_api(app: &mut App, n: u64, chunk: u64) -> Vec<Value> {
+    let mut stops = Vec::new();
+    while app.world.tick < n {
+        let want = chunk.min(n - app.world.tick);
+        match app.call("sim.step", json!({"ticks": want})) {
+            Ok(r) => {
+                if !r["stopped"].is_null() {
+                    assert!(r["hint"].as_str().is_some_and(|h| h.contains("engine.wait_ready")), "{r}");
+                    stops.push(json!({"tick": r["tick"], "stopped": r["stopped"]}));
+                    io_poll(app);
+                }
+            }
+            Err(e) => {
+                assert_eq!(e.code, codes::BAD_STATE, "{e}");
+                io_poll(app);
+            }
+        }
+    }
+    stops
+}
+
+/// determinism-2 / core-4 / gap4-3: a critical load started inside a tick (or right after it)
+/// ends the batch there, so one sim.step of N, N steps of 1 and real-time frames run the same
+/// ticks with the same content.
+#[test]
+fn a_tick_that_starts_a_load_ends_the_batch_for_every_driver() {
+    const N: u64 = 20;
+    let mut one = loader_app();
+    let stops = drive_api(&mut one, N, N);
+    // The first call is refused (its prefetch requested early.bin); the resumed batch stops
+    // right after the tick that spawned the late entity.
+    assert_eq!(json!(stops), json!([{"tick": 4, "stopped": "loading"}]));
+    let h = one.state_hash_hex();
+    let late = one.world.find_by_name("late")[0];
+    let n = one.world.get::<Needs>(late).unwrap().clone();
+    assert_eq!((n.used, n.missed), (N as u32 - 4, 0), "the late file was loaded before the late entity's first tick");
+    let early = one.world.find_by_name("early")[0];
+    assert_eq!(one.world.get::<Needs>(early).unwrap().missed, 0);
+
+    for chunk in [1, 2, 3, 7] {
+        let mut a = loader_app();
+        drive_api(&mut a, N, chunk);
+        assert_eq!(a.state_hash_hex(), h, "sim.step chunks of {chunk}");
+    }
+
+    // App::step_checked directly: same stop, same ticks.
+    let mut d = loader_app();
+    d.prefetch();
+    io_poll(&d);
+    let (ran, why) = d.step_checked(N);
+    assert_eq!((ran, why), (4, Some(gv_core::Stopped::Loading)));
+    io_poll(&d);
+    assert_eq!(d.step_checked(N - 4), (N - 4, None));
+    assert_eq!(d.state_hash_hex(), h);
+
+    // Real-time update with k ticks per frame, IO polled after every frame: a gate closed by
+    // a tick ends the frame's batch and drops the accumulated time.
+    for k in [1u32, 2, 4, 5, 8] {
+        let mut u = loader_app();
+        let dt = u.world.resource::<gv_core::Time>().dt as f64;
+        let mut frames = 0;
+        while u.world.tick < N {
+            let ran = u.update(dt * k as f64 + dt * 0.01);
+            assert!(ran <= k);
+            if u.loading_total() > 0 {
+                assert_eq!(u.control.accumulator, 0.0, "gated: no time banked for later");
+            }
+            io_poll(&u);
+            frames += 1;
+            assert!(frames < 1000);
+        }
+        // the last frame may pass N: compare with an API run to the same tick
+        let mut c = loader_app();
+        drive_api(&mut c, u.world.tick, 1);
+        assert_eq!(u.state_hash_hex(), c.state_hash_hex(), "update with {k} ticks per frame");
+        assert_eq!(u.world.get::<Needs>(u.world.find_by_name("late")[0]).unwrap().missed, 0);
+    }
+
+    // sim.step_until stops the same way.
+    let mut s = loader_app();
+    let until = json!({"until": {"entity": "0v0", "component": "test.Needs", "pointer": "/used", "op": "ge", "value": 10}});
+    let e = s.call("sim.step_until", until.clone()).unwrap_err();
+    assert_eq!(e.code, codes::BAD_STATE, "prefetch before the first tick: {e}");
+    io_poll(&s);
+    let r = s.call("sim.step_until", until.clone()).unwrap();
+    assert_eq!((&r["met"], &r["stopped"], &r["tick"]), (&json!(false), &json!("loading"), &json!(4)), "{r}");
+    io_poll(&s);
+    let r = s.call("sim.step_until", until).unwrap();
+    assert_eq!((&r["met"], &r["stopped"], &r["tick"]), (&json!(true), &json!(null), &json!(10)), "{r}");
+}
+
+/// determinism-1 / gap4-1 / gap2-3: what the control plane introduces (entity.spawn, a
+/// restore) is requested before the next tick, so `[spawn, step]` in one batch and a restore
+/// into a fresh app are gated like separate calls.
+#[test]
+fn control_plane_changes_and_restores_are_prefetched_before_ticks() {
+    let mut app = loader_app();
+    app.prefetch();
+    io_poll(&app);
+    assert_eq!(app.loading_total(), 0);
+    let r = app
+        .call(
+            "rpc.batch",
+            json!({"calls": [
+                {"method": "entity.spawn", "params": {"name": "agent", "components": {"test.Needs": {"file": "agent.bin"}}}},
+                {"method": "sim.step", "params": {"ticks": 2}}
+            ]}),
+        )
+        .unwrap();
+    assert!(r.to_string().contains("agent.bin") || r.to_string().contains("loading"), "the step is refused while agent.bin loads: {r}");
+    assert_eq!(app.world.tick, 0);
+    io_poll(&app);
+    app.call("sim.step", json!({"ticks": 2})).unwrap();
+    let agent = app.world.find_by_name("agent")[0];
+    assert_eq!(app.world.get::<Needs>(agent).unwrap().missed, 0);
+
+    // A restore requests what the restored state references (a fresh app has nothing loaded).
+    let snap = app.snapshot().unwrap();
+    let mut fresh = loader_app();
+    fresh.restore(&snap).unwrap();
+    assert!(fresh.loading_total() > 0, "restored entities' files are requested at once");
+    assert_eq!(fresh.call("sim.step", json!({"ticks": 1})).unwrap_err().code, codes::BAD_STATE);
+    io_poll(&fresh);
+    fresh.call("sim.step", json!({"ticks": 1})).unwrap();
+    app.call("sim.step", json!({"ticks": 1})).unwrap();
+    assert_eq!(fresh.state_hash_hex(), app.state_hash_hex(), "restored into a fresh app and continued");
+}
