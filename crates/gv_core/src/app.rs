@@ -71,6 +71,8 @@ pub struct App {
     plugins: Vec<&'static str>,
     started: bool,
     running_stage: Cell<Option<Stage>>,
+    /// Depth of [`App::call_read_only`] calls in progress.
+    read_only_calls: Cell<u32>,
     /// Set when a simulation system panicked; the sim is paused and the message kept for agents.
     pub last_panic: Option<String>,
     /// Commands queued with [`App::defer`] while a stage was running.
@@ -98,6 +100,7 @@ impl App {
             plugins: Vec::new(),
             started: false,
             running_stage: Cell::new(None),
+            read_only_calls: Cell::new(0),
             last_panic: None,
             deferred: Vec::new(),
         };
@@ -183,6 +186,15 @@ impl App {
     /// The stage currently executing, if any (re-entrancy guards for API methods).
     pub fn running_stage(&self) -> Option<Stage> {
         self.running_stage.get()
+    }
+    /// Inside [`App::call_read_only`]: the caller must not change the world, so methods that
+    /// would apply pending edits as a side effect (physics queries inside a tick) skip that.
+    pub fn in_read_only_call(&self) -> bool {
+        self.read_only_calls.get() > 0
+    }
+    pub(crate) fn enter_read_only_call(&self, enter: bool) {
+        let d = self.read_only_calls.get();
+        self.read_only_calls.set(if enter { d + 1 } else { d.saturating_sub(1) });
     }
 
     /// Run `f` at the next safe point: immediately when no stage is running (control plane),

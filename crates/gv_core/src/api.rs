@@ -316,6 +316,16 @@ impl App {
         }
     }
 
+    /// [`App::call`] for a caller that must not change the world: a script's top-level chunk code,
+    /// which runs again after a restore or reload (callers still refuse `mutates` methods
+    /// themselves). [`App::in_read_only_call`] is true meanwhile.
+    pub fn call_read_only(&mut self, method: &str, params: Value) -> Result<Value, ApiError> {
+        self.enter_read_only_call(true);
+        let r = self.call(method, params);
+        self.enter_read_only_call(false);
+        r
+    }
+
     /// Typed convenience for Rust callers: `let r: StepResult = app.call_as("sim.step", json!({...}))?`.
     pub fn call_as<R: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<R, ApiError> {
         let v = self.call(method, params)?;

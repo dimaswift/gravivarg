@@ -201,7 +201,7 @@ pub(crate) fn call_api(app: &mut App, method: &str, params: Json, read_only: boo
                 .hint("top-level code runs again after restore/reload; call it from on_spawn/on_load/on_tick"));
         }
     }
-    app.call(method, params)
+    if read_only { app.call_read_only(method, params) } else { app.call(method, params) }
 }
 
 fn mutation_ok(host: &Host, what: &str) -> LuaResult<()> {

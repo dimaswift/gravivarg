@@ -54,8 +54,10 @@ the vars of the failing call are not written back. The engine keeps running.
 
 Top-level chunk code runs once per compile (first use, hot reload, after a restore into a fresh
 VM). It is **read-only**: `gv.set/spawn/signal/...`, `math.random` and mutating `gv.call`s error
-there. Globals defined by the chunk are frozen afterwards (writes error with
-"attempt to modify a readonly table"); per-entity state belongs in `self.vars`.
+there; the other `gv.call`s run as read-only calls (`App::call_read_only`: e.g. physics queries
+there do not apply pending edits, so they see the last synced physics state). Globals defined by
+the chunk are frozen afterwards (writes error with "attempt to modify a readonly table");
+per-entity state belongs in `self.vars`.
 
 Mods (`ScriptPlugin::default().with_mod("core", "core:/scripts/main.lua")` or
 `script.load_mod`) run in their **package environment**: their globals are visible (read-only) to
