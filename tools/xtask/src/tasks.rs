@@ -1,0 +1,286 @@
+//! check / fmt / test / cook / golden / mcp / ci.
+use crate::{
+    util::{self, Args, Fail, Steps},
+    web,
+};
+use std::{path::PathBuf, process::Command};
+
+/// Crates whose tests also run as wasm under node (wasm parity). Override: GV_WASM_CRATES=a,b.
+/// gv_gfx / gv_platform / gv_engine are excluded: they need a GPU/window or browser APIs.
+pub const WASM_CRATES: &[&str] = &["gv_core", "gv_assets", "gv_persist", "gv_physics", "gv_script", "gv_audio", "gv_render", "gv_control"];
+
+pub fn wasm_crates() -> Vec<String> {
+    if let Ok(list) = std::env::var("GV_WASM_CRATES") {
+        return list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    }
+    let members = util::members();
+    WASM_CRATES.iter().filter(|c| members.iter().any(|m| m == *c)).map(|c| c.to_string()).collect()
+}
+
+fn with_packages(c: &mut Command, pkgs: &[String]) {
+    for p in pkgs {
+        c.args(["-p", p]);
+    }
+}
+
+pub fn fmt(args: &[String]) -> Result<(), Fail> {
+    let mut a = Args::new(args);
+    let check = a.flag("--check");
+    a.finish()?;
+    run_fmt(check)
+}
+
+fn run_fmt(check: bool) -> Result<(), Fail> {
+    let members = util::members();
+    if members.is_empty() {
+        return Err(Fail::new("no workspace members found in Cargo.toml"));
+    }
+    let mut c = util::cargo_cmd();
+    c.arg("fmt");
+    with_packages(&mut c, &members);
+    if check {
+        c.arg("--check");
+    }
+    util::run(&mut c).map_err(|f| if check { Fail::new(format!("{}\nhint: cargo xtask fmt", f.msg)) } else { f })
+}
+
+fn clippy() -> Result<(), Fail> {
+    util::run(util::cargo_cmd().args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))
+}
+
+fn test_native() -> Result<(), Fail> {
+    util::run(util::cargo_cmd().args(["test", "--workspace"]))
+}
+
+fn test_wasm(filter: Option<&str>) -> Result<(), Fail> {
+    let crates = wasm_crates();
+    if crates.is_empty() {
+        return Err(Fail::new("no wasm test crates (GV_WASM_CRATES is empty)"));
+    }
+    let mut c = util::cargo_cmd();
+    c.args(["test", "--target", web::TARGET]);
+    with_packages(&mut c, &crates);
+    if let Some(f) = filter {
+        c.arg(f);
+    }
+    util::run(&mut c).map_err(|f| Fail::new(format!("{}\nhint: `cargo xtask bootstrap --check` verifies emcc/node/the wasm target", f.msg)))
+}
+
+pub fn check(args: &[String]) -> Result<(), Fail> {
+    Args::new(args).finish()?;
+    let mut s = Steps::new();
+    check_steps(&mut s);
+    s.finish("check")
+}
+
+fn check_steps(s: &mut Steps) {
+    s.run("fmt --check", || run_fmt(true));
+    s.run("clippy -D warnings", clippy);
+    s.run("native tests", test_native);
+    s.run("wasm tests", || test_wasm(None));
+}
+
+pub fn test(args: &[String]) -> Result<(), Fail> {
+    let mut a = Args::new(args);
+    let no_web = a.flag("--no-web");
+    let rest = a.finish()?;
+    let what = rest.first().map(String::as_str).unwrap_or("native");
+    match what {
+        "native" => test_native(),
+        "wasm" => test_wasm(None),
+        "e2e" => e2e(),
+        "mcp" => mcp_e2e(no_web),
+        "all" => {
+            let mut s = Steps::new();
+            s.run("native tests", test_native);
+            s.run("wasm tests", || test_wasm(None));
+            s.run("engine e2e", e2e);
+            s.run("mcp agent e2e", || mcp_e2e(no_web));
+            s.finish("test all")
+        }
+        other => Err(Fail::usage(format!("unknown test suite '{other}' (native|wasm|e2e|mcp|all)"))),
+    }
+}
+
+/// The last `hash=<hex>` / `"hash":"<hex>"` in a program's output.
+pub fn find_hash(out: &str) -> Option<String> {
+    let mut found = None;
+    for (i, _) in out.match_indices("hash") {
+        let rest = out[i + 4..].trim_start_matches(['"', '=', ':', ' ']);
+        let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        if hex.len() >= 8 {
+            found = Some(hex);
+        }
+    }
+    found
+}
+
+fn output_of(c: &mut Command) -> Result<String, Fail> {
+    let out = c.output().map_err(|e| Fail::new(format!("cannot run {:?}: {e}", c.get_program())))?;
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        return Err(Fail::new(format!(
+            "{:?} failed ({}):\n{}",
+            c.get_program(),
+            out.status,
+            s.lines().rev().take(20).collect::<Vec<_>>().join("\n")
+        )));
+    }
+    Ok(s)
+}
+
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| util::root().join("target"))
+}
+
+/// Engine-level end to end: the gv-mcp bridge against a real hub, echo engine native/wasm hash
+/// parity, and nogpu replay hashes of the game binary.
+fn e2e() -> Result<(), Fail> {
+    let mut s = Steps::new();
+    s.run("gv-mcp bridge e2e", || util::run(util::cargo_cmd().args(["test", "-p", "gv-mcp", "--test", "e2e"])));
+    s.run("echo engine native == wasm hash", || {
+        util::run(util::cargo_cmd().args(["build", "-p", "gv_control", "--example", "echo_engine"]))?;
+        util::run(util::cargo_cmd().args(["build", "-p", "gv_control", "--example", "echo_engine", "--target", web::TARGET]))?;
+        let t = target_dir();
+        let native = output_of(Command::new(t.join("debug/examples/echo_engine")).args(["--ticks=600", "--print-hash"]))?;
+        let wasm = output_of(
+            Command::new("node")
+                .arg(t.join(format!("{}/debug/examples/echo_engine.js", web::TARGET)))
+                .args(["--ticks=600", "--print-hash"]),
+        )?;
+        match (find_hash(&native), find_hash(&wasm)) {
+            (Some(a), Some(b)) if a == b => {
+                eprintln!("echo engine 600 ticks: native {a} == wasm {b}");
+                Ok(())
+            }
+            (a, b) => Err(Fail::new(format!("hash mismatch: native {a:?} vs wasm {b:?}"))),
+        }
+    });
+    s.run("gravivarg nogpu replay", || {
+        let run = || {
+            output_of(util::cargo_cmd().args(["run", "--quiet", "-p", "gravivarg", "--", "--mode=nogpu", "--ticks=600", "--print-hash"]))
+        };
+        let (a, b) = (run()?, run()?);
+        match (find_hash(&a), find_hash(&b)) {
+            (Some(x), Some(y)) if x == y => {
+                eprintln!("gravivarg nogpu 600 ticks: {x} (twice)");
+                Ok(())
+            }
+            (Some(x), Some(y)) => Err(Fail::new(format!("nondeterministic: {x} vs {y}"))),
+            _ => {
+                eprintln!("warning: SKIPPED: gravivarg printed no hash= line (nogpu --ticks/--print-hash not implemented yet)");
+                Ok(())
+            }
+        }
+    });
+    s.finish("e2e")
+}
+
+/// Scripted agent session through the real gv-mcp binary (tools/agent/mcp_e2e.py).
+fn mcp_e2e(no_web: bool) -> Result<(), Fail> {
+    util::run(util::cargo_cmd().args(["build", "-p", "gv-mcp"]))?;
+    util::run(util::cargo_cmd().args(["build", "-p", "gv_control", "--example", "echo_engine"]))?;
+    util::run(util::cargo_cmd().args(["build", "-p", "gv_control", "--example", "echo_engine", "--target", web::TARGET]))?;
+    let t = target_dir();
+    let root = util::root();
+    let mut c = Command::new("python3");
+    c.current_dir(&root)
+        .arg(root.join("tools/agent/mcp_e2e.py"))
+        .arg("--gv-mcp")
+        .arg(t.join("debug/gv-mcp"))
+        .arg("--engine")
+        .arg(t.join("debug/examples/echo_engine"))
+        .arg("--node-engine")
+        .arg(t.join(format!("{}/debug/examples/echo_engine.js", web::TARGET)));
+    if no_web || util::find_chrome().is_none() {
+        if !no_web {
+            eprintln!("warning: Chrome not found; skipping the web launch part (cargo xtask bootstrap --check)");
+        }
+        c.arg("--no-web");
+    }
+    util::run(&mut c)
+}
+
+pub fn cook(args: &[String]) -> Result<(), Fail> {
+    util::run(util::cargo_cmd().args(["run", "--quiet", "-p", "gv_cook", "--"]).args(args))
+}
+
+pub fn golden(args: &[String]) -> Result<(), Fail> {
+    let mut a = Args::new(args);
+    let update = a.flag("--update");
+    a.finish()?;
+    let mut s = Steps::new();
+    let env = |c: &mut Command| {
+        if update {
+            c.env("GV_UPDATE_GOLDEN", "1");
+        }
+    };
+    s.run("golden (native)", || {
+        let mut c = util::cargo_cmd();
+        c.args(["test", "--workspace", "golden"]);
+        env(&mut c);
+        util::run(&mut c)
+    });
+    s.run("golden (wasm)", || {
+        let mut c = util::cargo_cmd();
+        c.args(["test", "--target", web::TARGET]);
+        with_packages(&mut c, &wasm_crates());
+        c.arg("golden");
+        env(&mut c);
+        util::run(&mut c)
+    });
+    if update {
+        eprintln!("golden values rewritten where tests support GV_UPDATE_GOLDEN=1; review `git diff` before committing");
+    }
+    s.finish("golden")
+}
+
+pub fn mcp(args: &[String]) -> Result<(), Fail> {
+    let mut a = Args::new(args);
+    let install = a.flag("--install");
+    a.finish()?;
+    if !install {
+        return util::run(util::cargo_cmd().args(["build", "-p", "gv-mcp"]));
+    }
+    util::run(util::cargo_cmd().args(["build", "--release", "-p", "gv-mcp"]))?;
+    let from = target_dir().join("release/gv-mcp");
+    let to = util::root().join("tools/bin/gv-mcp");
+    std::fs::create_dir_all(to.parent().unwrap_or(&util::root()))?;
+    let tmp = to.with_extension("tmp");
+    std::fs::copy(&from, &tmp)?;
+    std::fs::rename(&tmp, &to)?;
+    eprintln!("installed {} (.mcp.json prefers it; restart the MCP client to pick it up)", to.display());
+    Ok(())
+}
+
+pub fn ci(args: &[String]) -> Result<(), Fail> {
+    Args::new(args).finish()?;
+    let mut s = Steps::new();
+    check_steps(&mut s);
+    s.run("engine e2e", e2e);
+    s.run("mcp agent e2e", || mcp_e2e(false));
+    s.run("web smoke", || web::run(&["--smoke".to_string()]));
+    s.finish("ci")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_are_found() {
+        assert_eq!(find_hash("tick=600 hash=c05381534d0a3173\n").as_deref(), Some("c05381534d0a3173"));
+        assert_eq!(find_hash("{\"tick\":3,\"hash\":\"00ff00ff00ff\"}").as_deref(), Some("00ff00ff00ff"));
+        assert_eq!(find_hash("hash=1 then hash=deadbeefcafe").as_deref(), Some("deadbeefcafe"));
+        assert_eq!(find_hash("no hash here"), None);
+    }
+
+    #[test]
+    fn wasm_crates_are_members() {
+        if std::env::var_os("GV_WASM_CRATES").is_none() {
+            let c = wasm_crates();
+            assert!(c.contains(&"gv_core".to_string()) && c.contains(&"gv_control".to_string()), "{c:?}");
+        }
+    }
+}

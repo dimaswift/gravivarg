@@ -3,10 +3,10 @@
 //! Native modes run `cargo run -p gravivarg -- --mode=<m> --control=<url>` (or a prebuilt
 //! binary from `bin` / `$GV_ENGINE_BIN`) in the project root. The token travels in the
 //! `GV_CONTROL_TOKEN` environment variable (not argv, which other local users can read).
-//! stdout is discarded, stderr goes to `.gravivarg/logs/<id>.log`.
+//! stdout is discarded, stderr goes to `<state>/logs/<id>.log` (state = `.gravivarg` by default).
 //!
 //! Web runs `cargo xtask web --serve --port N` (build + static server, log in
-//! `.gravivarg/logs/<id>-web.log`), then Chrome with an isolated profile on
+//! `<state>/logs/<id>-web.log`, output in `<state>/web/<id>`), then Chrome with an isolated profile on
 //! `http://127.0.0.1:N/index.html?control=<url>&control-token=<token>&<args>`; the page shell maps
 //! `?k=v` to `--k=v` engine arguments. Chrome's stderr (including console lines) goes to the
 //! engine log.
@@ -70,10 +70,6 @@ pub struct Request {
     pub timeout: Duration,
 }
 
-fn rel(root: &Path, p: &Path) -> String {
-    p.strip_prefix(root).unwrap_or(p).display().to_string()
-}
-
 fn launch_failed(msg: impl Into<String>, hint: impl Into<String>) -> Value {
     err(codes::LAUNCH_FAILED, msg, hint)
 }
@@ -91,7 +87,7 @@ pub async fn launch(b: &Arc<Bridge>, r: Request) -> Result<Value, Value> {
         ));
     }
     let paused = r.paused.unwrap_or(r.mode.default_paused());
-    let logs_dir = b.root.join(".gravivarg/logs");
+    let logs_dir = b.state.join("logs");
     std::fs::create_dir_all(&logs_dir).map_err(|e| {
         launch_failed(format!("cannot create {}: {e}", logs_dir.display()), "check that the project root is writable (gv-mcp --root)")
     })?;
@@ -234,7 +230,7 @@ async fn start_web(b: &Arc<Bridge>, id: &str, r: &Request, url: &str, log: &Path
         )
     })?;
     let port = free_port().map_err(|e| launch_failed(format!("no free port: {e}"), "retry"))?;
-    let web_log = b.root.join(format!(".gravivarg/logs/{id}-web.log"));
+    let web_log = b.state.join(format!("logs/{id}-web.log"));
     let wf = std::fs::File::create(&web_log)
         .map_err(|e| launch_failed(format!("cannot create {}: {e}", web_log.display()), "check permissions"))?;
     let wf2 = wf.try_clone().map_err(|e| launch_failed(format!("log file: {e}"), "retry"))?;
@@ -242,6 +238,9 @@ async fn start_web(b: &Arc<Bridge>, id: &str, r: &Request, url: &str, log: &Path
     argv.push(port.to_string());
     argv.push("--profile".into());
     argv.push(if r.release { "web-size" } else { "web-dev" }.into());
+    // own dist dir per launch: a second web engine must not rebuild the files the first serves
+    argv.push("--dist".into());
+    argv.push(b.state.join(format!("web/{id}")).display().to_string());
     // Test hook: e.g. GV_WEB_XTASK_ARGS="--package gv_control --example echo_engine".
     if let Ok(extra) = std::env::var("GV_WEB_XTASK_ARGS") {
         argv.extend(extra.split_whitespace().map(str::to_string));
@@ -251,6 +250,7 @@ async fn start_web(b: &Arc<Bridge>, id: &str, r: &Request, url: &str, log: &Path
         .current_dir(&b.root)
         .stdin(Stdio::piped()) // with GV_EXIT_ON_STDIN_EOF the server exits when gv-mcp goes away
         .env("GV_EXIT_ON_STDIN_EOF", "1")
+        .env("GV_STATE_DIR", &b.state)
         .stdout(Stdio::from(wf))
         .stderr(Stdio::from(wf2))
         .kill_on_drop(true)
@@ -270,12 +270,16 @@ async fn start_web(b: &Arc<Bridge>, id: &str, r: &Request, url: &str, log: &Path
         }
         if b.engine_state(id).is_none_or(|(_, alive, _)| alive == 0) {
             return Err(with(
-                launch_failed(
-                    "the web build or server exited before serving",
-                    "fix the error in log_tail and launch again (cargo xtask web builds it by hand)",
+                with(
+                    launch_failed(
+                        "the web build or server exited before serving",
+                        "fix the error in log_tail and launch again (cargo xtask web builds it by hand)",
+                    ),
+                    "log_tail",
+                    json!(util::tail_lines(&web_log, 40)),
                 ),
-                "log_tail",
-                json!(util::tail_lines(&web_log, 40)),
+                "events",
+                json!(b.events_for(id)),
             ));
         }
         if tokio::time::Instant::now() >= deadline {
@@ -293,7 +297,7 @@ async fn start_web(b: &Arc<Bridge>, id: &str, r: &Request, url: &str, log: &Path
     }
 
     let page = format!("http://127.0.0.1:{port}/index.html?{}", page_query(url, &b.token, &r.args));
-    let profile = b.root.join(format!(".gravivarg/chrome/{id}"));
+    let profile = b.state.join(format!("chrome/{id}"));
     let _ = std::fs::remove_dir_all(&profile);
     let _ = std::fs::create_dir_all(&profile);
     let file =
@@ -346,7 +350,7 @@ async fn wait_ready(b: &Arc<Bridge>, id: &str, timeout: Duration) -> Result<Valu
     .await;
     let (state, _, exit) = b.engine_state(id).unwrap_or((EngineState::Failed, 0, None));
     let logs = b.log_files(id);
-    let log_rel: Vec<String> = logs.iter().map(|p| rel(&b.root, p)).collect();
+    let log_rel: Vec<String> = logs.iter().map(|p| b.show(p)).collect();
     match state {
         EngineState::Connected => {
             let status = b.call(Some(id), "sim.status", json!({}), Duration::from_secs(10)).await.ok().map(|(_, v)| v);

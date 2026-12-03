@@ -1,8 +1,11 @@
 {
   "mcpServers": {
     "gravivarg": {
-      "command": "cargo",
-      "args": ["run", "--quiet", "-p", "gv-mcp", "--"],
+      "command": "sh",
+      "args": [
+        "-c",
+        "cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && if [ -x tools/bin/gv-mcp ]; then exec tools/bin/gv-mcp; else exec cargo run --quiet -p gv-mcp; fi"
+      ],
       "env": {}
     }
   }

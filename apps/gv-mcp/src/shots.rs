@@ -66,9 +66,9 @@ pub fn dims(png: &[u8]) -> Result<(u32, u32), Value> {
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Save under `<root>/.gravivarg/shots/<engine>-t<tick>-<unix>-<n>.png`.
-pub fn save(shot: &Shot, root: &Path, engine: &str) -> Result<PathBuf, Value> {
-    let dir = root.join(".gravivarg/shots");
+/// Save under `<state>/shots/<engine>-t<tick>-<unix>-<n>.png`.
+pub fn save(shot: &Shot, state: &Path, engine: &str) -> Result<PathBuf, Value> {
+    let dir = state.join("shots");
     std::fs::create_dir_all(&dir)
         .map_err(|e| err(codes::BAD_REPLY, format!("cannot create {}: {e}", dir.display()), "check that the project root is writable"))?;
     let tick = shot.meta["tick"].as_u64().map_or(String::new(), |t| format!("-t{t}"));

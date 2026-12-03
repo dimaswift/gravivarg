@@ -113,10 +113,12 @@ struct State {
 
 pub struct Bridge {
     pub root: PathBuf,
+    /// Bridge state: bridge.json, logs/, shots/, chrome/, web/ (default `<root>/.gravivarg`).
+    pub state: PathBuf,
     pub port: u16,
     pub token: String,
     pub bridge_file: PathBuf,
-    state: Mutex<State>,
+    inner: Mutex<State>,
     changed: Notify,
     next_req: AtomicU64,
     next_conn: AtomicU64,
@@ -125,7 +127,7 @@ pub struct Bridge {
 impl Bridge {
     /// Bind 127.0.0.1:`port` (0 = ephemeral; falls back to ephemeral when taken), write the
     /// discovery file and start accepting engines.
-    pub async fn start(root: PathBuf, port: u16) -> std::io::Result<Arc<Bridge>> {
+    pub async fn start(root: PathBuf, state: PathBuf, port: u16) -> std::io::Result<Arc<Bridge>> {
         let listener = match TcpListener::bind(("127.0.0.1", port)).await {
             Ok(l) => l,
             Err(e) if port != 0 => {
@@ -136,11 +138,12 @@ impl Bridge {
         };
         let port = listener.local_addr()?.port();
         let bridge = Arc::new(Bridge {
-            bridge_file: root.join(".gravivarg/bridge.json"),
+            bridge_file: state.join("bridge.json"),
             root,
+            state,
             port,
             token: util::random_token(),
-            state: Mutex::new(State::default()),
+            inner: Mutex::new(State::default()),
             changed: Notify::new(),
             next_req: AtomicU64::new(1),
             next_conn: AtomicU64::new(1),
@@ -149,6 +152,11 @@ impl Bridge {
         let b = bridge.clone();
         tokio::spawn(async move { b.accept_loop(listener).await });
         Ok(bridge)
+    }
+
+    /// A path for tool output: relative to the project root when inside it.
+    pub fn show(&self, p: &Path) -> String {
+        p.strip_prefix(&self.root).unwrap_or(p).display().to_string()
     }
 
     pub fn engine_url(&self) -> String {
@@ -190,7 +198,7 @@ impl Bridge {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn touch(&self) {
@@ -513,6 +521,9 @@ impl Bridge {
         let b = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
+            // Child::wait closes stdin first; keep a piped stdin open for the child's lifetime
+            // (dev servers started with GV_EXIT_ON_STDIN_EOF exit when gv-mcp goes away).
+            let _stdin = child.stdin.take();
             let status = tokio::select! {
                 s = child.wait() => s,
                 _ = kill_rx => { let _ = child.start_kill(); child.wait().await }
@@ -630,6 +641,14 @@ impl Bridge {
     /// Connected engine ids (for engine_attach `new: true`).
     pub fn connected_ids(&self) -> Vec<(String, u64)> {
         self.lock().engines.iter().filter(|e| e.conn.is_some()).map(|e| (e.id.clone(), e.version)).collect()
+    }
+
+    /// The last lifecycle events of one engine (oldest first).
+    pub fn events_for(&self, id: &str) -> Vec<Value> {
+        let s = self.lock();
+        let mut v: Vec<Value> = s.events.iter().rev().filter(|e| e["engine"] == id).take(10).cloned().collect();
+        v.reverse();
+        v
     }
 
     pub fn summary(&self, id: &str) -> Value {

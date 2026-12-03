@@ -21,11 +21,12 @@ const DEFAULT_PORT: u16 = 47800;
 const HELP: &str = "\
 gv-mcp - MCP server (stdio) + engine bridge for gravivarg
 
-USAGE: gv-mcp [--port N] [--root DIR]
+USAGE: gv-mcp [--port N] [--root DIR] [--state DIR]
 
   --port N    bridge port on 127.0.0.1 (default $GV_BRIDGE_PORT or 47800; 0 = any free port;
               falls back to a free port when taken). Engines find it in <root>/.gravivarg/bridge.json.
   --root DIR  project root (default $GV_ROOT, else the nearest workspace Cargo.toml above cwd).
+  --state DIR bridge.json, logs/, shots/ (default $GV_STATE_DIR, else <root>/.gravivarg).
 
 Environment: GV_ENGINE_BIN (prebuilt engine for engine_launch), GV_CHROME (browser for web mode),
 GV_WEB_XTASK_ARGS (extra `cargo xtask web` args).
@@ -34,11 +35,13 @@ Run by an MCP client (see .mcp.json); it speaks JSON-RPC on stdin/stdout.";
 struct Args {
     port: u16,
     root: Option<PathBuf>,
+    state: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
     let mut port = std::env::var("GV_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
     let mut root = None;
+    let mut state = std::env::var_os("GV_STATE_DIR").map(PathBuf::from);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let (key, inline) = match a.split_once('=') {
@@ -54,10 +57,11 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "--port" => port = value("--port")?.parse().map_err(|e| format!("--port: {e}"))?,
             "--root" => root = Some(PathBuf::from(value("--root")?)),
+            "--state" => state = Some(PathBuf::from(value("--state")?)),
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
-    Ok(Some(Args { port, root }))
+    Ok(Some(Args { port, root, state }))
 }
 
 fn main() -> ExitCode {
@@ -91,7 +95,8 @@ fn main() -> ExitCode {
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let root = util::find_root(args.root);
     let root = root.canonicalize().unwrap_or(root);
-    let bridge = bridge::Bridge::start(root.clone(), args.port).await?;
+    let state = args.state.map(|s| root.join(s)).unwrap_or_else(|| root.join(".gravivarg"));
+    let bridge = bridge::Bridge::start(root.clone(), state, args.port).await?;
     eprintln!(
         "gv-mcp {}: bridge {} (root {}, discovery {})",
         env!("CARGO_PKG_VERSION"),

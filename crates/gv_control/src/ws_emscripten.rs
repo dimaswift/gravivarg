@@ -79,7 +79,15 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     ST.with(|s| s.borrow_mut().as_mut().map(f))
 }
 
-extern "C" fn on_open(sock: i32, _: *const OpenEvent, _: *mut c_void) -> bool {
+// Callback ABI (emscripten/websocket.h): `(int eventType, const Event *e, void *userData)`.
+// The socket handle is `e->socket`; eventType is always 0 in emscripten 4.0.
+
+extern "C" fn on_open(_event_type: i32, e: *const OpenEvent, _: *mut c_void) -> bool {
+    if e.is_null() {
+        return true;
+    }
+    // SAFETY: emscripten passes a valid event pointer for the duration of the callback.
+    let sock = unsafe { (*e).socket };
     let shown = with(|s| {
         if s.sock != sock {
             return None;
@@ -96,9 +104,13 @@ extern "C" fn on_open(sock: i32, _: *const OpenEvent, _: *mut c_void) -> bool {
     true
 }
 
-extern "C" fn on_message(sock: i32, e: *const MessageEvent, _: *mut c_void) -> bool {
+extern "C" fn on_message(_event_type: i32, e: *const MessageEvent, _: *mut c_void) -> bool {
+    if e.is_null() {
+        return true;
+    }
     // SAFETY: emscripten passes a valid event pointer for the duration of the callback.
     let e = unsafe { &*e };
+    let sock = e.socket;
     if e.is_text && !e.data.is_null() {
         // Text frames arrive NUL-terminated; num_bytes includes the NUL.
         // SAFETY: `data` points to `num_bytes` readable bytes owned by emscripten for this call.
@@ -115,7 +127,12 @@ extern "C" fn on_message(sock: i32, e: *const MessageEvent, _: *mut c_void) -> b
     true
 }
 
-extern "C" fn on_close(sock: i32, _: *const CloseEvent, _: *mut c_void) -> bool {
+extern "C" fn on_close(_event_type: i32, e: *const CloseEvent, _: *mut c_void) -> bool {
+    if e.is_null() {
+        return true;
+    }
+    // SAFETY: emscripten passes a valid event pointer for the duration of the callback.
+    let sock = unsafe { (*e).socket };
     let was = with(|s| {
         if s.sock != sock {
             return false;

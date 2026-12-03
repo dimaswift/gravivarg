@@ -525,7 +525,7 @@ impl GvMcp {
             Ok(s) => s,
             Err(e) => return fail(e),
         };
-        let saved = match shots::save(&shot, &self.bridge.root, &id) {
+        let saved = match shots::save(&shot, &self.bridge.state, &id) {
             Ok(p) => p,
             Err(e) => return fail(e),
         };
