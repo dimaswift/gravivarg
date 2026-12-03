@@ -240,3 +240,52 @@ fn repo_packages_core_and_test_mod() {
     assert_eq!(names, ["/scenes/mod_demo.scene.json", "/scenes/sandbox.scene.json"]);
     assert!(app.call("assets.stats", json!({})).unwrap()["packages_loaded"] == 2);
 }
+
+/// assets-5: files the mount walk hides (dotfiles, hidden folders, symlinks) stay hidden when a
+/// path is resolved after mounting (`assets.request`, `assets.info`), and `scene.save` never
+/// writes through a symlinked folder or into a hidden one.
+#[test]
+fn hidden_and_symlinked_files_stay_out_of_packages() {
+    let root = tmp_dir("hidden_files");
+    let d = package(&root, "game", "1.0.0", "");
+    let mut app = app_with_backend(vec![root.clone()], Box::new(gv_assets::io::SyncBackend::new()));
+    settle(&mut app);
+    // Created after mounting: plain files are picked up, hidden ones are not.
+    write(&d, ".env", "SECRET=1");
+    write(&d, ".git/config", "secret");
+    write(&d, "late/new.txt", "fresh");
+    assert_eq!(read_str(&app, "/late/new.txt"), "fresh");
+    let hidden = |app: &mut gv_core::App, path: &str| {
+        let e = app.call("assets.request", json!({"path": path, "wait": true})).unwrap_err();
+        assert_eq!(e.code, codes::NOT_FOUND, "{path}: {e:?}");
+        let info = app.call("assets.info", json!({"path": path})).unwrap();
+        assert!(info["resolution"]["error"].is_string(), "{path}: {info:#}");
+        assert!(info.get("text_preview").is_none_or(Value::is_null), "{path} leaked: {info:#}");
+    };
+    for path in ["/.env", "game:/.env", "/.git/config"] {
+        hidden(&mut app, path);
+    }
+    let e = app.call("scene.save", json!({"path": "game:/.hidden/x.scene.json"})).unwrap_err();
+    assert!(e.message.contains("hidden"), "{e:?}");
+    assert!(!d.join(".hidden").exists());
+
+    #[cfg(unix)]
+    {
+        let outside = tmp_dir("hidden_files_outside");
+        write(&outside, "secret.txt", "OUTSIDE");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), d.join("notes.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, d.join("linkdir")).unwrap();
+        for path in ["/notes.txt", "game:/notes.txt", "/linkdir/secret.txt"] {
+            hidden(&mut app, path);
+        }
+        let e = app.call("scene.save", json!({"path": "game:/linkdir/escaped.scene.json"})).unwrap_err();
+        assert!(e.message.contains("symlink"), "{e:?}");
+        assert!(!outside.join("escaped.scene.json").exists(), "wrote outside the package");
+        let e = app.call("scene.save", json!({"path": "game:/linkdir/sub/escaped.scene.json"})).unwrap_err();
+        assert!(e.message.contains("symlink"), "{e:?}");
+        assert!(!outside.join("sub").exists(), "created a folder outside the package");
+        // A plain path still saves.
+        app.call("scene.save", json!({"path": "game:/scenes/ok.scene.json"})).unwrap();
+        assert!(d.join("scenes/ok.scene.json").is_file());
+    }
+}

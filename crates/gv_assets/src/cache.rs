@@ -667,11 +667,13 @@ impl Assets {
 
     /// Resolve through the VFS. On sync backends, a loose file created after mounting is picked
     /// up (added to its package's file table) so agents can write a file and load it at once.
+    /// Only files the mount walk would list qualify: no hidden ('.') segment, no symlink on the
+    /// way (it could point outside the package folder), a regular file at the end.
     pub fn resolve_fresh(&mut self, p: &AssetPath) -> Result<Resolved, AssetError> {
         match self.vfs.resolve(p) {
             Ok(r) => Ok(r),
             Err(e) => {
-                if self.io.is_sync() {
+                if self.io.is_sync() && crate::io::visible_rel_path(&p.path) {
                     let candidates: Vec<usize> = if p.package.is_empty() {
                         (0..self.vfs.mounts.len()).rev().collect()
                     } else {
@@ -680,8 +682,7 @@ impl Assets {
                     for mi in candidates {
                         let m = &self.vfs.mounts[mi];
                         if let vfs::MountSource::Dir { path } = &m.source {
-                            let loc = format!("{path}{}", p.path);
-                            if let Some(st) = self.io.stamp(&loc) {
+                            if let Some(st) = crate::io::fs_plain_file(path, &p.path) {
                                 self.vfs.mounts[mi]
                                     .files
                                     .insert(p.path.clone(), vfs::FileEntry { size: st.size, stamp: Some(st), pak: None });
@@ -1182,14 +1183,38 @@ impl Assets {
             }
         };
         let loc = format!("{dir}{}", p.path);
+        // Stay inside the package folder: no hidden segments, never through a symlinked folder
+        // (checked before and after creating the missing folders).
+        let outside = |e: String| {
+            AssetError::new(
+                format!("cannot write '{path}': {e}"),
+                "write to a plain (non-hidden, non-symlinked) path inside the package folder",
+            )
+        };
+        crate::io::fs_check_write_target(&dir, &p.path).map_err(outside)?;
         let target = std::path::Path::new(&loc);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| AssetError::new(format!("create {}: {e}", parent.display()), "check permissions"))?;
         }
+        crate::io::fs_check_write_target(&dir, &p.path).map_err(outside)?;
         let tmp = format!("{loc}.tmp-{}", std::process::id());
-        std::fs::write(&tmp, bytes).map_err(|e| AssetError::new(format!("write {tmp}: {e}"), "check permissions / disk space"))?;
-        std::fs::rename(&tmp, &loc).map_err(|e| AssetError::new(format!("rename {tmp} -> {loc}: {e}"), "check permissions"))?;
+        let write_tmp = || -> std::io::Result<()> {
+            use std::io::Write;
+            // A stale temp file (or a link planted at its name) is removed, never written
+            // through: create_new refuses anything that exists.
+            let _ = std::fs::remove_file(&tmp);
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            f.write_all(bytes)
+        };
+        if let Err(e) = write_tmp() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(AssetError::new(format!("write {tmp}: {e}"), "check permissions / disk space"));
+        }
+        std::fs::rename(&tmp, &loc).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            AssetError::new(format!("rename {tmp} -> {loc}: {e}"), "check permissions")
+        })?;
         let stamp = self.io.stamp(&loc);
         self.vfs.mounts[mi].files.insert(p.path.clone(), vfs::FileEntry { size: bytes.len() as u64, stamp, pak: None });
         // Refresh cached copies (pkg-qualified form, and the stack form if this package provides

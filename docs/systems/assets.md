@@ -145,7 +145,11 @@ server.
 - **In-memory assets.** `insert_bytes`, `insert_mesh`, `insert_collider` and `insert_part` hold
   procedural or test data. These assets are never evicted or reloaded.
 - `write_file("pkg:/path", bytes)` writes atomically (temp file + rename) into a folder package.
-  `scene.save` uses it. The file table and any cached copy are refreshed at once.
+  `scene.save` uses it. The file table and any cached copy are refreshed at once. It refuses
+  hidden ('.'-prefixed) segments and never writes through a symlinked folder.
+- **Files created after mounting** are picked up on sync backends (`resolve_fresh`), but only
+  when the mount walk would have listed them: no hidden segment, no symlink anywhere below the
+  package folder, a regular file at the end. A link inside a mod cannot expose files outside it.
 
 ## Loading gate
 

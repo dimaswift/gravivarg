@@ -13,7 +13,11 @@
 use crate::decode::{AssetData, DecodeKind};
 use gv_core::snapshot::fnv1a;
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, fmt, path::Path};
+use std::{
+    collections::VecDeque,
+    fmt,
+    path::{Path, PathBuf},
+};
 
 pub type IoId = u64;
 
@@ -186,6 +190,60 @@ fn meta_stamp(m: &std::fs::Metadata) -> FileStamp {
 
 pub fn fs_stamp(location: &str) -> Option<FileStamp> {
     std::fs::metadata(location).ok().filter(|m| m.is_file()).map(|m| meta_stamp(&m))
+}
+
+/// Whether every segment of a package-relative path (`"/a/b.txt"`) is one the mount walk lists:
+/// none empty, none starting with '.' (hidden files and folders are never package content).
+pub fn visible_rel_path(rel: &str) -> bool {
+    rel.trim_start_matches('/').split('/').all(|s| !s.is_empty() && !s.starts_with('.'))
+}
+
+/// Stamp of `dir` + `rel` only if [`walk_files`] would list it: visible segments, no symlinked
+/// component below `dir` (links could point outside the package folder) and a regular file at
+/// the end. Picks up files created after mounting without widening what a package exposes.
+pub fn fs_plain_file(dir: &str, rel: &str) -> Option<FileStamp> {
+    if !visible_rel_path(rel) {
+        return None;
+    }
+    let segs: Vec<&str> = rel.trim_start_matches('/').split('/').collect();
+    let mut cur = PathBuf::from(dir);
+    for (i, s) in segs.iter().enumerate() {
+        cur.push(s);
+        let m = std::fs::symlink_metadata(&cur).ok()?;
+        let last = i + 1 == segs.len();
+        if m.file_type().is_symlink() || (last && !m.is_file()) || (!last && !m.is_dir()) {
+            return None;
+        }
+        if last {
+            return Some(meta_stamp(&m));
+        }
+    }
+    None
+}
+
+/// Check that writing `dir` + `rel` stays inside `dir`: visible segments, and no folder on the
+/// way that already exists is a symlink (or not a folder). Missing folders are fine (they get
+/// created as real folders). Returns a message naming the offending component.
+pub fn fs_check_write_target(dir: &str, rel: &str) -> Result<(), String> {
+    if !visible_rel_path(rel) {
+        return Err(format!("'{rel}' has a hidden ('.'-prefixed) or empty segment"));
+    }
+    let segs: Vec<&str> = rel.trim_start_matches('/').split('/').collect();
+    let mut cur = PathBuf::from(dir);
+    for (i, s) in segs.iter().enumerate() {
+        cur.push(s);
+        let last = i + 1 == segs.len();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() && !last => {
+                return Err(format!("{} is a symlink (writes never follow links out of the package folder)", cur.display()));
+            }
+            Ok(m) if !last && !m.is_dir() => return Err(format!("{} is not a folder", cur.display())),
+            Ok(m) if last && m.is_dir() => return Err(format!("{} is a folder", cur.display())),
+            Ok(_) => {}
+            Err(_) => return Ok(()), // the rest does not exist yet
+        }
+    }
+    Ok(())
 }
 
 /// Walk a package root: folders containing `package.toml` and `*.gvpk` files.
