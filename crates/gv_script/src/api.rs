@@ -14,6 +14,7 @@ use std::borrow::Cow;
 
 // ------------------------------------------------------------------------------------------ params
 
+/// Params of `script.eval`: Luau code to run now, optionally as an entity.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EvalParams {
@@ -26,6 +27,7 @@ pub struct EvalParams {
     pub budget: Option<u64>,
 }
 
+/// Params of `script.reload`.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReloadParams {
@@ -33,6 +35,7 @@ pub struct ReloadParams {
     pub src: Option<String>,
 }
 
+/// Params of `script.list` (paged over scripted entities).
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListParams {
@@ -49,6 +52,7 @@ fn default_limit() -> usize {
     100
 }
 
+/// Params of `script.errors` (cursor-based like `log.tail`).
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ErrorsParams {
@@ -69,6 +73,7 @@ fn default_errors() -> usize {
     50
 }
 
+/// Params of `script.stats`.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StatsParams {
@@ -77,6 +82,7 @@ pub struct StatsParams {
     pub reset: bool,
 }
 
+/// Params of `script.load_mod`: a package-wide main script.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LoadModParams {
@@ -86,6 +92,7 @@ pub struct LoadModParams {
     pub src: String,
 }
 
+/// Params of `script.unload_mod`.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UnloadModParams {
@@ -93,6 +100,7 @@ pub struct UnloadModParams {
     pub package: String,
 }
 
+/// Params of `script.signal`: deliver a `core.Signal` to an entity script right now.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SignalParams {
@@ -228,8 +236,14 @@ fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiErr
         let vars = match to_json(&lua, v) {
             Ok(Value::Object(m)) => Vars(m),
             Ok(Value::Array(a)) if a.is_empty() => Vars::default(),
-            Ok(other) => return Err(ApiError::invalid(format!("script.eval: self.vars must stay a table with string keys, got {other}"))),
-            Err(err) => return Err(ApiError::invalid(format!("script.eval: self.vars cannot be stored: {err}"))),
+            Ok(other) => {
+                return Err(ApiError::invalid(format!("script.eval: self.vars must stay a table with string keys, got {other}"))
+                    .hint("the code ran, but its vars were not saved: leave self.vars a table of JSON-like values"));
+            }
+            Err(err) => {
+                return Err(ApiError::invalid(format!("script.eval: self.vars cannot be stored: {err}"))
+                    .hint("the code ran, but its vars were not saved: no functions, userdata, cycles or mixed array/string keys"));
+            }
         };
         if let Some(mut s) = app.world.get_mut::<Script>(e)
             && &s.src == src
@@ -375,7 +389,8 @@ pub(crate) fn register(app: &mut App) {
 
     api.add(
         "script.stats",
-        spec("script", "Script cost per (src, hook), Lua memory, kills, error counts, float determinism self-check"),
+        spec("script", "Script cost per (src, hook), Lua memory, kills, error counts, float determinism self-check")
+            .example(json!({"reset": false})),
         |app, p: StatsParams| {
             let vm_mem = app.world.runtime::<ScriptVm>().map(|vm| vm.lua.used_memory());
             let n_scripts = app.world.store::<Script>().len();

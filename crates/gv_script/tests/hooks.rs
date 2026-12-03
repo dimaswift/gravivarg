@@ -370,3 +370,46 @@ fn eval_from_a_script_is_rejected() {
     app.step(1);
     assert!(script(&app, e).error.unwrap().contains("control-plane only"));
 }
+
+#[test]
+fn heap_addresses_never_reach_serialized_state() {
+    let run = || {
+        let mut app = app();
+        put(&mut app, "test:/addr.lua", "function on_tick(self) local t = {} error('bad ' .. tostring(t)) end");
+        let e = spawn(&mut app, "test:/addr.lua", json!({}));
+        app.step(1);
+        (script(&app, e).error.unwrap(), app.state_hash())
+    };
+    let (msg, hash) = run();
+    assert!(msg.contains("bad table: 0x?"), "{msg}");
+    // Another VM allocates at other addresses; the state must not notice.
+    let _warm = (0..3).map(|_| app()).collect::<Vec<_>>();
+    assert_eq!(run().1, hash);
+}
+
+#[test]
+fn api_methods_are_documented_and_flagged() {
+    let app = app();
+    let infos: Vec<_> = app.api.infos().filter(|i| i.group == "script").collect();
+    let names: Vec<&str> = infos.iter().map(|i| i.name).collect();
+    assert_eq!(
+        names,
+        [
+            "script.errors",
+            "script.eval",
+            "script.list",
+            "script.load_mod",
+            "script.reload",
+            "script.signal",
+            "script.stats",
+            "script.unload_mod"
+        ]
+    );
+    for i in &infos {
+        assert!(!i.example.is_null(), "{} needs an example", i.name);
+        assert!(i.params["additionalProperties"] == json!(false), "{} params must deny unknown fields", i.name);
+        let control = ["script.eval", "script.reload", "script.signal", "script.load_mod", "script.unload_mod"].contains(&i.name);
+        assert_eq!(i.scriptable, !control, "{}", i.name);
+        assert_eq!(i.mutates, control, "{}", i.name);
+    }
+}

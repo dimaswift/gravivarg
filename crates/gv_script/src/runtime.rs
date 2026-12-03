@@ -306,6 +306,29 @@ fn short(v: &serde_json::Value) -> String {
     if s.len() > 60 { format!("{}...", &s[..s.floor_char_boundary(60)]) } else { s }
 }
 
+/// Error text kept in serialized state (`script.Script.error`, `script.Mods`): heap addresses
+/// (`table: 0x000000010a8c3f28` from `tostring` in an error message) differ between runs and
+/// platforms, so they are masked to keep snapshots and hashes deterministic.
+pub(crate) fn state_message(msg: &str) -> String {
+    let b = msg.as_bytes();
+    let mut out = String::with_capacity(msg.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'0' && i + 1 < b.len() && b[i + 1] == b'x' {
+            let digits = b[i + 2..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+            if digits >= 6 {
+                out.push_str("0x?");
+                i += 2 + digits;
+                continue;
+            }
+        }
+        let ch = msg[i..].chars().next().unwrap_or('?');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Run one entity hook (`self = {entity, src, vars}`); `self.vars` is written back on success.
 /// On failure the entity's script is disabled and the error recorded. Returns false on failure.
 pub(crate) fn run_entity_hook(
@@ -344,7 +367,7 @@ pub(crate) fn run_entity_hook(
                 && s.src == *chunk.src
             {
                 s.enabled = false;
-                s.error = Some(fail.message.clone());
+                s.error = Some(state_message(&fail.message));
             }
             record(app, &chunk.src, Some(e), None, hook, &fail);
             false
@@ -380,7 +403,7 @@ fn run_mod_hook(app: &mut App, vm: &mut ScriptVm, package: &str, chunk: &Rc<Chun
         Err(fail) => {
             if let Some(m) = app.world.resource_mut::<Mods>().mods.iter_mut().find(|m| m.package == package) {
                 m.enabled = false;
-                m.error = Some(fail.message.clone());
+                m.error = Some(state_message(&fail.message));
             }
             record(app, &chunk.src, None, Some(package), hook, &fail);
             false

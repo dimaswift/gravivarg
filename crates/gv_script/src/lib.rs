@@ -136,6 +136,16 @@ impl Plugin for ScriptPlugin {
         app.add_system(Stage::Frame, "script.prefetch", -1100, runtime::prefetch_system);
         app.add_system(Stage::Tick, "script.tick", 100, runtime::tick_system);
         app.add_system(Stage::PostTick, "script.signals", 900, runtime::signal_system);
+        // A snapshot taken without this plugin (or an older one) may lack our resources.
+        app.add_system(Stage::PostRestore, "script.ensure_resources", 0, |app| {
+            if app.world.resource_json(<Settings as gv_core::Resource>::NAME).is_err() {
+                log::warn!(target: "script", "restored state has no script.Settings; using defaults");
+                app.world.insert_resource(Settings::default());
+            }
+            if app.world.resource_json(<Mods as gv_core::Resource>::NAME).is_err() {
+                app.world.insert_resource(Mods::default());
+            }
+        });
         api::register(app);
     }
 }
