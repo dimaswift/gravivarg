@@ -531,8 +531,12 @@ dependencies = [
 name = "gv_control"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "gv_core",
+ "libc",
  "log",
+ "png",
+ "schemars",
  "serde",
  "serde_json",
  "tungstenite",
