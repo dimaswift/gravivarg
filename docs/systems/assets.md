@@ -327,6 +327,13 @@ hostile header cannot size a multi-GiB read (or panic on wasm32).
   - `resources: ["physics.Settings", ...]` adds those resources' full JSON values to the
     scene's `"resources"` (entity ids in them become `"@name"` too). Opaque or unknown names are
     errors (with `similar`).
+  - with `with`, every live entity the saved ones reference is saved too, transitively
+    (`include_referenced`, default true when `with` is given; e.g. the bodies of saved
+    `physics.Joint`s), so the file has no raw ids;
+  - references that still point outside the saved set (opted out, or already dead) are
+    written as raw ids, which would bind to whatever entity has that id when loaded. The reply
+    lists them as `dangling: [{entity, name, component | resource, pointer, id, alive}]` plus a
+    `warnings` line, also for `dry_run`.
   
   The file is written into a **folder** package (`"core:/scenes/x.scene.json"`; native or sync
   backends only). `dry_run: true` returns the JSON and works everywhere. Saving and then loading
@@ -345,9 +352,10 @@ hostile header cannot size a multi-GiB read (or panic on wasm32).
 | `assets.stats {}` | read | counters: states, bytes cached vs budget, in flight, decode ms, evictions, hot reloads |
 | `assets.enable_package {id, enabled?}` | mutates, control-only | enable or disable a package and remount (refused inside a stage) |
 | `scene.load {path, clear?}` | mutates | instantiate a scene (entities, prefab instances, resource patches) |
-| `scene.save {path, with?, exclude?, resources?, dry_run?}` | mutates | write entities (and chosen resources) as a scene into a package folder |
+| `scene.save {path, with?, exclude?, resources?, dry_run?, include_referenced?}` | mutates | write entities (and chosen resources) as a scene into a package folder; reports `dangling` raw-id references |
 | `scene.spawn {prefab, at?, name?, vars?}` | mutates | instantiate a prefab; returns `root` and every entity |
-| `scene.list {prefix?}` | read | scenes, prefabs (with overrides), start scene, pending loads |
+| `scene.list {prefix?}` | read | scenes, prefabs (serving package, overrides, `redirected_to`), start scene, pending loads |
+| `scene.prefab_info {prefab}` | read | a prefab's doc, vars (defaults; `null` = required), anchors, components and child entities; for a cooked part (`<pkg>:/parts/<stem>.part.json`) also its mass, anchors and design `parameters` (gear `N` teeth, `module`, pitch radius `rp`, ...). The part is omitted inside ticks (not preloaded) |
 
 All parameter structs use `deny_unknown_fields`. Every error carries `data.hint`, and
 `data.similar` where it helps.
@@ -450,7 +458,9 @@ Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --noc
   - A saved resource is written whole and loaded as a merge patch: every field is set, but map
     entries the target has and the saved value lacks survive (a merge patch cannot say
     "replace"). Structs with fixed fields round-trip exactly.
-  - References are detected as strings shaped like an `Entity` (`"<n>v<g>"`).
+  - References are detected as strings shaped like an `Entity` (`"<n>v<g>"`). Loading does
+    not reject raw ids: a label such as `"3v3"` is indistinguishable from one, so the save
+    side reports them (`dangling`) instead.
 - **The world fallback for `"@name"` must be unique.** Multiple entities with the same name are
   an error, not a guess.
 - **Two decode paths on native.** The thread pool decodes off the main thread, so the decode
