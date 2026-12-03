@@ -939,3 +939,348 @@ fn api_methods_are_registered_with_schemas() {
     let e = app.world.resource_json("physics.World").expect_err("physics.World is opaque");
     assert!(e.to_string().contains("opaque"));
 }
+
+// ------------------------------------------------------------------------------------ robustness
+
+/// Degenerate polygons (coincident, nearly coincident or collinear points) used to make parry's
+/// convex hull panic inside physics.sync, leaking an untracked rapier body every tick. Component
+/// data is rejected up front; a cooked asset part becomes a collider error; no panic, no leak.
+#[test]
+fn degenerate_polygons_are_rejected_without_panics() {
+    let mut app = app();
+    let bad = [
+        json!({"polygon": {"points": [[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]]}}),
+        json!({"polygon": {"points": [[0.0, 0.0], [1e-9, 0.0], [0.0, 1e-9]]}}),
+        json!({"polygon": {"points": [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]}}),
+        json!({"convex_parts": {"parts": [[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], [[5.0, 5.0], [5.0, 5.0], [5.0, 5.0]]]}}),
+    ];
+    for shape in bad {
+        let e = app
+            .call("entity.spawn", json!({"components": {"physics.RigidBody": {}, "physics.Collider": {"shape": shape.clone()}}}))
+            .expect_err(&format!("{shape} should be rejected"));
+        assert_eq!(e.code, codes::INVALID_PARAMS, "{shape}: {e}");
+    }
+    // Small but well-formed polygons (cooked CAD parts are millimetre-sized) stay valid.
+    let small = spawn(
+        &mut app,
+        "small",
+        json!({"physics.RigidBody": {}, "physics.Collider": {"shape": {"polygon": {"points": [[0.0, 0.0], [1e-3, 0.0], [0.0, 1e-3]]}}}}),
+    );
+    // A cooked collider asset (mods, hot reload, inserted data) with a degenerate part.
+    app.world
+        .runtime_mut::<gv_assets::Assets>()
+        .unwrap()
+        .insert_collider("test:/flat.gvcol", gv_assets::Collider2D { convex_parts: vec![vec![[2.0, 2.0]; 3]], ..Default::default() })
+        .unwrap();
+    let flat = spawn(
+        &mut app,
+        "flat",
+        json!({"core.Transform2D": {"pos": [5.0, 0.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"asset": {"path": "test:/flat.gvcol"}}}}),
+    );
+    run(&mut app, 3);
+    let b = body(&mut app, flat);
+    assert_eq!(b["collider"]["status"], json!("error"), "{b}");
+    assert!(b["collider"]["message"].as_str().unwrap().contains("coincident"), "{b}");
+    assert_eq!(body(&mut app, small)["collider"]["status"], json!("ready"));
+    let stats = app.call("physics.stats", json!({})).unwrap();
+    assert_eq!(stats["bodies"], json!(2), "one rapier body per entity: {stats}");
+}
+
+/// A rapier body that no entity owns (left behind by an older build's failed sync, e.g. inside a
+/// saved snapshot) is removed by the next sync instead of colliding invisibly forever.
+#[test]
+fn orphan_rapier_bodies_are_swept() {
+    let mut app = app();
+    ground(&mut app);
+    run(&mut app, 1);
+    app.world.resource_mut::<gv_physics::PhysicsState>().world.insert_body(rapier2d::prelude::RigidBodyBuilder::dynamic());
+    assert_eq!(app.call("physics.stats", json!({})).unwrap()["bodies"], json!(2));
+    run(&mut app, 1);
+    assert_eq!(app.call("physics.stats", json!({})).unwrap()["bodies"], json!(1));
+}
+
+/// Moving the centre of mass of a body that rests in contact acts at once (rapier recycles
+/// contacts and treats mass changes as safe for that, keeping the old centre in the solver).
+#[test]
+fn mass_props_edit_on_a_resting_body_takes_effect() {
+    let mut app = app();
+    ground(&mut app);
+    let b = spawn(
+        &mut app,
+        "box",
+        json!({"core.Transform2D": {"pos": [0.0, 0.5]}, "physics.RigidBody": {"can_sleep": false},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.5, 0.5]}}}}),
+    );
+    run(&mut app, 60);
+    assert!(tf(&app, b).rot.abs() < 1e-3);
+    app.call("entity.set", json!({"entity": b, "components": {"physics.MassProps": {"mass": 1.0, "center": [3.0, 0.0]}}})).unwrap();
+    run(&mut app, 90);
+    let rot = tf(&app, b).rot;
+    assert!(rot.abs() > 1.0, "centre of mass 3 m outside the support: the box must tip over, rot {rot}");
+}
+
+/// Values that make rapier's state non-finite are rejected (components and API).
+#[test]
+fn extreme_physics_values_are_rejected() {
+    let mut app = app();
+    let bad = [
+        json!({"physics.MassProps": {"mass": 1e-45}}),
+        json!({"physics.MassProps": {"mass": 1e30}}),
+        json!({"physics.MassProps": {"mass": 1.0, "inertia": 1e-45}}),
+        json!({"physics.Collider": {"shape": {"circle": {"radius": 1.0}}, "density": 1e38}}),
+        json!({"physics.Collider": {"shape": {"circle": {"radius": 1.0}}, "density": 1e-45}}),
+        json!({"physics.Collider": {"shape": {"circle": {"radius": 1.0}}, "restitution": 2.0}}),
+    ];
+    for comps in bad {
+        let e = app.call("entity.spawn", json!({"components": comps.clone()})).expect_err(&format!("{comps} should be rejected"));
+        assert_eq!(e.code, codes::INVALID_PARAMS, "{comps}: {e}");
+    }
+    // The documented edges stay valid: massless collider, perfectly elastic, explicit zero inertia.
+    let ok = spawn(
+        &mut app,
+        "ok",
+        json!({"physics.RigidBody": {}, "physics.MassProps": {"mass": 2.0, "inertia": 0.0},
+               "physics.Collider": {"shape": {"circle": {"radius": 1.0}}, "density": 0.0, "restitution": 1.0}}),
+    );
+    run(&mut app, 1);
+    fails(&mut app, "physics.set_gravity", json!({"gravity": [0.0, -3e38]}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.set_velocity", json!({"entity": ok, "linvel": [1e30, 0.0]}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.set_velocity", json!({"entity": ok, "angvel": -1e30}), codes::INVALID_PARAMS);
+    let g = v2(&app.call("physics.stats", json!({})).unwrap()["gravity"]);
+    assert!((g[1] + 9.81).abs() < 1e-5 && g[0] == 0.0, "gravity unchanged: {g:?}");
+}
+
+/// rapier disables ("quarantines") a body whose state became non-finite. physics.body and
+/// physics.stats report it, and the next external edit of its physics components re-enables it.
+#[test]
+fn quarantined_bodies_are_reported_and_recover() {
+    let mut app = app();
+    ground(&mut app);
+    let ball = spawn(
+        &mut app,
+        "ball",
+        json!({"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
+    );
+    run(&mut app, 1);
+    app.call("physics.apply_impulse", json!({"entity": ball, "impulse": [3e38, 0.0]})).unwrap();
+    run(&mut app, 2);
+    let b = body(&mut app, ball);
+    assert_eq!(b["quarantined"], json!(true), "{b}");
+    assert_eq!(b["enabled"], json!(false), "{b}");
+    assert!(b["quarantine_hint"].as_str().unwrap().contains("re-enable"), "{b}");
+    let stats = app.call("physics.stats", json!({})).unwrap();
+    let q = stats["quarantined"].as_array().unwrap();
+    assert_eq!(q.len(), 1, "{stats}");
+    assert_eq!(ent(&q[0]["entity"]), ball);
+    let p = pos(&app, ball);
+    assert!(p[0].is_finite() && p[1].is_finite(), "core.Transform2D keeps the last finite pose: {p:?}");
+    // Teleport it: re-enabled and simulated again (it falls onto the ground and rests).
+    app.call("entity.patch", json!({"entity": ball, "component": "core.Transform2D", "pointer": "/pos", "value": [0.0, 3.0]})).unwrap();
+    run(&mut app, 120);
+    let b = body(&mut app, ball);
+    assert_eq!(b["quarantined"], json!(false), "{b}");
+    assert_eq!(b["enabled"], json!(true), "{b}");
+    assert!(b["quarantine_hint"].is_null(), "{b}");
+    let p = pos(&app, ball);
+    assert!((p[1] - 0.5).abs() < 0.05 && p[0].abs() < 1e-3, "ball should rest on the ground again: {p:?}");
+    assert!(app.call("physics.stats", json!({})).unwrap()["quarantined"].as_array().unwrap().is_empty());
+}
+
+/// Every `sim.step {...}` that a physics hint or error suggests is a call sim.step accepts.
+#[test]
+fn suggested_step_calls_are_valid() {
+    let mut app = app();
+    let g = ground(&mut app);
+    let b = crate_at(&mut app, "box", 0.0, 0.5);
+    let j = spawn(&mut app, "weld", json!({"physics.Joint": {"a": g, "b": b, "kind": {"fixed": {}}}}));
+    let e = fails(&mut app, "physics.body", json!({"entity": b}), codes::BAD_STATE);
+    let joint = app.call("physics.joint", json!({"joint": j})).unwrap();
+    for text in [e.data["hint"].as_str().unwrap(), joint["error"].as_str().unwrap()] {
+        let at = text.find("sim.step {").unwrap_or_else(|| panic!("no sim.step suggestion in {text:?}"));
+        let rest = &text[at + "sim.step ".len()..];
+        let params: Value = serde_json::from_str(&rest[..=rest.find('}').unwrap()]).unwrap();
+        app.call("sim.step", params.clone()).unwrap_or_else(|err| panic!("suggested sim.step {params} is rejected: {err}"));
+    }
+    assert_eq!(body(&mut app, b)["collider"]["status"], json!("ready"));
+    assert!(app.call("physics.joint", json!({"joint": j})).unwrap()["error"].is_null());
+}
+
+/// `signals: false` also silences the end events of the entity's own collider when it is rebuilt
+/// (a shape edit) or removed; the other entity still hears it go.
+#[test]
+fn signals_false_also_silences_removal_events() {
+    let mut app = app();
+    let g = ground(&mut app);
+    let quiet = spawn(
+        &mut app,
+        "quiet",
+        json!({"core.Transform2D": {"pos": [0.0, 0.5]}, "physics.RigidBody": {},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.5, 0.5]}}, "signals": false}}),
+    );
+    run(&mut app, 60);
+    let ends = signals(&app).count(g, "contact_end");
+    app.call(
+        "entity.patch",
+        json!({"entity": quiet, "component": "physics.Collider", "pointer": "/shape", "value": {"cuboid": {"half_extents": [0.6, 0.5]}}}),
+    )
+    .unwrap();
+    run(&mut app, 5);
+    app.call("entity.remove", json!({"entity": quiet, "components": ["physics.Collider"]})).unwrap();
+    run(&mut app, 5);
+    let log = signals(&app);
+    assert_eq!(log.count(quiet, "contact_end") + log.count(quiet, "contact_begin"), 0, "{:?}", log.by_entity);
+    assert_eq!(log.count(g, "contact_end"), ends + 2, "the ground hears both old colliders go: {:?}", log.by_entity);
+    assert_eq!(log.last(g, "contact_end").unwrap()["removed"], json!(true));
+}
+
+/// physics.Velocity reads zero once the body is fixed (explicitly, or implicitly by removing
+/// physics.RigidBody), like the rapier body.
+#[test]
+fn velocity_component_is_zeroed_when_the_body_becomes_fixed() {
+    let mut app = app();
+    let comps = json!({"physics.RigidBody": {}, "physics.Velocity": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}});
+    let a = spawn(&mut app, "a", comps.clone());
+    let b = spawn(&mut app, "b", comps);
+    run(&mut app, 20);
+    for e in [a, b] {
+        assert!(app.world.get_cloned::<gv_physics::Velocity>(e).unwrap().linvel[1] < -1.0);
+    }
+    app.call("entity.patch", json!({"entity": a, "component": "physics.RigidBody", "pointer": "/kind", "value": "fixed"})).unwrap();
+    app.call("entity.remove", json!({"entity": b, "components": ["physics.RigidBody"]})).unwrap();
+    run(&mut app, 10);
+    for e in [a, b] {
+        assert_eq!(app.world.get_cloned::<gv_physics::Velocity>(e).unwrap(), gv_physics::Velocity::default(), "{e}");
+        assert_eq!(v2(&body(&mut app, e)["linvel"]), [0.0, 0.0]);
+    }
+}
+
+/// Huge but finite direction vectors are normalized, not turned into zero vectors by an f32
+/// overflow of x² + y².
+#[test]
+fn huge_direction_vectors_are_normalized() {
+    fn slide(axis: [f32; 2]) -> [f32; 2] {
+        let mut app = app();
+        let anchor = spawn(&mut app, "anchor", json!({"physics.RigidBody": {"kind": "fixed"}}));
+        let slider =
+            spawn(&mut app, "slider", json!({"physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.2}}}}));
+        let j = spawn(&mut app, "rail", json!({"physics.Joint": {"a": anchor, "b": slider, "kind": {"prismatic": {"axis": axis}}}}));
+        run(&mut app, 60);
+        let info = app.call("physics.joint", json!({"joint": j})).unwrap();
+        assert!(info["error"].is_null(), "axis {axis:?}: {info}");
+        pos(&app, slider)
+    }
+    let unit = slide([1.0, 1.0]);
+    assert!(unit[1] < -0.5 && (unit[0] - unit[1]).abs() < 1e-3, "slides down the diagonal rail: {unit:?}");
+    assert_eq!(slide([3e38, 3e38]), unit, "a huge axis is the same direction");
+
+    let mut app = app();
+    ground(&mut app);
+    run(&mut app, 1);
+    let r = app.call("physics.raycast", json!({"origin": [0.0, 10.0], "dir": [0.0, -3e38]})).unwrap();
+    assert!((f(&r["hit"]["distance"]) - 10.0).abs() < 1e-4, "{r}");
+}
+
+/// After a hot reload of a collider asset, existing bodies keep the old shape: physics.body and
+/// physics.stats say so (with the generations), and re-adding the collider picks up the new one.
+#[test]
+fn stale_asset_colliders_are_reported_after_a_reload() {
+    let mut app = app();
+    zero_g(&mut app);
+    let insert = |app: &mut App, outer: f32| {
+        let c = gv_assets::Collider2D { convex_parts: ring_parts(1.0, outer), ..Default::default() };
+        app.world.runtime_mut::<gv_assets::Assets>().unwrap().insert_collider("test:/part.gvcol", c).unwrap();
+    };
+    let part = json!({"physics.RigidBody": {}, "physics.Collider": {"shape": {"asset": {"path": "test:/part.gvcol"}}}});
+    insert(&mut app, 1.4);
+    let old = spawn(&mut app, "old", part.clone());
+    run(&mut app, 1);
+    let a = body(&mut app, old)["collider"]["asset"].clone();
+    assert_eq!(a["stale"], json!(false), "{a}");
+    assert_eq!(a["built_generation"], a["current_generation"], "{a}");
+    assert!(a["hint"].is_null(), "{a}");
+
+    insert(&mut app, 2.0);
+    let new = spawn(&mut app, "new", part.clone());
+    run(&mut app, 1);
+    let a = body(&mut app, old)["collider"]["asset"].clone();
+    assert_eq!(a["stale"], json!(true), "{a}");
+    assert!(a["hint"].as_str().unwrap().contains("entity.remove"), "{a}");
+    assert_eq!(body(&mut app, new)["collider"]["asset"]["stale"], json!(false));
+    let stats = app.call("physics.stats", json!({})).unwrap();
+    let stale = stats["stale_colliders"].as_array().unwrap();
+    assert_eq!(stale.len(), 1, "{stats}");
+    assert_eq!(ent(&stale[0]["entity"]), old);
+
+    // Re-adding the collider (as the hint says) rebuilds it from the new data.
+    app.call("entity.remove", json!({"entity": old, "components": ["physics.Collider"]})).unwrap();
+    run(&mut app, 1);
+    app.call("entity.set", json!({"entity": old, "components": {"physics.Collider": part["physics.Collider"]}})).unwrap();
+    run(&mut app, 1);
+    let b = body(&mut app, old);
+    assert_eq!(b["collider"]["asset"]["stale"], json!(false), "{b}");
+    assert_eq!(b["mass"], body(&mut app, new)["mass"]);
+    assert!(app.call("physics.stats", json!({})).unwrap()["stale_colliders"].as_array().unwrap().is_empty());
+}
+
+/// Inside a tick, what a query sees does not depend on whether an unrelated caller made a
+/// mutating physics.* call earlier in the same tick: queries apply pending edits first too.
+/// Read-only callers (a script's top-level code, which runs again after a restore) never sync:
+/// they see the last synced state and leave the run exactly as without the call.
+#[test]
+fn in_tick_queries_do_not_depend_on_unrelated_calls() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Ray {
+        None,
+        Normal,
+        ReadOnly,
+    }
+    fn ray_after_teleport(kick: bool, ray: Ray) -> (f32, u64) {
+        let mut app = app();
+        zero_g(&mut app);
+        let target = spawn(
+            &mut app,
+            "target",
+            json!({"core.Transform2D": {"pos": [0.0, 10.0]}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.5, 0.5]}}}}),
+        );
+        let ball = spawn(
+            &mut app,
+            "ball",
+            json!({"core.Transform2D": {"pos": [20.0, -20.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
+        );
+        run(&mut app, 1);
+        let seen = std::rc::Rc::new(std::cell::Cell::new(f32::NAN));
+        let mut once = [true; 3];
+        app.add_system(gv_core::Stage::Tick, "test.teleport", 100, move |app| {
+            if std::mem::take(&mut once[0]) {
+                app.world.store_mut::<Transform2D>().get_mut(target).unwrap().pos = [-30.0, 10.0];
+                // A body spawned in the same tick: an early sync would create it first.
+                spawn(app, "late", json!({"core.Transform2D": {"pos": [5.0, -20.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}));
+            }
+        });
+        if kick {
+            app.add_system(gv_core::Stage::Tick, "test.unrelated_kick", 101, move |app| {
+                if std::mem::take(&mut once[1]) {
+                    app.call("physics.apply_impulse", json!({"entity": ball, "impulse": [0.0, 1.0]})).unwrap();
+                }
+            });
+        }
+        let out = seen.clone();
+        app.add_system(gv_core::Stage::Tick, "test.ray", 102, move |app| {
+            if ray != Ray::None && std::mem::take(&mut once[2]) {
+                let params = json!({"origin": [-40.0, 10.0], "dir": [1.0, 0.0]});
+                let r =
+                    if ray == Ray::ReadOnly { app.call_read_only("physics.raycast", params) } else { app.call("physics.raycast", params) };
+                out.set(f(&r.unwrap()["hit"]["distance"]));
+            }
+        });
+        run(&mut app, 2);
+        (seen.get(), app.state_hash())
+    }
+    let (alone, _) = ray_after_teleport(false, Ray::Normal);
+    assert!((alone - 9.5).abs() < 1e-4, "the raycast sees the box teleported earlier in the tick: {alone}");
+    assert_eq!(ray_after_teleport(true, Ray::Normal).0, alone);
+
+    let (stale, hash) = ray_after_teleport(false, Ray::ReadOnly);
+    assert!((stale - 39.5).abs() < 1e-4, "a read-only caller sees the last synced pose: {stale}");
+    assert_eq!(hash, ray_after_teleport(false, Ray::None).1, "a read-only query leaves no trace in the run");
+}

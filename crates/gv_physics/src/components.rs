@@ -91,6 +91,39 @@ pub(crate) mod check {
             _ => Ok(v),
         }
     }
+    /// `v` is finite and within `lo..=hi`, or exactly 0 when `zero_ok`.
+    fn bounded(v: f32, lo: f32, hi: f32, zero_ok: bool, what: &str) -> Result<f32, String> {
+        if (zero_ok && v == 0.0) || (v.is_finite() && (lo..=hi).contains(&v)) {
+            return Ok(v);
+        }
+        let zero = if zero_ok { "0 or " } else { "" };
+        Err(format!(
+            "{what} must be {zero}{lo:e}..={hi:e}, got {v:e} (smaller or larger values make the solver's inverse mass/inertia non-finite and rapier disables the body)"
+        ))
+    }
+    pub fn mass<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+        bounded(f32::deserialize(d)?, MIN_MASS, MAX_MASS, false, "mass (kg)").map_err(D::Error::custom)
+    }
+    pub fn opt_inertia<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+        match Option::<f32>::deserialize(d)? {
+            Some(x) => bounded(x, MIN_INERTIA, MAX_INERTIA, true, "inertia (kg·m²)").map(Some).map_err(D::Error::custom),
+            None => Ok(None),
+        }
+    }
+    pub fn density<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+        bounded(f32::deserialize(d)?, MIN_DENSITY, MAX_DENSITY, true, "density (kg/m²)").map_err(D::Error::custom)
+    }
+    pub fn restitution<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+        let v = f32::deserialize(d)?;
+        if v.is_finite() && (0.0..=1.0).contains(&v) {
+            Ok(v)
+        } else {
+            Err(D::Error::custom(format!("restitution must be 0..=1, got {v} (above 1 every bounce adds energy until the body blows up)")))
+        }
+    }
+    /// At least 3 finite points that span an area: not (nearly) coincident, not all on one line.
+    /// Checked in f64 (exact for f32 inputs, no overflow). parry's convex hull panics on
+    /// coincident input instead of failing, so nothing degenerate may reach it.
     pub(crate) fn check_points(p: &[[f32; 2]]) -> Result<(), String> {
         if p.len() < 3 {
             return Err(format!("a polygon needs at least 3 points, got {}", p.len()));
@@ -98,9 +131,46 @@ pub(crate) mod check {
         if !p.iter().flatten().all(|x| x.is_finite()) {
             return Err("polygon points must be finite".into());
         }
+        let q: Vec<[f64; 2]> = p.iter().map(|v| [v[0] as f64, v[1] as f64]).collect();
+        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for v in &q {
+            for k in 0..2 {
+                lo[k] = lo[k].min(v[k]);
+                hi[k] = hi[k].max(v[k]);
+            }
+        }
+        // All values below are finite: the points are finite f32s, widened to f64.
+        let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+        if extent < MIN_POLYGON_EXTENT as f64 {
+            return Err(format!(
+                "polygon points are (nearly) coincident: they span {extent:e} m; give at least 3 points spanning >= {MIN_POLYGON_EXTENT:e} m"
+            ));
+        }
+        // The point farthest from the first one, then the largest area any point spans with them.
+        let d2 = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2);
+        let a = q[0];
+        let b = q.iter().copied().fold(a, |best, v| if d2(a, v) > d2(a, best) { v } else { best });
+        let ab = [b[0] - a[0], b[1] - a[1]];
+        let area2 = q.iter().map(|v| (ab[0] * (v[1] - a[1]) - ab[1] * (v[0] - a[0])).abs()).fold(0.0f64, f64::max);
+        if area2 <= 1e-12 * d2(a, b) {
+            return Err("polygon points all lie on one line; give at least 3 points that are not collinear".into());
+        }
         Ok(())
     }
 }
+
+/// Smallest extent (m) the points of a polygon / convex part may span; below it the convex hull
+/// is numerically degenerate.
+pub const MIN_POLYGON_EXTENT: f32 = 1e-6;
+/// `physics.MassProps.mass` range in kg.
+pub const MIN_MASS: f32 = 1e-9;
+pub const MAX_MASS: f32 = 1e9;
+/// `physics.MassProps.inertia` range in kg·m² (0 = never rotates is also allowed).
+pub const MIN_INERTIA: f32 = 1e-15;
+pub const MAX_INERTIA: f32 = 1e12;
+/// `physics.Collider.density` range in kg/m² (0 = massless collider is also allowed).
+pub const MIN_DENSITY: f32 = 1e-9;
+pub const MAX_DENSITY: f32 = 1e9;
 
 fn one() -> f32 {
     1.0
@@ -280,14 +350,15 @@ pub struct Collider {
     /// Shape rotation relative to the entity, radians CCW.
     #[serde(default, deserialize_with = "check::finite")]
     pub rotation: f32,
-    /// Mass density in kg/m² (default 1). Mass = density × area unless physics.MassProps overrides it.
-    #[serde(default = "one", deserialize_with = "check::non_negative")]
+    /// Mass density in kg/m² (default 1; 0 or 1e-9..=1e9). Mass = density × area unless
+    /// physics.MassProps overrides it.
+    #[serde(default = "one", deserialize_with = "check::density")]
     pub density: f32,
     /// Coulomb friction coefficient (default 0.5; pairs combine by average).
     #[serde(default = "half", deserialize_with = "check::non_negative")]
     pub friction: f32,
-    /// Bounciness 0..1 (default 0; pairs combine by average).
-    #[serde(default, deserialize_with = "check::non_negative")]
+    /// Bounciness 0..=1 (default 0; pairs combine by average).
+    #[serde(default, deserialize_with = "check::restitution")]
     pub restitution: f32,
     /// Sensor (trigger): detects overlaps (sensor_enter/sensor_exit signals) but never pushes.
     #[serde(default)]
@@ -342,15 +413,15 @@ pub enum MassMode {
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MassProps {
-    /// Mass in kg (> 0).
-    #[serde(deserialize_with = "check::positive")]
+    /// Mass in kg (1e-9..=1e9).
+    #[serde(deserialize_with = "check::mass")]
     pub mass: f32,
     /// Centre of mass, entity-local [x, y] m. Default: the colliders' centroid (replace) or [0, 0] (add).
     #[serde(default, deserialize_with = "check::opt_vec2")]
     pub center: Option<[f32; 2]>,
-    /// Moment of inertia about the centre of mass in kg·m². Default: the colliders' shape inertia
-    /// scaled to `mass` (replace) or 0 (add). 0 with no collider = never rotates.
-    #[serde(default, deserialize_with = "check::opt_non_negative")]
+    /// Moment of inertia about the centre of mass in kg·m² (0 or 1e-15..=1e12). Default: the
+    /// colliders' shape inertia scaled to `mass` (replace) or 0 (add). 0 with no collider = never rotates.
+    #[serde(default, deserialize_with = "check::opt_inertia")]
     pub inertia: Option<f32>,
     /// replace (default) | add.
     #[serde(default)]

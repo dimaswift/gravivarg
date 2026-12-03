@@ -5,8 +5,10 @@
 //!
 //! Serialization: binary (postcard) = `(format, rapier version, gravity, payload bytes)`; JSON
 //! (`snapshot.export {full:true}`) = the same payload as base64. A snapshot written by another
-//! rapier version is not decoded: the world is rebuilt from the components instead (bodies are
-//! recreated at their current `core.Transform2D`/`physics.Velocity`; contacts/warm-start are lost).
+//! rapier version / format is not decoded: the world is rebuilt from the components instead.
+//! Bodies are recreated at their current `core.Transform2D`; only bodies with a
+//! `physics.Velocity` component keep their velocity (the others restart at rest); contacts,
+//! sleeping state and joint warm-start are lost.
 use crate::components::{Collider, Joint, MassProps, RigidBody, Velocity};
 use base64::Engine as _;
 use gv_core::{Entity, JsonSchema, Resource, Transform2D};
@@ -64,6 +66,39 @@ pub(crate) struct JointEntry {
     pub error: Option<String>,
 }
 
+/// Owner of a collider removed since the last step: its entity, and whether that collider sent
+/// signals (`physics.Collider.signals`). Serialized exactly like a plain `Entity` (its u64 bits)
+/// with bit 63 set when `signals` was false, so the `physics.World` layout is unchanged (entity
+/// generations never reach 2^31).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RemovedCollider {
+    pub entity: Entity,
+    pub signals: bool,
+}
+
+const QUIET_BIT: u64 = 1 << 63;
+
+impl Serialize for RemovedCollider {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(self.entity.to_bits() | if self.signals { 0 } else { QUIET_BIT })
+    }
+}
+
+impl<'de> Deserialize<'de> for RemovedCollider {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let bits = u64::deserialize(d)?;
+        Ok(RemovedCollider { entity: Entity::from_bits(bits & !QUIET_BIT), signals: bits & QUIET_BIT == 0 })
+    }
+}
+
+/// Why the world was rebuilt from components instead of decoded (see [`PhysicsState::rebuilt`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RebuildOrigin {
+    /// Envelope format and rapier version the snapshot was written with.
+    pub format: u32,
+    pub rapier: String,
+}
+
 /// `physics.World`: opaque (not JSON-inspectable through world.resource); use physics.stats,
 /// physics.body, physics.contacts... to look inside.
 pub struct PhysicsState {
@@ -72,11 +107,16 @@ pub struct PhysicsState {
     pub(crate) bodies: BTreeMap<Entity, BodyEntry>,
     pub(crate) joints: BTreeMap<Entity, JointEntry>,
     /// Colliders removed since the last step (their Stopped events arrive during the next step).
-    pub(crate) removed: BTreeMap<(u32, u32), Entity>,
+    pub(crate) removed: BTreeMap<(u32, u32), RemovedCollider>,
     /// Physics steps executed in this world.
     pub(crate) steps: u64,
-    /// Set when the snapshot could not be decoded (other rapier version): rebuilt from components.
-    pub(crate) rebuilt: bool,
+    /// Set when the snapshot could not be decoded (other rapier version / format): the world is
+    /// rebuilt from components. Kept until the next decode, for physics.stats.
+    pub(crate) rebuilt: Option<RebuildOrigin>,
+    /// The rebuild has not run yet (no sync since the decode). While set, the world serializes
+    /// with its original envelope versions and no payload, so re-encoding it (JSON import →
+    /// postcard → restore) decodes as a rebuild again instead of silently as an empty world.
+    pub(crate) rebuild_pending: bool,
 }
 
 impl Default for PhysicsState {
@@ -87,7 +127,8 @@ impl Default for PhysicsState {
             joints: BTreeMap::new(),
             removed: BTreeMap::new(),
             steps: 0,
-            rebuilt: false,
+            rebuilt: None,
+            rebuild_pending: false,
         }
     }
 }
@@ -130,7 +171,7 @@ impl PhysicsState {
     pub fn entity_of_collider(&self, h: ColliderHandle) -> Option<Entity> {
         match self.world.colliders.get(h) {
             Some(c) => Some(Entity::from_bits(c.user_data as u64)),
-            None => self.removed.get(&h.into_raw_parts()).copied(),
+            None => self.removed.get(&h.into_raw_parts()).map(|r| r.entity),
         }
     }
     /// rapier body handle of an entity, if it has one.
@@ -156,7 +197,7 @@ struct PayloadRef<'a> {
     world: &'a PhysicsWorld,
     bodies: &'a BTreeMap<Entity, BodyEntry>,
     joints: &'a BTreeMap<Entity, JointEntry>,
-    removed: &'a BTreeMap<(u32, u32), Entity>,
+    removed: &'a BTreeMap<(u32, u32), RemovedCollider>,
     steps: u64,
 }
 
@@ -165,7 +206,7 @@ struct Payload {
     world: PhysicsWorld,
     bodies: BTreeMap<Entity, BodyEntry>,
     joints: BTreeMap<Entity, JointEntry>,
-    removed: BTreeMap<(u32, u32), Entity>,
+    removed: BTreeMap<(u32, u32), RemovedCollider>,
     steps: u64,
 }
 
@@ -204,30 +245,50 @@ impl PhysicsState {
                 "physics.World snapshot was written by format {format}/rapier {rapier} (this build: {STATE_FORMAT}/rapier {}); rebuilding the physics world from components",
                 rapier2d::VERSION
             );
-            let mut s = PhysicsState { rebuilt: true, ..Default::default() };
+            let mut s = PhysicsState {
+                rebuilt: Some(RebuildOrigin { format, rapier: rapier.to_string() }),
+                rebuild_pending: true,
+                ..Default::default()
+            };
             s.set_gravity(gravity);
             return Ok(s);
         }
         let p: Payload = postcard::from_bytes(payload).map_err(|e| format!("corrupt physics.World payload: {e}"))?;
-        Ok(PhysicsState { world: p.world, bodies: p.bodies, joints: p.joints, removed: p.removed, steps: p.steps, rebuilt: false })
+        Ok(PhysicsState {
+            world: p.world,
+            bodies: p.bodies,
+            joints: p.joints,
+            removed: p.removed,
+            steps: p.steps,
+            rebuilt: None,
+            rebuild_pending: false,
+        })
+    }
+    /// Envelope versions and payload to write: a world still waiting for its rebuild keeps the
+    /// versions it was written with (and no payload), so it decodes as a rebuild again.
+    fn envelope(&self) -> Result<(u32, String, Vec<u8>), postcard::Error> {
+        match (&self.rebuilt, self.rebuild_pending) {
+            (Some(o), true) => Ok((o.format, o.rapier.clone(), Vec::new())),
+            _ => Ok((STATE_FORMAT, rapier2d::VERSION.into(), self.payload_bytes()?)),
+        }
     }
 }
 
 impl Serialize for PhysicsState {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::Error as _;
-        let payload = self.payload_bytes().map_err(S::Error::custom)?;
+        let (format, rapier, payload) = self.envelope().map_err(S::Error::custom)?;
         if s.is_human_readable() {
             JsonEnvelope {
-                format: STATE_FORMAT,
-                rapier: rapier2d::VERSION.into(),
+                format,
+                rapier,
                 gravity: self.gravity(),
                 bytes: payload.len(),
                 postcard_base64: base64::engine::general_purpose::STANDARD.encode(&payload),
             }
             .serialize(s)
         } else {
-            BinEnvelope { format: STATE_FORMAT, rapier: rapier2d::VERSION.into(), gravity: self.gravity(), payload }.serialize(s)
+            BinEnvelope { format, rapier, gravity: self.gravity(), payload }.serialize(s)
         }
     }
 }
@@ -257,8 +318,13 @@ pub struct PhysicsRuntime {
     pub last_writeback_ms: f64,
     pub last_signals: usize,
     pub total_signals: u64,
-    /// Decoded collider assets by (asset id, generation).
-    pub(crate) asset_cache: BTreeMap<(u64, u64), std::sync::Arc<gv_assets::Collider2D>>,
+    /// Decoded collider assets by asset id: (generation, collider). Only the latest generation
+    /// is kept, so hot reloads do not accumulate copies.
+    pub(crate) asset_cache: BTreeMap<u64, (u64, std::sync::Arc<gv_assets::Collider2D>)>,
+    /// Asset collider builds by entity: (asset id, generation the rapier collider was built from).
+    /// Reporting only (physics.body / physics.stats staleness after a hot reload); not simulation
+    /// state, so it is empty after a restore (unknown until the collider is rebuilt).
+    pub(crate) asset_builds: BTreeMap<gv_core::Entity, (u64, u64)>,
 }
 
 impl PhysicsRuntime {

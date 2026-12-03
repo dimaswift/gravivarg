@@ -22,12 +22,37 @@ pub(crate) fn v2(p: [f32; 2]) -> Vector {
     Vector::new(p[0], p[1])
 }
 
-/// Convex polygon from arbitrary points (hull). Errors on degenerate input.
+/// Unit vector along `v`, or None when `v` is not finite or not longer than `min_len`. Robust
+/// against f32 overflow of x² + y² (e.g. [3e38, 3e38]): such vectors are rescaled by their larger
+/// component first. Ordinary inputs take the plain formula, so their result is bit-identical to it.
+pub(crate) fn unit_dir(v: [f32; 2], min_len: f32) -> Option<Vector> {
+    if !(v[0].is_finite() && v[1].is_finite()) {
+        return None;
+    }
+    let len = (v[0] * v[0] + v[1] * v[1]).sqrt();
+    if len.is_finite() {
+        return (len > min_len).then(|| Vector::new(v[0] / len, v[1] / len));
+    }
+    let m = v[0].abs().max(v[1].abs());
+    let s = [v[0] / m, v[1] / m];
+    let l = (s[0] * s[0] + s[1] * s[1]).sqrt();
+    Some(Vector::new(s[0] / l, s[1] / l))
+}
+
+/// Convex polygon from arbitrary points (hull). Errors on degenerate input. Runs for component
+/// shapes and for decoded `Collider2D` parts (.gvcol from mods, inserted colliders), so it must
+/// never panic: `check_points` rejects what makes parry's hull assert, and a panic that still
+/// happens (native builds unwind) becomes an error instead of killing `physics.sync`.
 fn hull(points: &[[f32; 2]], what: &str) -> Result<SharedShape, String> {
     crate::components::check::check_points(points).map_err(|e| format!("{what}: {e}"))?;
     let pts: Vec<Vector> = points.iter().map(|p| v2(*p)).collect();
-    SharedShape::convex_hull(&pts)
-        .ok_or_else(|| format!("{what}: points are degenerate (all on one line or coincident); give at least 3 non-collinear points"))
+    match std::panic::catch_unwind(|| SharedShape::convex_hull(&pts)) {
+        Ok(Some(s)) => Ok(s),
+        Ok(None) => Err(format!("{what}: points are degenerate (all on one line or coincident); give at least 3 non-collinear points")),
+        Err(_) => {
+            Err(format!("{what}: the convex hull of these points could not be built; give at least 3 well-separated, non-collinear points"))
+        }
+    }
 }
 
 fn parts_shape(parts: &[Vec<[f32; 2]>], what: &str) -> Result<SharedShape, String> {
@@ -62,14 +87,15 @@ pub(crate) fn lookup_asset(world: &World, path: &str) -> Result<Option<Arc<Colli
         return Ok(Some(c));
     }
     let mut rt = world.runtime_mut::<PhysicsRuntime>();
-    if let Some(c) = rt.as_ref().and_then(|rt| rt.asset_cache.get(&(id.0, generation))) {
+    if let Some((_, c)) = rt.as_ref().and_then(|rt| rt.asset_cache.get(&id.0)).filter(|(g, _)| *g == generation) {
         return Ok(Some(c.clone()));
     }
     let bytes =
         assets.bytes(id).ok_or_else(|| format!("asset '{path}' is not a Collider2D (expected a .gvcol file or an inserted collider)"))?;
     let c = Arc::new(gv_assets::decode_collider(&bytes).map_err(|e| format!("asset '{path}': {e}"))?);
     if let Some(rt) = rt.as_mut() {
-        rt.asset_cache.insert((id.0, generation), c.clone());
+        // One decoded copy per asset: a new generation (hot reload) replaces the old one.
+        rt.asset_cache.insert(id.0, (generation, c.clone()));
     }
     Ok(Some(c))
 }
@@ -190,4 +216,29 @@ pub(crate) fn mass_properties(m: &MassProps, unit: Option<MassProperties>) -> Ma
 pub(crate) fn unit_mass_properties(co: &rapier2d::prelude::Collider) -> MassProperties {
     let pose = co.position_wrt_parent().copied().unwrap_or(Pose::IDENTITY);
     co.shape().mass_properties(1.0).transform_by(&pose)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A collider asset that decodes as plain bytes (cooked data under another extension) is
+    /// decoded once per generation, and a hot reload replaces the cached copy instead of adding one.
+    #[test]
+    fn decoded_asset_cache_keeps_one_copy_per_asset() {
+        let mut app = gv_core::App::new();
+        app.add_plugin(gv_assets::AssetsPlugin { roots: vec![] });
+        app.add_plugin(crate::PhysicsPlugin::default());
+        let tri = |s: f32| Collider2D { convex_parts: vec![vec![[0.0, 0.0], [s, 0.0], [0.0, s]]], ..Default::default() };
+        for i in 1..=4 {
+            let bytes = gv_assets::encode_collider(&tri(i as f32));
+            app.world.runtime_mut::<Assets>().unwrap().insert_bytes("test:/tri.col", bytes).unwrap();
+            let a = lookup_asset(&app.world, "test:/tri.col").unwrap().expect("ready");
+            let b = lookup_asset(&app.world, "test:/tri.col").unwrap().expect("ready");
+            assert!(Arc::ptr_eq(&a, &b), "the same generation is decoded once");
+            assert_eq!(a.convex_parts[0][1], [i as f32, 0.0], "the latest generation is used");
+            let rt = app.world.runtime::<PhysicsRuntime>().unwrap();
+            assert_eq!(rt.asset_cache.len(), 1, "one cached copy per asset after {i} loads");
+        }
+    }
 }

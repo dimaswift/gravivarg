@@ -180,3 +180,56 @@ fn demo_behaves() {
     let piston = pos(&app, named(&app, "piston"));
     assert!(piston[0] > 11.6 - 1.3 - 0.05 && piston[0] < 11.6 + 0.1 + 0.05, "piston {piston:?}");
 }
+
+/// A physics.World written by another rapier version / STATE_FORMAT is rebuilt from components
+/// at the next sync. The rebuild is reported (physics.stats.rebuild), bodies with
+/// physics.Velocity keep their velocity, and exporting again before that sync keeps the foreign
+/// envelope (so the next import still rebuilds instead of losing the bodies).
+#[test]
+fn foreign_physics_world_is_rebuilt_and_reported() {
+    let mut app = app();
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();
+    let circle = json!({"circle": {"radius": 0.5}});
+    let tracked = spawn(
+        &mut app,
+        "tracked",
+        json!({"physics.RigidBody": {}, "physics.Velocity": {"linvel": [3.0, 0.0], "angvel": 2.0}, "physics.Collider": {"shape": circle}}),
+    );
+    let plain = spawn(
+        &mut app,
+        "plain",
+        json!({"core.Transform2D": {"pos": [5.0, 0.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": circle}}),
+    );
+    run(&mut app, 1);
+    app.call("physics.set_velocity", json!({"entity": plain, "linvel": [1.0, 0.0]})).unwrap();
+    run(&mut app, 10);
+    let stats = app.call("physics.stats", json!({})).unwrap();
+    assert_eq!(stats["rebuilt_from_components"], json!(false));
+    assert!(stats["rebuild"].is_null(), "{stats}");
+
+    let mut exported = app.call("snapshot.export", json!({"format": "json", "full": true})).unwrap();
+    exported["resources"]["physics.World"]["rapier"] = json!("0.0.0-other");
+    app.call("snapshot.import", json!({"format": "json", "data": exported})).unwrap();
+    let stats = app.call("physics.stats", json!({})).unwrap();
+    assert_eq!(stats["rebuilt_from_components"], json!(true), "{stats}");
+    assert_eq!(stats["rebuild"], json!({"format": gv_physics::STATE_FORMAT, "rapier": "0.0.0-other", "pending": true}));
+    // Not rebuilt yet: a re-export still carries the foreign envelope (and so does a re-import).
+    let again = app.call("snapshot.export", json!({"format": "json", "full": true})).unwrap();
+    assert_eq!(again["resources"]["physics.World"]["rapier"], json!("0.0.0-other"));
+    app.call("snapshot.import", json!({"format": "json", "data": again})).unwrap();
+    assert_eq!(app.call("physics.stats", json!({})).unwrap()["rebuild"]["pending"], json!(true));
+
+    run(&mut app, 1);
+    let stats = app.call("physics.stats", json!({})).unwrap();
+    assert_eq!(stats["rebuild"]["pending"], json!(false), "{stats}");
+    assert_eq!(stats["bodies"], json!(2), "{stats}");
+    let b = app.call("physics.body", json!({"entity": tracked})).unwrap();
+    assert_eq!(b["linvel"], json!([3.0, 0.0]), "physics.Velocity survives the rebuild: {b}");
+    assert_eq!(b["angvel"], json!(2.0), "{b}");
+    // Documented loss: a body without physics.Velocity restarts at rest.
+    let b = app.call("physics.body", json!({"entity": plain})).unwrap();
+    assert_eq!(b["linvel"], json!([0.0, 0.0]), "{b}");
+    // After the rebuild the world is native again: exports carry this build's rapier.
+    let native = app.call("snapshot.export", json!({"format": "json", "full": true})).unwrap();
+    assert_eq!(native["resources"]["physics.World"]["rapier"], json!(rapier2d::VERSION));
+}

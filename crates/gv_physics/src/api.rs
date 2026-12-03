@@ -1,20 +1,22 @@
 //! The `physics.*` API methods (agents over MCP, Lua via `gv.call`, Rust tests via `app.call`).
 //!
 //! - Queries (raycast, query_point, query_aabb, contacts, body, joint, stats, debug_shapes) are
-//!   read-only and deterministic: they test every collider in entity order against its body's
-//!   current pose (no stale broad-phase), ties broken by entity id.
+//!   deterministic: they test every collider in entity order against its body's current pose (no
+//!   stale broad-phase), ties broken by entity id. Between ticks they never sync or change state;
+//!   inside a tick (scripts, game systems) they first apply pending component edits, like the
+//!   mutations do, so what one caller sees never depends on another caller's physics.* calls.
 //! - Mutations (apply_impulse, set_velocity, set_gravity, settings, joint_motor) first run the
 //!   ECS → rapier sync, so they also work on entities spawned earlier in the same tick / control
 //!   batch.
 use crate::{
-    components::{BodyKind, Collider, Joint, JointKind, MotorModel, RigidBody, Velocity, check},
+    components::{BodyKind, Collider, Joint, JointKind, MotorModel, RigidBody, Shape, Velocity, check},
     debug::{self, Outline},
     settings::Settings,
-    shapes::v2,
-    state::{ColState, PhysicsRuntime, PhysicsState},
+    shapes::{unit_dir, v2},
+    state::{BodyEntry, ColState, PhysicsRuntime, PhysicsState},
     sync,
 };
-use gv_core::{ApiError, App, Entity, JsonSchema, Time, World, json, spec};
+use gv_core::{ApiError, App, Entity, JsonSchema, Stage, Time, World, json, spec};
 use rapier2d::parry::bounding_volume::BoundingVolume;
 use rapier2d::prelude as rp;
 use rapier2d::prelude::{Pose, Vector};
@@ -49,7 +51,7 @@ fn require_alive(world: &World, e: Entity) -> Result<(), ApiError> {
 fn no_body(world: &World, e: Entity) -> ApiError {
     if world.has::<RigidBody>(e) || world.has::<Collider>(e) {
         ApiError::bad_state(format!("entity {e} has physics components but its body is not created yet"))
-            .hint("bodies are created by physics.sync at Tick 490: run sim.step {\"frames\": 1} first")
+            .hint("bodies are created by physics.sync at Tick 490: run sim.step {\"ticks\": 1} first (MCP: the step tool)")
     } else {
         ApiError::bad_state(format!("entity {e} has no physics body")).hint(format!(
             "add physics.RigidBody and/or physics.Collider, e.g. entity.set {{\"entity\": \"{e}\", \"components\": {{\"physics.RigidBody\": {{}}, \"physics.Collider\": {{\"shape\": {{\"circle\": {{\"radius\": 0.5}}}}}}}}}}"
@@ -84,6 +86,23 @@ fn p2(v: Vector) -> [f32; 2] {
 fn raw(h: (u32, u32)) -> [u32; 2] {
     [h.0, h.1]
 }
+
+/// Inside a simulation tick (scripts, game systems), apply pending component edits before a
+/// read-only method answers. Mutating methods always sync, so without this a query's result
+/// would depend on whether some earlier, unrelated caller in the same tick happened to call one.
+/// Between ticks (agents, tools) read-only methods never sync and never change state, and
+/// neither do they for read-only callers (a script's top-level code runs again after a restore,
+/// so a sync there would apply edits at a different point than in the uninterrupted run).
+fn sync_if_in_tick(app: &mut App) {
+    if !app.in_read_only_call() && matches!(app.running_stage(), Some(Stage::PreTick | Stage::Tick | Stage::PostTick)) {
+        sync::sync_world(&mut app.world);
+    }
+}
+
+/// Largest gravity component physics.set_gravity accepts (m/s²).
+const MAX_GRAVITY: f32 = 1e6;
+/// Largest |linvel| component (m/s) and |angvel| (rad/s) physics.set_velocity accepts.
+const MAX_SPEED: f32 = 1e6;
 
 /// Sync pending component changes, then return `e`'s body handle (alive + has a body).
 fn synced_body(app: &mut App, e: Entity) -> Result<rp::RigidBodyHandle, ApiError> {
@@ -137,6 +156,43 @@ fn colliders<'a>(st: &'a PhysicsState, f: &'a Filter<'a>) -> impl Iterator<Item 
         let local = co.position_wrt_parent().copied().unwrap_or(Pose::IDENTITY);
         Some((*e, co, *body.position() * local))
     })
+}
+
+const QUARANTINE_HINT: &str = "rapier disabled it because its state became non-finite (huge forces/impulses/velocities, extreme mass or density). Fix the cause, then write any of the entity's physics components (e.g. teleport it via core.Transform2D) to re-enable it";
+
+/// Is the entry's rapier body (or its own collider) disabled? gv_physics never disables
+/// anything, so that means rapier quarantined it: (body, collider).
+fn quarantine_of(st: &PhysicsState, entry: &BodyEntry) -> (bool, bool) {
+    let body = st.world.bodies.get(entry.body).is_some_and(|b| !b.is_enabled());
+    let collider = entry.collider.and_then(|ch| st.world.colliders.get(ch)).is_some_and(|c| !c.is_enabled());
+    (body, collider)
+}
+
+const STALE_HINT: &str = "the asset was reloaded after this collider was built; existing bodies keep the old shape (new spawns get the new one). To rebuild it, remove physics.Collider (entity.remove), step one tick, then set it again (entity.set), or respawn the entity";
+
+/// Provenance of an asset collider: the asset generation it was built from (null when unknown,
+/// e.g. after a restore) vs. the asset's current one. `stale` = a hot reload replaced the asset
+/// after the collider was built (the body keeps the old shape until its collider is rebuilt).
+fn asset_build_info(world: &World, e: Entity, entry: &BodyEntry) -> Option<serde_json::Value> {
+    let Some(Collider { shape: Shape::Asset { path }, .. }) = entry.col.as_ref() else { return None };
+    let id = gv_assets::AssetPath::parse(path).ok()?.id();
+    let current = world.runtime::<gv_assets::Assets>().map(|a| a.generation(id));
+    let built = if entry.col_state == ColState::Ready {
+        world.runtime::<PhysicsRuntime>().and_then(|rt| rt.asset_builds.get(&e).filter(|b| b.0 == id.0).map(|b| b.1))
+    } else {
+        None
+    };
+    let stale = match (built, current) {
+        (Some(b), Some(c)) => Some(b != c),
+        _ => None,
+    };
+    Some(json!({
+        "path": path,
+        "built_generation": built,
+        "current_generation": current,
+        "stale": stale,
+        "hint": (stale == Some(true)).then_some(STALE_HINT),
+    }))
 }
 
 fn check_mask(method: &str, mask: Option<u32>) -> Result<(), ApiError> {
@@ -433,13 +489,12 @@ struct ContactInfo {
 
 fn raycast(app: &mut App, p: RaycastParams) -> Result<RaycastResult, ApiError> {
     check_mask("physics.raycast", p.mask)?;
-    let dir = v2(p.dir);
-    let len = dir.length();
-    if len.is_nan() || len <= 1e-12 {
+    let Some(dir) = unit_dir(p.dir, 1e-12) else {
         return Err(ApiError::invalid(format!("physics.raycast: dir must be a non-zero vector, got {:?}", p.dir))
             .hint("e.g. {\"origin\": [0, 10], \"dir\": [0, -1]} casts straight down"));
-    }
-    let ray = rp::Ray::new(v2(p.origin), dir / len);
+    };
+    let ray = rp::Ray::new(v2(p.origin), dir);
+    sync_if_in_tick(app);
     let st = app.world.resource::<PhysicsState>();
     let f = Filter { mask: p.mask, exclude: &p.exclude, sensors: p.include_sensors };
     let mut hits: Vec<RayHit> = Vec::new();
@@ -466,6 +521,7 @@ fn raycast(app: &mut App, p: RaycastParams) -> Result<RaycastResult, ApiError> {
 
 fn query_point(app: &mut App, p: QueryPointParams) -> Result<QueryResult, ApiError> {
     check_mask("physics.query_point", p.mask)?;
+    sync_if_in_tick(app);
     let st = app.world.resource::<PhysicsState>();
     let f = Filter { mask: p.mask, exclude: &p.exclude, sensors: p.include_sensors };
     let pt = v2(p.point);
@@ -482,6 +538,7 @@ fn query_aabb(app: &mut App, p: QueryAabbParams) -> Result<QueryResult, ApiError
         return Err(ApiError::invalid(format!("physics.query_aabb: min {:?} must be <= max {:?} on both axes", p.min, p.max))
             .hint("min is the lower-left corner, max the upper-right one; swap the values"));
     }
+    sync_if_in_tick(app);
     let st = app.world.resource::<PhysicsState>();
     let f = Filter { mask: p.mask, exclude: &p.exclude, sensors: p.include_sensors };
     let qbox = rp::Aabb::new(v2(p.min), v2(p.max));
@@ -540,6 +597,13 @@ fn set_velocity(app: &mut App, p: SetVelocityParams) -> Result<serde_json::Value
         return Err(ApiError::invalid("physics.set_velocity: give linvel and/or angvel")
             .hint("e.g. {\"entity\": \"3v0\", \"linvel\": [2, 0]}; read the current velocity with physics.body"));
     }
+    if p.linvel.iter().flatten().chain(p.angvel.iter()).any(|v| v.abs() > MAX_SPEED) {
+        return Err(ApiError::invalid(format!(
+            "physics.set_velocity: linvel {:?} / angvel {:?} exceeds {MAX_SPEED:e} (m/s, rad/s)",
+            p.linvel, p.angvel
+        ))
+        .hint("such speeds overflow the solver and rapier disables the body; use realistic values"));
+    }
     let h = synced_body(app, p.entity)?;
     let mut st = app.world.resource_mut::<PhysicsState>();
     {
@@ -570,6 +634,10 @@ fn set_velocity(app: &mut App, p: SetVelocityParams) -> Result<serde_json::Value
 }
 
 fn set_gravity(app: &mut App, p: SetGravityParams) -> Result<serde_json::Value, ApiError> {
+    if p.gravity.iter().any(|g| g.abs() > MAX_GRAVITY) {
+        return Err(ApiError::invalid(format!("physics.set_gravity: gravity {:?} exceeds {MAX_GRAVITY:e} m/s² per component", p.gravity))
+            .hint("Earth gravity is {\"gravity\": [0, -9.81]}; much larger values freeze or explode every body"));
+    }
     let mut st = app.world.resource_mut::<PhysicsState>();
     let previous = st.gravity();
     st.set_gravity(p.gravity);
@@ -664,7 +732,7 @@ fn joint_info(world: &World, j: Entity, spec: &Joint) -> serde_json::Value {
     };
     let error = match entry {
         Some(e) => e.error.clone(),
-        None => Some("not created yet: joints are created by physics.sync at Tick 490 (sim.step {\"frames\": 1})".to_string()),
+        None => Some("not created yet: joints are created by physics.sync at Tick 490 (sim.step {\"ticks\": 1})".to_string()),
     };
     json!({
         "joint": j,
@@ -692,6 +760,7 @@ fn spec_limits(spec: &Joint) -> Option<[f32; 2]> {
 
 fn joint(app: &mut App, p: JointParams) -> Result<serde_json::Value, ApiError> {
     let spec = joint_component(&app.world, p.joint)?;
+    sync_if_in_tick(app);
     Ok(joint_info(&app.world, p.joint, &spec))
 }
 
@@ -749,6 +818,7 @@ fn contacts(app: &mut App, p: ContactsParams) -> Result<serde_json::Value, ApiEr
     if p.limit == 0 {
         return Err(ApiError::invalid("physics.contacts: limit must be >= 1").hint("omit limit for the default (256)"));
     }
+    sync_if_in_tick(app);
     if let Some(e) = p.entity {
         require_alive(&app.world, e)?;
         if app.world.resource::<PhysicsState>().body_handle(e).is_none() {
@@ -794,6 +864,7 @@ fn contacts(app: &mut App, p: ContactsParams) -> Result<serde_json::Value, ApiEr
 
 fn body(app: &mut App, p: BodyParams) -> Result<serde_json::Value, ApiError> {
     require_alive(&app.world, p.entity)?;
+    sync_if_in_tick(app);
     let st = app.world.resource::<PhysicsState>();
     let Some(entry) = st.bodies.get(&p.entity) else {
         drop(st);
@@ -818,7 +889,10 @@ fn body(app: &mut App, p: BodyParams) -> Result<serde_json::Value, ApiError> {
         "sensor": collider.map(|c| c.is_sensor()),
         "aabb": collider.map(|c| { let a = c.compute_aabb(); json!({"min": p2(a.mins), "max": p2(a.maxs)}) }),
         "mass": collider.map(|c| c.mass()),
+        "asset": asset_build_info(&app.world, p.entity, entry),
     });
+    let (q_body, q_col) = quarantine_of(&st, entry);
+    let quarantined = q_body || q_col;
     let joints: Vec<Entity> = st.joints.iter().filter(|(_, j)| j.spec.a == p.entity || j.spec.b == p.entity).map(|(e, _)| *e).collect();
     let rb = entry.rb.clone().unwrap_or(RigidBody { kind: BodyKind::Fixed, ..RigidBody::default() });
     Ok(json!({
@@ -832,6 +906,8 @@ fn body(app: &mut App, p: BodyParams) -> Result<serde_json::Value, ApiError> {
         "angvel": b.angvel(),
         "sleeping": b.is_sleeping(),
         "enabled": b.is_enabled(),
+        "quarantined": quarantined,
+        "quarantine_hint": quarantined.then_some(QUARANTINE_HINT),
         "mass": b.mass(),
         "inertia": mp.principal_inertia(),
         "center_of_mass": p2(b.center_of_mass()),
@@ -850,6 +926,7 @@ fn body(app: &mut App, p: BodyParams) -> Result<serde_json::Value, ApiError> {
 }
 
 fn stats(app: &mut App, _: StatsParams) -> Result<serde_json::Value, ApiError> {
+    sync_if_in_tick(app);
     let dt = app.world.resource::<Time>().dt;
     let st = app.world.resource::<PhysicsState>();
     let mut kinds = [0usize; 4];
@@ -859,11 +936,22 @@ fn stats(app: &mut App, _: StatsParams) -> Result<serde_json::Value, ApiError> {
     let sleeping = st.world.bodies.iter().filter(|(_, b)| b.is_sleeping()).count();
     let mut pending = Vec::new();
     let mut col_errors = Vec::new();
+    let mut quarantined = Vec::new();
+    let mut stale = Vec::new();
     for (e, entry) in &st.bodies {
         match &entry.col_state {
             ColState::Pending(m) => pending.push(json!({"entity": e, "message": m})),
             ColState::Error(m) => col_errors.push(json!({"entity": e, "error": m})),
             _ => {}
+        }
+        let (q_body, q_col) = quarantine_of(&st, entry);
+        if q_body || q_col {
+            quarantined.push(json!({"entity": e, "body": q_body, "collider": q_col}));
+        }
+        if let Some(a) = asset_build_info(&app.world, *e, entry)
+            && a["stale"] == json!(true)
+        {
+            stale.push(json!({"entity": e, "asset": a}));
         }
     }
     let joint_errors: Vec<_> = st.joints.iter().filter_map(|(e, j)| j.error.as_ref().map(|m| json!({"joint": e, "error": m}))).collect();
@@ -897,7 +985,10 @@ fn stats(app: &mut App, _: StatsParams) -> Result<serde_json::Value, ApiError> {
         "pending_colliders": pending,
         "collider_errors": col_errors,
         "joint_errors": joint_errors,
-        "rebuilt_from_components": st.rebuilt,
+        "quarantined": quarantined,
+        "stale_colliders": stale,
+        "rebuilt_from_components": st.rebuilt.is_some(),
+        "rebuild": st.rebuilt.as_ref().map(|o| json!({"format": o.format, "rapier": o.rapier, "pending": st.rebuild_pending})),
         "settings": settings,
         "settings_pending": settings.as_ref().is_some_and(|s| *s != applied),
         "integration": {"applied": applied, "derived": Settings::derived_json(ip)},
@@ -923,6 +1014,7 @@ fn debug_shapes(app: &mut App, p: DebugShapesParams) -> Result<serde_json::Value
     if p.limit == 0 {
         return Err(ApiError::invalid("physics.debug_shapes: limit must be >= 1").hint("omit limit for the default (4096)"));
     }
+    sync_if_in_tick(app);
     let st = app.world.resource::<PhysicsState>();
     let f = Filter { mask: None, exclude: &[], sensors: true };
     let mut shapes = Vec::new();

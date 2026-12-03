@@ -5,7 +5,7 @@ use crate::{
     components::{BodyKind, Collider, Joint, JointKind, MassProps, Motor, MotorModel, RigidBody, Shape, Velocity},
     settings::Settings,
     shapes::{self, Built, v2},
-    state::{BodyEntry, ColState, JointEntry, PhysicsRuntime, PhysicsState},
+    state::{BodyEntry, ColState, JointEntry, PhysicsRuntime, PhysicsState, RemovedCollider},
 };
 use gv_core::{App, Entity, Signal, Time, Transform2D, World, json};
 use rapier2d::prelude as rp;
@@ -63,6 +63,8 @@ pub fn sync_world(world: &mut World) {
     let mut st_ref = world.resource_mut::<PhysicsState>();
     let st = &mut *st_ref;
     apply_settings(st, world);
+    let rebuilding = std::mem::take(&mut st.rebuild_pending);
+    let mut gone = Vec::new();
     {
         let PhysicsState { world: pw, bodies, removed, .. } = &mut *st;
         let mut cx = Ctx { pw, removed };
@@ -76,6 +78,7 @@ pub fn sync_world(world: &mut World) {
             let keep = i < ents.len() && ents[i] == *e;
             if !keep {
                 remove_body(&mut cx, *e, entry);
+                gone.push(*e);
             }
             keep
         });
@@ -83,33 +86,69 @@ pub fn sync_world(world: &mut World) {
         let rbs = world.store::<RigidBody>();
         let cols = world.store::<Collider>();
         let masses = world.store::<MassProps>();
-        let vels = world.store::<Velocity>();
+        let mut vels = world.store_mut::<Velocity>();
         let mut tfs = world.store_mut::<Transform2D>();
-        // Merge-join: `bodies` keys are now a sorted subset of the sorted `ents`.
-        let mut created = Vec::new();
-        let mut existing = bodies.iter_mut().peekable();
+        // Entity order. A new body's entry is recorded right after its rapier body exists (before
+        // its collider is built), so nothing that fails later can leave an untracked rapier body.
         for &e in &ents {
             let rb = rbs.get(e);
             let col = cols.get(e);
             let mass = masses.get(e);
-            let vel = vels.get(e).copied();
-            let entry = existing.next_if(|(k, _)| **k == e).map(|(_, v)| v);
             let Some(tf) = tfs.get_mut(e) else { continue };
-            match entry {
+            let vel = vels.get_mut(e);
+            match bodies.get_mut(&e) {
                 Some(entry) => update_body(&mut cx, world, e, entry, rb, col, mass, tf, vel),
                 None => {
                     if !finite_tf(tf) {
                         log::error!(target: "physics", "entity {e}: core.Transform2D is not finite ({tf:?}); reset to the origin");
                         *tf = Transform2D::default();
                     }
-                    created.push((e, create_body(&mut cx, world, e, rb, col, mass, *tf, vel)));
+                    let entry = new_body(&mut cx, e, rb, *tf, vel);
+                    let entry = bodies.entry(e).or_insert(entry);
+                    build_new_body(&mut cx, world, e, entry, col, mass);
                 }
             }
         }
-        drop(existing);
-        bodies.extend(created);
+        remove_orphan_bodies(&mut cx, bodies);
+        if rebuilding {
+            let still: usize = bodies.values().filter(|b| b.vel.is_none() && rb_or_fixed(b.rb.as_ref()).kind != BodyKind::Fixed).count();
+            log::warn!(
+                target: "physics",
+                "physics.World rebuilt from components: {} bodies recreated at their core.Transform2D; {still} moving bodies without physics.Velocity restart at rest; contacts, sleep and joint warm-start reset",
+                bodies.len()
+            );
+        }
+    }
+    if !gone.is_empty()
+        && let Some(mut rt) = world.runtime_mut::<PhysicsRuntime>()
+    {
+        for e in gone {
+            rt.asset_builds.remove(&e);
+        }
     }
     sync_joints(st, world);
+}
+
+/// Remove rapier bodies that no [`BodyEntry`] owns. None exist in a consistent world; older
+/// builds could leave some behind when shape building panicked mid-sync (they would collide
+/// invisibly and live on in snapshots). Cheap when consistent (one length comparison).
+fn remove_orphan_bodies(cx: &mut Ctx, bodies: &BTreeMap<Entity, BodyEntry>) {
+    if cx.pw.bodies.len() == bodies.len() {
+        return;
+    }
+    let owned: std::collections::BTreeSet<(u32, u32)> = bodies.values().map(|b| b.body.into_raw_parts()).collect();
+    let orphans: Vec<rp::RigidBodyHandle> = cx.pw.bodies.iter().map(|(h, _)| h).filter(|h| !owned.contains(&h.into_raw_parts())).collect();
+    if orphans.is_empty() {
+        return;
+    }
+    log::error!(
+        target: "physics",
+        "removed {} rapier bodies that belonged to no entity (left behind by an earlier failed sync); physics.stats.bodies counts entities again",
+        orphans.len()
+    );
+    for h in orphans {
+        cx.pw.remove_body(h);
+    }
 }
 
 /// `physics.Settings` → rapier `IntegrationParameters`, whenever they differ (first sync, after an
@@ -129,27 +168,25 @@ fn apply_settings(st: &mut PhysicsState, world: &World) {
 /// updated in place).
 struct Ctx<'a> {
     pw: &'a mut rp::PhysicsWorld,
-    removed: &'a mut BTreeMap<(u32, u32), Entity>,
+    removed: &'a mut BTreeMap<(u32, u32), RemovedCollider>,
+}
+
+/// Does this collider send signals (`physics.Collider.signals`)? Read before it is removed.
+fn collider_signals(pw: &rp::PhysicsWorld, ch: rp::ColliderHandle) -> bool {
+    pw.colliders.get(ch).is_none_or(|co| co.active_events().contains(rp::ActiveEvents::COLLISION_EVENTS))
 }
 
 fn remove_body(cx: &mut Ctx, e: Entity, entry: &BodyEntry) {
     if let Some(ch) = entry.collider {
-        cx.removed.insert(ch.into_raw_parts(), e);
+        let signals = collider_signals(cx.pw, ch);
+        cx.removed.insert(ch.into_raw_parts(), RemovedCollider { entity: e, signals });
     }
     cx.pw.remove_body(entry.body);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn create_body(
-    cx: &mut Ctx,
-    world: &World,
-    e: Entity,
-    rb: Option<&RigidBody>,
-    col: Option<&Collider>,
-    mass: Option<&MassProps>,
-    tf: Transform2D,
-    vel: Option<Velocity>,
-) -> BodyEntry {
+/// Insert the rapier body of a new entry (no collider yet; see [`build_new_body`]). A fixed body
+/// does not move, so its `physics.Velocity` (if any) is zeroed like rapier's.
+fn new_body(cx: &mut Ctx, e: Entity, rb: Option<&RigidBody>, tf: Transform2D, vel: Option<&mut Velocity>) -> BodyEntry {
     let spec = rb_or_fixed(rb);
     let mut b = rp::RigidBodyBuilder::new(body_type(spec.kind))
         .pose(pose_of(&tf))
@@ -162,18 +199,28 @@ fn create_body(
     if spec.lock_rotation {
         b = b.lock_rotations();
     }
-    if let (Some(v), false) = (vel, spec.kind == BodyKind::Fixed) {
-        b = b.linvel(v2(v.linvel)).angvel(v.angvel);
-    }
+    let vel = match vel {
+        Some(v) if spec.kind == BodyKind::Fixed => {
+            *v = Velocity::default();
+            Some(*v)
+        }
+        Some(v) => {
+            b = b.linvel(v2(v.linvel)).angvel(v.angvel);
+            Some(*v)
+        }
+        None => None,
+    };
     let h = cx.pw.insert_body(b);
     let angle = cx.pw.bodies[h].rotation().angle();
-    let mut entry =
-        BodyEntry { body: h, collider: None, rb: rb.cloned(), col: None, col_state: ColState::None, mass: None, pose: tf, angle, vel };
-    let changed = sync_collider(cx, world, e, &mut entry, col, mass);
+    BodyEntry { body: h, collider: None, rb: rb.cloned(), col: None, col_state: ColState::None, mass: None, pose: tf, angle, vel }
+}
+
+/// Collider and mass of a body just inserted by [`new_body`].
+fn build_new_body(cx: &mut Ctx, world: &World, e: Entity, entry: &mut BodyEntry, col: Option<&Collider>, mass: Option<&MassProps>) {
+    let changed = sync_collider(cx, world, e, entry, col, mass);
     if changed || mass.is_some() {
-        apply_mass(cx, &mut entry, mass);
+        apply_mass(cx, entry, mass);
     }
-    entry
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -186,13 +233,23 @@ fn update_body(
     col: Option<&Collider>,
     mass: Option<&MassProps>,
     tf: &mut Transform2D,
-    vel: Option<Velocity>,
+    mut vel: Option<&mut Velocity>,
 ) {
+    // Any external edit of the entity's physics components (re-enables a quarantined body).
+    let mut edited = false;
     // RigidBody fields.
     if entry.rb.as_ref() != rb {
         let (old, new) = (rb_or_fixed(entry.rb.as_ref()), rb_or_fixed(rb));
         apply_rb_changes(&mut cx.pw.bodies[entry.body], &old, &new);
         entry.rb = rb.cloned();
+        edited = true;
+        if new.kind == BodyKind::Fixed && old.kind != BodyKind::Fixed {
+            // rapier zeroed the velocity and write-back skips fixed bodies: zero the component too.
+            if let Some(v) = vel.as_deref_mut() {
+                *v = Velocity::default();
+                entry.vel = Some(*v);
+            }
+        }
     }
     // Collider (shape/material) and mass.
     // Asset shapes are retried while loading or failed (the asset may be inserted later).
@@ -201,9 +258,18 @@ fn update_body(
         (ColState::Error(_), Some(c)) => matches!(c.shape, Shape::Asset { .. }),
         _ => false,
     };
-    let shape_changed = if entry.col.as_ref() != col || retry { sync_collider(cx, world, e, entry, col, mass) } else { false };
+    let col_edited = entry.col.as_ref() != col;
+    edited |= col_edited;
+    let shape_changed = if col_edited || retry { sync_collider(cx, world, e, entry, col, mass) } else { false };
     if shape_changed || entry.mass.as_ref() != mass {
+        edited |= entry.mass.as_ref() != mass;
+        let h = entry.body;
+        let com = |pw: &rp::PhysicsWorld| pw.bodies[h].mass_properties().local_mprops.local_com;
+        let before = com(cx.pw);
         apply_mass(cx, entry, mass);
+        if com(cx.pw) != before {
+            refresh_contacts(cx, entry);
+        }
     }
     // External write of core.Transform2D = teleport.
     if *tf != entry.pose {
@@ -220,10 +286,11 @@ fn update_body(
             }
             entry.pose = *tf;
             entry.angle = pose.rotation.angle();
+            edited = true;
         }
     }
     // External write of physics.Velocity.
-    match (vel, entry.vel) {
+    match (vel.map(|v| *v), entry.vel) {
         (Some(v), prev) if Some(v) != prev => {
             let body = &mut cx.pw.bodies[entry.body];
             if !body.is_fixed() {
@@ -231,10 +298,51 @@ fn update_body(
                 body.set_angvel(v.angvel, true);
             }
             entry.vel = Some(v);
+            edited = true;
         }
         (None, Some(_)) => entry.vel = None,
         _ => {}
     }
+    if edited {
+        recover_quarantined(cx, e, entry);
+    }
+}
+
+/// rapier freezes recycled contacts' solver arms (contact point relative to the centre of mass)
+/// and treats a mass-property change as safe for recycling, so a resting body would keep its old
+/// centre of mass in every contact. Re-setting the collider's parent pose forces a full
+/// narrow-phase update of its pairs.
+fn refresh_contacts(cx: &mut Ctx, entry: &BodyEntry) {
+    if let Some(co) = entry.collider.and_then(|ch| cx.pw.colliders.get_mut(ch))
+        && let Some(p) = co.position_wrt_parent().copied()
+    {
+        co.set_position_wrt_parent(p);
+    }
+}
+
+/// rapier disables a body (or collider) whose state became non-finite ("quarantine") and never
+/// re-enables it. gv_physics never disables anything itself, so a disabled body/collider is a
+/// quarantined one: an external edit of the entity's physics components re-enables it (at its
+/// last finite pose). If its state is still invalid, rapier quarantines it again next step.
+fn recover_quarantined(cx: &mut Ctx, e: Entity, entry: &BodyEntry) {
+    let col_off = entry.collider.and_then(|ch| cx.pw.colliders.get(ch)).is_some_and(|co| !co.is_enabled());
+    let body = &mut cx.pw.bodies[entry.body];
+    if body.is_enabled() && !col_off {
+        return;
+    }
+    if !body.position().is_finite() {
+        let pose = pose_of(&entry.pose);
+        if body.body_type() == rp::RigidBodyType::KinematicPositionBased {
+            body.set_next_kinematic_position(pose);
+        }
+        body.set_position(pose, false);
+    }
+    body.set_enabled(true);
+    body.wake_up(true);
+    if let Some(co) = entry.collider.and_then(|ch| cx.pw.colliders.get_mut(ch)) {
+        co.set_enabled(true);
+    }
+    log::info!(target: "physics", "entity {e}: re-enabled after rapier quarantined it (non-finite state); it is disabled again if the state is still invalid");
 }
 
 fn apply_rb_changes(b: &mut rp::RigidBody, old: &RigidBody, new: &RigidBody) {
@@ -276,6 +384,7 @@ fn sync_collider(cx: &mut Ctx, world: &World, e: Entity, entry: &mut BodyEntry, 
         let had = entry.collider.take();
         if let Some(ch) = had {
             remove_collider(cx, ch, e);
+            note_asset_build(world, e, None);
         }
         entry.col = None;
         entry.col_state = ColState::None;
@@ -296,7 +405,9 @@ fn sync_collider(cx: &mut Ctx, world: &World, e: Entity, entry: &mut BodyEntry, 
         }
         return false;
     }
-    match shapes::build_shape(world, &c.shape) {
+    let built = shapes::build_shape(world, &c.shape);
+    note_asset_build(world, e, matches!(built, Built::Ready(_)).then_some(&c.shape));
+    match built {
         Built::Ready(shape) => {
             if let Some(ch) = entry.collider.take() {
                 remove_collider(cx, ch, e);
@@ -333,8 +444,31 @@ fn sync_collider(cx: &mut Ctx, world: &World, e: Entity, entry: &mut BodyEntry, 
 }
 
 fn remove_collider(cx: &mut Ctx, ch: rp::ColliderHandle, e: Entity) {
-    cx.removed.insert(ch.into_raw_parts(), e);
+    let signals = collider_signals(cx.pw, ch);
+    cx.removed.insert(ch.into_raw_parts(), RemovedCollider { entity: e, signals });
     cx.pw.remove_collider(ch);
+}
+
+/// Remember which asset generation an asset collider was built from (`shape` = the shape just
+/// built, None = no asset collider now). Reporting only (stale colliders after a hot reload);
+/// never read by the simulation.
+fn note_asset_build(world: &World, e: Entity, shape: Option<&Shape>) {
+    let build = match shape {
+        Some(Shape::Asset { path }) => gv_assets::AssetPath::parse(path).ok().map(|p| {
+            let id = p.id();
+            (id.0, world.runtime::<gv_assets::Assets>().map_or(0, |a| a.generation(id)))
+        }),
+        _ => None,
+    };
+    let Some(mut rt) = world.runtime_mut::<PhysicsRuntime>() else { return };
+    match build {
+        Some(b) => {
+            rt.asset_builds.insert(e, b);
+        }
+        None => {
+            rt.asset_builds.remove(&e);
+        }
+    }
 }
 
 /// Apply (or clear) MassProps and recompute the body's mass from its collider.
@@ -394,11 +528,9 @@ pub(crate) fn build_joint(spec: &Joint, entity_bits: u64) -> Result<rp::GenericJ
             g
         }
         JointKind::Prismatic { axis, anchor_a, anchor_b, limits, motor } => {
-            let len = (axis[0] * axis[0] + axis[1] * axis[1]).sqrt();
-            if len.is_nan() || len <= 1e-6 {
+            let Some(a) = shapes::unit_dir(*axis, 1e-6) else {
                 return Err(format!("prismatic axis must be a non-zero direction, got {axis:?}"));
-            }
-            let a = Vector::new(axis[0] / len, axis[1] / len);
+            };
             let mut j = rp::PrismaticJointBuilder::new(a).local_anchor1(v2(*anchor_a)).local_anchor2(v2(*anchor_b));
             if let Some(l) = limits {
                 j = j.limits(*l);
@@ -557,8 +689,12 @@ pub(crate) fn contact_info(
     Some(([p.x, p.y], [normal.x, normal.y], pair.total_impulse_magnitude(), n))
 }
 
-fn wants_signals(pw: &rp::PhysicsWorld, c: rp::ColliderHandle) -> bool {
-    pw.colliders.get(c).is_none_or(|co| co.active_events().contains(rp::ActiveEvents::COLLISION_EVENTS))
+/// `physics.Collider.signals` of a live collider, or of one removed since the last step.
+fn wants_signals(st: &PhysicsState, c: rp::ColliderHandle) -> bool {
+    match st.world.colliders.get(c) {
+        Some(co) => co.active_events().contains(rp::ActiveEvents::COLLISION_EVENTS),
+        None => st.removed.get(&c.into_raw_parts()).is_none_or(|r| r.signals),
+    }
 }
 
 /// Turn raw rapier events into signals for both entities, in a canonical order (sorted by the
@@ -589,7 +725,7 @@ fn make_signals(st: &PhysicsState, raw: Vec<RawEvent>, alive: impl Fn(Entity) ->
             None => (serde_json::Value::Null, None, 0.0),
         };
         for (me, other, c, flip) in [(e1, e2, r.c1, false), (e2, e1, r.c2, true)] {
-            if !alive(me) || !wants_signals(&st.world, c) {
+            if !alive(me) || !wants_signals(st, c) {
                 continue;
             }
             let n = normal.map(|n| if flip { json!([-n[0], -n[1]]) } else { json!(n) }).unwrap_or(serde_json::Value::Null);
@@ -619,14 +755,21 @@ pub fn step(app: &mut App) {
         st.steps += 1;
         let raw = collector.0.into_inner().unwrap_or_else(|p| p.into_inner());
         let sigs = make_signals(&st, raw, |e| app.world.is_alive(e));
-        let q: Vec<Entity> = st.world.quarantine().bodies().iter().filter_map(|h| st.entity_of_body(*h)).collect();
+        let quarantine = st.world.quarantine();
+        let mut q: Vec<Entity> = quarantine.bodies().iter().filter_map(|h| st.entity_of_body(*h)).collect();
+        q.extend(quarantine.colliders().iter().filter_map(|h| st.entity_of_collider(*h)));
+        q.sort_unstable();
+        q.dedup();
         st.removed.clear();
         let counts =
             (st.world.bodies.len(), st.world.colliders.len(), st.world.impulse_joints.len(), st.world.islands.active_bodies().count());
         (sigs, q, counts)
     };
     if !quarantined.is_empty() {
-        log::error!(target: "physics", "bodies of entities {quarantined:?} reached non-finite state and were disabled by rapier (check forces/impulses/teleports)");
+        log::error!(
+            target: "physics",
+            "bodies/colliders of entities {quarantined:?} reached a non-finite state and were disabled by rapier (quarantine; physics.stats.quarantined lists them). Fix the cause (huge forces, impulses or velocities, extreme mass or density), then write any of the entity's physics components (e.g. teleport it via core.Transform2D) to re-enable it"
+        );
     }
     let ms = (gv_core::perf::now() - t0) * 1000.0;
     let n = signals.len();
@@ -655,7 +798,8 @@ pub fn writeback(world: &World) {
     let mut vels = world.store_mut::<Velocity>();
     for (e, entry) in bodies.iter_mut() {
         let Some(b) = pw.bodies.get(entry.body) else { continue };
-        if b.is_fixed() {
+        // A body rapier quarantined may hold a non-finite pose: keep the last finite one.
+        if b.is_fixed() || !b.position().is_finite() {
             continue;
         }
         let t = b.translation();
