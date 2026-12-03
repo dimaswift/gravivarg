@@ -202,6 +202,16 @@ golden hash.
 
 Example scripts used by the tests: `packages/core/scripts/{spinner,echo,wanderer,main}.lua`.
 
+`packages/core/scripts/motor_reverser.lua` drives the start scene's machine (physics.md
+"Showcase"). It sits on a `physics.Joint` entity and works only through the API:
+
+- every `period` ticks it calls `gv.call("physics.joint_motor", {joint = self.entity,
+  target_vel = dir * speed})`;
+- it sends the `hum` and `reverse` signals that the entity's `audio.Emitter` plays;
+- its state (`dir`, `ticks`, `reversals`) is kept in `vars`, so snapshots continue exactly.
+
+`apps/gravivarg/tests/showcase.rs` checks the reversal count and direction through `entity.get`.
+
 ## Limits and known gaps
 
 - `script.reload` recompiles from the bytes gv_assets holds; with the current gv_assets stub

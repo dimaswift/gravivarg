@@ -377,7 +377,15 @@ Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --noc
       {resources}` round trip;
     - prefab vars, placement and nesting;
     - in-tick rules;
-    - `scene.list`, and the start scene with and without `test_mod`;
+    - `scene.list`;
+    - prefab overrides with and without `test_mod`, using a plain test scene (core components
+      and core prefabs only; the former start scene);
+    - the repo start scene, the mechanical showcase:
+      - it parses, and sets `physics.Settings.length_unit` 0.05;
+      - every prefab it uses resolves to `core:/prefabs/parts/`;
+      - without the physics plugin its load fails atomically on `physics.Settings`;
+      - the machine itself is tested in `apps/gravivarg/tests/showcase.rs`, see physics.md
+        "Showcase";
     - the golden hash.
   - **`tests/web.rs`** (wasm only): the fetch backend through `gv_io.js`, covering async
     mounting through `index.json`, GVPK range reads, the gate, pending scene loads and a

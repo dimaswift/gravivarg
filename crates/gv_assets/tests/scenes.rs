@@ -391,17 +391,34 @@ fn prefab_vars_placement_and_nesting() {
     assert_eq!(app.world.entity_count(), count);
 }
 
+/// The former start scene (core components and core prefabs only), now test content: the repo
+/// start scene is the mechanical showcase, which needs the physics/render/audio/script plugins.
+const PLAIN_SCENE: &str = r#"{"format": "gv-scene/1", "entities": [
+  {"name": "origin", "components": {"core.Transform2D": {"pos": [0.0, 0.0]}}},
+  {"prefab": "/prefabs/marker.prefab.json", "name": "left", "vars": {"x": -4.0, "y": 0.5}},
+  {"prefab": "/prefabs/marker.prefab.json", "name": "right", "vars": {"x": 4.0, "y": 0.5}},
+  {"prefab": "/prefabs/marker.prefab.json", "name": "top", "vars": {"y": 3.0}, "components": {"core.Transform2D": {"rot": 0.25}}},
+  {"prefab": "/prefabs/pair.prefab.json", "vars": {"label": "pair", "gap": 2.0}}]}"#;
+
+/// The repo packages plus an "extra" package with `/scenes/plain.scene.json`.
+fn plain_roots(name: &str) -> Vec<std::path::PathBuf> {
+    let root = tmp_dir(name);
+    let d = package(&root, "extra", "1.0.0", "[dependencies]\ncore = \"*\"\n");
+    write(&d, "scenes/plain.scene.json", PLAIN_SCENE);
+    vec![repo_packages(), root]
+}
+
 #[test]
 fn prefabs_spawn_inside_ticks_scenes_do_not() {
-    let mut app = app_with(vec![repo_packages()]);
+    let mut app = app_with(plain_roots("in_tick"));
     let results: Rc<RefCell<Vec<Result<Value, gv_core::ApiError>>>> = Rc::default();
     let out = results.clone();
     app.add_system(Stage::Tick, "test.spawner", 100, move |app| {
         if app.world.tick == 2 {
             out.borrow_mut()
                 .push(app.call("scene.spawn", json!({"prefab": "/prefabs/marker.prefab.json", "vars": {"label": "from_tick"}})));
-            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/sandbox.scene.json"})));
-            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/sandbox.scene.json", "clear": true})));
+            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/plain.scene.json"})));
+            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/plain.scene.json", "clear": true})));
             out.borrow_mut().push(app.call("assets.enable_package", json!({"id": "test_mod"})));
         }
     });
@@ -417,12 +434,12 @@ fn prefabs_spawn_inside_ticks_scenes_do_not() {
     find(&app, "from_tick");
 
     // Once requested (loaded) outside the tick, a scene can be instantiated from inside one.
-    app.call("assets.request", json!({"path": "/scenes/sandbox.scene.json", "priority": "critical", "wait": true})).unwrap();
+    app.call("assets.request", json!({"path": "/scenes/plain.scene.json", "priority": "critical", "wait": true})).unwrap();
     results.borrow_mut().clear();
     let out = results.clone();
     app.add_system(Stage::Tick, "test.loader", 100, move |app| {
         if app.world.tick == 5 {
-            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/sandbox.scene.json"})));
+            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/plain.scene.json"})));
         }
     });
     app.step(2);
@@ -502,16 +519,39 @@ fn golden_scene_state_hash_matches_across_platforms() {
 }
 const GOLDEN: &str = "e53979676a93ae4a";
 
+/// The repo start scene (the mechanical showcase) is valid data: it parses, sets physics.Settings,
+/// and every prefab it uses resolves. Without the physics plugin its load fails atomically.
+/// (apps/gravivarg/tests/showcase.rs runs it as a machine.)
 #[test]
-fn repo_start_scene_loads() {
+fn repo_start_scene_is_valid_and_needs_its_plugins() {
     let mut app = app_with(vec![repo_packages()]);
     let start = app.world.runtime::<gv_assets::Assets>().unwrap().start_scene().unwrap();
-    let r = app.call("scene.load", json!({"path": start})).unwrap();
+    assert_eq!(start, "core:/scenes/sandbox.scene.json");
+    let text = std::fs::read_to_string(repo_packages().join("core/scenes/sandbox.scene.json")).unwrap();
+    let scene: gv_assets::scene::SceneFile = serde_json::from_str(&text).unwrap();
+    assert_eq!(scene.resources["physics.Settings"]["length_unit"], json!(0.05), "centimetre parts");
+    let prefabs: Vec<&String> = scene.entities.iter().filter_map(|e| e.prefab.as_ref()).collect();
+    assert!(prefabs.len() >= 5, "{prefabs:?}");
+    for p in prefabs {
+        let info = app.call("assets.info", json!({"path": p})).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(info["resolution"]["canonical"].as_str().unwrap().starts_with("core:/prefabs/parts/"), "{info:#}");
+    }
+    let count = app.world.entity_count();
+    let e = app.call("scene.load", json!({"path": start})).unwrap_err();
+    assert_eq!(e.code, codes::INVALID_PARAMS);
+    assert!(e.message.contains("physics.Settings"), "resources are checked first: {e:?}");
+    assert_eq!(app.world.entity_count(), count);
+}
+
+#[test]
+fn overridden_prefabs_apply_to_scenes() {
+    let mut app = app_with(plain_roots("overrides"));
+    let r = app.call("scene.load", json!({"path": "/scenes/plain.scene.json"})).unwrap();
     assert_eq!(r["count"], 6, "{r:#}");
     assert!(near(pos(&app, "pair_end"), [2.0, 0.0]));
     // With test_mod enabled the same scene picks up the overridden prefabs.
     app.call("assets.enable_package", json!({"id": "test_mod"})).unwrap();
-    let r = app.call("scene.load", json!({"path": "/scenes/sandbox.scene.json", "clear": true})).unwrap();
+    let r = app.call("scene.load", json!({"path": "/scenes/plain.scene.json", "clear": true})).unwrap();
     assert_eq!(r["cleared"], 6);
     assert!(near(pos(&app, "pair_end"), [2.0, 0.0]), "gap var given explicitly");
     assert!((app.world.get::<Transform2D>(find(&app, "left")).unwrap().rot - 0.1).abs() < 1e-7, "test_mod marker tilts");
