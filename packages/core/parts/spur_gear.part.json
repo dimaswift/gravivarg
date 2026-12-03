@@ -1,0 +1,100 @@
+{
+  "name": "spur_gear",
+  "mesh": "core:/meshes/spur_gear.gvmesh",
+  "collider": "core:/colliders/spur_gear.gvcol",
+  "mass": 0.055382054,
+  "center_of_mass": [
+    0.0,
+    0.0
+  ],
+  "inertia": 0.00001165969,
+  "anchors": {
+    "bore": [
+      0.0,
+      0.0
+    ]
+  },
+  "source": {
+    "bodies": [
+      "Gear"
+    ],
+    "cli_key": "42b8b53c02d087a850ffd323565a2cd31a5a0e9837f134acb0f210b241c25ca4",
+    "collider_layer": 1,
+    "collider_sha256": "3d503dd022f9e92e650abfcc2a399bc8cfa3ef277f67978326a37fd57dd6b929",
+    "converter": "gv_cook-converter/2",
+    "cook_hash": "e2aecba1825567f0e3d36d07ba62407360534073f83330c18b2e867e12090447",
+    "cook_toml": "core:/src/parts/spur_gear.cook.toml",
+    "density_kg_m3": 7849.999999999999,
+    "design": "core:/src/parts/spur_gear.sc",
+    "design_sha256": "8eb2d6d3128932293860e9964bc18ce3ca051b23ae0987c86a1fc4c1748381f5",
+    "gv_cook": "0.1.0",
+    "mass_source": "cad_exact",
+    "material_params": {
+      "pm/steel_brushed": {
+        "base_color": [
+          0.43415363617474895,
+          0.45641102318040466,
+          0.4910208498478356,
+          1.0
+        ],
+        "metallic": 0.9,
+        "roughness": 0.35
+      }
+    },
+    "materials": [
+      "pm/steel_brushed"
+    ],
+    "mesh_sha256": "0f3123ce25f89d7fbef1fced98cb9e9aef9b0ceefa982ee721be8154b97a569a",
+    "parameters": {
+      "N": {
+        "unit": "",
+        "value": 20.0
+      },
+      "T": {
+        "unit": "mm",
+        "value": 6.0
+      },
+      "alpha": {
+        "unit": "",
+        "value": 0.349065850399
+      },
+      "bore_d": {
+        "unit": "mm",
+        "value": 8.0
+      },
+      "module": {
+        "unit": "mm",
+        "value": 2.0
+      },
+      "phi": {
+        "unit": "",
+        "value": 0.0636354324724
+      },
+      "ra": {
+        "unit": "mm",
+        "value": 22.0
+      },
+      "rb": {
+        "unit": "mm",
+        "value": 18.7938524157
+      },
+      "rf": {
+        "unit": "mm",
+        "value": 17.5
+      },
+      "rp": {
+        "unit": "mm",
+        "value": 20.0
+      },
+      "te": {
+        "unit": "",
+        "value": 0.705476649733
+      }
+    },
+    "params": {},
+    "quality": "standard",
+    "solidcraft": "0.48.1",
+    "variant": null,
+    "volume_m3": 7.0550385440298616e-6
+  }
+}

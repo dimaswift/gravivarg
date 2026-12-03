@@ -6,7 +6,24 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+# Native-only tooling (never built for wasm): C/C++ deps (meshoptimizer) are fine here.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "gv_cook"
+path = "src/main.rs"
+
 [dependencies]
 gv_assets.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
+png.workspace = true
+# Exact 2D booleans (silhouette union) and constrained Delaunay → convex polygons (holes kept).
+i_overlay = "9.2.1"
+i_triangle = "0.51.0"
+# Render-mesh LODs, vertex cache/fetch optimisation.
+meshopt = "0.7.0"
+# Content hashes for the cook cache and `gv_cook check`.
+sha2 = "0.11.3"

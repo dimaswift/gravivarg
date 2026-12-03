@@ -1,0 +1,16 @@
+{"commands":[
+ {"command":"parameters.add","params":{"name":"n","expression":"7","unit":"","comment":"number of holes (>= 2)"}},
+ {"command":"parameters.add","params":{"name":"p","expression":"10 mm","comment":"hole pitch (centre to centre)"}},
+ {"command":"parameters.add","params":{"name":"W","expression":"10 mm","comment":"beam width (CAD Z = game up); the ends are round with radius W/2"}},
+ {"command":"parameters.add","params":{"name":"T","expression":"3 mm","comment":"thickness (CAD Y = game depth, centred on Y 0)"}},
+ {"command":"parameters.add","params":{"name":"hole_d","expression":"4.2 mm","comment":"hole diameter (anchors hole.0 .. hole.<n-1>, left to right)"}},
+ {"command":"parameters.add","params":{"name":"half","expression":"(n - 1) * p / 2","comment":"x of the outermost hole centres"}},
+ {"command":"solid.box","params":{"length":"2 * half","width":"T","height":"W","center":[0,0,0],"name":"Web","body_name":"Beam"}},
+ {"command":"solid.cylinder","params":{"radius":"W / 2","height":"T","base":["-half","-T / 2",0],"axis":[0,1,0],"operation":"join","targets":["Beam"],"name":"EndLeft"}},
+ {"command":"solid.cylinder","params":{"radius":"W / 2","height":"T","base":["half","-T / 2",0],"axis":[0,1,0],"operation":"join","targets":["Beam"],"name":"EndRight"}},
+ {"command":"solid.cylinder","params":{"diameter":"hole_d","height":"T + 2 mm","base":["-half","-(T / 2 + 1 mm)",0],"axis":[0,1,0],"operation":"cut","targets":["Beam"],"name":"hole"}},
+ {"command":"solid.pattern.rectangular","params":{"features":["hole"],"dir1":[1,0,0],"count1":"n","spacing1":"p","name":"holes"}},
+ {"command":"material.assign","params":{"bodies":["Beam"],"material":"Aluminum"}},
+ {"command":"appearance.assign","params":{"bodies":["Beam"],"color":"#c9ccd1","name":"pm/aluminum_anodized","pbr":{"metallic":0.85,"roughness":0.4,"dielectric_ior":1.5}}},
+ {"command":"inspect.measure","params":{}}
+]}

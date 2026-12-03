@@ -1,0 +1,14 @@
+# Involute spur gear: module 2 mm, 20 teeth, 6 mm face width, 8 mm axle bore.
+# Design: spur_gear.sc (rebuild it with spur_gear.build.json). Parameters: N, module, T, bore_d.
+# Gears mesh when they share `module`; centre distance = module * (N1 + N2) / 2.
+# Mass comes from the CAD material (Steel) via SolidCraft's exact mass properties.
+bodies = ["Gear"]
+
+[anchors]
+auto = "features" # the bore cut → anchor "bore" at the gear centre
+
+[variants.spur_gear_z12]
+params = { N = 12 }
+
+[variants.spur_gear_z32]
+params = { N = 32 }

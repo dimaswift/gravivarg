@@ -1,0 +1,10 @@
+# Crank / lever: Ø6.2 pivot hole at the origin, Ø4.2 crank-pin hole at L = 40 mm, tapered web
+# with a lightening slot, 4 mm thick. Design: crank_arm.sc (rebuild: crank_arm.build.json).
+# Parameters: L, R1, R2 (boss radii), d1, d2 (hole diameters), ws (slot width), T.
+bodies = ["Crank"]
+
+[anchors]
+auto = "features" # the "pivot" and "crank_pin" cuts → anchors "pivot" and "crank_pin"
+
+[anchors.points]
+tip = [46.0, 0.0] # mm, engine XY: outer end of the pin boss (L + R2)

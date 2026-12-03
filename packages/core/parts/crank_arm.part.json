@@ -1,0 +1,100 @@
+{
+  "name": "crank_arm",
+  "mesh": "core:/meshes/crank_arm.gvmesh",
+  "collider": "core:/colliders/crank_arm.gvcol",
+  "mass": 0.020751003,
+  "center_of_mass": [
+    0.016441347,
+    0.0
+  ],
+  "inertia": 0.0000052647333,
+  "anchors": {
+    "crank_pin": [
+      0.04,
+      0.0
+    ],
+    "pivot": [
+      0.0,
+      0.0
+    ],
+    "tip": [
+      0.046,
+      0.0
+    ]
+  },
+  "source": {
+    "bodies": [
+      "Crank"
+    ],
+    "cli_key": "4d33348177b323c2d0e111f47717e7640194f9c74d3e74d30babc6966158d9e0",
+    "collider_layer": 1,
+    "collider_sha256": "f52bfc3a7a7f3b3d09f64ca69e35dec2201ee3006060f24862e35c8798bd5634",
+    "converter": "gv_cook-converter/2",
+    "cook_hash": "6d7748f36bf219aff4a9e5f51a968f01601042d4540bef7a84183630a9a27d63",
+    "cook_toml": "core:/src/parts/crank_arm.cook.toml",
+    "density_kg_m3": 7850.0,
+    "design": "core:/src/parts/crank_arm.sc",
+    "design_sha256": "677d29bccd85b187e751a1024538fa9930bcedd3ec220653f3f6ec39cea84069",
+    "gv_cook": "0.1.0",
+    "mass_source": "cad_exact",
+    "material_params": {
+      "pm/steel_painted": {
+        "base_color": [
+          0.046665086336880095,
+          0.06124605423161761,
+          0.0822827071298148,
+          1.0
+        ],
+        "metallic": 0.3,
+        "roughness": 0.55
+      }
+    },
+    "materials": [
+      "pm/steel_painted"
+    ],
+    "mesh_sha256": "d71e64c34117ba2662a276633fa53c466294394038d52c523e3ff24a338e4035",
+    "parameters": {
+      "L": {
+        "unit": "mm",
+        "value": 40.0
+      },
+      "R1": {
+        "unit": "mm",
+        "value": 9.0
+      },
+      "R2": {
+        "unit": "mm",
+        "value": 6.0
+      },
+      "T": {
+        "unit": "mm",
+        "value": 4.0
+      },
+      "c": {
+        "unit": "",
+        "value": 0.997183533759
+      },
+      "d1": {
+        "unit": "mm",
+        "value": 6.2
+      },
+      "d2": {
+        "unit": "mm",
+        "value": 4.2
+      },
+      "s": {
+        "unit": "",
+        "value": 0.075
+      },
+      "ws": {
+        "unit": "mm",
+        "value": 4.0
+      }
+    },
+    "params": {},
+    "quality": "standard",
+    "solidcraft": "0.48.1",
+    "variant": null,
+    "volume_m3": 2.6434398518845643e-6
+  }
+}

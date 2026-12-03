@@ -1,0 +1,102 @@
+{
+  "name": "spur_gear_z12",
+  "mesh": "core:/meshes/spur_gear_z12.gvmesh",
+  "collider": "core:/colliders/spur_gear_z12.gvcol",
+  "mass": 0.018006139,
+  "center_of_mass": [
+    0.0,
+    0.0
+  ],
+  "inertia": 0.0000015324243,
+  "anchors": {
+    "bore": [
+      0.0,
+      0.0
+    ]
+  },
+  "source": {
+    "bodies": [
+      "Gear"
+    ],
+    "cli_key": "b7882dad626b262a700969fb070cadf6f5cf7616057ca52b390b9a6f64956fa2",
+    "collider_layer": 1,
+    "collider_sha256": "cfb2a8d910fa61e9f0a1bda2fafab17927fd7b54f54a4ab12965b35d063592bc",
+    "converter": "gv_cook-converter/2",
+    "cook_hash": "dcc5e531e703f410ab72febdefea6781b48e94acc56f88ca5adc4d5998fab382",
+    "cook_toml": "core:/src/parts/spur_gear.cook.toml",
+    "density_kg_m3": 7849.999999999998,
+    "design": "core:/src/parts/spur_gear.sc",
+    "design_sha256": "8eb2d6d3128932293860e9964bc18ce3ca051b23ae0987c86a1fc4c1748381f5",
+    "gv_cook": "0.1.0",
+    "mass_source": "cad_exact",
+    "material_params": {
+      "pm/steel_brushed": {
+        "base_color": [
+          0.43415363617474895,
+          0.45641102318040466,
+          0.4910208498478356,
+          1.0
+        ],
+        "metallic": 0.9,
+        "roughness": 0.35
+      }
+    },
+    "materials": [
+      "pm/steel_brushed"
+    ],
+    "mesh_sha256": "8ba37f2fd7bfe1988400bb79379b4725fdca25c7bf969b969cee4dea0b392b4f",
+    "parameters": {
+      "N": {
+        "unit": "",
+        "value": 12.0
+      },
+      "T": {
+        "unit": "mm",
+        "value": 6.0
+      },
+      "alpha": {
+        "unit": "",
+        "value": 0.349065850399
+      },
+      "bore_d": {
+        "unit": "mm",
+        "value": 8.0
+      },
+      "module": {
+        "unit": "mm",
+        "value": 2.0
+      },
+      "phi": {
+        "unit": "",
+        "value": 0.115995310032
+      },
+      "ra": {
+        "unit": "mm",
+        "value": 14.0
+      },
+      "rb": {
+        "unit": "mm",
+        "value": 11.2763114494
+      },
+      "rf": {
+        "unit": "mm",
+        "value": 9.5
+      },
+      "rp": {
+        "unit": "mm",
+        "value": 12.0
+      },
+      "te": {
+        "unit": "",
+        "value": 0.877206442556
+      }
+    },
+    "params": {
+      "N": "12"
+    },
+    "quality": "standard",
+    "solidcraft": "0.48.1",
+    "variant": "spur_gear_z12",
+    "volume_m3": 2.293775550163205e-6
+  }
+}
