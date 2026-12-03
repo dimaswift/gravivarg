@@ -224,6 +224,7 @@ mismatch.
 ```json
 // *.scene.json
 {"format": "gv-scene/1", "doc": "...",
+ "resources": {"physics.Settings": {"length_unit": 0.05}},   // optional: merge patch per resource
  "entities": [
    {"name": "a", "components": {"core.Transform2D": {"pos": [1, 2]}, "mymod.Link": {"target": "@b"}}},
    {"name": "b", "components": {"core.Transform2D": {"pos": [3, 4]}}},
@@ -248,12 +249,28 @@ mismatch.
 - A scene's `components` on a prefab instance are a JSON **merge patch** (RFC 7386) over the
   prefab's root entity.
 - Prefabs can nest up to 8 levels deep.
+- A prefab may list **`"anchors"`**: `{"<name>": [x, y]}`, points in the root entity's local
+  frame (metres). They are informational and not instantiated; cooked part prefabs use them for
+  hole centres, which are the anchors of `physics.Joint`s between parts.
+- **Scene resources.** The optional top-level `"resources": {"<plugin>.<Type>": <json>}` sets
+  resources by NAME when the scene is instantiated. Each value is a JSON **merge patch** (RFC
+  7386) onto the resource's current JSON: given fields are set, `null` deletes (the field's
+  default comes back on deserialization), others stay. Patches are applied in NAME order after
+  the entities spawned, through the resource's own deserializer, so validation is the same as
+  `world.set_resource`.
+  - `"@name"` strings resolve against the scene's top-level names, then a uniquely named world
+    entity (not one that `clear` is about to despawn).
+  - Unknown names fail with `similar`; opaque resources (`INSPECT = false`, such as
+    `physics.World`) are refused with a hint to use their plugin API.
+  - `scene.load` returns the names in `"resources"`. Typical use: `{"physics.Settings":
+    {"length_unit": 0.05}}` for a level of centimetre CAD parts.
 - `scene.spawn {at: {pos, rot}}` places the prefab root and transforms the other entities with
   it, using `libm` sin/cos so results are deterministic. A root without a `core.Transform2D`
   gets one.
-- **Atomic.** On any failure, entities spawned so far are despawned. With `clear: true`, the
-  old entities are despawned only after the new ones have spawned successfully; resources are
-  kept. Entity generations may advance on failure.
+- **Atomic.** On any failure, entities spawned so far are despawned and resources already
+  patched get their previous value back. With `clear: true`, the old entities are despawned only
+  after the new ones have spawned and the resources were set; resources the scene does not name
+  are kept. Entity generations may advance on failure.
 - **Determinism.** Entities spawn in file order and components are set in name order.
   - Inside a tick, only files that are already loaded can be used. Prefabs are preloaded, so
     `scene.spawn` works from scripts.
@@ -264,7 +281,10 @@ mismatch.
   - entity ids among the saved entities become `"@name"`;
   - a referenced entity without a unique name gets a generated name such as `entity_<index>`;
   - strings that start with `@` are escaped as `@@`;
-  - `core.Name` goes into `name`.
+  - `core.Name` goes into `name`;
+  - `resources: ["physics.Settings", ...]` adds those resources' full JSON values to the
+    scene's `"resources"` (entity ids in them become `"@name"` too). Opaque or unknown names are
+    errors (with `similar`).
   
   The file is written into a **folder** package (`"core:/scenes/x.scene.json"`; native or sync
   backends only). `dry_run: true` returns the JSON and works everywhere. Saving and then loading
@@ -282,8 +302,8 @@ mismatch.
 | `assets.reload {path?, force?}` | mutates | reload one asset, or rescan packages and reload changed files |
 | `assets.stats {}` | read | counters: states, bytes cached vs budget, in flight, decode ms, evictions, hot reloads |
 | `assets.enable_package {id, enabled?}` | mutates, control-only | enable or disable a package and remount (refused inside a stage) |
-| `scene.load {path, clear?}` | mutates | instantiate a scene |
-| `scene.save {path, with?, exclude?, dry_run?}` | mutates | write entities as a scene into a package folder |
+| `scene.load {path, clear?}` | mutates | instantiate a scene (entities, prefab instances, resource patches) |
+| `scene.save {path, with?, exclude?, resources?, dry_run?}` | mutates | write entities (and chosen resources) as a scene into a package folder |
 | `scene.spawn {prefab, at?, name?, vars?}` | mutates | instantiate a prefab; returns `root` and every entity |
 | `scene.list {prefix?}` | read | scenes, prefabs (with overrides), start scene, pending loads |
 
@@ -292,8 +312,8 @@ All parameter structs use `deny_unknown_fields`. Every error carries `data.hint`
 
 ## Components, resources, systems
 
-- Components and resources: none of its own. Scenes use registered components by name, for
-  example `core.Transform2D` and `core.Name`. `Assets`, `PendingScenes` and `GateWarned` are
+- Components and resources: none of its own. Scenes use registered components and resources by
+  name, for example `core.Transform2D`, `core.Name` and `physics.Settings`. `Assets`, `PendingScenes` and `GateWarned` are
   runtime resources and are never snapshotted.
 - Systems:
   - `assets.poll` (Frame, order -1000) calls `pump`: IO completions, decodes, queue, hot reload,
@@ -352,6 +372,9 @@ Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --noc
   - **`tests/scenes.rs`:**
     - `@refs` and save/load round trips, including a state-hash comparison;
     - atomic failures;
+    - scene `"resources"`: merge patch, `"@name"` refs, NAME order, unknown/opaque/invalid
+      values rolled back together with the entities (also with `clear`), `scene.save
+      {resources}` round trip;
     - prefab vars, placement and nesting;
     - in-tick rules;
     - `scene.list`, and the start scene with and without `test_mod`;
@@ -374,6 +397,9 @@ Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --noc
 - **`scene.save` limits.**
   - It writes only to folder packages, through sync backends.
   - Opaque resources and component data that is not JSON-reflectable cannot be saved.
+  - A saved resource is written whole and loaded as a merge patch: every field is set, but map
+    entries the target has and the saved value lacks survive (a merge patch cannot say
+    "replace"). Structs with fixed fields round-trip exactly.
   - References are detected as strings shaped like an `Entity` (`"<n>v<g>"`).
 - **The world fallback for `"@name"` must be unique.** Multiple entities with the same name are
   an error, not a guess.

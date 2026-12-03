@@ -2,10 +2,10 @@
 //! atomicity, in-tick use, and a golden state hash that must match natively and in wasm.
 mod common;
 use common::*;
-use gv_core::{App, Component, Entity, JsonSchema, Stage, Transform2D, codes, json};
+use gv_core::{App, Component, Entity, JsonSchema, Resource, Stage, Transform2D, codes, json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 /// A test component holding entity references (core has none).
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -174,6 +174,156 @@ fn scene_failures_leave_the_world_unchanged() {
     app.call("scene.load", json!({"path": "/scenes/world_ref.scene.json"})).unwrap();
     let linked = app.world.entities().find(|&e| app.world.get::<Link>(e).is_some()).unwrap();
     assert_eq!(app.world.get::<Link>(linked).unwrap().target, anchor);
+}
+
+/// A JSON-settable test resource: nested map (merge patch), an entity reference ("@name").
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Tuning {
+    gain: f32,
+    #[serde(default)]
+    focus: Option<Entity>,
+    #[serde(default)]
+    tags: BTreeMap<String, f32>,
+    #[serde(default)]
+    mode: String,
+}
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning { gain: 1.0, focus: None, tags: BTreeMap::from([("a".into(), 1.0), ("b".into(), 2.0)]), mode: "idle".into() }
+    }
+}
+impl Resource for Tuning {
+    const NAME: &'static str = "test.Tuning";
+}
+/// Sorts after test.Tuning: a failure here must roll test.Tuning back.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+struct Zeta {
+    level: u32,
+}
+impl Resource for Zeta {
+    const NAME: &'static str = "test.Zeta";
+}
+/// Opaque (not JSON-settable), like the rapier world.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+struct Blob {
+    bytes: Vec<u8>,
+}
+impl Resource for Blob {
+    const NAME: &'static str = "test.Blob";
+    const INSPECT: bool = false;
+}
+
+fn with_resources(mut app: App) -> App {
+    app.world.register_resource::<Tuning>("test: tuning");
+    app.world.register_resource::<Zeta>("test: zeta");
+    app.world.register_resource::<Blob>("test: opaque blob");
+    app
+}
+fn tuning(app: &App) -> Tuning {
+    app.world.resource::<Tuning>().clone()
+}
+
+#[test]
+fn scene_resources_are_merge_patched_atomically_and_saved() {
+    let root = tmp_dir("scene_resources");
+    let d = package(&root, "game", "1.0.0", "");
+    let cam = json!([{"name": "cam", "components": {"core.Transform2D": {"pos": [1, 2]}}}]);
+    let scene = |res: Value, ents: Value| json!({"format": "gv-scene/1", "resources": res, "entities": ents}).to_string();
+    write(
+        &d,
+        "scenes/res.scene.json",
+        scene(json!({"test.Tuning": {"gain": 2.5, "focus": "@cam", "tags": {"b": null, "c": 3}}}), cam.clone()),
+    );
+    write(&d, "scenes/set.scene.json", scene(json!({"test.Tuning": {"gain": 2.5, "focus": "@cam", "tags": {"c": 3}}}), cam.clone()));
+    write(&d, "scenes/two.scene.json", scene(json!({"test.Zeta": {"level": 7}, "test.Tuning": {"mode": "run"}}), json!([])));
+    write(&d, "scenes/unknown.scene.json", scene(json!({"test.Tunnig": {"gain": 3}}), json!([{"name": "x"}])));
+    write(&d, "scenes/opaque.scene.json", scene(json!({"test.Blob": {"bytes": [1]}}), json!([{"name": "x"}])));
+    write(
+        &d,
+        "scenes/badvalue.scene.json",
+        scene(json!({"test.Tuning": {"gain": 9}, "test.Zeta": {"level": "high"}}), json!([{"name": "x"}])),
+    );
+    write(&d, "scenes/unresolved.scene.json", scene(json!({"test.Tuning": {"gain": 9, "focus": "@ghost"}}), json!([{"name": "x"}])));
+    write(&d, "scenes/world_ref.scene.json", scene(json!({"test.Tuning": {"focus": "@anchor"}}), json!([])));
+    write(&d, "scenes/notobject.scene.json", r#"{"resources": [1], "entities": []}"#);
+
+    // Merge patch onto the current value: set, delete (null), add; untouched fields stay.
+    let mut app = with_resources(app_with(vec![root.clone()]));
+    let r = app.call("scene.load", json!({"path": "/scenes/res.scene.json"})).unwrap();
+    assert_eq!(r["resources"], json!(["test.Tuning"]), "{r:#}");
+    let t = tuning(&app);
+    assert_eq!(t.gain, 2.5);
+    assert_eq!(t.focus, Some(find(&app, "cam")), "'@name' resolves to the scene's entity");
+    assert_eq!(t.tags, BTreeMap::from([("a".into(), 1.0), ("c".into(), 3.0)]));
+    assert_eq!(t.mode, "idle");
+    // Several resources (applied in NAME order); a scene without resources reports none.
+    let r = app.call("scene.load", json!({"path": "/scenes/two.scene.json"})).unwrap();
+    assert_eq!(r["resources"], json!(["test.Tuning", "test.Zeta"]));
+    assert_eq!(app.world.resource::<Zeta>().level, 7);
+    assert_eq!(tuning(&app).mode, "run");
+    assert_eq!(tuning(&app).gain, 2.5, "a later patch keeps earlier values");
+
+    // Failures leave entities AND resources exactly as they were (also with clear).
+    let anchor = app.world.spawn_named("anchor");
+    // (Entity generations may advance on failure, so the state hash is not compared.)
+    let (before, zeta, count) = (tuning(&app), app.world.resource::<Zeta>().clone(), app.world.entity_count());
+    for (file, needle) in [
+        ("unknown", "test.Tunnig"),
+        ("opaque", "opaque"),
+        ("badvalue", "test.Zeta"),
+        ("unresolved", "@ghost"),
+        ("notobject", "not a scene"),
+    ] {
+        for clear in [false, true] {
+            let e = app.call("scene.load", json!({"path": format!("/scenes/{file}.scene.json"), "clear": clear})).unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{file}: {e:?}");
+            assert!(e.message.contains(needle), "{file}: {e:?}");
+            assert!(e.data["hint"].is_string(), "{file}: {e:?}");
+            assert_eq!(app.world.entity_count(), count, "{file} (clear={clear}) left entities behind");
+            assert_eq!(tuning(&app), before, "{file} (clear={clear}) changed test.Tuning");
+            assert_eq!(*app.world.resource::<Zeta>(), zeta, "{file} (clear={clear}) changed test.Zeta");
+        }
+    }
+    let e = app.call("scene.load", json!({"path": "/scenes/unknown.scene.json"})).unwrap_err();
+    assert!(e.data["similar"].as_array().unwrap().iter().any(|s| s == "test.Tuning"), "{e:?}");
+    let e = app.call("scene.load", json!({"path": "/scenes/badvalue.scene.json"})).unwrap_err();
+    assert_eq!(e.data["resource"], "test.Zeta", "{e:?}");
+
+    // References may target uniquely named world entities, but not the ones being cleared.
+    app.call("scene.load", json!({"path": "/scenes/world_ref.scene.json"})).unwrap();
+    assert_eq!(tuning(&app).focus, Some(anchor));
+    let e = app.call("scene.load", json!({"path": "/scenes/world_ref.scene.json", "clear": true})).unwrap_err();
+    assert!(e.message.contains("@anchor"), "{e:?}");
+    assert!(app.world.is_alive(anchor));
+    // A successful clear load sets the resource and replaces the entities.
+    let r = app.call("scene.load", json!({"path": "/scenes/res.scene.json", "clear": true})).unwrap();
+    assert_eq!(r["cleared"], json!(count));
+    assert_eq!(app.world.entity_count(), 1);
+    assert_eq!(tuning(&app).focus, Some(find(&app, "cam")));
+
+    // scene.save includes chosen resources (full value, entity refs as "@name") and round-trips.
+    // (A saved value is a merge patch too: map keys deleted since the default would come back.)
+    let mut app = with_resources(app_with(vec![root.clone()]));
+    app.call("scene.load", json!({"path": "/scenes/set.scene.json"})).unwrap();
+    let hash_loaded = app.state_hash();
+    let r = app.call("scene.save", json!({"path": "game:/scenes/out.scene.json", "dry_run": true})).unwrap();
+    assert!(r["scene"].get("resources").is_none(), "no resources unless asked: {r:#}");
+    let r = app.call("scene.save", json!({"path": "game:/scenes/out.scene.json", "resources": ["test.Tuning"]})).unwrap();
+    assert_eq!(r["written"], true);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(root.join("game/scenes/out.scene.json")).unwrap()).unwrap();
+    assert_eq!(saved["resources"]["test.Tuning"]["focus"], "@cam", "{saved:#}");
+    assert_eq!(saved["resources"]["test.Tuning"]["gain"], json!(2.5));
+    let mut app2 = with_resources(app_with(vec![root.clone()]));
+    app2.call("scene.load", json!({"path": "game:/scenes/out.scene.json"})).unwrap();
+    assert_eq!(tuning(&app2), tuning(&app));
+    assert_eq!(app2.state_hash(), hash_loaded, "save -> load reproduces entities and resources");
+    let e = app.call("scene.save", json!({"path": "game:/scenes/x.scene.json", "resources": ["test.Tunig"], "dry_run": true})).unwrap_err();
+    assert_eq!(e.code, codes::INVALID_PARAMS);
+    assert!(e.data["similar"].as_array().unwrap().iter().any(|s| s == "test.Tuning"), "{e:?}");
+    let e = app.call("scene.save", json!({"path": "game:/scenes/x.scene.json", "resources": ["test.Blob"], "dry_run": true})).unwrap_err();
+    assert!(e.message.contains("opaque") && e.data["hint"].is_string(), "{e:?}");
 }
 
 #[test]

@@ -20,8 +20,12 @@
 //!   then a unique `core.Name` in the world. `"@@x"` is the literal string `"@x"`.
 //! - `"{{var}}"` (whole string) is replaced by the var's JSON value (numbers stay numbers);
 //!   inside longer strings it is interpolated as text. Unknown vars are errors.
-//! - Loads are all-or-nothing: a failure despawns what was spawned; `clear` despawns the old
-//!   entities only after the new ones spawned successfully.
+//! - A scene's optional `"resources": {"<plugin>.<Type>": <json>}` merge-patches (RFC 7386)
+//!   registered, JSON-inspectable resources by NAME (sorted), e.g. `{"physics.Settings":
+//!   {"length_unit": 0.05}}`; unknown names fail with `similar`.
+//! - Loads are all-or-nothing: a failure despawns what was spawned and restores the resources
+//!   already patched; `clear` despawns the old entities only after the new ones spawned and the
+//!   resources were set successfully.
 //! - Determinism: entities spawn in file order, components in name order; placement uses
 //!   `libm` sin/cos. Inside a tick (scripts) only already-loaded files are used (prefabs are
 //!   preloaded), so results never depend on IO timing.
@@ -44,6 +48,11 @@ pub struct SceneFile {
     /// Free-form description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
+    /// Resource NAME -> JSON merge patch (RFC 7386) applied onto the resource's current value
+    /// when the scene is instantiated, e.g. `{"physics.Settings": {"length_unit": 0.05}}`.
+    /// `"@name"` references work as in components. All-or-nothing with the entities.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub resources: Map<String, Value>,
     pub entities: Vec<SceneEntity>,
 }
 
@@ -81,6 +90,10 @@ pub struct PrefabFile {
     pub components: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entities: Vec<SceneEntity>,
+    /// Named points in the root entity's local frame, [x, y] metres. Informational (not
+    /// instantiated): e.g. the hole centres of a cooked part, to place `physics.Joint` anchors.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anchors: BTreeMap<String, [f64; 2]>,
 }
 
 /// Where to place a prefab instance: the root's pose; child poses are transformed with it.
@@ -505,6 +518,8 @@ pub enum SceneLoad {
     Done {
         spawned: Spawned,
         cleared: usize,
+        /// Resources the scene set (sorted NAMEs).
+        resources: Vec<String>,
     },
     /// Files are still loading (async backend); retried every frame by [`pump`](crate::pump).
     Pending(Vec<String>),
@@ -530,16 +545,112 @@ pub fn load_scene(app: &mut App, path: &str, clear: bool) -> Result<SceneLoad, A
         return Ok(SceneLoad::Pending(b.pending));
     }
     let (specs, scopes) = (b.specs, b.scopes);
+    // Resources are checked (names, opacity) before anything is spawned.
+    let res_names = check_resources(app, &scene.resources, path)?;
     // clear: spawn the new entities first, then despawn the old ones only on success, so a
     // failed load leaves the world as it was (no snapshot/restore, which can't run in a stage).
     let mut old: Vec<Entity> = if clear { app.world.entities().collect() } else { Vec::new() };
     old.sort();
     let spawned = spawn_specs(app, specs, &scopes, None, &old)?;
+    if let Err(e) = apply_resources(app, &scene.resources, &res_names, &scopes, &spawned, &old, path) {
+        for se in spawned.entities.iter().rev() {
+            app.world.despawn(se.entity);
+        }
+        return Err(e);
+    }
     for &e in &old {
         app.world.despawn(e);
     }
-    log::info!(target: "assets", "scene {path}: spawned {} entities{}", spawned.entities.len(), if clear { format!(" (cleared {})", old.len()) } else { String::new() });
-    Ok(SceneLoad::Done { spawned, cleared: old.len() })
+    log::info!(
+        target: "assets",
+        "scene {path}: spawned {} entities{}{}",
+        spawned.entities.len(),
+        if clear { format!(" (cleared {})", old.len()) } else { String::new() },
+        if res_names.is_empty() { String::new() } else { format!(", set resources {}", res_names.join(", ")) }
+    );
+    Ok(SceneLoad::Done { spawned, cleared: old.len(), resources: res_names })
+}
+
+/// Sorted resource names of a scene's `"resources"` section; each must be registered and
+/// JSON-inspectable. Nothing is changed.
+fn check_resources(app: &App, patches: &Map<String, Value>, path: &str) -> Result<Vec<String>, ApiError> {
+    let mut names: Vec<String> = patches.keys().cloned().collect();
+    names.sort();
+    let reg = app.world.registry();
+    for n in &names {
+        match reg.resource_info(n) {
+            None => {
+                return Err(ApiError::invalid(format!("{path} resources: unknown resource '{n}'"))
+                    .with("similar", json!(gv_core::registry::similar(n, reg.resource_names())))
+                    .hint("resources are given by NAME (\"<plugin>.<Type>\"); world.stats lists registered resources, world.resource {\"name\": ...} shows one"));
+            }
+            Some(info) if !info.inspect => {
+                return Err(ApiError::invalid(format!("{path} resources: resource '{n}' is opaque (not JSON-settable)"))
+                    .hint("set it through its plugin's API methods instead (e.g. physics.set_gravity for physics.World)"));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(names)
+}
+
+/// Apply a scene's resource merge patches (by NAME, sorted), all-or-nothing: on a failure the
+/// resources set so far get their previous value back. `"@name"` strings resolve against the
+/// scene's top-level names, then uniquely named world entities (not the ones being cleared).
+fn apply_resources(
+    app: &mut App,
+    patches: &Map<String, Value>,
+    names: &[String],
+    scopes: &[Scope],
+    spawned: &Spawned,
+    cleared: &[Entity],
+    path: &str,
+) -> Result<(), ApiError> {
+    let mut plan: Vec<(&str, Value, Value)> = Vec::with_capacity(names.len());
+    for n in names {
+        let current = app.world.resource_json(n)?;
+        let mut patch = patches[n.as_str()].clone();
+        let world = &app.world;
+        let mut lookup = |name: &str| -> Result<Entity, String> {
+            if let Some(idx) = scopes.first().and_then(|s| s.names.get(name)) {
+                let mut uniq = idx.clone();
+                uniq.dedup();
+                return match uniq.as_slice() {
+                    [one] => Ok(spawned.entities[*one].entity),
+                    many => Err(format!("'@{name}' is ambiguous: {} entities have that name in the scene", many.len())),
+                };
+            }
+            let ours: Vec<Entity> = spawned.entities.iter().map(|s| s.entity).collect();
+            let found: Vec<Entity> =
+                world.find_by_name(name).into_iter().filter(|e| !ours.contains(e) && cleared.binary_search(e).is_err()).collect();
+            match found.as_slice() {
+                [one] => Ok(*one),
+                [] => Err(format!("unresolved reference '@{name}'; use '@@' for a literal '@'")),
+                many => Err(format!("'@{name}' matches {} entities in the world; give it a unique name", many.len())),
+            }
+        };
+        if let Err(e) = resolve_refs(&mut patch, &mut lookup) {
+            return Err(ApiError::invalid(format!("{path} resources '{n}': {e}"))
+                .hint("references are \"@<name>\" of a top-level scene entity or a uniquely named world entity"));
+        }
+        let mut next = current.clone();
+        merge_patch(&mut next, &patch);
+        plan.push((n.as_str(), current, next));
+    }
+    for i in 0..plan.len() {
+        let (name, _, next) = &plan[i];
+        if let Err(e) = app.world.set_resource_json(name, next.clone()) {
+            for (prev, before, _) in plan[..i].iter().rev() {
+                if let Err(re) = app.world.set_resource_json(prev, before.clone()) {
+                    log::error!(target: "assets", "{path}: could not restore resource '{prev}' after a failed scene load: {re}");
+                }
+            }
+            let mut err: ApiError = e.into();
+            err.message = format!("{path} resources: {}", err.message);
+            return Err(err.with("resource", json!(name)));
+        }
+    }
+    Ok(())
 }
 
 /// Instantiate a prefab. `None` = still loading (async backend, control plane).
@@ -601,9 +712,11 @@ fn looks_like_entity(s: &str) -> bool {
 }
 
 /// Serialize entities to a [`SceneFile`]. `with`: only entities having all these components;
-/// `exclude`: components to leave out. Entity references become `"@name"`; referenced entities
-/// without a unique name get one (`"<name>_<index>"` or `"entity_<index>"`).
-pub fn capture_scene(app: &App, with: &[String], exclude: &[String]) -> Result<SceneFile, ApiError> {
+/// `exclude`: components to leave out; `resources`: resource NAMEs to include (their full JSON
+/// value, applied as a merge patch when the scene is loaded). Entity references become
+/// `"@name"`; referenced entities without a unique name get one (`"<name>_<index>"` or
+/// `"entity_<index>"`).
+pub fn capture_scene(app: &App, with: &[String], exclude: &[String], resources: &[String]) -> Result<SceneFile, ApiError> {
     let with_s: Vec<&str> = with.iter().map(String::as_str).collect();
     for n in with.iter().chain(exclude) {
         if app.world.registry().info(n).is_none() {
@@ -611,6 +724,23 @@ pub fn capture_scene(app: &App, with: &[String], exclude: &[String]) -> Result<S
                 gv_core::ReflectError::UnknownComponent { name: n.clone(), similar: app.world.registry().similar_components(n) }.into()
             );
         }
+    }
+    let mut res_values: BTreeMap<String, Value> = BTreeMap::new();
+    for n in resources {
+        let reg = app.world.registry();
+        match reg.resource_info(n) {
+            None => {
+                return Err(ApiError::invalid(format!("scene.save: unknown resource '{n}'"))
+                    .with("similar", json!(gv_core::registry::similar(n, reg.resource_names())))
+                    .hint("resources are given by NAME; world.stats lists registered resources"));
+            }
+            Some(info) if !info.inspect => {
+                return Err(ApiError::invalid(format!("scene.save: resource '{n}' is opaque and cannot be saved in a scene"))
+                    .hint("leave it out; opaque resources (e.g. physics.World) are rebuilt from components or snapshots"));
+            }
+            Some(_) => {}
+        }
+        res_values.insert(n.clone(), app.world.resource_json(n)?);
     }
     let mut ents: Vec<Entity> = if with.is_empty() { app.world.entities().collect() } else { app.world.query_names(&with_s, &[])? };
     ents.sort(); // index order: saved files are stable and reload with the same relative order
@@ -647,6 +777,9 @@ pub fn capture_scene(app: &App, with: &[String], exclude: &[String]) -> Result<S
             scan(v, &ids, &mut referenced);
         }
     }
+    for v in res_values.values() {
+        scan(v, &ids, &mut referenced);
+    }
     let mut count: BTreeMap<String, usize> = BTreeMap::new();
     for (_, n, _) in &comps {
         if let Some(n) = n {
@@ -682,7 +815,11 @@ pub fn capture_scene(app: &App, with: &[String], exclude: &[String]) -> Result<S
             _ => {}
         }
     }
-    let mut out = SceneFile { format: Some("gv-scene/1".into()), doc: None, entities: Vec::new() };
+    let mut out = SceneFile { format: Some("gv-scene/1".into()), doc: None, resources: Map::new(), entities: Vec::new() };
+    for (n, mut v) in res_values {
+        rewrite(&mut v, &ids, &names);
+        out.resources.insert(n, v);
+    }
     for (i, (e, _, mut m)) in comps.into_iter().enumerate() {
         for v in m.values_mut() {
             rewrite(v, &ids, &names);
@@ -732,6 +869,10 @@ pub struct SaveParams {
     /// Components to leave out of the file.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Resource NAMEs to save in the scene's "resources" section (full JSON value each, applied
+    /// as a merge patch on load), e.g. ["physics.Settings"]. Default: none.
+    #[serde(default)]
+    pub resources: Vec<String>,
     /// Return the scene JSON without writing (works everywhere, including the browser).
     #[serde(default)]
     pub dry_run: bool,
@@ -773,14 +914,15 @@ pub(crate) fn register(app: &mut App) {
     let api = &mut app.api;
     api.add(
         "scene.load",
-        spec("scene", "Instantiate a *.scene.json (\"@name\" refs, prefab instances); clear=true replaces all entities")
+        spec("scene", "Instantiate a *.scene.json (\"@name\" refs, prefab instances, resource patches); clear=true replaces all entities")
             .mutates()
             .example(json!({"path": "/scenes/sandbox.scene.json", "clear": true})),
         |app, p: LoadParams| match load_scene(app, &p.path, p.clear)? {
-            SceneLoad::Done { spawned, cleared } => {
+            SceneLoad::Done { spawned, cleared, resources } => {
                 let mut v = spawned_json(&spawned);
                 v["path"] = json!(p.path);
                 v["cleared"] = json!(cleared);
+                v["resources"] = json!(resources);
                 Ok(v)
             }
             SceneLoad::Pending(files) => {
@@ -809,10 +951,10 @@ pub(crate) fn register(app: &mut App) {
         "scene.save",
         spec(
             "scene",
-            "Write entities (all, or `with` components) as a *.scene.json into a package folder (native dev); dry_run returns it",
+            "Write entities (all, or `with` components) and chosen resources as a *.scene.json into a package folder; dry_run returns it",
         )
         .mutates()
-        .example(json!({"path": "core:/scenes/my_level.scene.json", "exclude": [], "dry_run": true})),
+        .example(json!({"path": "core:/scenes/my_level.scene.json", "resources": ["physics.Settings"], "dry_run": true})),
         |app, p: SaveParams| {
             let ap = parse_path(&p.path)?;
             if !ap.path.ends_with(".scene.json") {
@@ -820,7 +962,7 @@ pub(crate) fn register(app: &mut App) {
                     ApiError::invalid(format!("'{}' must end with .scene.json", p.path)).hint("e.g. core:/scenes/my_level.scene.json")
                 );
             }
-            let scene = capture_scene(app, &p.with, &p.exclude)?;
+            let scene = capture_scene(app, &p.with, &p.exclude, &p.resources)?;
             let text = serde_json::to_string_pretty(&scene).map_err(|e| ApiError::internal(e.to_string()))? + "\n";
             let count = scene.entities.len();
             if p.dry_run {
