@@ -8,6 +8,14 @@
 //! yields the coroutine (`pcall` cannot catch a yield) or, where yielding is impossible (inside a
 //! C call such as a `table.sort` comparator), raises an error that unwinds to the next yieldable
 //! safepoint. The host sees `killed`, drops the coroutine state and reports a `budget` error.
+//!
+//! Some work is not charged per safepoint (string concatenation, `table.insert` at the front,
+//! `string.rep`: O(n) between two safepoints), so a hook can stay within its budget and still run
+//! for minutes. A wall-clock watchdog, checked every [`WATCHDOG_EVERY`] interrupts, kills such a
+//! call after `ScriptPlugin::hook_timeout_s` (`eval_timeout_s` for script.eval). That kill depends
+//! on the machine, so it is a *fault* (sim paused, `last_panic` set, no script state changed), not
+//! a deterministic `budget` kill. Running out of memory is a fault for the same reason (heap
+//! sizes differ between 64-bit native and wasm32).
 use crate::{
     diag::ErrorKind,
     math::{self, FloatParity},
@@ -19,12 +27,17 @@ use mlua::{
     thread::ThreadStatus,
 };
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
 
 // ------------------------------------------------------------------------------------------ budget
+
+/// The watchdog reads the wall clock every this many interrupts (cheap, and still often enough:
+/// even O(n) work per safepoint is bounded by the memory limit).
+pub(crate) const WATCHDOG_EVERY: u64 = 64;
 
 /// Interrupt budget shared between the VM's interrupt callback and the host.
 #[derive(Default)]
@@ -32,16 +45,23 @@ pub(crate) struct Budget {
     used: Cell<u64>,
     limit: Cell<u64>,
     killed: Cell<bool>,
+    /// `gv_core::perf::now()` after which the call is killed as a timeout (watchdog).
+    deadline: Cell<f64>,
+    timed_out: Cell<bool>,
 }
 impl Budget {
-    fn arm(&self, limit: u64) {
+    fn arm(&self, limit: u64, timeout_s: f64) {
         self.used.set(0);
         self.limit.set(limit);
         self.killed.set(false);
+        self.timed_out.set(false);
+        self.deadline.set(gv_core::perf::now() + timeout_s);
     }
     fn disarm(&self) {
         self.limit.set(u64::MAX);
         self.killed.set(false);
+        self.timed_out.set(false);
+        self.deadline.set(f64::INFINITY);
     }
 }
 
@@ -52,11 +72,13 @@ impl Budget {
 pub(crate) enum Mode {
     /// Not inside any Lua entry point.
     Idle,
-    /// Top-level chunk code: read-only (it runs again after restore/reload, so it must not
-    /// change the world).
+    /// Top-level chunk code: no world access at all (it runs again after restore/reload and in
+    /// a fresh VM, so it may only define constants and functions).
     Load,
-    /// A hook or script.eval: full access.
+    /// A hook: world access through scriptable methods.
     Run,
+    /// script.eval (control plane): hook access plus `host` methods (diagnostics, files).
+    Eval,
 }
 
 /// Context of the current Lua call, for log prefixes.
@@ -89,6 +111,10 @@ pub(crate) struct Host {
     pub ctx: RefCell<CallCtx>,
     /// `Some` while script.eval captures `print` output.
     pub output: RefCell<Option<Vec<String>>>,
+    /// Bytes captured in `output` so far (capped by `bindings::MAX_EVAL_OUTPUT`).
+    pub output_bytes: Cell<usize>,
+    /// `ScriptPlugin::max_signals_per_tick` (gv.signal refuses to queue past it).
+    pub max_signals_per_tick: Cell<usize>,
 }
 
 struct BusyGuard<'a>(&'a Cell<bool>);
@@ -106,12 +132,19 @@ impl Host {
             mode: Cell::new(Mode::Idle),
             ctx: RefCell::new(CallCtx::default()),
             output: RefCell::new(None),
+            output_bytes: Cell::new(0),
+            max_signals_per_tick: Cell::new(usize::MAX),
         }
     }
 
     /// Run `f` with the engine. Errors (never UB) when called outside an engine-driven Lua call
     /// or re-entrantly.
     pub fn with_app<R>(&self, what: &str, f: impl FnOnce(&mut App) -> R) -> mlua::Result<R> {
+        if self.mode.get() == Mode::Load {
+            return Err(mlua::Error::runtime(format!(
+                "{what}: top-level code may only define constants and functions, not read or change the world (it runs again after hot reload and when a save is loaded into a fresh engine, so a value read here would differ); read the world in on_spawn/on_load/on_tick and keep results in self.vars"
+            )));
+        }
         let p = self.app.get();
         if p.is_null() {
             return Err(mlua::Error::runtime(format!("{what}: the engine is not running a script right now")));
@@ -130,7 +163,7 @@ impl Host {
     pub fn check_mutation(&self, what: &str) -> mlua::Result<()> {
         if self.mode.get() == Mode::Load {
             return Err(mlua::Error::runtime(format!(
-                "{what}: scripts must not change the world from top-level code (it runs again after snapshot restore or hot reload); do it in on_spawn/on_load/on_tick"
+                "{what}: top-level code may only define constants and functions, not change the world (it runs again after hot reload and when a save is loaded into a fresh engine); do it in on_spawn/on_load/on_tick"
             )));
         }
         Ok(())
@@ -152,11 +185,30 @@ pub(crate) struct Failure {
     pub hint: String,
 }
 
+/// Longest error message kept (in `script.Script.error`, `script.Mods`, `script.errors`, logs).
+pub(crate) const MAX_MESSAGE: usize = 1024;
+
+/// `s` cut to at most `max` bytes (on a char boundary), noting how long it was.
+pub(crate) fn clip(s: &str, max: usize) -> Cow<'_, str> {
+    if s.len() <= max {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(format!("{}... ({} bytes)", &s[..s.floor_char_boundary(max)], s.len()))
+}
+
 impl Failure {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        let message = message.into();
+        let mut message = message.into();
+        if message.len() > MAX_MESSAGE {
+            message = clip(&message, MAX_MESSAGE).into_owned();
+        }
         let hint = hint_for(kind, &message);
         Failure { kind, message, traceback: Vec::new(), hint }
+    }
+    /// Machine-dependent outcome (memory limit, wall-clock watchdog): must not change simulation
+    /// state, so the engine pauses instead of disabling the script.
+    pub fn is_fault(&self) -> bool {
+        matches!(self.kind, ErrorKind::Memory | ErrorKind::Timeout)
     }
 }
 
@@ -166,9 +218,13 @@ fn hint_for(kind: ErrorKind, message: &str) -> String {
         ErrorKind::Runtime if message.contains("readonly table") => {
             "globals and module tables are frozen after load so snapshots stay exact: keep per-entity state in self.vars (mods: self.vars)".into()
         }
-        ErrorKind::Runtime => "fix the script, then call script.reload {src} to recompile and re-enable scripts disabled by errors".into(),
-        ErrorKind::Budget => "the hook ran past script.Settings.hook_budget interrupts: look for an endless loop at the traceback location; raise the budget with world.set_resource {name:'script.Settings'} only if the work is legitimate".into(),
-        ErrorKind::Memory => "the Lua VM hit its memory limit (ScriptPlugin.memory_limit): a script allocates without bound (tables/strings growing every call)".into(),
+        ErrorKind::Runtime if message.contains("top-level local") => {
+            "keep state that changes in self.vars (it is saved and restored); top-level locals must keep the value top-level code gave them".into()
+        }
+        ErrorKind::Runtime => "fix the script file, then call script.reload {src}: it re-reads the file, recompiles and re-enables scripts disabled by errors".into(),
+        ErrorKind::Budget => "the hook ran past script.Settings.hook_budget interrupts: look for an endless loop at the traceback location; raise the budget with world.set_resource {name:'script.Settings'} (from the control plane) only if the work is legitimate".into(),
+        ErrorKind::Memory => "the Lua VM hit its memory limit (ScriptPlugin.memory_limit): a script allocates without bound (tables/strings growing every call). Heap sizes differ per platform, so this pauses the simulation instead of changing script state: fix the script, script.reload {src}, then restore a snapshot or sim.resume".into(),
+        ErrorKind::Timeout => "the call ran longer than the wall-clock watchdog (ScriptPlugin.hook_timeout_s / eval_timeout_s), usually O(n) work per loop step such as s = s .. x on a growing string or table.insert(t, 1, x): build strings with table.concat. Timing differs per machine, so this pauses the simulation instead of changing script state: fix the script, script.reload {src}, then restore a snapshot or sim.resume".into(),
         ErrorKind::Load => "check the asset path ('<package>:/<path>', e.g. 'core:/scripts/spinner.lua') and that the file exists in the package".into(),
         ErrorKind::Vars => "self.vars must stay JSON-like: string keys (or a pure array), numbers/strings/booleans/tables; no functions, userdata or cycles".into(),
     }
@@ -238,66 +294,33 @@ pub(crate) struct Chunk {
     pub generation: u64,
     /// The chunk's own environment (globals it defines), frozen after load.
     pub env: Table,
-    /// Table returned by the chunk, if any (hooks may live there too).
-    module: Option<Table>,
     pub on_spawn: Option<Function>,
     pub on_tick: Option<Function>,
     pub on_signal: Option<Function>,
     pub on_load: Option<Function>,
-    /// `on_<signal>` lookups (envs are frozen, so results never change).
-    named: RefCell<BTreeMap<String, Option<Function>>>,
+    /// Every `on_*` function of the env and module (module wins), found once at load: envs and
+    /// modules are frozen, so this never changes (and unknown signal names cost no memory).
+    handlers: BTreeMap<String, Function>,
+    /// Lua functions reachable from the env/module with their upvalues at load time. Top-level
+    /// locals must keep those values (see [`ScriptVm::check_upvalues`]).
+    guards: Vec<(Function, Table)>,
+    /// A hook of this chunk ran since the last upvalue check.
+    pub ran: Cell<bool>,
 }
 
 impl Chunk {
-    fn lookup(module: &Option<Table>, env: &Table, name: &str) -> Option<Function> {
-        if let Some(m) = module
-            && let Ok(Value::Function(f)) = m.raw_get::<Value>(name)
-        {
-            return Some(f);
-        }
-        match env.raw_get::<Value>(name) {
-            Ok(Value::Function(f)) => Some(f),
-            _ => None,
-        }
-    }
-    /// Handler `on_<name>` for a signal, cached.
+    /// Handler `on_<name>` for a signal.
     pub fn named(&self, signal: &str) -> Option<Function> {
-        if let Some(f) = self.named.borrow().get(signal) {
-            return f.clone();
-        }
-        let f = Self::lookup(&self.module, &self.env, &format!("on_{signal}"));
-        self.named.borrow_mut().insert(signal.to_string(), f.clone());
-        f
+        let mut key = String::with_capacity(3 + signal.len());
+        key.push_str("on_");
+        key.push_str(signal);
+        self.handlers.get(&key).cloned()
     }
     /// Names of the standard hooks this chunk defines (for script.list).
     pub fn hook_names(&self) -> Vec<String> {
-        let mut v = Vec::new();
-        let mut add = |n: &str, f: &Option<Function>| {
-            if f.is_some() {
-                v.push(n.to_string());
-            }
-        };
-        add("on_spawn", &self.on_spawn);
-        add("on_tick", &self.on_tick);
-        add("on_signal", &self.on_signal);
-        add("on_load", &self.on_load);
-        let mut others = std::collections::BTreeSet::new();
-        let mut scan = |t: &Table| {
-            for (k, v) in t.pairs::<Value, Value>().flatten() {
-                if let (Value::String(k), Value::Function(_)) = (&k, &v)
-                    && let Ok(k) = k.to_str()
-                    && k.starts_with("on_")
-                    && !matches!(&*k, "on_spawn" | "on_tick" | "on_signal" | "on_load")
-                {
-                    others.insert(k.to_string());
-                }
-            }
-        };
-        if let Some(m) = &self.module {
-            scan(m);
-        }
-        scan(&self.env);
-        v.extend(others);
+        let std = ["on_spawn", "on_tick", "on_signal", "on_load"];
+        let mut v: Vec<String> = std.iter().filter(|n| self.handlers.contains_key(**n)).map(|n| n.to_string()).collect();
+        v.extend(self.handlers.keys().filter(|k| !std.contains(&k.as_str())).cloned());
         v
     }
 }
@@ -305,16 +328,25 @@ impl Chunk {
 /// Compile state of one source.
 pub(crate) enum Slot {
     Ready(Rc<Chunk>),
-    /// Compile/load failed for this asset generation; retried when the generation changes.
+    /// Compile/load failed for this source and asset generation (0 = the asset never loaded);
+    /// retried only when either changes (or on script.reload).
     Failed {
         generation: u64,
+        src: Rc<str>,
+        message: String,
     },
 }
 impl Slot {
     pub fn generation(&self) -> u64 {
         match self {
             Slot::Ready(c) => c.generation,
-            Slot::Failed { generation } => *generation,
+            Slot::Failed { generation, .. } => *generation,
+        }
+    }
+    pub fn src(&self) -> &str {
+        match self {
+            Slot::Ready(c) => &c.src,
+            Slot::Failed { src, .. } => src,
         }
     }
 }
@@ -339,6 +371,15 @@ pub(crate) struct ScriptVm {
     pub mod_chunks: BTreeMap<String, Slot>,
     pub eval_budget: u64,
     pub memory_limit: usize,
+    /// Wall-clock watchdog of one hook call / top-level chunk run (seconds).
+    pub hook_timeout_s: f64,
+    /// Wall-clock watchdog of one script.eval (seconds).
+    pub eval_timeout_s: f64,
+    /// Signals scripts may queue and receive per tick (ScriptPlugin config).
+    pub max_signals_per_tick: usize,
+    /// Tick in which a fault (memory, watchdog) paused the simulation: the rest of that tick's
+    /// Lua is skipped.
+    pub fault_tick: Option<u64>,
     pub float_parity: FloatParity,
     /// Marker metatable of JSON arrays (so `[]` round-trips).
     pub array_mt: Table,
@@ -373,6 +414,9 @@ pub(crate) enum HookKind {
 pub(crate) struct VmConfig {
     pub memory_limit: usize,
     pub eval_budget: u64,
+    pub hook_timeout_s: f64,
+    pub eval_timeout_s: f64,
+    pub max_signals_per_tick: usize,
 }
 
 impl ScriptVm {
@@ -395,16 +439,23 @@ impl ScriptVm {
         lua.set_interrupt(move |lua| {
             let used = b.used.get() + 1;
             b.used.set(used);
-            if used <= b.limit.get() {
+            if b.killed.get() {
+                // Sticky: keep unwinding until the host sees it.
+            } else if used > b.limit.get() {
+                b.killed.set(true);
+            } else if used.is_multiple_of(WATCHDOG_EVERY) && gv_core::perf::now() > b.deadline.get() {
+                b.killed.set(true);
+                b.timed_out.set(true);
+            } else {
                 return Ok(VmState::Continue);
             }
-            b.killed.set(true);
             // SAFETY: plain query of the running thread's state pointer.
             let yieldable = unsafe { mlua::ffi::lua_isyieldable(lua.current_thread().state()) } != 0;
             if yieldable { Ok(VmState::Yield) } else { Err(mlua::Error::runtime("script budget exceeded")) }
         });
 
         let host = Rc::new(Host::new());
+        host.max_signals_per_tick.set(cfg.max_signals_per_tick);
         let globals = lua.globals();
         // Not available to scripts: code loading, environment access, the host filesystem,
         // wall clock and GC introspection (memory use differs per platform).
@@ -435,6 +486,10 @@ impl ScriptVm {
             mod_chunks: BTreeMap::new(),
             eval_budget: cfg.eval_budget,
             memory_limit: cfg.memory_limit,
+            hook_timeout_s: cfg.hook_timeout_s,
+            eval_timeout_s: cfg.eval_timeout_s,
+            max_signals_per_tick: cfg.max_signals_per_tick,
+            fault_tick: None,
             float_parity,
             array_mt,
             entity_tramp,
@@ -462,12 +517,23 @@ impl ScriptVm {
         Ok(env)
     }
 
+    /// Forget every compiled chunk and package env (after a restore): everything recompiles on
+    /// next use exactly as in a fresh VM, so a restore in this process continues like a save
+    /// loaded into a new one.
+    pub fn reset_all(&mut self) {
+        self.chunks.clear();
+        self.mod_chunks.clear();
+        self.pkg_envs.clear();
+        self.fault_tick = None;
+    }
+
     /// Run `f(args)` under the budget inside the reusable coroutine, with gv.* bound to `app`.
     pub fn call(&mut self, app: &mut App, mode: Mode, f: &Function, args: impl IntoLuaMulti, limit: u64) -> Result<MultiValue, Failure> {
         if self.thread.reset(f.clone()).is_err() {
             self.thread = self.lua.create_thread(f.clone()).map_err(|e| describe(&e))?;
         }
-        self.budget.arm(limit);
+        let timeout = if mode == Mode::Eval { self.eval_timeout_s } else { self.hook_timeout_s };
+        self.budget.arm(limit, timeout);
         self.host.mode.set(mode);
         self.host.app.set(app as *mut App);
         let _ = self.lua.set_memory_limit(self.memory_limit);
@@ -476,12 +542,17 @@ impl ScriptVm {
         self.host.app.set(std::ptr::null_mut());
         self.host.mode.set(Mode::Idle);
         let killed = self.budget.killed.get();
+        let timed_out = self.budget.timed_out.get();
         self.budget.disarm();
         if killed {
             let tb: String = self.traceback.call(self.thread.clone()).unwrap_or_default();
             let traceback = trim_traceback(&tb);
             let at = traceback.first().map(|l| format!(" at {l}")).unwrap_or_default();
-            let mut f = Failure::new(ErrorKind::Budget, format!("killed: budget of {limit} interrupts exceeded{at}"));
+            let mut f = if timed_out {
+                Failure::new(ErrorKind::Timeout, format!("killed: ran longer than the {timeout} s watchdog{at}"))
+            } else {
+                Failure::new(ErrorKind::Budget, format!("killed: budget of {limit} interrupts exceeded{at}"))
+            };
             f.traceback = traceback;
             return Err(f);
         }
@@ -540,11 +611,22 @@ impl ScriptVm {
             Some(Value::Table(t)) => Some(t),
             _ => None,
         };
-        freeze(&env, true).map_err(|e| describe(&e))?;
-        if let Some(m) = &module {
-            freeze(m, false).map_err(|e| describe(&e))?;
+        let guards = freeze_reachable(&self.lua, &env, module.as_ref()).map_err(|e| match e {
+            FreezeError::Lua(e) => describe(&e),
+            FreezeError::Script(m) => Failure::new(ErrorKind::Runtime, format!("{src}: {m}")),
+        })?;
+        let mut handlers = BTreeMap::new();
+        for t in [Some(&env), module.as_ref()].into_iter().flatten() {
+            for (k, v) in t.pairs::<Value, Value>().flatten() {
+                if let (Value::String(k), Value::Function(f)) = (k, v)
+                    && let Ok(k) = k.to_str()
+                    && k.starts_with("on_")
+                {
+                    handlers.insert(k.to_string(), f);
+                }
+            }
         }
-        let get = |n: &str| Chunk::lookup(&module, &env, n);
+        let get = |n: &str| handlers.get(n).cloned();
         Ok(Chunk {
             src: src.into(),
             src_lua: self.lua.create_string(src).map_err(|e| describe(&e))?,
@@ -555,9 +637,33 @@ impl ScriptVm {
             on_signal: get("on_signal"),
             on_load: get("on_load"),
             env,
-            module,
-            named: RefCell::new(BTreeMap::new()),
+            handlers,
+            guards,
+            ran: Cell::new(false),
         })
+    }
+
+    /// Did code of `chunk` change a top-level local since load (`n += 1` on a chunk-level
+    /// `local n`, or `T = {}` replacing a captured table)? That state is not in any snapshot, so a
+    /// restore (or a save loaded into a fresh engine) would continue differently. Returns the
+    /// failure to report, naming the function and the upvalue.
+    pub fn check_upvalues(&self, chunk: &Chunk) -> Option<Failure> {
+        for (f, base) in &chunk.guards {
+            let changed = upvalue_changed(&self.lua, f, base).unwrap_or(None);
+            if let Some(n) = changed {
+                let info = f.info();
+                let name = info.name.unwrap_or_else(|| "a function".into());
+                let line = info.line_defined.map(|l| format!(" (line {l})")).unwrap_or_default();
+                return Some(Failure::new(
+                    ErrorKind::Runtime,
+                    format!(
+                        "{}: {name}{line} changed a top-level local (upvalue #{n}): state kept in top-level locals is not saved in snapshots, so a restore would continue differently; keep it in self.vars",
+                        chunk.src
+                    ),
+                ));
+            }
+        }
+        None
     }
 
     /// Compile an entity script (its env proxies to its package env).
@@ -608,40 +714,181 @@ impl ScriptVm {
     }
 }
 
-/// Make `t` (and tables reachable through its fields) read-only. For environments only the env
-/// and its metatable are frozen, not the parent it proxies to.
-fn freeze(t: &Table, is_env: bool) -> mlua::Result<()> {
-    fn walk(t: &Table, depth: u32) -> mlua::Result<()> {
-        if t.is_readonly() || depth > 64 {
-            return Ok(());
-        }
-        t.set_readonly(true);
-        if let Some(mt) = t.metatable() {
-            mt.set_readonly(true);
-        }
-        for pair in t.pairs::<Value, Value>() {
-            let (k, v) = pair?;
-            if let Value::Table(k) = k {
-                walk(&k, depth + 1)?;
-            }
-            if let Value::Table(v) = v {
-                walk(&v, depth + 1)?;
-            }
-        }
-        Ok(())
+pub(crate) enum FreezeError {
+    Lua(mlua::Error),
+    /// Something a script may not keep (a coroutine).
+    Script(String),
+}
+impl From<mlua::Error> for FreezeError {
+    fn from(e: mlua::Error) -> Self {
+        FreezeError::Lua(e)
     }
-    if is_env {
-        if let Some(mt) = t.metatable() {
-            mt.set_readonly(true);
-        }
-        for pair in t.pairs::<Value, Value>() {
-            if let (_, Value::Table(v)) = pair? {
-                walk(&v, 1)?;
+}
+
+/// The upvalues of `f` (Lua or C function), in order (Luau's `lua_getupvalue`).
+fn upvalues(lua: &Lua, f: &Function) -> mlua::Result<Vec<Value>> {
+    // SAFETY: the closure only pushes values with lua_getupvalue (which never raises) after
+    // reserving stack space; it keeps no state beyond the call.
+    let mv: MultiValue = unsafe {
+        lua.exec_raw(f.clone(), |state| {
+            if mlua::ffi::lua_checkstack(state, 256) == 0 {
+                return;
             }
+            let mut n = 1;
+            while n <= 255 && !mlua::ffi::lua_getupvalue(state, 1, n).is_null() {
+                n += 1;
+            }
+        })?
+    };
+    Ok(mv.into_iter().skip(1).collect())
+}
+
+/// Compare `f`'s upvalues with `base` (raw equality; NaN equals NaN). `Some(n)`: upvalue `n`
+/// (1-based) changed.
+fn upvalue_changed(lua: &Lua, f: &Function, base: &Table) -> mlua::Result<Option<u32>> {
+    // SAFETY: only stack reads/pushes/pops of values the call owns; nothing here raises.
+    let mv: MultiValue = unsafe {
+        lua.exec_raw((f.clone(), base.clone()), |state| {
+            use mlua::ffi;
+            if ffi::lua_checkstack(state, 4) == 0 {
+                return;
+            }
+            let mut n = 1;
+            loop {
+                if ffi::lua_getupvalue(state, 1, n).is_null() {
+                    break;
+                }
+                ffi::lua_rawgeti(state, 2, n as _);
+                let same = ffi::lua_rawequal(state, -1, -2) != 0
+                    || (ffi::lua_type(state, -1) == ffi::LUA_TNUMBER
+                        && ffi::lua_type(state, -2) == ffi::LUA_TNUMBER
+                        && ffi::lua_tonumber(state, -1).is_nan()
+                        && ffi::lua_tonumber(state, -2).is_nan());
+                ffi::lua_settop(state, -3);
+                if !same {
+                    ffi::lua_pushinteger(state, n as _);
+                    break;
+                }
+                n += 1;
+            }
+        })?
+    };
+    Ok(match mv.into_iter().nth(2) {
+        Some(Value::Integer(n)) => Some(n as u32),
+        Some(Value::Number(n)) => Some(n as u32),
+        _ => None,
+    })
+}
+
+/// After a chunk's top-level code ran: freeze every table reachable from its env and module —
+/// through fields, keys, metatables and the upvalues of reachable functions — and record each
+/// reachable Lua function's upvalues so [`ScriptVm::check_upvalues`] can tell when a hook
+/// changes a top-level local. Coroutines cannot be kept (their state is not saved). Iterative:
+/// deep or cyclic tables cannot overflow the stack. Tables that are already read-only (libraries,
+/// other chunks' frozen state) are not entered.
+fn freeze_reachable(lua: &Lua, env: &Table, module: Option<&Table>) -> Result<Vec<(Function, Table)>, FreezeError> {
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    let mut work: Vec<Value> = Vec::new();
+    let mut guards = Vec::new();
+    // The env itself: its fields (not the parent env it proxies to).
+    if let Some(mt) = env.metatable() {
+        mt.set_readonly(true);
+    }
+    for pair in env.pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        work.push(k);
+        work.push(v);
+    }
+    env.set_readonly(true);
+    if let Some(m) = module {
+        work.push(Value::Table(m.clone()));
+    }
+    while let Some(v) = work.pop() {
+        match v {
+            Value::Table(t) => {
+                if t.is_readonly() || !seen.insert(t.to_pointer() as usize) {
+                    continue;
+                }
+                for pair in t.pairs::<Value, Value>() {
+                    let (k, v) = pair?;
+                    work.push(k);
+                    work.push(v);
+                }
+                if let Some(mt) = t.metatable() {
+                    work.push(Value::Table(mt));
+                }
+                t.set_readonly(true);
+            }
+            Value::Function(f) => {
+                if !seen.insert(f.to_pointer() as usize) {
+                    continue;
+                }
+                let ups = upvalues(lua, &f)?;
+                if ups.is_empty() {
+                    continue;
+                }
+                if f.info().what != "C" {
+                    let base = lua.create_table_with_capacity(ups.len(), 0)?;
+                    for (i, u) in ups.iter().enumerate() {
+                        base.raw_set(i + 1, u.clone())?;
+                    }
+                    guards.push((f, base));
+                }
+                work.extend(ups);
+            }
+            Value::Thread(_) => {
+                return Err(FreezeError::Script(
+                    "top-level code keeps a coroutine (in a global, a table or an upvalue, e.g. coroutine.wrap): its state is not saved in snapshots; create coroutines inside a hook and finish them there".into(),
+                ));
+            }
+            _ => {}
         }
-        t.set_readonly(true);
-        Ok(())
-    } else {
-        walk(t, 0)
+    }
+    Ok(guards)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vm() -> ScriptVm {
+        ScriptVm::new(VmConfig {
+            memory_limit: 16 << 20,
+            eval_budget: 1_000_000,
+            hook_timeout_s: 2.0,
+            eval_timeout_s: 10.0,
+            max_signals_per_tick: 100,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn signal_handlers_are_found_at_load_and_unknown_names_cost_nothing() {
+        // script-16: lookups of unknown signal names used to be cached forever, one entry per
+        // distinct name (e.g. 'evt_' .. gv.tick()).
+        let mut vm = vm();
+        let mut app = App::new();
+        let code = b"function on_ping(self) end\nfunction on_signal(self) end\nreturn {on_pong = function() end, helper = function() end}";
+        let c = vm.compile_entity_script(&mut app, "t:/x.lua", "t", 1, code, 100_000).unwrap();
+        assert!(c.named("ping").is_some() && c.named("pong").is_some());
+        for i in 0..10_000 {
+            assert!(c.named(&format!("evt_{i}")).is_none());
+        }
+        assert_eq!(c.handlers.len(), 3, "only on_* functions, nothing added by lookups");
+        assert_eq!(c.hook_names(), ["on_signal", "on_ping", "on_pong"]);
+    }
+
+    #[test]
+    fn upvalue_guards_cover_helpers_reachable_through_upvalues() {
+        let mut vm = vm();
+        let mut app = App::new();
+        // bump is reachable only through a table captured by on_tick (and is not inlined).
+        let code = b"local n = 0\nlocal H = {}\nfunction H.bump() n += 1 end\nfunction on_tick(self) H.bump() end";
+        let c = vm.compile_entity_script(&mut app, "t:/y.lua", "t", 1, code, 100_000).unwrap();
+        assert!(vm.check_upvalues(&c).is_none());
+        let on_tick = c.on_tick.clone().unwrap();
+        vm.call(&mut app, Mode::Run, &on_tick, Value::Nil, 100_000).unwrap();
+        let f = vm.check_upvalues(&c).expect("bump changed n");
+        assert!(f.message.contains("(line 3)") && f.message.contains("top-level local"), "{}", f.message);
     }
 }

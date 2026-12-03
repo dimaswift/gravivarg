@@ -92,6 +92,104 @@ fn golden_state_hash_matches_across_platforms() {
 }
 const GOLDEN: &str = "fd4579ff40820582";
 
+/// Run `steps` after restoring `snap` both into `same` (the app that took it, after it ran on and
+/// changed things) and into a fresh app built by `fresh`; both must end in the same state.
+fn same_and_fresh_restore_agree(mut same: App, fresh: impl Fn() -> App, snap: &[u8], after: impl Fn(&mut App)) -> (App, App) {
+    same.restore(snap).unwrap();
+    after(&mut same);
+    let mut f = fresh();
+    f.restore(snap).unwrap();
+    after(&mut f);
+    assert_eq!(same.state_hash_hex(), f.state_hash_hex(), "a restore in this process must continue like one in a fresh engine");
+    (same, f)
+}
+
+#[test]
+fn restore_forgets_mods_and_chunks_loaded_after_the_snapshot() {
+    // script-7: a mod loaded after the snapshot kept its globals in the VM's package env, so
+    // package scripts still saw them after snapshot.load.
+    let make = || {
+        let mut app = app();
+        put(&mut app, "core:/scripts/evil.lua", "CONFIG = {speed = 5}\nfunction on_tick(self) end");
+        put(&mut app, "core:/scripts/user.lua", "function on_tick(self) self.vars.speed = CONFIG and CONFIG.speed or -1 end");
+        app
+    };
+    let mut a = make();
+    a.step(2);
+    let snap = a.snapshot().unwrap();
+    a.call("script.load_mod", json!({"package": "core", "src": "core:/scripts/evil.lua"})).unwrap();
+    a.step(2);
+    let (a, _) = same_and_fresh_restore_agree(a, make, &snap, |app| {
+        spawn(app, "core:/scripts/user.lua", json!({}));
+        app.step(3);
+    });
+    let list = {
+        let mut a = a;
+        a.call("script.list", json!({})).unwrap()
+    };
+    assert_eq!(list["mods"], json!([]));
+    assert_eq!(list["mod_scripts"], json!({}), "no stale mod chunk after restore: {list}");
+}
+
+#[test]
+fn hooks_cannot_keep_state_in_top_level_locals() {
+    // determinism-5 / script-10: state outside self.vars is not in snapshots, so restores
+    // diverged. Captured tables are frozen; changing a captured local fails the script.
+    let mut app = app();
+    put(&mut app, "test:/counter.lua", "local n = 0\nfunction on_tick(self) n += 1; self.vars.n = n end");
+    put(&mut app, "test:/table.lua", "local T = {}\nfunction on_tick(self) T.x = (T.x or 0) + 1 end");
+    put(
+        &mut app,
+        "test:/swap.lua",
+        "local cache\nlocal function get() if not cache then cache = {1} end return cache end\nfunction on_tick(self) self.vars.c = #get() end",
+    );
+    put(
+        &mut app,
+        "test:/co.lua",
+        "COUNTER = coroutine.wrap(function() local i = 0 while true do i += 1 coroutine.yield(i) end end)\nfunction on_tick(self) self.vars.co = COUNTER() end",
+    );
+    put(&mut app, "test:/helper.lua", "local hits = 0\nlocal function bump() hits += 1 end\nfunction on_tick(self) bump() end");
+    put(
+        &mut app,
+        "test:/fine.lua",
+        "local SPEED = 2\nlocal LIMITS = {lo = 0, hi = 10}\nlocal function clamp(x) return math.max(LIMITS.lo, math.min(LIMITS.hi, x)) end\n\
+         function on_tick(self) local n = 0; local function inc() n += 1 end; inc(); inc(); self.vars.v = clamp((self.vars.v or 0) + SPEED * n) end",
+    );
+    let names = ["counter", "table", "swap", "co", "helper"];
+    let bad: Vec<_> = names.iter().map(|n| spawn(&mut app, &format!("test:/{n}.lua"), json!({}))).collect();
+    let fine = spawn(&mut app, "test:/fine.lua", json!({}));
+    app.step(3);
+    for (n, e) in names.iter().zip(&bad) {
+        let s = script(&app, *e);
+        assert!(!s.enabled, "{n}: {s:?}");
+        let err = s.error.unwrap();
+        let why = match *n {
+            "table" => "readonly",
+            "co" => "coroutine",
+            _ => "top-level local",
+        };
+        assert!(err.contains(why), "{n}: {err}");
+    }
+    assert_eq!(vars(&app, bad[0])["n"], json!(1), "the hook that changed it ran once, then the script stopped");
+    let s = script(&app, fine);
+    assert!(s.enabled, "{:?}", s.error);
+    assert_eq!(vars(&app, fine)["v"], json!(10));
+    let errs = errors(&mut app);
+    let local = errs.iter().find(|e| e["src"] == "test:/counter.lua").unwrap();
+    assert!(local["hint"].as_str().unwrap().contains("self.vars"), "{local}");
+}
+
+#[test]
+fn restore_mid_run_matches_a_fresh_engine_with_scripts_and_mods() {
+    let mut a = scene();
+    a.step(30);
+    let snap = a.snapshot().unwrap();
+    a.step(25);
+    same_and_fresh_restore_agree(a, scene, &snap, |app| {
+        app.step(40);
+    });
+}
+
 #[test]
 fn transcendental_math_is_libm() {
     let mut app = app();

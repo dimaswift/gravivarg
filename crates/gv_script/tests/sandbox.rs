@@ -1,8 +1,10 @@
-//! Sandbox, budgets, memory limit and script.eval error shapes.
+//! Sandbox, budgets, memory limit, watchdog, size limits, the host-method policy and script.eval
+//! error shapes.
 mod common;
 use common::*;
 use gv_core::{Transform2D, codes, json};
-use gv_script::ScriptPlugin;
+use gv_script::{ScriptPlugin, Vars};
+use serde_json::Value;
 
 #[test]
 fn dangerous_globals_are_gone() {
@@ -146,25 +148,277 @@ fn budget_is_a_serialized_setting() {
 }
 
 #[test]
-fn memory_bomb_is_stopped() {
+fn memory_bomb_is_a_fault_not_a_state_change() {
+    // Heap sizes differ between 64-bit native and wasm32, so where the memory limit hits is
+    // platform-dependent: it must pause the simulation (like a panicking system), never disable
+    // the script (hashed state) on one platform only.
     let mut app = app_with(ScriptPlugin { memory_limit: 16 << 20, ..Default::default() });
     put(&mut app, "test:/bomb.lua", "function on_tick(self) local t = {} for i = 1, 1e7 do t[i] = string.rep('x', 4096) .. i end end");
     put(&mut app, "test:/big.lua", "function on_tick(self) local s = string.rep('x', 5e8) end");
-    let bomb = spawn(&mut app, "test:/bomb.lua", json!({}));
+    let bomb = spawn(&mut app, "test:/bomb.lua", json!({"keep": 1}));
     let big = spawn(&mut app, "test:/big.lua", json!({}));
     let spinner = spawn(&mut app, "core:/scripts/spinner.lua", json!({}));
-    app.step(2);
-    for e in [bomb, big] {
-        let s = script(&app, e);
-        assert!(!s.enabled, "{s:?}");
-    }
+    let ran = app.step(3);
+    assert_eq!(ran, 1, "stepping stops at the faulting tick");
+    let panic = app.last_panic.clone().expect("a fault sets last_panic");
+    assert!(panic.contains("bomb.lua") && panic.contains("memory"), "{panic}");
+    assert!(app.control.paused);
+    let s = script(&app, bomb);
+    assert!(s.enabled && s.error.is_none() && s.vars.0["keep"] == json!(1), "a fault changes no script state: {s:?}");
+    assert!(!script(&app, spinner).started, "the rest of the faulting tick's Lua is skipped");
     let errs = errors(&mut app);
-    assert_eq!(errs.iter().filter(|e| e["kind"] == "memory").count(), 2, "{errs:?}");
-    assert_eq!(errs.len(), 2, "only the two bombs failed: {errs:?}");
-    assert!(script(&app, spinner).enabled);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0]["kind"], json!("memory"));
     let stats = app.call("script.stats", json!({})).unwrap();
     assert!(stats["memory_bytes"].as_u64().unwrap() < 16 << 20, "{stats}");
     assert_eq!(eval(&mut app, "return #string.rep('y', 1000)").unwrap(), json!(1000), "VM usable after OOM");
+
+    // Fix the bomb (hot reload): the next tick reaches the other one.
+    put(&mut app, "test:/bomb.lua", "function on_tick(self) self.vars.fixed = true end");
+    assert_eq!(app.step(3), 1);
+    assert!(app.last_panic.as_deref().unwrap().contains("big.lua"), "{:?}", app.last_panic);
+    assert!(script(&app, big).enabled);
+    put(&mut app, "test:/big.lua", "function on_tick(self) end");
+    assert_eq!(app.step(2), 2);
+    assert_eq!(vars(&app, bomb)["fixed"], json!(true));
+    assert!(script(&app, spinner).enabled && script(&app, spinner).started);
+}
+
+#[test]
+fn watchdog_stops_work_the_interrupt_budget_does_not_see() {
+    // `s = s .. x` copies the whole string at every step: quadratic time with one safepoint per
+    // step, so the 1M-interrupt budget alone would let one tick run for minutes.
+    let mut app = app_with(ScriptPlugin { hook_timeout_s: 0.2, eval_timeout_s: 0.2, ..Default::default() });
+    let slow = "local s = '' for i = 1, 3000000 do s = s .. 'x' end";
+    put(&mut app, "test:/quad.lua", &format!("function on_tick(self) {slow} self.vars.done = true end"));
+    let e = spawn(&mut app, "test:/quad.lua", json!({}));
+    let t0 = gv_core::perf::now();
+    assert_eq!(app.step(2), 1);
+    let secs = gv_core::perf::now() - t0;
+    assert!(secs < 5.0, "the watchdog fired after ~0.2 s, not {secs:.1} s");
+    let panic = app.last_panic.clone().unwrap();
+    assert!(panic.contains("timeout") && panic.contains("quad.lua"), "{panic}");
+    let s = script(&app, e);
+    assert!(s.enabled && s.error.is_none() && s.vars.0.is_empty(), "a timeout is a fault, not a state change: {s:?}");
+    let errs = errors(&mut app);
+    assert_eq!(errs.last().unwrap()["kind"], json!("timeout"));
+    assert!(errs.last().unwrap()["hint"].as_str().unwrap().contains("table.concat"));
+
+    // script.eval: the call fails (no pause: eval is the control plane).
+    app.control.paused = false;
+    app.last_panic = None;
+    let err = app.call("script.eval", json!({"code": slow, "budget": 1_000_000})).unwrap_err();
+    assert_eq!(err.data["kind"], json!("timeout"), "{err:?}");
+    assert!(app.last_panic.is_none());
+}
+
+#[test]
+fn shared_subtables_cannot_explode_json_conversion() {
+    // 41 tiny tables, but 2^40 paths through them: every Lua → JSON conversion has a size budget.
+    let mut app = app();
+    let dag = "local t = {1} for i = 1, 40 do t = {t, t} end";
+    put(&mut app, "test:/dag.lua", &format!("function on_tick(self) {dag} self.vars.x = t end"));
+    put(&mut app, "test:/dag_signal.lua", &format!("function on_tick(self) {dag} gv.signal(self, 'x', t) end"));
+    let a = spawn(&mut app, "test:/dag.lua", json!({}));
+    let b = spawn(&mut app, "test:/dag_signal.lua", json!({}));
+    let t0 = gv_core::perf::now();
+    app.step(1);
+    assert!(gv_core::perf::now() - t0 < 10.0);
+    let sa = script(&app, a);
+    assert!(!sa.enabled && sa.error.as_deref().unwrap().contains("too large"), "{sa:?}");
+    let sb = script(&app, b);
+    assert!(!sb.enabled && sb.error.as_deref().unwrap().contains("too large"), "{sb:?}");
+    let e = spawn(&mut app, "test:/noop.lua", json!({}));
+    let err = eval_as(&mut app, e, &format!("{dag} self.vars.x = t")).unwrap_err();
+    assert!(err.message.contains("too large"), "{err:?}");
+    // Ordinary data still converts.
+    assert_eq!(eval(&mut app, "local t = {} for i = 1, 1000 do t[i] = {i, tostring(i)} end return #t").unwrap(), json!(1000));
+}
+
+#[test]
+fn signal_fan_out_is_capped_per_tick() {
+    let mut app = app_with(ScriptPlugin { max_signals_per_tick: 500, ..Default::default() });
+    put(
+        &mut app,
+        "test:/boom.lua",
+        "function on_boom(self, d) self.vars.n = (self.vars.n or 0) + 1 for i = 1, d.k do gv.signal(self, 'boom', d) end end",
+    );
+    let e = spawn(&mut app, "test:/boom.lua", json!({}));
+    app.step(1);
+    let t0 = gv_core::perf::now();
+    // k = 10 would be ~11M hook calls in one tick without the breadth cap.
+    let r = app.call("script.signal", json!({"entity": e, "name": "boom", "data": {"k": 10}})).unwrap();
+    assert!(gv_core::perf::now() - t0 < 10.0);
+    assert_eq!(r["delivered"], json!(500), "{r}");
+    assert_eq!(vars(&app, e)["n"], json!(500));
+    let stats = app.call("script.stats", json!({})).unwrap();
+    assert!(stats["dropped_signals"].as_u64().unwrap() > 0, "{stats}");
+
+    // gv.signal refuses to queue past the cap (returns false), deterministically.
+    put(
+        &mut app,
+        "test:/spam.lua",
+        "function on_tick(self) local n = 0 for i = 1, 600 do if gv.signal(self, 'x') then n += 1 end end self.vars.sent = n end",
+    );
+    let s = spawn(&mut app, "test:/spam.lua", json!({}));
+    app.step(1);
+    assert_eq!(vars(&app, s)["sent"], json!(500));
+    assert!(script(&app, s).enabled);
+}
+
+#[test]
+fn output_and_error_text_are_clipped() {
+    let mut app = app();
+    put(
+        &mut app,
+        "test:/loud.lua",
+        "function on_tick(self) local s = string.rep('x', 1000000) for i = 1, 50 do print(s) gv.log('warn', s) end error(s) end",
+    );
+    let e = spawn(&mut app, "test:/loud.lua", json!({}));
+    let cursor = app.call("log.tail", json!({"limit": 1})).unwrap()["cursor"].clone();
+    app.step(1);
+    let logs = app.call("log.tail", json!({"after": cursor, "limit": 1000})).unwrap();
+    let recs = logs["records"].as_array().unwrap();
+    assert!(recs.len() >= 100, "{}", recs.len());
+    for r in recs {
+        assert!(r["msg"].as_str().unwrap().len() < 6000, "log records are clipped");
+    }
+    let err = script(&app, e).error.unwrap();
+    assert!(err.len() < 1200 && err.contains("1000") && err.contains("bytes"), "stored error clipped: {} bytes", err.len());
+    let errs = errors(&mut app);
+    assert!(errs.last().unwrap()["message"].as_str().unwrap().len() < 1200);
+    // script.eval output is capped in total.
+    let r = app.call("script.eval", json!({"code": "local s = string.rep('y', 1000) for i = 1, 1000 do print(s) end"})).unwrap();
+    let out = r["output"].as_array().unwrap();
+    let total: usize = out.iter().map(|l| l.as_str().unwrap().len()).sum();
+    assert!(total <= 256 * 1024 + 100, "{total}");
+    assert!(out.last().unwrap().as_str().unwrap().contains("truncated"));
+}
+
+#[test]
+fn host_methods_are_refused_in_hooks_but_allowed_in_eval() {
+    // Hooks must depend only on simulation state (and mods must not touch the user's files):
+    // diagnostics, IO and platform methods are `host`. script.eval (control plane) may call them.
+    let mut app = app();
+    let host = [
+        "perf.stats",
+        "script.stats",
+        "script.list",
+        "snapshot.list",
+        "log.tail",
+        "assets.stats",
+        "assets.info",
+        "assets.reload",
+        "scene.list",
+    ];
+    let calls: Vec<String> = host.iter().map(|m| format!("'{m}'")).collect();
+    put(
+        &mut app,
+        "test:/nosy.lua",
+        &format!(
+            "function on_tick(self) self.vars.errs = {{}} for _, m in ipairs({{{}}}) do local ok, e = pcall(gv.call, m, m == 'assets.info' and {{path = 'core:/scripts/spinner.lua'}} or {{}}) self.vars.errs[m] = ok and 'ok' or tostring(e) end self.vars.stats = #gv.query('script.Script') end",
+            calls.join(", ")
+        ),
+    );
+    let e = spawn(&mut app, "test:/nosy.lua", json!({}));
+    app.step(1);
+    let v = vars(&app, e);
+    assert!(script(&app, e).enabled, "{:?}", script(&app, e).error);
+    for m in host {
+        let msg = v["errs"][m].as_str().unwrap();
+        assert!(msg.contains("host state") && msg.contains("script.eval"), "{m}: {msg}");
+    }
+    assert_eq!(v["stats"], json!(1), "simulation reads still work");
+    for m in ["perf.stats", "script.stats", "log.tail", "snapshot.list"] {
+        assert!(eval(&mut app, &format!("return gv.call('{m}') ~= nil")).unwrap() == json!(true), "{m} works from script.eval");
+    }
+}
+
+#[test]
+fn script_settings_are_validated_and_owned_by_the_control_plane() {
+    let mut app = app();
+    for bad in [
+        json!({"hook_budget": 0, "max_signal_rounds": 8}),
+        json!({"hook_budget": 1_000_000_000_000_000u64, "max_signal_rounds": 8}),
+        json!({"hook_budget": 1000, "max_signal_rounds": 4_000_000_000u64}),
+    ] {
+        let err = app.call("world.set_resource", json!({"name": "script.Settings", "value": bad})).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}: {err:?}");
+        assert!(err.message.contains("out of range"), "{err:?}");
+    }
+    let err = app.call("world.set_resource", json!({"name": "script.Settings", "pointer": "/hook_budget", "value": 0})).unwrap_err();
+    assert!(err.message.contains("out of range"), "{err:?}");
+    assert_eq!(app.world.resource::<gv_script::Settings>().hook_budget, gv_script::DEFAULT_HOOK_BUDGET);
+
+    // A hook cannot change limits that apply to every package; script.eval can.
+    put(
+        &mut app,
+        "test:/kill.lua",
+        "function on_tick(self) local ok, e = pcall(gv.call, 'world.set_resource', {name = 'script.Settings', pointer = '/hook_budget', value = 5}) self.vars.e = tostring(e) end",
+    );
+    let k = spawn(&mut app, "test:/kill.lua", json!({}));
+    app.step(1);
+    assert!(vars(&app, k)["e"].as_str().unwrap().contains("script.* resources"), "{}", vars(&app, k));
+    assert_eq!(app.world.resource::<gv_script::Settings>().hook_budget, gv_script::DEFAULT_HOOK_BUDGET);
+    eval(&mut app, "gv.call('world.set_resource', {name = 'script.Settings', pointer = '/hook_budget', value = 5000})").unwrap();
+    assert_eq!(app.world.resource::<gv_script::Settings>().hook_budget, 5000);
+
+    // script.eval's own budget is bounded too.
+    let err = app.call("script.eval", json!({"code": "while true do end", "budget": 1_000_000_000_000_000u64})).unwrap_err();
+    assert_eq!(err.code, codes::INVALID_PARAMS, "{err:?}");
+    let err = app.call("script.eval", json!({"code": "1", "budget": 0})).unwrap_err();
+    assert_eq!(err.code, codes::INVALID_PARAMS);
+}
+
+/// Postcard bytes of `Vars` = `{"d": [[...[null]...]]}` with `levels` nested arrays.
+fn deep_vars_postcard(levels: usize) -> Vec<u8> {
+    let mut b = vec![0x01, 0x01, b'd'];
+    for _ in 0..levels {
+        b.extend([0x06, 0x01]); // ScriptValue::Arr, one element
+    }
+    b.push(0x00); // ScriptValue::Null
+    b
+}
+
+#[test]
+fn deeply_nested_vars_are_refused_not_a_stack_overflow() {
+    // A crafted save or snapshot with 200k nesting levels in script vars used to abort the
+    // engine (natively) or kill the tab (web). Now decoding fails cleanly at the limit.
+    let ok: Vars = postcard::from_bytes(&deep_vars_postcard(63)).unwrap();
+    let mut probe = &ok.0["d"];
+    let mut levels = 1;
+    while let Value::Array(a) = probe {
+        levels += 1;
+        probe = &a[0];
+    }
+    assert_eq!(levels, 64, "64 levels including the vars object itself are fine");
+    for n in [64, 1000, 200_000] {
+        assert!(postcard::from_bytes::<Vars>(&deep_vars_postcard(n)).is_err(), "{n} levels must be refused");
+    }
+    // The bytes round-trip for the accepted depth.
+    assert_eq!(postcard::to_allocvec(&ok).unwrap(), deep_vars_postcard(63));
+
+    // JSON paths (entity.spawn, snapshots in JSON, gv.set) share the limit, with one clear error.
+    let mut app = app();
+    let mut deep = json!(1);
+    for _ in 0..100 {
+        deep = json!([deep]);
+    }
+    let err = app
+        .call("entity.spawn", json!({"components": {"script.Script": {"src": "test:/noop.lua", "vars": {"d": deep.clone()}}}}))
+        .unwrap_err();
+    assert!(err.message.contains("at most 64 levels"), "{err:?}");
+    put(&mut app, "test:/noop.lua", "function on_tick(self) end");
+    let e = spawn(&mut app, "test:/noop.lua", json!({}));
+    let err = eval(
+        &mut app,
+        &format!("local t = 1 for i = 1, 100 do t = {{t}} end return gv.set('{e}', 'script.Script', {{src = 'test:/noop.lua', vars = {{d = t}}}})"),
+    )
+    .unwrap_err();
+    assert!(err.message.len() < 600, "one concise error, not 128 repeated prefixes: {}", err.message.len());
+    assert!(err.message.matches("deserialize error").count() <= 1, "{}", err.message);
+    app.step(1);
+    assert!(script(&app, e).enabled, "nothing was stored that the next hook cannot write back");
 }
 
 #[test]

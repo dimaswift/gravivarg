@@ -19,12 +19,15 @@ pub enum ErrorKind {
     Runtime,
     /// The hook used more than its interrupt budget and was killed.
     Budget,
-    /// The VM hit its memory limit.
+    /// The VM hit its memory limit. A fault: the simulation pauses (heap sizes are
+    /// platform-dependent, so this must not change script state).
     Memory,
     /// The script asset could not be loaded (missing file, bad path).
     Load,
     /// `self.vars` could not be converted back to JSON.
     Vars,
+    /// The call ran past the wall-clock watchdog. A fault like `Memory`.
+    Timeout,
 }
 
 /// One recorded script error.
@@ -95,8 +98,11 @@ pub struct ScriptDiag {
     pub float_parity: Option<FloatParity>,
     /// Sources already warned about (pending during a tick) so the log is not spammed.
     pub warned_pending: std::collections::BTreeSet<String>,
-    /// Signals not delivered because the cascade exceeded `max_signal_rounds`.
+    /// Signals not queued or not delivered because a cascade exceeded `max_signal_rounds` or
+    /// `ScriptPlugin::max_signals_per_tick`.
     pub dropped_signals: u64,
+    /// Tick of the last "too many signals" warning (one per tick).
+    pub dropped_warn_tick: Option<u64>,
 }
 
 impl ScriptDiag {
@@ -104,7 +110,7 @@ impl ScriptDiag {
         self.next_seq += 1;
         e.seq = self.next_seq;
         self.total_errors += 1;
-        if e.kind == ErrorKind::Budget {
+        if matches!(e.kind, ErrorKind::Budget | ErrorKind::Timeout) {
             self.kills += 1;
         }
         let who = match (&e.entity, &e.package) {

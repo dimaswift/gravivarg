@@ -702,6 +702,7 @@ dependencies = [
  "libm",
  "log",
  "mlua",
+ "postcard",
  "schemars",
  "serde",
  "serde_json",

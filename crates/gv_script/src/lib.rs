@@ -8,11 +8,16 @@
 //!   read-only globals, metatable locked); globals and module tables are frozen after load.
 //! - **Budgets:** every Lua entry runs under an interrupt budget (counts safepoints, not time, so
 //!   kills are deterministic). A runaway hook is killed, its entity script disabled, the error
-//!   recorded; the engine keeps running. The VM has a memory limit.
+//!   recorded; the engine keeps running. Machine-dependent limits (the VM's memory limit and a
+//!   wall-clock watchdog for O(n)-per-step work) are *faults*: the sim pauses with `last_panic`
+//!   and no script state changes.
 //! - **Determinism:** transcendental `math.*` use the `libm` crate (bit-identical natively and in
 //!   wasm), `math.random`/`gv.rng()` use `core.Rng`, `^` goes through this crate's C `pow`.
 //! - **State:** `script.Script {src, vars, enabled, started, error}`: `vars` is `self.vars` in Lua,
-//!   written back after every hook (no simulation state in upvalues: snapshots stay exact).
+//!   written back after every hook. Top-level code may only define constants and functions (no
+//!   world access); tables it builds are frozen and a hook that changes a top-level local fails
+//!   the script, so no simulation state hides in upvalues and snapshots stay exact. Every restore
+//!   drops compiled chunks, so a same-process restore continues like a fresh engine.
 //! - **Hooks:** `on_spawn(self)`, `on_tick(self, dt)` (Tick 100); `on_<name>(self, data)` /
 //!   `on_signal(self, name, data)` from [`gv_core::Signal`] (PostTick 900). Mods: `on_load(self)`,
 //!   `on_tick(self, dt)`, `on_signal(self, entity, name, data)`.
@@ -28,7 +33,7 @@ mod math;
 mod runtime;
 mod vm;
 
-pub use component::{ModState, Mods, Script, Settings, Vars};
+pub use component::{MAX_HOOK_BUDGET, MAX_SIGNAL_ROUNDS, MAX_VARS_DEPTH, ModState, Mods, Script, Settings, Vars};
 pub use diag::{ChunkInfo, ErrorKind, HookStat, ScriptError};
 pub use math::{FloatParity, pow};
 
@@ -41,6 +46,14 @@ pub const DEFAULT_HOOK_BUDGET: u64 = 1_000_000;
 pub const DEFAULT_EVAL_BUDGET: u64 = 20_000_000;
 /// Default Lua heap limit (bytes).
 pub const DEFAULT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+/// Default wall-clock watchdog of one hook call (seconds).
+pub const DEFAULT_HOOK_TIMEOUT_S: f64 = 2.0;
+/// Default wall-clock watchdog of one script.eval (seconds).
+pub const DEFAULT_EVAL_TIMEOUT_S: f64 = 10.0;
+/// Default cap on signals scripts queue (gv.signal) and receive per tick.
+pub const DEFAULT_MAX_SIGNALS_PER_TICK: usize = 10_000;
+/// Largest accepted `script.eval` budget.
+pub const MAX_EVAL_BUDGET: u64 = 1_000_000_000;
 
 /// A mod main script loaded at startup (see [`ScriptPlugin::mods`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -58,8 +71,15 @@ pub struct ScriptPlugin {
     pub hook_budget: u64,
     /// Interrupt budget of one `script.eval` call (runtime config, not serialized).
     pub eval_budget: u64,
-    /// Lua heap limit in bytes.
+    /// Lua heap limit in bytes. Hitting it is a fault (sim paused), never a script state change.
     pub memory_limit: usize,
+    /// Wall-clock watchdog of one hook call or top-level chunk run, in seconds (a fault when hit).
+    pub hook_timeout_s: f64,
+    /// Wall-clock watchdog of one `script.eval`, in seconds (the eval fails).
+    pub eval_timeout_s: f64,
+    /// Signals scripts may queue (gv.signal returns false past it) and receive per tick. Runtime
+    /// config like `memory_limit`: use the same value on every machine that shares saves.
+    pub max_signals_per_tick: usize,
     /// Initial `script.Settings.max_signal_rounds`.
     pub max_signal_rounds: u32,
     /// Mod main scripts to load (in order) into `script.Mods`.
@@ -72,6 +92,9 @@ impl Default for ScriptPlugin {
             hook_budget: DEFAULT_HOOK_BUDGET,
             eval_budget: DEFAULT_EVAL_BUDGET,
             memory_limit: DEFAULT_MEMORY_LIMIT,
+            hook_timeout_s: DEFAULT_HOOK_TIMEOUT_S,
+            eval_timeout_s: DEFAULT_EVAL_TIMEOUT_S,
+            max_signals_per_tick: DEFAULT_MAX_SIGNALS_PER_TICK,
             max_signal_rounds: Settings::default().max_signal_rounds,
             mods: Vec::new(),
         }
@@ -96,7 +119,10 @@ impl Plugin for ScriptPlugin {
             .register::<Script>("Runs a Luau script on this entity: {src: '<pkg>:/scripts/x.lua', vars: {...}}. Hooks on_spawn(self), on_tick(self, dt), on_<signal>(self, data), on_signal(self, name, data); self.vars persists (written back after each hook).")
             .register_resource::<Settings>("Scripting limits that affect results: hook_budget (interrupts per hook call before it is killed), max_signal_rounds (signal cascade depth per tick).")
             .register_resource::<Mods>("Mod main scripts (package-wide, no entity) in tick order: {package, src, vars, enabled, loaded, error}. Load with script.load_mod.");
-        app.world.insert_resource(Settings { hook_budget: self.hook_budget.max(1), max_signal_rounds: self.max_signal_rounds });
+        app.world.insert_resource(Settings {
+            hook_budget: self.hook_budget.clamp(1, component::MAX_HOOK_BUDGET),
+            max_signal_rounds: self.max_signal_rounds.clamp(1, component::MAX_SIGNAL_ROUNDS),
+        });
         app.world.insert_resource(Mods {
             mods: self
                 .mods
@@ -112,7 +138,14 @@ impl Plugin for ScriptPlugin {
                 .collect(),
         });
 
-        let cfg = vm::VmConfig { memory_limit: self.memory_limit.max(1 << 20), eval_budget: self.eval_budget.max(1) };
+        let positive = |s: f64, default: f64| if s.is_finite() && s > 0.0 { s } else { default };
+        let cfg = vm::VmConfig {
+            memory_limit: self.memory_limit.max(1 << 20),
+            eval_budget: self.eval_budget.clamp(1, MAX_EVAL_BUDGET),
+            hook_timeout_s: positive(self.hook_timeout_s, DEFAULT_HOOK_TIMEOUT_S),
+            eval_timeout_s: positive(self.eval_timeout_s, DEFAULT_EVAL_TIMEOUT_S),
+            max_signals_per_tick: self.max_signals_per_tick.max(1),
+        };
         match vm::ScriptVm::new(cfg) {
             Ok(vm) => {
                 let parity = vm.float_parity;
@@ -146,6 +179,7 @@ impl Plugin for ScriptPlugin {
                 app.world.insert_resource(Mods::default());
             }
         });
+        app.add_system(Stage::PostRestore, "script.reset_vm", 1, runtime::restore_system);
         api::register(app);
     }
 }

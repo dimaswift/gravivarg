@@ -5,7 +5,7 @@
 //! Components are read/written by NAME through the reflection registry.
 use crate::{
     math,
-    vm::{Host, Mode},
+    vm::{Host, Mode, clip},
 };
 use gv_core::{ApiError, App, Entity, ReflectError, Rng, Signal, Time};
 use mlua::{Lua, LuaSerdeExt, Result as LuaResult, Table, Value, Variadic};
@@ -21,16 +21,45 @@ pub(crate) fn ser_opts() -> mlua::serde::SerializeOptions {
 /// shape, so these only matter for untyped fields. Keys are visited in sorted order so results
 /// never depend on Lua's internal table layout.
 pub(crate) fn de_opts() -> mlua::serde::DeserializeOptions {
-    mlua::serde::DeserializeOptions::new().detect_mixed_tables(true).sort_keys(true)
+    // Same nesting limit as every other Lua → engine path (to_json), so a value gv.set accepts
+    // can always be written back by the next hook.
+    mlua::serde::DeserializeOptions::new().detect_mixed_tables(true).sort_keys(true).recursion_limit(MAX_DEPTH as usize)
 }
 
-/// Rust → Lua through serde.
-pub(crate) fn to_lua<T: serde::Serialize + ?Sized>(lua: &Lua, v: &T) -> LuaResult<Value> {
-    lua.to_value_with(v, ser_opts())
-}
+/// Deepest table nesting stored as JSON (also stops cycles). Matches `component::MAX_VARS_DEPTH`.
+pub(crate) const MAX_DEPTH: u32 = 64;
+/// Most JSON values one Lua → JSON conversion may produce. A table reused at several places is
+/// written once per place, so `t = {t, t}` repeated 40 times would otherwise expand to 2^40
+/// values, outside every budget (the conversion runs in Rust, without interrupts).
+pub(crate) const MAX_NODES: usize = 1 << 18;
+/// Most string bytes one conversion may produce.
+pub(crate) const MAX_BYTES: usize = 16 << 20;
+/// Longest `print`/`gv.log` line kept (the log ring and agents get the clipped text).
+pub(crate) const MAX_LINE: usize = 4096;
+/// Most `print` output one script.eval returns.
+pub(crate) const MAX_EVAL_OUTPUT: usize = 256 * 1024;
 
-/// Deepest table nesting stored as JSON (also stops cycles).
-const MAX_DEPTH: u32 = 64;
+/// Work counter of one Lua → JSON conversion.
+struct Conv {
+    nodes: usize,
+    bytes: usize,
+}
+impl Conv {
+    fn new() -> Self {
+        Conv { nodes: 0, bytes: 0 }
+    }
+    fn add(&mut self, bytes: usize) -> LuaResult<()> {
+        self.nodes += 1;
+        self.bytes += bytes;
+        if self.nodes > MAX_NODES || self.bytes > MAX_BYTES {
+            return Err(rt(format!(
+                "value too large to store as JSON (over {MAX_NODES} values or {} MiB of strings; a table referenced from many places is copied once per place)",
+                MAX_BYTES >> 20
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Lua → JSON (vars, gv.call params, signal data, eval results).
 ///
@@ -40,15 +69,16 @@ const MAX_DEPTH: u32 = 64;
 /// - integral numbers are stored as integers; NaN/±inf become null (JSON has no such numbers);
 /// - functions, threads, userdata and buffers cannot be stored (error names the type).
 pub(crate) fn to_json(lua: &Lua, v: Value) -> LuaResult<Json> {
-    json_of(&v, &lua.array_metatable(), 0)
+    json_of(&v, &lua.array_metatable(), 0, &mut Conv::new())
 }
 /// [`to_json`] with the array marker metatable already at hand (hot path).
 pub(crate) fn to_json_with(v: &Value, array_mt: &Table) -> LuaResult<Json> {
-    json_of(v, array_mt, 0)
+    json_of(v, array_mt, 0, &mut Conv::new())
 }
 
-/// JSON → Lua without serde (hot path: vars, signal data). Arrays get the array marker
-/// metatable (so `[]` stays an array), null becomes nil.
+/// JSON → Lua without serde (hot path: vars, signal data, gv.call results). Arrays get the array
+/// marker metatable (so `[]` stays an array). Null becomes nil in objects (the key is absent) and
+/// `gv.null` inside arrays, so positions and length round-trip (`[1, null, null]` stays 3 long).
 pub(crate) fn json_to_lua(lua: &Lua, v: &Json, array_mt: &Table) -> LuaResult<Value> {
     Ok(match v {
         Json::Null => Value::Nil,
@@ -58,7 +88,8 @@ pub(crate) fn json_to_lua(lua: &Lua, v: &Json, array_mt: &Table) -> LuaResult<Va
         Json::Array(a) => {
             let t = lua.create_table_with_capacity(a.len(), 0)?;
             for (i, x) in a.iter().enumerate() {
-                t.raw_set(i + 1, json_to_lua(lua, x, array_mt)?)?;
+                let v = if x.is_null() { Value::NULL } else { json_to_lua(lua, x, array_mt)? };
+                t.raw_set(i + 1, v)?;
             }
             t.set_metatable(Some(array_mt.clone()))?;
             Value::Table(t)
@@ -83,7 +114,11 @@ fn json_number(n: f64) -> Json {
     }
 }
 
-fn json_of(v: &Value, array_mt: &Table, depth: u32) -> LuaResult<Json> {
+fn json_of(v: &Value, array_mt: &Table, depth: u32, conv: &mut Conv) -> LuaResult<Json> {
+    conv.add(match v {
+        Value::String(s) => s.as_bytes().len(),
+        _ => 0,
+    })?;
     Ok(match v {
         Value::Nil => Json::Null,
         Value::Boolean(b) => Json::Bool(*b),
@@ -92,12 +127,12 @@ fn json_of(v: &Value, array_mt: &Table, depth: u32) -> LuaResult<Json> {
         Value::Number(n) => json_number(*n),
         Value::String(s) => Json::String(s.to_str().map_err(|_| rt("string is not valid UTF-8 (JSON strings must be)"))?.to_string()),
         Value::Vector(v) => serde_json::json!([json_number(v.x() as f64), json_number(v.y() as f64), json_number(v.z() as f64)]),
-        Value::Table(t) => json_of_table(t, array_mt, depth)?,
+        Value::Table(t) => json_of_table(t, array_mt, depth, conv)?,
         other => return Err(rt(format!("a {} cannot be stored as JSON", other.type_name()))),
     })
 }
 
-fn json_of_table(t: &Table, array_mt: &Table, depth: u32) -> LuaResult<Json> {
+fn json_of_table(t: &Table, array_mt: &Table, depth: u32, conv: &mut Conv) -> LuaResult<Json> {
     if depth >= MAX_DEPTH {
         return Err(rt(format!("tables nested deeper than {MAX_DEPTH} levels (a cycle?) cannot be stored as JSON")));
     }
@@ -113,7 +148,10 @@ fn json_of_table(t: &Table, array_mt: &Table, depth: u32) -> LuaResult<Json> {
         }
         .filter(|n| *n >= 1.0 && n.fract() == 0.0 && *n <= i32::MAX as f64)
         .map(|n| n as usize);
-        let jv = json_of(&v, array_mt, depth + 1)?;
+        if let Value::String(s) = &k {
+            conv.add(s.as_bytes().len())?;
+        }
+        let jv = json_of(&v, array_mt, depth + 1, conv)?;
         match (index, &k) {
             (Some(i), _) => items.push((i, jv)),
             (None, Value::String(s)) => {
@@ -168,7 +206,18 @@ pub(crate) fn api_err_line(e: &ApiError) -> String {
 }
 
 fn reflect_err(what: &str, e: ReflectError) -> mlua::Error {
-    rt(format!("{what}: {}", api_err_line(&ApiError::from(e))))
+    rt(format!("{what}: {}", collapse_prefixes(&api_err_line(&ApiError::from(e)))))
+}
+
+/// Nested deserializers prefix every level ("deserialize error: deserialize error: ..."): keep one.
+fn collapse_prefixes(s: &str) -> String {
+    const P: &str = "deserialize error: ";
+    let mut out = s.to_string();
+    let twice = format!("{P}{P}");
+    while out.contains(&twice) {
+        out = out.replace(&twice, P);
+    }
+    out
 }
 
 /// Entity argument: "3v0" or a table with an `entity` field (`self`).
@@ -186,22 +235,53 @@ pub(crate) fn entity_arg(v: &Value, what: &str) -> LuaResult<Entity> {
     }
 }
 
-/// Call an API method on behalf of a script (scriptable methods only).
-pub(crate) fn call_api(app: &mut App, method: &str, params: Json, read_only: bool) -> Result<Json, ApiError> {
+/// Call an API method on behalf of a script. Hooks (and mod code) may call `scriptable` methods;
+/// script.eval (`Mode::Eval`, the control plane) may also call `host` methods. Top-level code
+/// never gets here (`Host::with_app` refuses in `Mode::Load`).
+pub(crate) fn call_api(app: &mut App, method: &str, params: Json, mode: Mode) -> Result<Json, ApiError> {
     if method == "rpc.batch" {
         return Err(ApiError::unsupported("rpc.batch is not available to scripts").hint("call the methods one by one with gv.call"));
     }
+    let eval = mode == Mode::Eval;
     if let Some(info) = app.api.info(method) {
-        if !info.scriptable {
+        if info.host && !eval {
+            return Err(ApiError::bad_state(format!(
+                "'{method}' reads or writes host state (wall clock, files, saves, settings, platform or runtime diagnostics), so script hooks cannot call it"
+            ))
+            .hint("a hook may depend only on simulation state, or replays, saves and native/web runs diverge (and mods could touch the user's files); call it from the control plane or script.eval"));
+        }
+        if !info.scriptable && !info.host {
             return Err(ApiError::bad_state(format!("'{method}' is control-plane only (not callable from scripts)"))
                 .hint("scripts run inside a tick; stepping, snapshots and eval belong to the agent/control plane"));
         }
-        if read_only && info.mutates {
-            return Err(ApiError::bad_state(format!("'{method}' changes the world and cannot run from a script's top-level code"))
-                .hint("top-level code runs again after restore/reload; call it from on_spawn/on_load/on_tick"));
+        if !eval && method == "world.set_resource" && params.get("name").and_then(Json::as_str).is_some_and(|n| n.starts_with("script.")) {
+            return Err(ApiError::bad_state("scripts cannot change script.* resources (script.Settings limits apply to every package; script.Mods is engine-managed)")
+                .hint("change script.Settings from the control plane (world.set_resource) or script.eval; load and unload mods with script.load_mod/unload_mod"));
         }
     }
-    if read_only { app.call_read_only(method, params) } else { app.call(method, params) }
+    app.call(method, params)
+}
+
+/// API result → Lua: like hook data (`json_to_lua`), so nulls in arrays arrive as `gv.null`.
+fn result_to_lua(lua: &Lua, v: &Json) -> LuaResult<Value> {
+    json_to_lua(lua, v, &lua.array_metatable())
+}
+
+/// `print`/`gv.log` text of one value, clipped to [`MAX_LINE`] bytes without copying a huge
+/// string first.
+fn show(v: &Value) -> String {
+    match v {
+        Value::String(s) => {
+            let b = s.as_bytes();
+            if b.len() <= MAX_LINE {
+                String::from_utf8_lossy(&b).into_owned()
+            } else {
+                let cut = String::from_utf8_lossy(&b[..MAX_LINE]).into_owned();
+                format!("{}... ({} bytes)", cut.trim_end_matches('\u{fffd}'), b.len())
+            }
+        }
+        v => v.to_string().map(|s| clip(&s, MAX_LINE).into_owned()).unwrap_or_else(|_| format!("<{}>", v.type_name())),
+    }
 }
 
 fn mutation_ok(host: &Host, what: &str) -> LuaResult<()> {
@@ -221,10 +301,10 @@ pub(crate) fn install(lua: &Lua, g: &Table, host: Rc<Host>) -> LuaResult<()> {
                 Some(v) => to_json(lua, v).map_err(|e| rt(format!("gv.call('{method}'): params: {e}")))?,
                 None => Json::Null,
             };
-            let ro = h.mode.get() == Mode::Load;
-            let r = h.with_app("gv.call", |app| call_api(app, &method, params, ro))?;
+            let mode = h.mode.get();
+            let r = h.with_app("gv.call", |app| call_api(app, &method, params, mode))?;
             match r {
-                Ok(v) => to_lua(lua, &v),
+                Ok(v) => result_to_lua(lua, &v),
                 Err(e) => Err(rt(format!("gv.call('{method}'): {}", api_err_line(&e)))),
             }
         })?,
@@ -237,11 +317,11 @@ pub(crate) fn install(lua: &Lua, g: &Table, host: Rc<Host>) -> LuaResult<()> {
                 Some(v) => to_json(lua, v).map_err(|e| rt(format!("gv.try_call('{method}'): params: {e}")))?,
                 None => Json::Null,
             };
-            let ro = h.mode.get() == Mode::Load;
-            let r = h.with_app("gv.try_call", |app| call_api(app, &method, params, ro))?;
+            let mode = h.mode.get();
+            let r = h.with_app("gv.try_call", |app| call_api(app, &method, params, mode))?;
             match r {
-                Ok(v) => Ok((to_lua(lua, &v)?, Value::Nil)),
-                Err(e) => Ok((Value::Nil, to_lua(lua, &e)?)),
+                Ok(v) => Ok((result_to_lua(lua, &v)?, Value::Nil)),
+                Err(e) => Ok((Value::Nil, result_to_lua(lua, &serde_json::to_value(&e).unwrap_or(Json::Null))?)),
             }
         })?,
     )?;
@@ -387,7 +467,17 @@ pub(crate) fn install(lua: &Lua, g: &Table, host: Rc<Host>) -> LuaResult<()> {
                 Some(v) => to_json(lua, v).map_err(|err| rt(format!("gv.signal: data: {err}")))?,
                 None => Json::Null,
             };
-            h.with_app("gv.signal", |app| app.send_event(Signal { entity: e, name: Cow::Owned(name), data }))
+            let cap = h.max_signals_per_tick.get();
+            h.with_app("gv.signal", |app| {
+                if app.events::<Signal>().len() >= cap {
+                    // Fan-out cap: a cascade that doubles every round would otherwise run millions
+                    // of hooks in one tick. Deterministic (counts signals, not time).
+                    crate::runtime::note_dropped_signals(app, 1, &name, e);
+                    return false;
+                }
+                app.send_event(Signal { entity: e, name: Cow::Owned(name), data });
+                true
+            })
         })?,
     )?;
     let h = host.clone();
@@ -396,7 +486,7 @@ pub(crate) fn install(lua: &Lua, g: &Table, host: Rc<Host>) -> LuaResult<()> {
         lua.create_function(move |_, (level, msg): (String, Value)| {
             let lvl = gv_core::log::parse_level(&level)
                 .ok_or_else(|| rt(format!("gv.log: level '{level}' must be error|warn|info|debug|trace")))?;
-            let msg = msg.to_string()?;
+            let msg = show(&msg);
             log::log!(target: "script", lvl, "[{}] {msg}", h.label());
             Ok(())
         })?,
@@ -477,10 +567,18 @@ pub(crate) fn install(lua: &Lua, g: &Table, host: Rc<Host>) -> LuaResult<()> {
     g.raw_set(
         "print",
         lua.create_function(move |_, args: Variadic<Value>| {
-            let parts: Vec<String> = args.iter().map(|v| v.to_string().unwrap_or_else(|_| format!("<{}>", v.type_name()))).collect();
-            let line = parts.join("\t");
+            let parts: Vec<String> = args.iter().map(show).collect();
+            let line = clip(&parts.join("\t"), MAX_LINE).into_owned();
             if let Some(out) = h.output.borrow_mut().as_mut() {
-                out.push(line.clone());
+                // script.eval output: capped in total too (one marker line when it overflows).
+                let used = h.output_bytes.get();
+                if used + line.len() <= MAX_EVAL_OUTPUT {
+                    out.push(line.clone());
+                    h.output_bytes.set(used + line.len());
+                } else if used <= MAX_EVAL_OUTPUT {
+                    out.push(format!("... output truncated at {} KiB", MAX_EVAL_OUTPUT / 1024));
+                    h.output_bytes.set(MAX_EVAL_OUTPUT + 1);
+                }
                 log::debug!(target: "script", "[{}] {line}", h.label());
             } else {
                 log::info!(target: "script", "[{}] {line}", h.label());
