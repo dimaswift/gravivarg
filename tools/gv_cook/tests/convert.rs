@@ -235,6 +235,9 @@ fn lods_reduce_triangles_and_stay_valid() {
     let t: Vec<usize> = (0..c.mesh.lods.len()).map(|l| c.mesh.triangle_count(l)).collect();
     assert!(!t.is_empty() && t.windows(2).all(|w| w[1] as f64 <= 0.8 * w[0] as f64), "{t:?}");
     assert_eq!(c.mesh.lods[0][0].material, "pm/test");
+    // glTF defaults for a material without PBR factors
+    assert_eq!(c.report.material_params["pm/test"]["metallic"], 1.0);
+    assert_eq!(c.report.material_params["pm/test"]["base_color"], serde_json::json!([1.0, 1.0, 1.0, 1.0]));
 }
 
 #[test]

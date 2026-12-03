@@ -35,7 +35,8 @@ use std::fmt;
 pub const GV_COOK_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Bump when converter output changes for the same inputs: every part is then re-cooked and
 /// `gv_cook check` reports cooked assets as stale until they are.
-pub const CONVERTER_VERSION: &str = "gv_cook-converter/1";
+/// History: 2 = part.json `source.material_params` (PBR factors of the CAD appearances).
+pub const CONVERTER_VERSION: &str = "gv_cook-converter/2";
 
 /// Error with an actionable hint (printed as `error: … / hint: …`). Never a panic.
 #[derive(Debug, Clone, PartialEq)]

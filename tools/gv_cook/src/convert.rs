@@ -3,13 +3,14 @@
 use crate::cad::{CadData, cad_to_engine};
 use crate::collider::{ColliderReport, ColliderSettings, build_collider};
 use crate::config::{AnchorSpec, AnchorsCfg, AutoAnchors, PartConfig};
-use crate::glb::{GlbBody, read_glb};
+use crate::glb::{GlbBody, read_glb, split_glb};
 use crate::mass::{MassInput, MassProps};
 use crate::mesh::{MeshReport, MeshSettings, build_mesh};
 use crate::{CookError, Result, geom};
 use gv_assets::{Collider2D, MeshData, PartDef};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Default snap distance for `{ near = [x, y] }` anchors, mm.
 pub const NEAR_DEFAULT_MM: f64 = 2.0;
@@ -73,6 +74,9 @@ pub struct ConvertReport {
     pub collider: Option<ColliderReport>,
     pub mass: MassProps,
     pub holes: Vec<Hole>,
+    /// PBR factors of the GLB materials used (SolidCraft appearance → glTF metallic-roughness):
+    /// name → `{base_color (linear RGBA), metallic, roughness[, emissive]}`.
+    pub material_params: BTreeMap<String, Value>,
     pub warnings: Vec<String>,
 }
 
@@ -181,9 +185,30 @@ fn f32_2(p: [f64; 2]) -> [f32; 2] {
     [round_nm(p[0]) as f32, round_nm(p[1]) as f32]
 }
 
+/// glTF metallic-roughness factors (with glTF defaults) of the materials `bodies` use.
+fn material_params(doc: &Value, bodies: &[&GlbBody]) -> BTreeMap<String, Value> {
+    let used: BTreeSet<&str> = bodies.iter().flat_map(|b| b.primitives.iter().filter_map(|p| p.material.as_deref())).collect();
+    let mut out = BTreeMap::new();
+    for m in doc["materials"].as_array().into_iter().flatten() {
+        let Some(name) = m["name"].as_str().filter(|n| used.contains(n)) else { continue };
+        let pbr = &m["pbrMetallicRoughness"];
+        let mut v = json!({
+            "base_color": pbr.get("baseColorFactor").cloned().unwrap_or(json!([1.0, 1.0, 1.0, 1.0])),
+            "metallic": pbr.get("metallicFactor").cloned().unwrap_or(json!(1.0)),
+            "roughness": pbr.get("roughnessFactor").cloned().unwrap_or(json!(1.0)),
+        });
+        if let Some(e) = m.get("emissiveFactor") {
+            v["emissive"] = e.clone();
+        }
+        out.insert(name.to_string(), v);
+    }
+    out
+}
+
 /// Convert a SolidCraft GLB (+ optional CAD results) into cooked assets.
 pub fn convert(glb: &[u8], cad: Option<&CadData>, s: &ConvertSettings) -> Result<Converted> {
     let all = read_glb(glb)?;
+    let (doc, _) = split_glb(glb)?;
     let selected: Vec<&GlbBody> = match &s.bodies {
         None => all.iter().collect(),
         Some(names) => {
@@ -203,6 +228,7 @@ pub fn convert(glb: &[u8], cad: Option<&CadData>, s: &ConvertSettings) -> Result
         return Err(CookError::new("no bodies to cook").hint("the GLB has no mesh nodes; check cook.toml `bodies`"));
     }
     let body_names: Vec<String> = selected.iter().map(|b| b.name.clone()).collect();
+    let material_params = material_params(&doc, &selected);
     let (mesh, mesh_rep) = build_mesh(&selected, &s.mesh)?;
     let mut warnings = Vec::new();
 
@@ -245,6 +271,6 @@ pub fn convert(glb: &[u8], cad: Option<&CadData>, s: &ConvertSettings) -> Result
         collider,
         collider_bytes,
         part,
-        report: ConvertReport { bodies: body_names, mesh: mesh_rep, collider: col_rep, mass, holes, warnings },
+        report: ConvertReport { bodies: body_names, mesh: mesh_rep, collider: col_rep, mass, holes, material_params, warnings },
     })
 }

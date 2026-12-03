@@ -21,14 +21,26 @@
     "cli_key": "b7882dad626b262a700969fb070cadf6f5cf7616057ca52b390b9a6f64956fa2",
     "collider_layer": 1,
     "collider_sha256": "cfb2a8d910fa61e9f0a1bda2fafab17927fd7b54f54a4ab12965b35d063592bc",
-    "converter": "gv_cook-converter/1",
-    "cook_hash": "36fc9317fdc287ae27ade9c3ffbc18c0a5223c8c2827c1ff3ef532c242732df8",
+    "converter": "gv_cook-converter/2",
+    "cook_hash": "dcc5e531e703f410ab72febdefea6781b48e94acc56f88ca5adc4d5998fab382",
     "cook_toml": "core:/src/parts/spur_gear.cook.toml",
     "density_kg_m3": 7849.999999999998,
     "design": "core:/src/parts/spur_gear.sc",
     "design_sha256": "8eb2d6d3128932293860e9964bc18ce3ca051b23ae0987c86a1fc4c1748381f5",
     "gv_cook": "0.1.0",
     "mass_source": "cad_exact",
+    "material_params": {
+      "pm/steel_brushed": {
+        "base_color": [
+          0.43415363617474895,
+          0.45641102318040466,
+          0.4910208498478356,
+          1.0
+        ],
+        "metallic": 0.9,
+        "roughness": 0.35
+      }
+    },
     "materials": [
       "pm/steel_brushed"
     ],

@@ -45,14 +45,26 @@
     "cli_key": "f268aa838f59f7e2a2f1bb6cc43429c46ccddc95f7fa181130996273c2865a01",
     "collider_layer": 1,
     "collider_sha256": "82b89207d6c35886fc3bca77870f206fdf64f3706790b4474f6784a5519278b1",
-    "converter": "gv_cook-converter/1",
-    "cook_hash": "9b281b9e449d5ae0c5548c5d63b459bc9aa64e37adca942e7262b41228da30dc",
+    "converter": "gv_cook-converter/2",
+    "cook_hash": "c18b31e21ae7118c862bfbbb702d9ddd9e1f77d6d4e45867346d72deeacbc7a5",
     "cook_toml": "core:/src/parts/perforated_beam.cook.toml",
     "density_kg_m3": 2700.0,
     "design": "core:/src/parts/perforated_beam.sc",
     "design_sha256": "521da4f16cebdffe5d381797b286d9f00e8e717ad7542a4b08fcf52bc391a833",
     "gv_cook": "0.1.0",
     "mass_source": "cad_exact",
+    "material_params": {
+      "pm/aluminum_anodized": {
+        "base_color": [
+          0.5840784178911641,
+          0.6038273388553378,
+          0.6375968739940326,
+          1.0
+        ],
+        "metallic": 0.85,
+        "roughness": 0.4
+      }
+    },
     "materials": [
       "pm/aluminum_anodized"
     ],

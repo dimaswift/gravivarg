@@ -254,7 +254,10 @@ fn run_cli(
         let script_p = tmp_abs.join("script.json");
         std::fs::write(&script_p, serde_json::to_vec_pretty(&script).unwrap_or_default())
             .map_err(|e| CookError::new(format!("write {}: {e}", script_p.display())))?;
-        sc.run(&script_p, &part.design, &part.params, &tmp_abs.join("results.json"))?;
+        if let Err(e) = sc.run(&script_p, &part.design, &part.params, &tmp_abs.join("results.json")) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
         if !tmp_abs.join("model.glb").is_file() {
             return Err(
                 CookError::new("solidcraft-cli did not write the GLB").hint("run the script in .gravivarg/cook-cache by hand to see why")
@@ -322,6 +325,7 @@ fn source_json(part: &PartConfig, id: &RunId, cad: &CadData, c: &crate::convert:
         "mesh_sha256": sha256_hex(&c.mesh_bytes),
         "collider_sha256": c.collider_bytes.as_deref().map(sha256_hex),
         "materials": c.report.mesh.materials,
+        "material_params": c.report.material_params,
         "mass_source": m.source,
         "density_kg_m3": m.density,
         "volume_m3": m.volume,

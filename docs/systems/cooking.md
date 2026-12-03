@@ -72,8 +72,10 @@ SolidCraft works in mm with Z up. The engine uses metres, Y up and Z toward the 
 `source` in part.json holds: `design`, `design_sha256`, `cook_toml`, `variant`, `params` (the
 cook.toml overrides), `parameters` (every user parameter's resolved `{value, unit}`),
 `bodies`, `quality`, `solidcraft` (version), `converter`, `gv_cook`, `cli_key`, `cook_hash`,
-`mesh_sha256`, `collider_sha256`, `materials`, `mass_source`, `density_kg_m3`, `volume_m3`
-and `collider_layer`.
+`mesh_sha256`, `collider_sha256`, `materials`, `material_params`, `mass_source`,
+`density_kg_m3`, `volume_m3` and `collider_layer`. `material_params` maps each material key
+the mesh uses to the glTF PBR factors of its SolidCraft appearance: `base_color` (linear RGBA),
+`metallic`, `roughness` and, when present, `emissive`. The renderer can build materials from it.
 
 ### Hashes, cache, determinism
 
