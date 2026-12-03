@@ -1,0 +1,327 @@
+# Rendering: gv_render + gv_gfx
+
+## Purpose
+
+Draw the 2.5D mechanical world: CAD meshes on the XY physics plane with depth `z`, shaded with
+**procedural materials** (no textures, no UVs), lit by a studio rig with soft shadows on a
+backdrop wall. Agents can see the result as PNG screenshots and can ask what is on screen.
+
+The work is split into two crates:
+
+- **gv_render** (no GPU; native and wasm, fully unit-testable). It holds the components,
+  material keys, primitive meshes, the Frame-stage extraction to a plain-data `RenderFrame`,
+  interpolation and the `render.*` API.
+- **gv_gfx** (sokol_gfx: Metal natively, WebGL2 on the web). It holds the GPU mesh cache,
+  instanced draws, shaders, shadow map, MSAA, debug overlay, offscreen render, CPU readback
+  and PNG. It also fulfils the deferred `render.screenshot` requests.
+
+```
+world (sim state) ──Frame: render.extract──▶ RenderFrame (runtime) ──gv_gfx::Gfx──▶ swapchain / offscreen ─▶ readback ─▶ PNG
+                                                                                     └▶ completes render.screenshot tokens
+```
+
+## Components (simulation state: serialized, hashed, saved)
+
+| Name | Fields (defaults) |
+|---|---|
+| `render.Visual` | `mesh: String` (asset path, e.g. `builtin:/prim/gear?teeth=24`, `core:/parts/crank.gvmesh`); `material: String` (`"pm/<id>?k=v"`; empty = use the materials baked into the mesh); `scale: [f32;3]` (1,1,1); `z: f32` (0; world Z of the mesh origin, +Z toward the camera); `tint: [f32;4]` (linear RGBA multiplier; alpha < 1 makes the part translucent); `visible: bool` (true); `layer: u8` (0..31); `offset: [f32;2]` (local offset in the rotated frame); `euler: [f32;3]` (extra local XYZ rotation applied before the 2D rotation) |
+| `render.Camera` | `projection` (`{"perspective":{"fov_y":0.6}}` or `{"ortho":{"height":h}}`); `position` ([0,0,12]); `target` ([0,0,0]); `follow: Option<Entity>` (position and target become relative to the followed entity's interpolated XY); `zoom` (1); `near` (0.05); `far` (500); `active` (true); `priority` (0; the highest-priority active camera wins, ties go to the first spawned); `layers: u32` (bit mask, default all) |
+| `render.Light` | `kind` (`{"directional":{"dir":[x,y,z]}}` or `{"point":{"range":r,"z":1.5}}`); `color` (linear RGB, default white); `intensity` (1); `cast_shadows` (false; directional lights only) |
+
+The pose comes from `core.Transform2D`. The model matrix is
+`T(pos.x, pos.y, z) · Rz(rot) · T(offset) · Rxyz(euler) · S(scale)`.
+
+When no camera exists, the view frames all drawn parts automatically (straight-on perspective;
+`RenderFrame.auto_camera = true`). When no `render.Light` exists and `default_lights` is on,
+a studio rig is used: a warm key light from the upper left front that casts shadows, plus a
+cool fill light from the right. At most 2 directional lights are used per frame (the first
+one with `cast_shadows` gets the shadow map) and 4 point lights (the ones nearest the view
+centre). Lights beyond these limits are counted in `render.stats`.
+
+## Runtime resources (not simulation state; never hashed or saved)
+
+| Resource | What |
+|---|---|
+| `RenderSettings` | `clear_color`, `backdrop`, `backdrop_color`, `backdrop_z` (-0.6), `grid`, `grid_spacing` (0.1 m; a major line every 10), `sky_color`, `ground_color`, `ambient` (0.55), `exposure` (1), `shadows`, `shadow_map_size` (2048; 512..4096), `shadow_softness` (1.5 texel PCF radius; 0..4), `default_lights`, `vignette` (0.35), `msaa` (4). Colours are sRGB 0..1. |
+| `DebugToggles` | `stats`, `aabbs`, `names`, `origins`, `lights`, `camera` |
+| `RendererStatus` | Written by gv_gfx: `active`, `backend`, `width`, `height`, `frames`, `draw_calls`, `triangles`, `gpu_meshes`, `gpu_mesh_bytes`, `render_ms`, `screenshot_ms` |
+| `ScreenshotQueue` | Pending `ScreenshotRequest {token, width, height, path, include_data}` |
+| `DebugDraw` | Timed debug lines and texts (wall-clock expiry) |
+| `MaterialTable` | Interned material keys → `MaterialParams` (dense `MaterialId`) |
+| `MeshResolver` | Path → `AssetId`, decoded cooked `.gvmesh` cached per generation, generates `builtin:/prim/...` variants on first use |
+| `PrevTransforms` | `core.Transform2D` captured at the start of the last tick (for interpolation) |
+| `RenderFrame` | Extraction output: camera, meshes, sorted instances, batches, material snapshot, lights, bounds, settings, debug lines and texts, `FrameStats` |
+
+## Procedural materials
+
+The key format is `pm/<id>?k=v&k=v`, for example `pm/steel_painted?tint=#2f6f4f&wear=0.3`.
+`render.materials` lists the presets and validates a key. An unknown or malformed key draws the
+magenta/black **fallback** checker; the error is reported in `render.stats.material_errors`
+and is never a panic.
+
+Presets (aliases in brackets):
+
+- `fallback` [missing]
+- `steel_brushed` [steel, brushed_steel] (the default for an empty key on a mesh without baked
+  materials)
+- `steel_cast` [cast_steel, cast_iron, iron]
+- `steel_painted` [painted_steel, painted]
+- `aluminium` [aluminum, alu]
+- `brass`
+- `copper`
+- `rubber`
+- `wood`
+- `plastic` [abs]
+- `glass` [acrylic, perspex]
+
+Parameters:
+
+- `tint` / `color` (#hex; #rrggbbaa also sets opacity)
+- `color2`
+- `rough`
+- `metal`
+- `scale`
+- `seed`
+- `wear`
+- `opacity` / `alpha`
+- `strength`
+- `brush=linear|radial`
+
+The shading is GGX with an analytic studio environment and Karis' environment BRDF. Patterns are
+solid **object-space** value noise, so they need no UVs and stay attached to the part while it
+rotates. The patterns are:
+
+- brushed streaks, linear or radial (lathe rings)
+- cast mottling and pits
+- painted enamel with wear chips that show the bare metal (`color2`)
+- wood grain
+- rubber grain
+- glass
+- checker
+
+Patterns feed derivative bump mapping (Mikkelsen 2010). They fade out with `fwidth` before they
+can alias. A stable per-entity seed varies the pattern between identical parts.
+
+## Primitive meshes
+
+A primitive is used as `builtin:/prim/<name>[?k=v]`. The default variants are registered at
+Startup; parametrised variants are generated and cached on first use.
+`render.prims` lists the parameters:
+
+| Name | Parameters (defaults) |
+|---|---|
+| `box` | `w=1 h=1 d=1 bevel=0.03` |
+| `cylinder` | `r=0.5 h=1 seg=48 bevel=0.02` (along Z) |
+| `sphere` | `r=0.5 seg=32` |
+| `tube` | `r=0.5 inner=0.35 h=1 seg=48` |
+| `gear` | `teeth=16 bore=0.08 t=0.2 hub=1` (outside diameter 1) |
+| `plate` | `w=1 h=0.5 t=0.06 holes=4x2 hole_r=0.06` |
+| `arrow` | `len=1 w=0.08 t=0.04` (flat, along +X) |
+| `quad` | `w=1 h=1` (single-sided, faces +Z) |
+
+All primitives are closed, outward-facing meshes. Unit tests check their volumes.
+
+## API methods (domain `render`)
+
+| Method | Kind | Summary |
+|---|---|---|
+| `render.camera` | mutates | Get or set the active camera; spawns one if none exists. `fit: true` frames all visible parts. Also accepts `entity`, `unfollow`. |
+| `render.settings` | mutates | Get or set `RenderSettings`; `reset: true` restores the defaults. Values are range-checked and errors carry a hint. |
+| `render.debug` | mutates | Toggle overlays: `all`, `stats`, `aabbs`, `names`, `origins`, `lights`, `camera`. |
+| `render.stats` | read | Visuals, drawn, hidden, instances, batches, triangles, missing meshes (with state), material errors, camera, `extract_ms` and the GPU `RendererStatus`. |
+| `render.screenshot` | **deferred** | `{width?, height?, path?, include_data?}`. Replies after the next rendered frame with `{width, height, mime, data?, path?, bytes, tick, backend}`. Fails immediately (`unsupported` with a hint) when no renderer is attached (nogpu); sizes are 16..8192, `path` must end in `.png`. |
+| `render.materials` | read | List presets and parameters, or validate `{key}`. |
+| `render.prims` | read | List the primitives and their parameters. |
+| `render.draw` | mutates | `{lines:[{a,b,color}], texts:[{pos,text,color}], seconds, clear}`: immediate-mode debug geometry (also used by physics and scripts). |
+| `render.pick` | read | Which entity is under pixel (x, y)? Uses an exact ray/triangle test against the drawn meshes. |
+| `render.project` | read | World points or entity origins → pixel coordinates (top-left origin), depth and on-screen flag. |
+
+Every params struct has `deny_unknown_fields` and a JSON schema. Bad input returns a structured
+`ApiError` with a hint, such as an unknown material id with the list of ids, or an msaa value
+other than 1, 2, 4 or 8.
+
+## Stages and system order
+
+| Stage | System | Order | What |
+|---|---|---|---|
+| Startup | `render.prims` | 0 | Register the default primitive meshes in `Assets`. |
+| PreTick | `render.capture_prev` | -1_000_000 | Copy every `core.Transform2D` before the tick mutates it. |
+| PostRestore | `render.invalidate_prev` | 0 | Drop interpolation history after a load or restore (no lerp across a snapshot). |
+| Frame | `render.extract` | 0 | World → `RenderFrame` (read-only on simulation state). |
+
+Extraction works as follows:
+
+- It draws `lerp(prev, current, app.alpha())`: position lerp, rotation along the short arc, and
+  a snap for teleports over 4 m per tick. While the simulation is paused, alpha is 1, so agents
+  see exactly the current state.
+- It resolves the camera (follow, zoom) and the meshes (loading, failed and cooked meshes
+  decoded per generation).
+- It interns materials and sorts the instances: opaque first by (mesh, submesh, material), then
+  transparent back to front. It then builds contiguous **batches**, each of which becomes one
+  instanced draw.
+
+## gv_gfx pipeline
+
+**Contract.** gv_gfx exposes the following:
+
+- `Gfx::new(&GfxDesc)`. It never panics; when shader creation fails, `error()` says why.
+- `attach(&mut app)`
+- `render_to_swapchain(&mut self, app, sg::Swapchain)`: begins and ends the passes and calls
+  `sg::commit`.
+- `render_offscreen(&mut self, app, w, h) -> Result<Image, String>`
+- `shutdown()`
+- `headless::{setup, shutdown}`. On macOS this is a bare `MTLCreateSystemDefaultDevice` with no
+  window; on emscripten it is a WebGL2 context on `#canvas`.
+- `Image::{to_png, from_png, save_png, compare, diff_image}`
+
+**Per frame (`Renderer::draw`)**:
+
+1. Upload new meshes. The cache is keyed by `(AssetId, generation)`, uses u32 indices, and
+   evicts meshes unused for 600 frames. Failed uploads are remembered and not retried every
+   frame.
+2. Write the per-instance data (3 model rows, tint, scale and seed; 80 bytes) and the debug
+   lines into growable `write_transient` streams. Each batch binds the stream at an offset,
+   because WebGL2 has no base_instance.
+3. **Shadow pass** (when shadows are on and a shadow-casting directional light exists). Depth
+   only, `shadow_map_size`², slope bias. The light frustum is fitted to the casters plus their
+   shadow reach on the backdrop, intersected with the camera footprint, and snapped to texels
+   so the shadow does not shimmer.
+4. **Main pass** (MSAA, depth): opaque batches, then the lit **backdrop** (receives shadows;
+   fwidth grid lines), then transparent batches (premultiplied alpha, no depth write), then
+   debug lines.
+5. **Overlay**: sokol_debugtext labels (`names`, `render.draw` texts) projected into the frame,
+   plus the stats text, all with a drop shadow. The text scale is about the target height / 600.
+6. `sg::commit`.
+
+**Shading** (one `scene.glsl`, compiled by `build.rs` with the pinned
+`tools/bin/sokol-shdc -l metal_macos:glsl300es:wgsl -f sokol_rust`; `SOKOL_SHDC` overrides the
+path):
+
+- linear-light shading
+- exposure, then Khronos PBR Neutral tone mapping
+- vignette
+- explicit sRGB encode into an RGBA8 target, with ordered dither
+
+The shadow map uses hardware comparison sampling with 3×3 PCF.
+
+**Readback**:
+
+- **Metal**: blit the resolved image into a shared `MTLBuffer` on sokol's own command queue
+  after `sg::commit`, then `waitUntilCompleted`. The whole frame is wrapped in an autorelease
+  pool, because headless callers have no run loop.
+- **WebGL2**: use a private READ framebuffer with `glReadPixels`, flip the rows, then
+  `sg::reset_state_cache`.
+
+The output is top-left-first RGBA8 (tested).
+
+**Screenshots**: `fulfil_screenshots` runs after every `render_to_swapchain` or
+`render_offscreen`:
+
+- It renders each queued request offscreen at the requested size. The size defaults to the
+  last target size; if only one dimension is given, the aspect ratio is kept.
+- It encodes a PNG and optionally writes it to `path` (directories are created and the path is
+  canonicalized).
+- It completes the `ReplyToken`.
+
+Errors also complete the token: an invalid size, or an unwritable path with a hint.
+
+## Determinism notes
+
+- Only `render.Visual`, `render.Camera` and `render.Light` are simulation state. They are
+  serialized and hashed like every component.
+  - The golden state hash of a fixed render scene is `fdbe19c49f1df951`. It is identical on
+    native and wasm32-emscripten (`golden_state_hash_of_render_components`).
+- Extraction never writes components. Settings, debug toggles, camera matrices, interpolation
+  and everything on the GPU are runtime-only and cannot change the simulation.
+- `render.camera`, `render.settings`, `render.debug` and `render.draw` are marked `mutates` only
+  because they change runtime state. `render.camera` with a new camera entity does spawn a
+  component, so it is recorded like any other mutation.
+- Pixels are not part of the determinism contract. Golden images use a tolerance.
+
+## Measured performance
+
+These numbers are for Apple Silicon (Metal), release build, `cargo run --release -p gv_gfx
+--example shot -- --bench 50`. A frame is the full render plus readback, measured synchronously,
+so it is an upper bound on GPU time.
+
+| Scene / size | median | min | notes |
+|---|---|---|---|
+| showcase (12 visuals), 1280×720, MSAA 4 | 1.02 ms | 0.79 ms | 24 draw calls; extraction 0.007 ms |
+| showcase, 320×240 | 1.13 ms | 0.57 ms | |
+| showcase, 1920×1080 | 5.44 ms | 1.75 ms | |
+| + 2 000 parts (`--many 2000`), 1280×720 | 4.27 ms | | 56 draw calls (16 mesh×material batches); extraction 1.24 ms |
+| + 10 000 parts, 1280×720 | 10.3 ms | | extraction 3.96 ms |
+
+The first frame takes about 7 ms in release, including pipeline creation, and about 200 ms in a
+debug build, including shader compilation. The cost of PNG encoding is reported separately as
+`screenshot_ms`.
+
+## Tests
+
+- **`cargo test -p gv_render`** (also `cargo wtest -p gv_render`) has 9 unit tests and 15
+  integration tests. They cover:
+  - batching by mesh and material
+  - missing meshes and bad materials are reported (no panic)
+  - cooked `.gvmesh` decoding
+  - interpolation with alpha, pause and restore
+  - short-arc lerp and teleport snap
+  - camera matrices (perspective and ortho)
+  - follow
+  - camera API fit and errors
+  - the settings, debug, draw, materials and prims API
+  - deferred screenshot without a renderer
+  - pick and project
+  - light limits and the default rig
+  - showcase extraction
+  - the golden state hash
+  - schemas
+  - primitive validity and volumes
+  - material key parsing
+- **`cargo test -p gv_gfx`** (macOS GPU) has a PNG round-trip unit test and 7 GPU tests. They
+  cover:
+  - the golden images `showcase`, `primitives` (every preset plus the fallback) and
+    `debug_overlay`. These are 320×240 renders compared to `crates/gv_gfx/tests/golden/*.png`
+    with a per-channel tolerance of 8 and at most 1% mismatched pixels. The showcase test also
+    checks that two renders are identical.
+    - On a mismatch the test writes `target/golden-out/<name>.actual.png` and `.diff.png`.
+    - `GV_UPDATE_GOLDEN=1 cargo test -p gv_gfx` rewrites the goldens.
+  - readback orientation and exact clear colour
+  - screenshot requests completed after a render: base64 data, a path, and an error with a hint
+  - mesh generation bump re-upload and size validation
+  - rendering without `RenderPlugin`
+- **`cargo build --target wasm32-unknown-emscripten -p gv_gfx`** and `cargo wtest -p gv_gfx`
+  (the GPU tests are cfg'd to macOS).
+- Manual check: `cargo run -p gv_gfx --example shot -- --out /tmp/x.png`. Options:
+  - `--debug`
+  - `--stats`
+  - `--ortho`
+  - `--camera '<json>'`
+  - `--settings '<json>'`
+  - `--debug-flags '<json>'`
+  - `--no-shadows`
+  - `--msaa N`
+  - `--bench N`
+  - `--many N`
+
+## Known limits
+
+- **WebGL2 is compile-checked only.** The WebGL2 path, including GL readback, has not yet been
+  run in a browser (`cargo xtask web --smoke` will cover it). Golden images are macOS-only.
+- **Lighting and shadows:**
+  - One shadow cascade, fitted per render target. Very large scenes trade shadow resolution
+    for coverage.
+  - Up to 2 directional lights and 4 point lights; point lights cast no shadows.
+  - No SSAO; contact darkening comes only from shadows and the environment.
+- **Materials:**
+  - Brushed metals use isotropic GGX with a streak pattern, not true anisotropy.
+  - Glass is premultiplied alpha with Fresnel; it has no refraction or tinted transmission.
+- **Text and output format:**
+  - Debug text is ASCII-only sokol_debugtext (8×8 font, integer scale).
+  - Output is sRGB-encoded in the shader into an RGBA8 (UNORM) target; no sRGB framebuffer
+    formats are used.
+- **Resources and limits:**
+  - Mesh eviction is based on frame count (600 frames unused); there is no memory budget yet.
+  - MSAA 8 is accepted by the API but clamped to 4 by the offscreen target.
+  - The maximum offscreen size is 8192².
+- **Windowed screenshots** re-render offscreen after the swapchain frame (one extra
+  `sg::commit` per request).

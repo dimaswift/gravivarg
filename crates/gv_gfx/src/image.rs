@@ -150,8 +150,8 @@ impl Image {
         for y in y0..y1 {
             for x in x0..x1 {
                 let i = ((y * self.width + x) * 4) as usize;
-                for c in 0..3 {
-                    s[c] += self.rgba[i + c] as f64;
+                for (acc, v) in s.iter_mut().zip(&self.rgba[i..i + 3]) {
+                    *acc += *v as f64;
                 }
                 n += 1.0;
             }

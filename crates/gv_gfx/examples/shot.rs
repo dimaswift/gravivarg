@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run -p gv_gfx --example shot -- --out /tmp/x.png [--width 1280] [--height 720]
-//!     [--stats] [--debug] [--ortho] [--no-shadows] [--msaa N] [--bench N]
+//!     [--stats] [--debug] [--ortho] [--no-shadows] [--msaa N] [--bench N] [--many N]
 //!     [--camera '<render.camera JSON>'] [--settings '<render.settings JSON>'] [--debug-flags '<render.debug JSON>']
 //! ```
 use gv_core::{App, json};
@@ -26,6 +26,32 @@ fn main() {
     let mut app = App::new();
     app.add_plugin(RenderPlugin::default());
     gv_render::demo::spawn_showcase(&mut app);
+    if let Some(n) = arg::<usize>(&args, "--many") {
+        // stress: n extra parts (4 meshes x 4 materials) on a grid behind the showcase
+        let meshes = [
+            "builtin:/prim/gear?teeth=12",
+            "builtin:/prim/box?w=0.3&h=0.3&d=0.3",
+            "builtin:/prim/cylinder?r=0.15&h=0.2",
+            "builtin:/prim/sphere?r=0.15",
+        ];
+        let mats = ["pm/steel_brushed", "pm/brass", "pm/plastic", "pm/rubber"];
+        let side = (n as f32).sqrt().ceil() as usize;
+        for i in 0..n {
+            let e = app.world.spawn();
+            let (x, y) = ((i % side) as f32 * 0.4 - side as f32 * 0.2, (i / side) as f32 * 0.4 - side as f32 * 0.2);
+            app.world.insert(e, gv_core::Transform2D { pos: [x, y], rot: i as f32 * 0.3 });
+            let v = gv_render::Visual {
+                mesh: meshes[i % 4].into(),
+                material: mats[(i / 4) % 4].into(),
+                scale: [0.4, 0.4, 0.4],
+                z: -0.4,
+                ..Default::default()
+            };
+            app.world.insert(e, v);
+        }
+        let h = side as f32 * 0.45 + 2.0;
+        app.call("render.camera", json!({"position": [0.0, 0.0, h * 1.9], "target": [0.0, 0.0, 0.0]})).unwrap();
+    }
     if flag("--stats") {
         app.call("render.debug", json!({"stats": true})).unwrap();
     }

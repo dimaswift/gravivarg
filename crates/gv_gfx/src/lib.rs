@@ -265,13 +265,13 @@ impl Gfx {
     }
 
     pub fn shutdown(&mut self) {
-        if let Some(mut r) = self.r.take() {
-            if sg::isvalid() {
-                if let Some(t) = self.target.take() {
-                    r.destroy_offscreen(t);
-                }
-                r.destroy();
+        if let Some(mut r) = self.r.take()
+            && sg::isvalid()
+        {
+            if let Some(t) = self.target.take() {
+                r.destroy_offscreen(t);
             }
+            r.destroy();
         }
         self.target = None;
     }
