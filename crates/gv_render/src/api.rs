@@ -663,6 +663,12 @@ fn project_method(app: &mut App, p: ProjectParams) -> Result<Value, ApiError> {
     let mut out: Vec<Value> = p.points.iter().map(|q| proj(Vec3::from(*q))).collect();
     for e in &p.entities {
         let Some(inst) = frame.instances.iter().find(|i| i.entity == *e) else {
+            if let Some(m) = frame.stats.missing.iter().find(|m| m.entity == *e && m.hint.is_some()) {
+                return Err(ApiError::not_found("drawn entity", e)
+                    .with("mesh", json!(m.mesh))
+                    .with("error", json!(m.state))
+                    .hint(format!("its mesh failed: {}", m.hint.as_deref().unwrap_or_default())));
+            }
             return Err(ApiError::not_found("drawn entity", e)
                 .hint("only entities with a visible render.Visual whose mesh is loaded can be projected"));
         };

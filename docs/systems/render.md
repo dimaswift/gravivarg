@@ -48,7 +48,7 @@ centre). Lights beyond these limits are counted in `render.stats`.
 | `ScreenshotQueue` | Pending `ScreenshotRequest {token, width, height, path, include_data}` (bounded, see `render.screenshot`) |
 | `DebugDraw` | Timed debug lines and texts (wall-clock expiry). At most 262 144 live lines and 4096 texts; more are dropped and counted in `dropped` |
 | `MaterialTable` | Interned material keys → `MaterialParams` (dense `MaterialId`). Rebuilt from scratch past 4096 distinct keys (valid + invalid), so a script animating `tint` cannot grow it forever |
-| `MeshResolver` | Path → `AssetId`, decoded cooked `.gvmesh` cached per generation, generates `builtin:/prim/...` variants on first use. Bounded: entries unused for 600 extractions are dropped (generated primitives leave `Assets` too and are regenerated on demand); generated primitives are kept within 64 MiB, least recently used first. `render.stats` reports `stats.mesh_cache {paths, generated, generated_bytes, decoded}` |
+| `MeshResolver` | Path → `AssetId`, decoded cooked `.gvmesh` cached per generation, generates `builtin:/prim/...` variants on first use. Bounded: entries unused for 600 extractions are dropped (generated primitives leave `Assets` too and are regenerated on demand); generated primitives are kept within 64 MiB, least recently used first. Decoded cooked meshes keep only the current generation (a reload replaces the entry) and are kept within `decoded_budget` (128 MiB), least recently used first (meshes drawn this frame are never dropped; a dropped one is decoded again from `Assets` when next drawn). `render.stats` reports `stats.mesh_cache {paths, generated, generated_bytes, decoded, decoded_bytes}` |
 | `PrevTransforms` | `core.Transform2D` captured at the start of the last tick (for interpolation) |
 | `RenderFrame` | Extraction output: camera, meshes, sorted instances, batches, material snapshot, lights, bounds, settings, debug lines and texts, `FrameStats` |
 
@@ -127,6 +127,12 @@ Any parameter value is safe: sizes are clamped (a tube's `r=0` becomes a 0.1 mm 
 `hole_r` shrinks to fit its cells), and a generator panic would only fail that mesh. A primitive
 over 200 000 triangles is refused with a hint (for example `plate?holes=256x256`: at most about
 925 holes per plate) and shows up in `render.stats.missing`.
+
+`render.stats.missing` lists (up to 8) visuals whose mesh is not drawn, with its `state`
+(`loading`, or the error) and, for failed ones, a `hint`. For a file the hint names
+`assets.info {"path": ...}` (how the path resolves, why it failed) and `assets.reload {"path":
+...}` (load it again after fixing or adding the file; it is drawn from the next frame); for a
+primitive it points at `render.prims`. `render.project` on such an entity fails with the same hint.
 
 ## API methods (domain `render`)
 
@@ -327,7 +333,7 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
 
 ## Tests
 
-- **`cargo test -p gv_render`** (also `cargo wtest -p gv_render`) has 11 unit tests and 22
+- **`cargo test -p gv_render`** (also `cargo wtest -p gv_render`) has 11 unit tests and 24
   integration tests. They cover:
   - batching by mesh and material
   - missing meshes and bad materials are reported (no panic)
@@ -347,8 +353,9 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
   - primitive validity and volumes
   - material key parsing
   - boundary primitive parameters never panic, and the triangle budget
-  - bounded caches: generated primitives evicted and LRU-limited, material table, debug items,
-    the screenshot queue
+  - bounded caches: generated primitives evicted and LRU-limited, decoded cooked meshes (one
+    generation, within a byte budget), material table, debug items, the screenshot queue
+  - failed meshes carry a hint (`assets.reload` / `assets.info`, `render.prims`)
   - a failed `render.camera` call leaves no trace
 - **`cargo test -p gv_gfx`** (macOS GPU) has 3 unit tests (PNG round trip, screenshots per
   frame, the inline PNG limit; these also run under `cargo wtest`) and 12 GPU tests. They
@@ -358,7 +365,10 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
     with a per-channel tolerance of 8 and at most 1% mismatched pixels. The showcase test also
     checks that two renders are identical.
     - On a mismatch the test writes `target/golden-out/<name>.actual.png` and `.diff.png`.
-    - `GV_UPDATE_GOLDEN=1 cargo test -p gv_gfx` rewrites the goldens.
+    - A missing golden fails the test (it is never created silently): the render is written to
+      `target/golden-out/<name>.actual.png` and the message gives the command that creates it.
+    - `GV_UPDATE_GOLDEN=1 cargo test -p gv_gfx` rewrites (or creates) the goldens; look at them
+      before committing.
   - readback orientation and exact clear colour
   - screenshot requests completed after a render: base64 data, a path, and an error with a hint
   - mesh generation bump re-upload and size validation
