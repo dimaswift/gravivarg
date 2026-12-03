@@ -24,11 +24,13 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
 pub const INSTRUCTIONS: &str = "\
-gv-mcp drives gravivarg engines (native or browser) through their JSON-RPC control API.
+gv-mcp drives gravivarg engines (native, browser or node) through their JSON-RPC control API.
 Start: engine_launch {mode:\"nogpu\"} (simulation only, starts paused) | \"headless\" (offscreen rendering, \
-starts paused) | \"windowed\" | \"web\" (wasm in headless Chrome). An engine started by hand with \
---control=auto shows up via engine_attach.
+screenshots, starts paused) | \"node\" (the wasm build under node, starts paused: native vs wasm hash checks) \
+| \"windowed\" | \"web\" (wasm in headless Chrome). An engine started by hand with --control=auto shows up via \
+engine_attach. Engines boot the packages/ content (mod scripts, start scene): world.query lists the entities.
 Then discover once (no args: one line per method; {group} or {method}: params schemas) and use call / batch.
+Lua: call script.eval {code} runs Luau now; scripts reach the same methods through gv.call(method, params).
 Prefer batch for several reads/writes: one round trip at one frame boundary; atomic:true rolls back on failure.
 The simulation is fixed-step and deterministic: advance paused engines with step {ticks, hash:true}; equal \
 hashes mean identical state.
@@ -48,20 +50,22 @@ Changed engine code? engine_stop, then engine_launch again (cargo rebuilds).";
 pub struct LaunchParams {
     /// nogpu: simulation only, no window (fastest, deterministic). headless: renders offscreen
     /// (screenshots), no window. windowed: a desktop window. web: the wasm build served locally in
-    /// headless Chrome.
+    /// headless Chrome. node: the wasm build under node, simulation only (native vs wasm hash
+    /// checks without a browser).
     pub mode: Mode,
-    /// Extra engine arguments, e.g. ["--scene=levels/a.json"]. For web they become page URL
-    /// parameters (--k=v becomes ?k=v).
+    /// Extra engine arguments, e.g. ["--scene=none", "--seed=7"] (`gravivarg --help` lists
+    /// them). For web they become page URL parameters (--k=v becomes ?k=v).
     #[serde(default)]
     pub args: Vec<String>,
     /// Build with --release (web: the web-size profile instead of web-dev).
     #[serde(default)]
     pub release: bool,
-    /// Start with the simulation paused (advance it with step). Default: true for nogpu/headless,
-    /// false for windowed/web.
+    /// Start with the simulation paused (advance it with step). Default: true for
+    /// nogpu/headless/node, false for windowed/web.
     pub paused: Option<bool>,
-    /// Native modes: run this prebuilt engine binary (path relative to the project root) instead
-    /// of `cargo run -p gravivarg`. Default: $GV_ENGINE_BIN when set.
+    /// Run this prebuilt engine (path relative to the project root) instead of building it:
+    /// native modes a gravivarg binary (default $GV_ENGINE_BIN, else `cargo run -p gravivarg`),
+    /// node mode a gravivarg.js (default: `cargo build --target wasm32-unknown-emscripten`).
     pub bin: Option<String>,
     /// Web only: show the browser window instead of running Chrome headless.
     #[serde(default)]

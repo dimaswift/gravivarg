@@ -64,10 +64,19 @@ prints `run cargo xtask help`. Each command is echoed as `$ cargo …` before it
 
 ### test mcp
 
-Builds gv-mcp, the native echo engine and the wasm echo engine. Then it runs
-`python3 tools/agent/mcp_e2e.py --gv-mcp … --engine … --node-engine …`. The web part needs
-Chrome, and is skipped with a warning when Chrome is missing or `--no-web` is given. The output
-is one `ok <check> (<seconds>)` line per check, then `mcp e2e: 18 checks passed in N s`.
+Two sessions, each a step in the summary:
+
+1. **echo engine session:** builds gv-mcp, the native echo engine and the wasm echo engine, then
+   runs `python3 tools/agent/mcp_e2e.py --gv-mcp … --engine … --node-engine …`. The web part
+   needs Chrome, and is skipped with a warning when Chrome is missing or `--no-web` is given.
+2. **real engine session:** builds gv-mcp, `gravivarg` (native) and `gravivarg` for wasm with the
+   `web-dev` profile (the one `web --smoke` uses, so `ci` builds it once), then runs
+   `python3 tools/agent/engine_e2e.py --gv-mcp … --node-js … --metrics target/engine-e2e-metrics.json`.
+   gv-mcp launches the native engine with `cargo run -p gravivarg`, as an agent's would. See
+   [mcp.md](mcp.md#tests) for what it checks.
+
+The output is one `ok <check> (<seconds>)` line per check, then `mcp e2e: 18 checks passed in
+N s` and `engine e2e: N checks passed in N s` (plus any `SKIP` lines, e.g. no GPU).
 
 ### web
 
@@ -150,7 +159,8 @@ with GvMcp(["target/debug/gv-mcp", "--port", "0"], env={...}) as m:
 `request()` sends raw JSON-RPC, `tool()` returns the raw result, and `McpError` reports protocol
 errors.
 
-`tools/agent/mcp_e2e.py` is the scripted session behind `cargo xtask test mcp`, with 18 checks:
+`tools/agent/engine_e2e.py` drives the real engine (see [mcp.md](mcp.md#tests)).
+`tools/agent/mcp_e2e.py` is the echo-engine session behind `cargo xtask test mcp`, with 18 checks:
 
 - initialize, the instructions and the tool schemas;
 - NO_ENGINE;

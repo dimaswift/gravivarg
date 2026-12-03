@@ -177,8 +177,38 @@ fn e2e() -> Result<(), Fail> {
     s.finish("e2e")
 }
 
-/// Scripted agent session through the real gv-mcp binary (tools/agent/mcp_e2e.py).
+/// Scripted agent sessions through the real gv-mcp binary: the echo engine
+/// (tools/agent/mcp_e2e.py: bridge mechanics, crashes, Chrome) and the real game
+/// (tools/agent/engine_e2e.py: nogpu + headless + wasm under node, same hashes).
 fn mcp_e2e(no_web: bool) -> Result<(), Fail> {
+    let mut s = Steps::new();
+    s.run("echo engine session", || echo_session(no_web));
+    s.run("real engine session", engine_session);
+    s.finish("test mcp")
+}
+
+/// The real engine as an agent gets it: gv-mcp launches `cargo run -p gravivarg` (built here
+/// first, with the same package selection so the launch does not rebuild) and the web-dev wasm
+/// build under node (the profile `web --smoke` builds, so `ci` compiles it once).
+fn engine_session() -> Result<(), Fail> {
+    util::run(util::cargo_cmd().args(["build", "-p", "gv-mcp"]))?;
+    util::run(util::cargo_cmd().args(["build", "-p", "gravivarg"]))?;
+    util::run(util::cargo_cmd().args(["build", "--target", web::TARGET, "--profile", "web-dev", "-p", "gravivarg"]))?;
+    let t = target_dir();
+    let root = util::root();
+    let mut c = Command::new("python3");
+    c.current_dir(&root)
+        .arg(root.join("tools/agent/engine_e2e.py"))
+        .arg("--gv-mcp")
+        .arg(t.join("debug/gv-mcp"))
+        .arg("--node-js")
+        .arg(t.join(format!("{}/web-dev/gravivarg.js", web::TARGET)))
+        .arg("--metrics")
+        .arg(t.join("engine-e2e-metrics.json"));
+    util::run(&mut c)
+}
+
+fn echo_session(no_web: bool) -> Result<(), Fail> {
     util::run(util::cargo_cmd().args(["build", "-p", "gv-mcp"]))?;
     util::run(util::cargo_cmd().args(["build", "-p", "gv_control", "--example", "echo_engine"]))?;
     util::run(util::cargo_cmd().args(["build", "-p", "gv_control", "--example", "echo_engine", "--target", web::TARGET]))?;

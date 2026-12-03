@@ -105,9 +105,22 @@ pub fn find_root(explicit: Option<PathBuf>) -> PathBuf {
     cwd
 }
 
-/// Keep a JSON payload object-shaped for tool results.
+/// The bridge token: never shown in tool results (see [`pretty`]).
+static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Register the bridge token so tool output redacts it (one bridge per process).
+pub fn set_secret(token: &str) {
+    let _ = SECRET.set(token.to_string());
+}
+
+/// Tool result text: compact JSON with the bridge token replaced by `<token>`. Engines may echo
+/// it (a node engine gets it in argv, and `engine.mode` returns its args).
 pub fn pretty(v: &Value) -> String {
-    serde_json::to_string(v).unwrap_or_else(|_| v.to_string())
+    let s = serde_json::to_string(v).unwrap_or_else(|_| v.to_string());
+    match SECRET.get() {
+        Some(t) if !t.is_empty() && s.contains(t.as_str()) => s.replace(t.as_str(), "<token>"),
+        _ => s,
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +135,13 @@ mod tests {
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
         assert!(ct_eq(&a, &a.clone()) && !ct_eq(&a, &b) && !ct_eq(&a, "x"));
+    }
+
+    #[test]
+    fn tool_text_redacts_the_token() {
+        set_secret("0123456789abcdef0123456789abcdef");
+        let s = pretty(&json!({"args": ["--control-token=0123456789abcdef0123456789abcdef"]}));
+        assert_eq!(s, r#"{"args":["--control-token=<token>"]}"#);
     }
 
     #[test]

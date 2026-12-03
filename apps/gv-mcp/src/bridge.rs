@@ -137,12 +137,14 @@ impl Bridge {
             Err(e) => return Err(e),
         };
         let port = listener.local_addr()?.port();
+        let token = util::random_token();
+        util::set_secret(&token);
         let bridge = Arc::new(Bridge {
             bridge_file: state.join("bridge.json"),
             root,
             state,
             port,
-            token: util::random_token(),
+            token,
             inner: Mutex::new(State::default()),
             changed: Notify::new(),
             next_req: AtomicU64::new(1),
@@ -504,9 +506,11 @@ impl Bridge {
     }
 
     /// Own a child process for an engine: it is killed when the engine is stopped/forgotten or
-    /// gv-mcp exits; its exit is recorded.
-    pub fn adopt_child(self: &Arc<Self>, id: &str, label: &'static str, mut child: tokio::process::Child) {
+    /// gv-mcp exits; its exit is recorded. The returned receiver resolves when the child is gone:
+    /// `true` for exit code 0 (callers that chain steps, e.g. build then run, wait on it).
+    pub fn adopt_child(self: &Arc<Self>, id: &str, label: &'static str, mut child: tokio::process::Child) -> oneshot::Receiver<bool> {
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<bool>();
         let pid = child.id();
         {
             let mut s = self.lock();
@@ -528,6 +532,7 @@ impl Bridge {
                 s = child.wait() => s,
                 _ = kill_rx => { let _ = child.start_kill(); child.wait().await }
             };
+            let success = status.as_ref().is_ok_and(|s| s.success());
             let desc = match status {
                 Ok(s) => match s.code() {
                     Some(c) => format!("{label} exited with code {c}"),
@@ -536,7 +541,9 @@ impl Bridge {
                 Err(e) => format!("{label}: wait failed: {e}"),
             };
             b.child_exited(&id, label, desc);
+            let _ = done_tx.send(success);
         });
+        done_rx
     }
 
     fn child_exited(&self, id: &str, label: &str, desc: String) {

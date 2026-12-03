@@ -12,8 +12,8 @@ It is a single binary with two halves running on one tokio current-thread runtim
 
 - **MCP server** (rmcp, stdio). It offers ten tools and short instructions. stdout carries only
   MCP frames. Diagnostics go to stderr.
-- **Bridge**: a WebSocket listener that engines dial into. Native, headless, nogpu and browser
-  builds all connect the same way. The bridge authenticates engines, names them `e1`, `e2`, ...,
+- **Bridge**: a WebSocket listener that engines dial into. Native, headless, nogpu, browser and
+  node (wasm) builds all connect the same way. The bridge authenticates engines, names them `e1`, `e2`, ...,
   forwards JSON-RPC calls, and keeps pushed log records and lifecycle events. These survive
   engine crashes. It writes `.gravivarg/bridge.json`, so engines started with `--control=auto`
   find it.
@@ -69,7 +69,7 @@ returns `isError: true` with `{"error": {code, message, data:{hint, ...}}}`.
 
 | Tool | Annotations | Params (defaults) | Result |
 |---|---|---|---|
-| `engine_launch` | not read-only, not destructive | `mode: nogpu\|headless\|windowed\|web`, `args: []`, `release: false`, `paused` (true for nogpu and headless), `bin` (native: prebuilt binary; default `$GV_ENGINE_BIN`), `visible: false` (web: show Chrome), `timeout_s: 300` | `{engine:<engine entry as in engine_list>, status:<sim.status>, logs:<log file>}`. If the engine is still building when `timeout_s` runs out, it returns `{engine, ready:false, state:"launching", logs, hint}`. |
+| `engine_launch` | not read-only, not destructive | `mode: nogpu\|headless\|windowed\|web\|node`, `args: []`, `release: false`, `paused` (true for nogpu, headless and node), `bin` (native: prebuilt binary, default `$GV_ENGINE_BIN`; node: prebuilt `gravivarg.js`), `visible: false` (web: show Chrome), `timeout_s: 300` | `{engine:<engine entry as in engine_list>, status:<sim.status>, logs:<log file>}`. If the engine is still building when `timeout_s` runs out, it returns `{engine, ready:false, state:"launching", logs, hint}`. |
 | `engine_attach` | read-only | `timeout_s: 30`, `new: false` | Waits for an engine started elsewhere (`--control=auto`, or a page with `?control=auto`). |
 | `engine_list` | read-only | `status: true` | `{bridge:{url, port, pid, root, discovery_file}, default_engine, engines:[{id, state, client_name, target, pid, engine_version, plugins, methods, launched:{mode, paused, log, command, page}, exit, status}], recent_events:[...]}` |
 | `engine_stop` | destructive, idempotent | `engine`, `all: false` | Sends `control.quit`, waits up to 3 s, then kills processes this bridge launched. |
@@ -83,13 +83,15 @@ returns `isError: true` with `{"error": {code, message, data:{hint, ...}}}`.
 Every params struct uses `deny_unknown_fields`, so a misspelt argument returns a protocol error
 that names the field.
 
-### Instructions (sent in `initialize`, 14 lines)
+### Instructions (sent in `initialize`, 13 lines)
 
 The instructions tell the agent:
 
-- how to launch (the four modes) or attach (`--control=auto`);
+- how to launch (the five modes, `node` for native vs wasm checks) or attach (`--control=auto`);
+- that engines boot the `packages/` content, and `world.query` lists it;
 - to `discover` once and then use `call` / `batch`, preferring `batch` (one round trip, at one
   frame boundary);
+- that Lua runs through `call script.eval`, and scripts use the same methods via `gv.call`;
 - that the simulation is deterministic: `step {ticks, hash:true}`;
 - the main inspection methods;
 - to call `snapshot.save` before risky edits;
@@ -109,14 +111,20 @@ The source text is `tools.rs::INSTRUCTIONS`, and a unit test keeps it between 8 
 | `headless` | the same command with `--mode=headless` (offscreen rendering, screenshots) | yes |
 | `windowed` | the same command with `--mode=windowed` | no |
 | `web` | `cargo xtask web --serve --port <free> --profile web-dev\|web-size --dist .gravivarg/web/<id>`, then Chrome (`--headless=new` unless `visible`) on `index.html?control=<url>&control-token=<t>&<args as k=v>` | no |
+| `node` | `cargo build -p gravivarg --target wasm32-unknown-emscripten [--release]` (output in the engine log), then `node <target>/wasm32-unknown-emscripten/<debug\|release>/gravivarg.js --mode=nogpu --control=<url> --control-token=<t> <args>` in the project root; with `bin`, node runs that `.js` at once | yes |
 
 - The control URL is `ws://127.0.0.1:<port>/engine/<id>[/paused]`. The launch id ties the
   connection to the process, and the path segment survives being nested in a page URL.
-- The token goes in the environment (`GV_CONTROL_TOKEN`), not in argv. `GV_CONTROL_URL` is
+- The token goes in the environment (`GV_CONTROL_TOKEN`), not in argv, for native engines.
+  Node is the exception: emscripten does not expose node's environment to the program, so the
+  token is passed as `--control-token` (visible to local `ps`; valid only for this bridge run). `GV_CONTROL_URL` is
   removed from the child's environment. `GV_CONTROL_PARENT_PID` is set to gv-mcp's pid, so the
   engine exits if gv-mcp dies.
 - `args` that start with `--control` are rejected with BAD_ARGS. `bin` together with
-  `mode: web` is also rejected.
+  `mode: web` is also rejected. Node always runs `--mode=nogpu` (a `--mode` in `args` is dropped).
+- Node launches build in the background: the tool call waits for the build, then the connection,
+  within `timeout_s`. A failed build is LAUNCH_FAILED with the compiler output in `log_tail`.
+  `engine_stop` during the build kills cargo and no node process is started.
 - `launch` waits until one of these happens:
   - the engine connects: it returns ready, with `sim.status` and recent logs;
   - the process exits: LAUNCH_FAILED with the exit status, the log tail and the recent events,
@@ -151,7 +159,9 @@ The bridge's own codes are listed below. Engine errors (`-32601` METHOD_NOT_FOUN
 - `bridge.json` holds the token and is mode 0600.
 - Rejections are logged as events, so `engine_list` (`recent_events`) shows a stale engine that
   keeps knocking with an old token.
-- Tokens are never shown in tool results: page URLs and targets are redacted.
+- Tokens are never shown in tool results: page URLs and targets are redacted, and every tool
+  result text has the bridge token replaced by `<token>` (a node engine's `engine.mode` echoes
+  its argv).
 
 ## Determinism notes
 
@@ -179,9 +189,10 @@ A cold `engine_launch` without `bin` is dominated by `cargo build`.
 ## Tests
 
 - `cargo test -p gv-mcp`:
-  - 11 unit tests: authorization rules, launch ids, token randomness, URL encoding, page-query
-    building, the default pause per mode, PNG extraction and downscaling, garbage replies, log
-    line formatting, params validation, and the instruction length;
+  - 14 unit tests: authorization rules, launch ids, token randomness, token redaction in tool
+    text, URL encoding, page-query building, the default pause per mode, the node command line,
+    PNG extraction and downscaling, garbage replies, log line formatting, params validation, and
+    the instruction length;
   - `tests/e2e.rs`, which runs the real binary over stdio with `--port 0` and a temp root. It
     drives an in-process App and Hub engine with a deferred screenshot. It covers:
     - tool schemas, and `bridge.json` mode 0600;
@@ -194,11 +205,26 @@ A cold `engine_launch` without `bin` is dominated by `cargo build`.
     - `engine_list`, latency, and `engine_stop`;
     - launch failure (a script that exits 3);
     - stdin close, after which the process exits and `bridge.json` is removed.
-- `cargo xtask test mcp`: the scripted agent session in `tools/agent/mcp_e2e.py`, with 18
-  checks. It uses the prebuilt native echo engine and the node wasm build (native == wasm hash),
-  and covers a killed engine (logs fall back to the bridge buffer and stderr), a bad launch,
-  `engine_launch web` in headless Chrome, latency, and a clean shutdown. Pass `--no-web` to
-  skip Chrome.
+- `cargo xtask test mcp` runs two scripted agent sessions (Python stdlib, `tools/agent/`):
+  - `engine_e2e.py`, the **real engine**: gv-mcp launches `cargo run -p gravivarg` (nogpu, then
+    headless) with the repo's `packages/`, and the web-dev wasm build under node. It checks
+    discover, world.stats/query, entity.get on a scene entity found through world.query,
+    entity.spawn of physics bodies, sim.pause/step/step_until, snapshot save → mutate → diff →
+    load (hash restored, replay equal), physics.body/stats/raycast/query_point/contacts, Lua
+    (`script.eval` + `gv.call`, control-only refusal, runtime error), save.write/load/list/info/
+    delete on disk (`GV_DATA_DIR` in a temp dir), log.mark + `logs` cursor, perf.stats,
+    structured errors, atomic batch rollback, a headless screenshot (the PNG is decoded: size,
+    not one colour, the spawned ball drawn at the pixel `render.project` reports), and that
+    nogpu, headless and node reach the same state hashes after the same calls. It prints the
+    latency figures below and writes them to `target/engine-e2e-metrics.json`. It never names
+    scene entities: they are discovered, and its own bodies are called `agent_*`. By hand:
+    `python3 tools/agent/engine_e2e.py --gv-mcp target/debug/gv-mcp [--engine-bin
+    target/debug/gravivarg] [--node-js …/gravivarg.js] [--no-headless] [--no-node]`.
+  - `mcp_e2e.py`, the echo engine session (bridge mechanics), with 18 checks. It uses the
+    prebuilt native echo engine and the node wasm build attached by hand (native == wasm hash),
+    and covers a killed engine (logs fall back to the bridge buffer and stderr), a bad launch,
+    `engine_launch web` in headless Chrome, latency, and a clean shutdown. `--no-web` skips
+    Chrome.
 
 ## Known limits
 
