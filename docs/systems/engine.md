@@ -341,7 +341,9 @@ The e2e tests cover:
 - exit 101 after a panic in fast mode;
 - a paused fast run does not spin (native only);
 - exit 4 when the `--scene` is missing or is not a scene, and when a package root cannot be
-  read.
+  read;
+- under wasm only: the shadow stack is linked below static data and is 4 MB
+  (`wasm_stack_sits_below_static_data`, see ARCHITECTURE.md §16).
 
 Manual checks:
 

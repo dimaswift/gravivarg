@@ -553,3 +553,17 @@ fn loading_gate_and_wait_ready() {
     assert_eq!(done[0].0, now);
     assert_eq!(call(&mut e.app, "sim.step", json!({"ticks": 2}))["ticks_run"], 2);
 }
+
+/// gap3-6: wasm links the shadow stack first (`-Wl,--stack-first` in .cargo/config.toml), so an
+/// overflow runs below address 0 and traps at once instead of overwriting the statics and the
+/// allocator above it, and it is 4 MB (deeper than the old 1 MB). Native stacks have guard pages.
+#[cfg(target_os = "emscripten")]
+#[test]
+fn wasm_stack_sits_below_static_data() {
+    static DATA: [u8; 4] = [1, 2, 3, 4];
+    let local = std::hint::black_box([0u8; 256]); // address taken: on the shadow stack
+    let stack = std::hint::black_box(&local) as *const [u8; 256] as usize;
+    let data = std::hint::black_box(&DATA) as *const [u8; 4] as usize;
+    assert!(stack < data, "stack at {stack:#x} is above static data at {data:#x}: link with -Wl,--stack-first");
+    assert!(stack > (1 << 20) + (512 << 10), "stack top {stack:#x}: expected -sSTACK_SIZE=4MB");
+}

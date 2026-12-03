@@ -315,7 +315,10 @@ live in one place, `crates/gv_platform/web_link_args.rs` (included by every buil
 gv_platform): `-sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2`,
 `-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$withStackSave,$stringToUTF8OnStack,$findCanvasEventTarget`,
 `-lidbfs.js -lnodefs.js`, and every `crates/*/js/*.js` as `--js-library`; `.cargo/config.toml`
-adds `-sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1MB`, builds C/C++ deps with `-fwasm-exceptions` and
+adds `-sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=4MB -Wl,--stack-first` (the shadow stack sits below
+static data, so an overflow traps at once on every host instead of corrupting statics and the
+allocator; emcc only lays it out that way at -O0 and rejects `-sSTACK_FIRST`; the gv_engine e2e
+test `wasm_stack_sits_below_static_data` checks it), builds C/C++ deps with `-fwasm-exceptions` and
 Luau with `-ffp-contract=off` (no FMA, so float results match native). The same `gravivarg.js`
 runs in browsers and under node (no `-sENVIRONMENT`). Never call `exit()` inside a JS-invoked
 callback. URL `?key=value` params become `--key=value` args. Audio starts on first user gesture.
