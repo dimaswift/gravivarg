@@ -198,6 +198,15 @@ pub fn part_integrity(text: &str) -> PartIntegrity {
 }
 
 /// `why` = how the edit shows ("it does not match its source.part_sha256").
+/// Material keys the renderer does not know (it would draw them as the magenta checker), with
+/// the renderer's own error (which suggests similar preset ids).
+pub fn unknown_materials<'a>(materials: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let bad: Vec<String> = materials.into_iter().filter_map(|m| gv_render::material::parse(m).err()).map(|e| e.to_string()).collect();
+    (!bad.is_empty()).then(|| bad.join("; "))
+}
+
+const MATERIAL_HINT: &str = "set `material = \"pm/<preset>\"` in the cook.toml (or the variant), or name the SolidCraft appearance after a preset (render.materials lists them)";
+
 fn edited_part_message(part: &PartConfig, why: &str) -> String {
     format!("{} was edited by hand ({why}); tuning (mass, density, material, anchors) belongs in the cook.toml", part.part_file().display())
 }
@@ -485,6 +494,9 @@ fn cook_part(root: &Path, cli: &mut Cli, part: &PartConfig, opts: &Options) -> R
     let t1 = Instant::now();
     let cad = cad::parse_results(&results, &bodies)?;
     let mut conv = convert(&glb, Some(&cad), &ConvertSettings::from_part(part, &bodies))?;
+    if let Some(e) = unknown_materials(conv.report.mesh.materials.iter().map(String::as_str)) {
+        return Err(CookError::new(format!("mesh material: {e}")).hint(MATERIAL_HINT));
+    }
     let id = RunId { design_sha: &design_sha, bodies: &bodies, solidcraft: &sc_version, cli_key: &key, cook_hash: &hash };
     conv.part.source = source_json(part, &id, &cad, &conv);
     conv.part = with_part_sha256(&conv.part);
@@ -597,6 +609,10 @@ fn check_part(part: &PartConfig) -> (&'static str, Option<String>) {
     }
     if let Some(e) = verify_outputs(part, &ex) {
         return ("invalid", Some(format!("{e}; run `gv_cook cook --only {} --force`", part.name)));
+    }
+    let materials: Vec<String> = ex.source.get("materials").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_default();
+    if let Some(e) = unknown_materials(materials.iter().map(String::as_str)) {
+        return ("invalid", Some(format!("mesh material: {e}; {MATERIAL_HINT}, then run `gv_cook cook --only {}`", part.name)));
     }
     match std::fs::read_to_string(part.prefab_file()) {
         Err(_) => ("missing", Some(format!("{} does not exist; run `gv_cook cook --only {}`", part.prefab_file().display(), part.name))),

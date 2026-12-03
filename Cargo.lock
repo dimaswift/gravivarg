@@ -578,6 +578,7 @@ name = "gv_cook"
 version = "0.1.0"
 dependencies = [
  "gv_assets",
+ "gv_render",
  "i_overlay",
  "i_triangle",
  "meshopt",

@@ -259,5 +259,53 @@ fn cook_real_part_with_solidcraft() {
     assert_eq!(part.source["bodies"], serde_json::json!(["Crank"]));
     assert_eq!(part.anchors["pivot"], [0.0, 0.0]);
     assert!(cook::check(&only).unwrap().ok());
+
+    // engine_tools-9: a mesh material the renderer does not know (it would draw the magenta
+    // checker) fails the cook and nothing is written
+    fs::write(
+        pkg.join("src/parts/crank_badmat.cook.toml"),
+        "design = \"crank_arm.sc\"\nbodies = [\"Crank\"]\nmaterial = \"pm/unobtanium\"\n",
+    )
+    .unwrap();
+    let only = Options { only: Some("crank_badmat".into()), ..opts.clone() };
+    let out = cook::cook(&only).unwrap();
+    assert_eq!(out[0].status, "failed", "{out:#?}");
+    let err = out[0].error.as_deref().unwrap();
+    assert!(err.contains("unknown material id 'unobtanium'") && err.contains("cook.toml"), "{err}");
+    assert!(!pkg.join("parts/crank_badmat.part.json").exists());
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// engine_tools-9: `check` reports a cooked mesh material that is not a render preset (the
+/// renderer would draw the magenta checker). The committed beams bake SolidCraft's
+/// `pm/aluminum_anodized`, which is an alias of `aluminium` (`committed_assets_are_up_to_date`).
+#[test]
+fn unknown_mesh_material_is_invalid() {
+    assert!(cook::unknown_materials(["pm/aluminum_anodized", "pm/steel_painted?tint=#ff0000"]).is_none());
+    let repo = repo();
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("gv_cook_material_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let (src, pkg) = (repo.join("packages/core"), tmp.join("packages/core"));
+    fs::create_dir_all(&pkg).unwrap();
+    fs::copy(src.join("package.toml"), pkg.join("package.toml")).unwrap();
+    for d in ["src/parts", "meshes", "colliders", "parts", "prefabs/parts"] {
+        copy_dir(&src.join(d), &pkg.join(d));
+    }
+    let opts = Options {
+        root: Some(tmp.clone()),
+        only: Some("perforated_beam_5".into()),
+        solidcraft: Some(tmp.join("no-solidcraft-cli")),
+        ..Default::default()
+    };
+    assert!(cook::check(&opts).unwrap().ok());
+    // a part cooked with a material name that is not a preset (re-stamped: not a hand edit)
+    let pj = pkg.join("parts/perforated_beam_5.part.json");
+    let text = fs::read_to_string(&pj).unwrap().replace("pm/aluminum_anodized", "pm/aluminium_anodised");
+    let p: PartDef = serde_json::from_str(&text).unwrap();
+    fs::write(&pj, cook::part_json_text(&cook::with_part_sha256(&p))).unwrap();
+    let i = cook::check(&opts).unwrap().items.remove(0);
+    let why = i.reason.unwrap_or_default();
+    assert_eq!(i.status, "invalid", "{why}");
+    assert!(why.contains("unknown material id 'aluminium_anodised'") && why.contains("did you mean") && why.contains("cook.toml"), "{why}");
     let _ = fs::remove_dir_all(&tmp);
 }
