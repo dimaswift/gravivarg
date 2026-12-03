@@ -199,7 +199,13 @@ Decoders never panic on bad input; `decode_guarded` turns a panic into an error 
   without a material gets `pm/default`.
 - Helper nodes and meshes named `col.*`, `collider_*` or `ref_*` are skipped.
 - External buffers and sparse accessors are rejected.
-- All math is plain f64, so the output is bit-identical natively and in wasm.
+- All math is plain f64, so the output is bit-identical natively and in wasm. JSON integers
+  (indices, counts, offsets, strides) above `u32::MAX` are rejected with the same error on both
+  platforms; they are never truncated to wasm32's 32-bit `usize`.
+- Output is capped, counting every instance of a mesh that several nodes reference:
+  `glb::MAX_VERTICES` (4 Mi), `glb::MAX_INDICES` (12 Mi) and `glb::MAX_WORK` (32 Mi accessor
+  elements read). A small file that instances one mesh thousands of times fails with
+  "decoded mesh would exceed ..." instead of allocating gigabytes.
 
 ## GVPK archives
 
@@ -220,7 +226,9 @@ The layout is designed for HTTP Range access:
 - Reading in memory: `GvpkArchive::from_bytes(..).get(path)`.
 
 A corrupt archive fails its package with an error that names the problem, such as a hash
-mismatch.
+mismatch. The header's `index_len` is capped at `gvpk::MAX_INDEX_LEN` (64 MiB), and every range
+read is checked against the real file length before a buffer is allocated, so a damaged or
+hostile header cannot size a multi-GiB read (or panic on wasm32).
 
 ## Scenes and prefabs (`scene` module)
 

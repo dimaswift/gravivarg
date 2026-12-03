@@ -15,7 +15,10 @@
 //! buffers (`.gltf` + `.bin`), sparse accessors, quantized attributes, skins, morph targets.
 //!
 //! All math is f64 with plain IEEE ops (no transcendental functions), so output is bit-identical
-//! natively and in wasm.
+//! natively and in wasm. Integers from the JSON (indices, counts, offsets) above `u32::MAX` are
+//! rejected the same way on both (never truncated to a 32-bit `usize`), and the decoded output is
+//! capped ([`MAX_VERTICES`], [`MAX_INDICES`], [`MAX_WORK`]) so a small file that instances one
+//! mesh many times cannot expand into gigabytes.
 use crate::MeshData;
 use crate::types::{SubMesh, Vertex};
 use serde_json::Value;
@@ -25,6 +28,23 @@ const CHUNK_JSON: u32 = 0x4E4F_534A;
 const CHUNK_BIN: u32 = 0x004E_4942;
 /// Material key used for primitives without a material.
 pub const DEFAULT_MATERIAL: &str = "pm/default";
+/// Most vertices one `.glb` may decode to (all instances together; about 100 MB).
+pub const MAX_VERTICES: usize = 1 << 22;
+/// Most triangle indices one `.glb` may decode to (all instances together).
+pub const MAX_INDICES: usize = 3 << 22;
+/// Most accessor elements read while decoding one file (counted per instance), bounding the
+/// decode time of files that reference the same accessors over and over.
+pub const MAX_WORK: usize = 1 << 25;
+
+/// A glTF integer as `usize`. Values above `u32::MAX` are rejected identically natively and on
+/// wasm32 (where `as usize` would silently wrap 2^32 to 0).
+fn small(x: u64, what: &dyn Fn() -> String) -> Result<usize, String> {
+    u32::try_from(x).map(|v| v as usize).map_err(|_| format!("glb: {} {x} is too large (at most {})", what(), u32::MAX))
+}
+/// A glTF index used for an array lookup: `None` when it cannot exist (no 32-bit wrapping).
+fn lookup(x: u64) -> Option<usize> {
+    u32::try_from(x).ok().map(|v| v as usize)
+}
 
 type Mat = [f64; 16]; // column-major, like glTF
 
@@ -107,12 +127,12 @@ struct Accessor<'a> {
 }
 
 fn accessor<'a>(j: &Value, bin: &'a [u8], idx: &Value) -> Result<Accessor<'a>, String> {
-    let i = idx.as_u64().ok_or("glb: accessor index must be an integer")? as usize;
+    let i = small(idx.as_u64().ok_or("glb: accessor index must be an integer")?, &|| "accessor index".into())?;
     let a = j["accessors"].get(i).ok_or_else(|| format!("glb: accessor {i} does not exist"))?;
     if a.get("sparse").is_some() {
         return Err(format!("glb: accessor {i} is sparse (not supported)"));
     }
-    let count = a["count"].as_u64().ok_or_else(|| format!("glb: accessor {i} has no count"))? as usize;
+    let count = small(a["count"].as_u64().ok_or_else(|| format!("glb: accessor {i} has no count"))?, &|| format!("accessor {i} count"))?;
     let ctype = a["componentType"].as_u64().unwrap_or(0);
     let csize = match ctype {
         5120 | 5121 => 1,
@@ -127,20 +147,28 @@ fn accessor<'a>(j: &Value, bin: &'a [u8], idx: &Value) -> Result<Accessor<'a>, S
         "VEC4" => 4,
         t => return Err(format!("glb: accessor {i} has unsupported type '{t}'")),
     };
-    let bv_i = a["bufferView"].as_u64().ok_or_else(|| format!("glb: accessor {i} has no bufferView (not supported)"))? as usize;
+    let bv_i = small(a["bufferView"].as_u64().ok_or_else(|| format!("glb: accessor {i} has no bufferView (not supported)"))?, &|| {
+        format!("accessor {i} bufferView")
+    })?;
     let bv = j["bufferViews"].get(bv_i).ok_or_else(|| format!("glb: bufferView {bv_i} does not exist"))?;
     if bv["buffer"].as_u64().unwrap_or(0) != 0 {
         return Err("glb: only the embedded BIN buffer (buffer 0) is supported".into());
     }
-    let view_off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
-    let view_len = bv["byteLength"].as_u64().ok_or_else(|| format!("glb: bufferView {bv_i} has no byteLength"))? as usize;
+    let view_off = small(bv["byteOffset"].as_u64().unwrap_or(0), &|| format!("bufferView {bv_i} byteOffset"))?;
+    let view_len = small(bv["byteLength"].as_u64().ok_or_else(|| format!("glb: bufferView {bv_i} has no byteLength"))?, &|| {
+        format!("bufferView {bv_i} byteLength")
+    })?;
     let elem = csize * ncomp;
-    let stride = bv["byteStride"].as_u64().map_or(elem, |s| s as usize);
+    let stride = match bv["byteStride"].as_u64() {
+        Some(s) => small(s, &|| format!("bufferView {bv_i} byteStride"))?,
+        None => elem,
+    };
     if stride < elem {
         return Err(format!("glb: bufferView {bv_i} byteStride {stride} < element size {elem}"));
     }
     let too_big = || format!("glb: accessor {i} is out of range");
-    let start = view_off.checked_add(a["byteOffset"].as_u64().unwrap_or(0) as usize).ok_or_else(too_big)?;
+    let acc_off = small(a["byteOffset"].as_u64().unwrap_or(0), &|| format!("accessor {i} byteOffset"))?;
+    let start = view_off.checked_add(acc_off).ok_or_else(too_big)?;
     let need = if count == 0 { 0 } else { stride.checked_mul(count - 1).and_then(|n| n.checked_add(elem)).ok_or_else(too_big)? };
     let view_end = view_off.checked_add(view_len).ok_or("glb: bufferView overflow")?;
     if start.checked_add(need).is_none_or(|e| e > view_end || e > bin.len()) {
@@ -188,9 +216,35 @@ struct Builder {
     vertices: Vec<Vertex>,
     /// (material, triangle indices) in first-appearance order
     groups: Vec<(String, Vec<u32>)>,
+    /// Indices emitted so far (all groups).
+    index_count: usize,
+    /// Accessor elements read so far (see [`MAX_WORK`]).
+    work: usize,
 }
 
 impl Builder {
+    /// Account for reading `n` accessor elements; fails once the file has cost too much.
+    fn charge(&mut self, n: usize) -> Result<(), String> {
+        self.work = self.work.saturating_add(n);
+        if self.work > MAX_WORK {
+            return Err(format!(
+                "glb: decoding reads more than {MAX_WORK} accessor elements (a mesh instanced too many times?); simplify or split the file"
+            ));
+        }
+        Ok(())
+    }
+    /// Check that emitting `verts` vertices and `idx` indices stays within the output caps.
+    fn room(&mut self, verts: usize, idx: usize) -> Result<(), String> {
+        let v = self.vertices.len().saturating_add(verts);
+        let i = self.index_count.saturating_add(idx);
+        if v > MAX_VERTICES || i > MAX_INDICES {
+            return Err(format!(
+                "glb: decoded mesh would exceed {MAX_VERTICES} vertices / {MAX_INDICES} indices ({v} / {i} with instancing); simplify or split the file"
+            ));
+        }
+        self.index_count = i;
+        Ok(())
+    }
     fn group(&mut self, material: String) -> &mut Vec<u32> {
         let i = match self.groups.iter().position(|(m, _)| *m == material) {
             Some(i) => i,
@@ -209,16 +263,26 @@ fn add_primitive(j: &Value, bin: &[u8], prim: &Value, world: &Mat, out: &mut Bui
     }
     let attrs = &prim["attributes"];
     let pos_acc = attrs.get("POSITION").ok_or("glb: primitive without POSITION")?;
-    let pos = accessor(j, bin, pos_acc)?.vec3_f32("POSITION")?;
+    let pos_a = accessor(j, bin, pos_acc)?;
+    out.charge(pos_a.count)?;
+    let pos = pos_a.vec3_f32("POSITION")?;
     let nrm = match attrs.get("NORMAL") {
-        Some(n) => Some(accessor(j, bin, n)?.vec3_f32("NORMAL")?),
+        Some(n) => {
+            let a = accessor(j, bin, n)?;
+            out.charge(a.count)?;
+            Some(a.vec3_f32("NORMAL")?)
+        }
         None => None,
     };
     if nrm.as_ref().is_some_and(|n| n.len() != pos.len()) {
         return Err("glb: NORMAL count differs from POSITION count".into());
     }
     let idx = match prim.get("indices") {
-        Some(i) => accessor(j, bin, i)?.indices()?,
+        Some(i) => {
+            let a = accessor(j, bin, i)?;
+            out.charge(a.count)?;
+            a.indices()?
+        }
         None => (0..pos.len() as u32).collect(),
     };
     if !idx.len().is_multiple_of(3) {
@@ -227,10 +291,13 @@ fn add_primitive(j: &Value, bin: &[u8], prim: &Value, world: &Mat, out: &mut Bui
     if let Some(bad) = idx.iter().find(|&&i| i as usize >= pos.len()) {
         return Err(format!("glb: index {bad} out of range ({} vertices)", pos.len()));
     }
+    // Vertices emitted: one per position with normals, one per triangle corner without.
+    out.room(if nrm.is_some() { pos.len() } else { idx.len() }, idx.len())?;
     let material = match prim["material"].as_u64() {
-        Some(m) => {
-            j["materials"].get(m as usize).and_then(|mt| mt["name"].as_str()).map_or_else(|| format!("material_{m}"), str::to_string)
-        }
+        Some(m) => lookup(m)
+            .and_then(|m| j["materials"].get(m))
+            .and_then(|mt| mt["name"].as_str())
+            .map_or_else(|| format!("material_{m}"), str::to_string),
         None => DEFAULT_MATERIAL.to_string(),
     };
     let (cof, det) = normal_matrix(world);
@@ -303,13 +370,15 @@ pub fn decode_glb(b: &[u8]) -> Result<MeshData, String> {
     while o + 8 <= total {
         let len = u32_at(o) as usize;
         let ty = u32_at(o + 4);
-        let body = b.get(o + 8..o + 8 + len).ok_or("glb: chunk extends past end of file")?;
+        // Checked: on wasm32 `o + 8 + len` can overflow a 32-bit usize.
+        let end = (o + 8).checked_add(len).filter(|&e| e <= b.len()).ok_or("glb: chunk extends past end of file")?;
+        let body = &b[o + 8..end];
         match ty {
             CHUNK_JSON if json.is_none() => json = Some(body),
             CHUNK_BIN if bin.is_empty() => bin = body,
             _ => {}
         }
-        o += 8 + len.div_ceil(4) * 4;
+        o = end.saturating_add((4 - len % 4) % 4);
     }
     let j: Value = serde_json::from_slice(json.ok_or("glb: missing JSON chunk")?).map_err(|e| format!("glb: bad JSON chunk: {e}"))?;
     if j["buffers"].as_array().is_some_and(|bs| bs.iter().any(|b| b.get("uri").is_some())) {
@@ -317,29 +386,30 @@ pub fn decode_glb(b: &[u8]) -> Result<MeshData, String> {
     }
     let nodes = j["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     // Root nodes: the default scene's, else every node that is nobody's child.
-    let roots: Vec<usize> = match j["scenes"].get(j["scene"].as_u64().unwrap_or(0) as usize) {
-        Some(sc) => sc["nodes"].as_array().map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect()).unwrap_or_default(),
+    // Node indices stay u64 until looked up, so an index of 2^32 is "missing" on every platform.
+    let roots: Vec<u64> = match lookup(j["scene"].as_u64().unwrap_or(0)).and_then(|s| j["scenes"].get(s)) {
+        Some(sc) => sc["nodes"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default(),
         None => {
             let children: std::collections::BTreeSet<u64> =
                 nodes.iter().flat_map(|n| n["children"].as_array().into_iter().flatten().filter_map(Value::as_u64)).collect();
-            (0..nodes.len()).filter(|i| !children.contains(&(*i as u64))).collect()
+            (0..nodes.len() as u64).filter(|i| !children.contains(i)).collect()
         }
     };
-    let mut out = Builder { vertices: Vec::new(), groups: Vec::new() };
-    let mut stack: Vec<(usize, Mat, usize)> = roots.into_iter().rev().map(|r| (r, IDENTITY, 0)).collect();
+    let mut out = Builder { vertices: Vec::new(), groups: Vec::new(), index_count: 0, work: 0 };
+    let mut stack: Vec<(u64, Mat, usize)> = roots.into_iter().rev().map(|r| (r, IDENTITY, 0)).collect();
     let mut visits = 0usize;
     while let Some((ni, parent, depth)) = stack.pop() {
         visits += 1;
         if depth > 64 || visits > 100_000 {
             return Err("glb: node hierarchy too deep or cyclic".into());
         }
-        let node = nodes.get(ni).ok_or_else(|| format!("glb: node {ni} does not exist"))?;
+        let node = lookup(ni).and_then(|i| nodes.get(i)).ok_or_else(|| format!("glb: node {ni} does not exist"))?;
         if node["name"].as_str().is_some_and(is_helper) {
             continue;
         }
         let world = mul(&parent, &node_matrix(node)?);
         if let Some(mi) = node["mesh"].as_u64() {
-            let mesh = j["meshes"].get(mi as usize).ok_or_else(|| format!("glb: mesh {mi} does not exist"))?;
+            let mesh = lookup(mi).and_then(|m| j["meshes"].get(m)).ok_or_else(|| format!("glb: mesh {mi} does not exist"))?;
             if !mesh["name"].as_str().is_some_and(is_helper) {
                 for prim in mesh["primitives"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                     add_primitive(&j, bin, prim, &world, &mut out)?;
@@ -348,7 +418,7 @@ pub fn decode_glb(b: &[u8]) -> Result<MeshData, String> {
         }
         if let Some(ch) = node["children"].as_array() {
             for c in ch.iter().rev().filter_map(Value::as_u64) {
-                stack.push((c as usize, world, depth + 1));
+                stack.push((c, world, depth + 1));
             }
         }
     }

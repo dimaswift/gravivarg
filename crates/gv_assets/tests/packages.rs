@@ -180,6 +180,44 @@ fn gvpk_archive_mounts_like_a_folder() {
     assert_eq!(read_str(&app, "/data/hello.txt"), "hello from the folder");
 }
 
+/// A header-only archive announcing a huge index must fail its mount quickly, without sizing a
+/// buffer from the header (assets-3: 4 GiB allocations natively, a 'capacity overflow' panic on
+/// wasm32). Both through the default backend and the blocking sync backend.
+#[test]
+fn gvpk_hostile_index_lengths_fail_fast() {
+    let root = tmp_dir("gvpk_hostile");
+    let header = |index_offset: u64, index_len: u64| {
+        let mut b = Vec::new();
+        b.extend(gvpk::GVPK_MAGIC);
+        b.extend(gvpk::GVPK_VERSION.to_le_bytes());
+        b.extend(index_offset.to_le_bytes());
+        b.extend(index_len.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b
+    };
+    std::fs::write(root.join("huge.gvpk"), header(32, 0xFFFF_FFFF)).unwrap();
+    std::fs::write(root.join("four_gib.gvpk"), header(32, 1 << 32)).unwrap();
+    std::fs::write(root.join("past_end.gvpk"), header(32, 1 << 20)).unwrap();
+    std::fs::write(root.join("wraps.gvpk"), header(u64::MAX - 4, 64)).unwrap();
+    package(&root, "fine", "1.0.0", "");
+    for backend in ["default", "sync"] {
+        let t0 = std::time::Instant::now();
+        let mut app = match backend {
+            "sync" => app_with_backend(vec![root.clone()], Box::new(gv_assets::io::SyncBackend::default())),
+            _ => app_with(vec![root.clone()]),
+        };
+        settle(&mut app);
+        let p = statuses(&mut app);
+        assert_eq!(p["load_order"], json!(["fine@1.0.0"]), "{backend}: {p:#}");
+        for id in ["huge", "four_gib", "past_end", "wraps"] {
+            let e = status(&p, id)["error"].as_str().unwrap_or_else(|| panic!("{backend}: {id} mounted: {p:#}"));
+            assert!(e.contains("gvpk") || e.contains("beyond the end"), "{backend}: {id}: {e}");
+        }
+        assert!(status(&p, "huge")["error"].as_str().unwrap().contains("limit"), "{p:#}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{backend}: mount took {:?}", t0.elapsed());
+    }
+}
+
 #[test]
 fn repo_packages_core_and_test_mod() {
     let mut app = app_with(vec![repo_packages()]);

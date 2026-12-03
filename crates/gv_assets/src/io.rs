@@ -235,10 +235,25 @@ pub fn fs_read(location: &str, range: Option<(u64, u64)>, expect_hash: Option<u6
     let mut buf = Vec::new();
     let r = match range {
         None => f.read_to_end(&mut buf).map(|_| ()),
-        Some((o, l)) => f.seek(SeekFrom::Start(o)).and_then(|_| {
-            buf.resize(l as usize, 0);
-            f.read_exact(&mut buf)
-        }),
+        Some((o, l)) => {
+            // The range comes from archive headers/indices: check it against the real file
+            // length before allocating anything (a corrupt header must not size a 4 GiB buffer,
+            // and `as usize` would wrap on wasm32).
+            let file_len = f.metadata().map_err(|e| IoError::Other(format!("stat {location}: {e}")))?.len();
+            let end = o.checked_add(l).filter(|&e| e <= file_len);
+            if end.is_none() || usize::try_from(l).is_err() {
+                return Err(IoError::Other(format!(
+                    "read {location}: range {o}+{l} lies beyond the end of the {file_len}-byte file (truncated or corrupt archive; re-pack it)"
+                )));
+            }
+            f.seek(SeekFrom::Start(o)).and_then(|_| (&mut f).take(l).read_to_end(&mut buf)).and_then(|n| {
+                if n as u64 == l {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"))
+                }
+            })
+        }
     };
     r.map_err(|e| IoError::Other(format!("read {location}: {e}")))?;
     check_hash(location, &buf, expect_hash)?;
