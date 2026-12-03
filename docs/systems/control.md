@@ -41,7 +41,8 @@ Extensions (additive):
 - `set_message_waker(Option<fn()>)`: web only (a no-op natively). The function is called right
   after a bridge message is queued, from the WebSocket event, outside any borrow of the link.
   gv_engine uses it to pump while a hidden tab gets no animation frames (engine.md, "Hidden
-  browser tab").
+  browser tab"), and under node to answer every message at once instead of at the next ~16 ms
+  frame (engine.md, "Node").
 - `Hub::quit_requested()`, `Hub::shutdown()` (flushes replies for at most about 0.5 s, then
   closes), `Hub::enabled()`, `Hub::pending_deferred()`, `Hub::instance()`, `Hub::stats()` and
   `Hub::target()` (redacted URL).

@@ -113,6 +113,13 @@ There are three drivers:
   (an agent's `sim.step` still steps); queued `render.screenshot`s render offscreen;
   `engine.wait_ready` resolves or times out. `engine.quit` / `engine_stop` take effect when
   frames resume. Hiding the page also releases all keys and buttons (`VisibilityChanged`).
+- **Node (windowless web under node):** frames never stop but come on a ~16 ms timer, which
+  was the floor of every agent call (p50 16–17 ms). Every incoming bridge message calls
+  `Engine::pump_message` (no interval, no 0.25 s wait): it pumps the control link at once,
+  between ticks as at the start of a frame, so the simulation sees the same calls in the same
+  order (the node == native hash checks in `engine_e2e.py` still hold), and resolves
+  `engine.wait_ready`. Nothing ticks unless a request asks (`sim.step`); nothing runs before
+  the first frame or inside a stage. A trivial call now takes p50 0.8–1.9 ms (mcp.md).
 
 At exit, `finish(code)` takes the `--screenshot` (PNG through `gv_gfx::render_offscreen`), prints
 the hash, then shuts down the GPU and the audio device.

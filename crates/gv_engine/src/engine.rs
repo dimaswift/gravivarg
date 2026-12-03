@@ -413,6 +413,19 @@ impl Engine {
         }
     }
 
+    /// Node: serve a control message as soon as it arrives instead of at the next frame (the
+    /// main loop runs on a ~16 ms timer there, which was the floor of every agent call).
+    /// Requests run between ticks, as they do at the start of a frame, so the simulation sees
+    /// the same calls in the same order; nothing ticks unless a request asks (`sim.step`).
+    /// Does nothing before the first frame (startup and boot happen there) or inside a stage.
+    pub fn pump_message(&mut self) {
+        if self.last_frame.is_none() || self.app.running_stage().is_some() {
+            return;
+        }
+        self.pump();
+        self.resolve_ready_waiters(self.app.loading_total(), gv_core::perf::now());
+    }
+
     fn quit_requested(&mut self) -> Option<i32> {
         if let Some(code) = self.app.world.runtime_mut::<EngineCtl>().and_then(|mut c| c.quit.take()) {
             return Some(code);
@@ -824,8 +837,9 @@ fn run_windowless(engine: Engine) -> i32 {
 
 /// Web: while the browser sends no frames (hidden tab: no `requestAnimationFrame`), a 1 s
 /// interval and every incoming control message call [`Engine::pump_idle`], so agents keep
-/// getting replies (and timeouts) instead of a frozen control plane. Not under node, where
-/// frames never stop.
+/// getting replies (and timeouts) instead of a frozen control plane. Under node, where frames
+/// never stop but come on a ~16 ms timer, every incoming control message calls
+/// [`Engine::pump_message`] instead (no interval), so a call costs no frame wait.
 #[cfg(target_os = "emscripten")]
 mod idle_pump {
     use super::Engine;
@@ -846,11 +860,11 @@ mod idle_pump {
     }
 
     pub fn install(engine: &Rc<RefCell<Engine>>) {
-        if gv_platform::web::is_node() || !engine.borrow().hub.enabled() {
+        if !engine.borrow().hub.enabled() {
             return;
         }
         ENGINE.with(|e| *e.borrow_mut() = Rc::downgrade(engine));
-        if INTERVAL.with(Cell::get).is_none() {
+        if !gv_platform::web::is_node() && INTERVAL.with(Cell::get).is_none() {
             // SAFETY: registers a JS interval; the callback ignores its argument.
             let id = unsafe { emscripten_set_interval(on_interval, 1000.0, std::ptr::null_mut()) };
             INTERVAL.with(|i| i.set(Some(id)));
@@ -875,8 +889,11 @@ mod idle_pump {
         let Some(rc) = ENGINE.with(|e| e.borrow().upgrade()) else { return };
         // busy: called from inside a frame (cannot happen from a JS task, but be safe)
         let Ok(mut engine) = rc.try_borrow_mut() else { return };
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.pump_idle())).is_err() {
-            log::error!(target: "engine", "idle control pump panicked");
+        let node = gv_platform::web::is_node();
+        let pumped =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if node { engine.pump_message() } else { engine.pump_idle() }));
+        if pumped.is_err() {
+            log::error!(target: "engine", "{} control pump panicked", if node { "message" } else { "idle" });
         }
     }
 }

@@ -23,6 +23,7 @@ that fixed it.
 | ARCHITECTURE did not describe content boot, the IO backends per platform, the cook commands, node mode or the current test layers. | §1, §2, §11, §13, §15 and §16 updated against the code. |
 | #7: `engine.mode.args` echoed `--control-token=<token>`: gv-mcp redacted it, but any other client (a Lua script, a log) saw the secret. | `EngineConfig` keeps `args` with the token replaced by `<redacted>` (`--control-token=T`, `--control-token T` in any spelling, `token=` in a `--control` URL; gv_engine `config::redact_args`). Tests: `config::args_are_kept_without_the_token`, e2e `engine_mode_args_hide_the_control_token` (native and wasm). |
 | #6: node engines could not see environment variables, so gv-mcp passed the token in node's argv; a web launch put it in Chrome's argv (the page URL's fragment). Both were readable through `ps`. | apps/gravivarg calls `gv_platform::web::import_node_env()` first: node's `GV_*` variables reach `std::env`, and gv-mcp passes `GV_CONTROL_TOKEN` in the environment. A web launch hands the token to its dev server on stdin (`launch-token`); the page fetches it once from `/__gv/launch-token`. Tests: `gv_platform` `node_env_reaches_std_env` (wasm), gv-mcp `the_token_is_in_no_page_url`, xtask launch-token tests, and `mcp_e2e.py` checks that no `ps` argv holds the token. |
+| #9: every node call cost a frame (p50 16–17 ms vs ≈0.5 ms natively): the wasm main loop runs on a ~16 ms timer and the hub pumped once per frame. | Under node every incoming control message calls `Engine::pump_message` (gv_engine `idle_pump`, through `gv_control::set_message_waker`): requests are served at once, between ticks as at a frame start. Trivial call p50 0.8–1.9 ms (load 115–140). Test: `engine_e2e.py` asserts the node p50 is under 8 ms (it was 16.8 ms before), and its node == native hashes still match. |
 
 ## Open: engine API (gv_core and plugins)
 
@@ -60,10 +61,8 @@ that fixed it.
    while any gate holds (BAD_STATE, hint `engine.wait_ready`), `engine.mode` shows
    `loading_gates`, the deferred `engine.wait_ready` replies once content is in, and gv-mcp's
    `engine_launch` waits for it (the showcase's async colliders made this real natively too).
-9. **Every node call costs a frame (≈16 ms p50 vs 0.5 ms natively).** The wasm main loop runs on
-   a 16 ms timer and the hub pumps once per frame. Proposal: in nogpu under node, wake the loop
-   from the WebSocket `onmessage` (or run frames with `setImmediate` while requests are queued)
-   so a paused engine answers immediately (≈30× faster trivial calls).
+9. ~~**Every node call costs a frame (≈16 ms p50 vs 0.5 ms natively).**~~ Fixed (see the table
+   above): each control message wakes the node engine.
 10. **A paused headless engine renders continuously.** Headless real-time mode calls
     `render_offscreen` every frame even when paused and nothing changed: after `perf.reset` and
     3 s of idling, `perf.stats` showed 1146 `render.draw` spans totalling 1.9 s (≈380 frames/s,
