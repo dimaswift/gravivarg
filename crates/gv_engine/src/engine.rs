@@ -123,6 +123,8 @@ impl Plugin for EnginePlugin {
             hot_reload: app.world.runtime::<gv_assets::Assets>().is_some_and(|a| a.config().hot_reload),
         });
         app.add_loading_gate("boot", boot_gate);
+        // render.debug {"physics": true}: the physics outlines, handed to the renderer each frame
+        app.add_system(Stage::Frame, "engine.physics_overlay", crate::debug_overlay::ORDER, crate::debug_overlay::physics_overlay);
         app.add_system(Stage::PostRestore, "engine.restore_before_boot", 0, |app| {
             if let Some(mut c) = app.world.runtime_mut::<EngineCtl>()
                 && !c.booted

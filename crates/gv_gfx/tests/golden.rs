@@ -253,6 +253,34 @@ fn screenshot_requests_are_completed_after_render() {
     });
 }
 
+/// screenshot-empty-hint: a screenshot of a world without render.Visual entities (physics-only
+/// bodies) came back as a blank picture with nothing saying why. Its reply carries a hint that
+/// names render.debug {"physics": true}; a picture with something drawn has none.
+#[test]
+fn empty_screenshots_carry_a_hint() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        gfx.attach(&mut app);
+        let mut shot = |app: &mut App| {
+            app.handle_json(r#"{"jsonrpc":"2.0","id":1,"method":"render.screenshot","params":{"width":32,"height":32}}"#);
+            app.update(0.0);
+            gfx.fulfil_screenshots(app);
+            let mut done = app.api.take_completed();
+            assert_eq!(done.len(), 1);
+            done.remove(0).1.unwrap()
+        };
+        let r = shot(&mut app);
+        let hint = r["hint"].as_str().unwrap_or_else(|| panic!("no hint: {r}"));
+        assert!(hint.contains("no entity has a render.Visual") && hint.contains(r#"render.debug {"physics": true}"#), "{hint}");
+        app.call("render.debug", json!({"physics": true})).unwrap();
+        let r = shot(&mut app);
+        assert!(r["hint"].as_str().unwrap().contains("outlines (render.debug physics) are on"), "{r}");
+        gv_render::demo::spawn_showcase(&mut app);
+        let r = shot(&mut app);
+        assert!(r.get("hint").is_none(), "something was drawn: {r}");
+    });
+}
+
 #[test]
 fn mesh_generation_bump_reuploads_and_sizes_are_validated() {
     with_gfx(|gfx| {

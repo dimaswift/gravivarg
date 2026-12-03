@@ -227,7 +227,8 @@ or buttons add `similar` suggestions. Recording is capped at 32 768 ticks, about
 |---|---|---|
 | PreTick | -1000 | `input.apply` |
 | PostRestore | 0 | `input.restore` (rewinds an active recording, re-seeks an active replay) |
-| Frame | – | No system of its own. The engine calls `run_stage(Frame)` during loading and in fast batches. |
+| PostRestore | 0 | `engine.restore_before_boot` |
+| Frame | -10 | `engine.physics_overlay`: while `render.debug {"physics": true}` is on, asks `physics.debug_shapes` (read-only) and puts the outlines in gv_render's `OverlayLines` before `render.extract` (0); empties it when off (`debug_overlay.rs`). The engine calls `run_stage(Frame)` during loading and in fast batches too. |
 
 The sandbox adds these:
 
@@ -400,8 +401,9 @@ The e2e tests cover:
 
 `tests/driver.rs` covers the driver: `--log=off` silences the mount and preload lines (a child
 process; native only), a quit served by `pump_idle` finishes the run at once and `finish` runs
-once, and a paused headless engine renders only after a step or a request, still answers
-screenshots, and renders every frame once resumed (macOS GPU).
+once, a paused headless engine renders only after a step or a request, still answers
+screenshots, and renders every frame once resumed (macOS GPU), and `render.debug {"physics":
+true}` draws the collider outlines, which follow the simulation and go away with the toggle.
 
 `tests/loading.rs` covers content loading (see Determinism): the driver-independence
 acceptance test, a corrupt collider, exit 101 for a panic on the last tick and in a real-time

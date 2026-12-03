@@ -10,7 +10,7 @@ use crate::{
     frame::*,
     material::{MaterialId, MaterialTable},
     prim,
-    settings::{DebugDraw, DebugLine, DebugText, DebugToggles, RenderSettings},
+    settings::{DebugDraw, DebugLine, DebugText, DebugToggles, MAX_DEBUG_LINES, OverlayLines, RenderSettings},
 };
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
 use gv_assets::{AssetId, AssetPath, Assets, LoadState, MeshData, Priority};
@@ -755,6 +755,9 @@ fn debug_geometry(app: &mut App, frame: &mut RenderFrame, boxes: &[(Entity, Aabb
         if let Some(b) = frame.bounds {
             box_lines(&mut frame.lines, &b, [1.0, 0.3, 1.0, 0.5]);
         }
+    }
+    if let Some(o) = app.world.runtime::<OverlayLines>() {
+        frame.lines.extend(o.lines.iter().take(MAX_DEBUG_LINES).cloned());
     }
     if let Some(dd) = app.world.runtime::<DebugDraw>() {
         frame.lines.extend(dd.lines.iter().map(|(l, _)| l.clone()));

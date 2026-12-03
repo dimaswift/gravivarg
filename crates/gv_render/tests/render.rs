@@ -287,6 +287,46 @@ fn settings_debug_draw_materials_prims_api() {
     assert!(p["prims"].as_array().unwrap().iter().any(|x| x["name"] == "gear"));
 }
 
+/// render-debug-physics: `render.debug {"physics": true}` is a toggle like the others (`all`
+/// included), the lines another plugin puts in `OverlayLines` are drawn for that frame, and a
+/// frame that drew nothing gets a hint naming the toggle (the screenshot reply carries it).
+#[test]
+fn physics_toggle_overlay_lines_and_empty_picture_hint() {
+    let mut app = app();
+    let d = app.call("render.debug", json!({"physics": true})).unwrap();
+    assert_eq!(d["physics"], true);
+    assert_eq!(app.call("render.debug", json!({"all": false})).unwrap()["physics"], false);
+    assert_eq!(app.call("render.debug", json!({"all": true})).unwrap()["physics"], true);
+    app.call("render.debug", json!({"all": false, "physics": true})).unwrap();
+
+    app.update(0.0);
+    let hint = gv_render::api::empty_picture_hint(&frame(&app)).expect("nothing drawn");
+    assert!(hint.contains("no entity has a render.Visual") && hint.contains("physics outlines"), "{hint}");
+    app.call("render.debug", json!({"physics": false})).unwrap();
+    app.update(0.0);
+    let hint = gv_render::api::empty_picture_hint(&frame(&app)).unwrap();
+    assert!(hint.contains(r#"render.debug {"physics": true}"#), "{hint}");
+
+    let line = gv_render::settings::DebugLine { a: [0.0, 0.0, 0.0], b: [1.0, 0.0, 0.0], color: [1.0; 4] };
+    app.world.runtime_or_default::<gv_render::OverlayLines>().lines = vec![line.clone(); 3];
+    app.update(0.0);
+    assert_eq!(frame(&app).lines, vec![line; 3], "overlay lines are drawn");
+    app.world.runtime_or_default::<gv_render::OverlayLines>().lines.clear();
+    app.update(0.0);
+    assert!(frame(&app).lines.is_empty(), "and only while supplied");
+
+    spawn(&mut app, "box", [0.0, 0.0], vis("builtin:/prim/box", ""));
+    app.update(0.0);
+    assert_eq!(gv_render::api::empty_picture_hint(&frame(&app)), None, "something was drawn");
+    let mut hidden = vis("builtin:/prim/box", "");
+    hidden.visible = false;
+    let mut app2 = self::app();
+    spawn(&mut app2, "hidden", [0.0, 0.0], hidden);
+    app2.update(0.0);
+    let hint = gv_render::api::empty_picture_hint(&frame(&app2)).unwrap();
+    assert!(hint.contains("none of the 1 render.Visual entities was drawn (1 hidden"), "{hint}");
+}
+
 #[test]
 fn screenshot_is_deferred_and_needs_a_renderer() {
     let mut app = app();

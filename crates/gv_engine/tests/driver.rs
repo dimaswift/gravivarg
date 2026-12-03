@@ -137,3 +137,40 @@ fn paused_headless_engine_renders_on_demand() {
     assert_eq!(frames(&e), before + 5, "unpaused renders every frame");
     e.finish(exit::OK);
 }
+
+/// render-debug-physics: `render.debug {"physics": true}` draws the `physics.debug_shapes`
+/// outlines in every frame (gv_engine wires the two sibling plugins), so bodies without a
+/// render.Visual can be seen; they follow the simulation and go away with the toggle.
+#[test]
+fn physics_debug_toggle_draws_collider_outlines() {
+    let mut e = Engine::new(config(&["--mode=nogpu", "--audio=off", "--packages=", "--paused"]), |_| {});
+    let lines = |e: &mut Engine| {
+        assert_eq!(e.frame(1.0 / 60.0), Step::Continue);
+        e.app.world.runtime::<gv_render::RenderFrame>().unwrap().lines.clone()
+    };
+    assert!(lines(&mut e).is_empty());
+    let spawn = |e: &mut Engine, c: gv_core::Value| e.app.call("entity.spawn", json!({"components": c})).unwrap();
+    spawn(
+        &mut e,
+        json!({"core.Transform2D": {"pos": [0.0, 2.0]}, "physics.RigidBody": {"kind": "dynamic"},
+            "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
+    );
+    spawn(&mut e, json!({"core.Transform2D": {"pos": [0.0, -0.5]}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [5.0, 0.5]}}}}));
+    e.app.call("sim.step", json!({"ticks": 1})).unwrap(); // the bodies exist in physics from the first tick
+    assert!(lines(&mut e).is_empty(), "off by default");
+
+    e.app.call("render.debug", json!({"physics": true})).unwrap();
+    let l = lines(&mut e);
+    assert_eq!(l.len(), 24 + 1 + 4, "circle (24 segments + a radius line) and box");
+    let top = |l: &[gv_render::settings::DebugLine]| l.iter().map(|x| x.a[1].max(x.b[1])).fold(f32::MIN, f32::max);
+    let y0 = top(&l);
+    assert!((y0 - 2.5).abs() < 0.05, "the ball's top at y = 2.5, got {y0}");
+    assert!(l.iter().all(|x| x.a[2] == 0.0 && x.b[2] == 0.0), "outlines lie in the z = 0 plane");
+
+    e.app.call("sim.step", json!({"ticks": 20})).unwrap();
+    let y1 = top(&lines(&mut e));
+    assert!(y1 < y0 - 0.1, "the outline follows the falling ball: {y0} -> {y1}");
+
+    e.app.call("render.debug", json!({"physics": false})).unwrap();
+    assert!(lines(&mut e).is_empty(), "gone with the toggle");
+}

@@ -140,9 +140,9 @@ primitive it points at `render.prims`. `render.project` on such an entity fails 
 |---|---|---|
 | `render.camera` | mutates | Get or set the active camera; spawns one if none exists. `fit: true` frames all visible parts. Also accepts `entity`, `unfollow`. The whole edit is validated first (`far > near`, `fit` needs something visible on the camera's layers): a failed call spawns and changes nothing. |
 | `render.settings` | mutates | Get or set `RenderSettings`; `reset: true` restores the defaults. Values are range-checked and errors carry a hint. |
-| `render.debug` | mutates | Toggle overlays: `all`, `stats`, `aabbs`, `names`, `origins`, `lights`, `camera`. |
+| `render.debug` | mutates | Toggle overlays: `all`, `stats`, `aabbs`, `names`, `origins`, `lights`, `camera`, `physics`. `physics` draws the collider outlines and joints of `physics.debug_shapes` in every frame (light green dynamic, grey-green sleeping, blue fixed, orange kinematic, yellow sensors, magenta joints; circles show their rotation with a radius line), so bodies without a `render.Visual` can be seen. gv_render does not know physics: gv_engine's Frame system `engine.physics_overlay` (order -10) fills the `OverlayLines` runtime resource, which the extraction draws for that frame only (at most 262 144 lines; up to 4096 shapes). The outlines show the current tick while meshes are interpolated, so while running they can lead a mesh by up to one tick. |
 | `render.stats` | read | Visuals, drawn, hidden, instances, batches, triangles, missing meshes (with state), material errors, camera, `extract_ms` and the GPU `RendererStatus`. |
-| `render.screenshot` | **deferred** | `{width?, height?, path?, include_data?}`. Replies after the next rendered frame with `{width, height, mime, data?, data_omitted?, path?, bytes, tick, backend}`. Fails immediately (`unsupported` with a hint) when no renderer is attached (nogpu), and with `bad_state` while the GPU context is lost. Sizes are 16..8192 (16..4096 in the browser, where the wasm heap is at most 2 GB and never shrinks); `path` must end in `.png`. At most 64 requests and two max-size shots' worth of pixels may wait at once; more are refused with "wait for the pending replies". PNGs over 8 MiB are never inlined (the control link carries 16 MiB per message): with a `path` the reply has `data_omitted` instead of `data`, without one the call fails with a hint to pass a path or ask for a smaller size. |
+| `render.screenshot` | **deferred** | `{width?, height?, path?, include_data?}`. Replies after the next rendered frame with `{width, height, mime, data?, data_omitted?, path?, bytes, tick, backend, hint?}`; `hint` is set when the frame drew no visual (why: no `render.Visual`, hidden, or missing meshes; and that `render.debug {"physics": true}` outlines the colliders). Fails immediately (`unsupported` with a hint) when no renderer is attached (nogpu), and with `bad_state` while the GPU context is lost. Sizes are 16..8192 (16..4096 in the browser, where the wasm heap is at most 2 GB and never shrinks); `path` must end in `.png`. At most 64 requests and two max-size shots' worth of pixels may wait at once; more are refused with "wait for the pending replies". PNGs over 8 MiB are never inlined (the control link carries 16 MiB per message): with a `path` the reply has `data_omitted` instead of `data`, without one the call fails with a hint to pass a path or ask for a smaller size. |
 | `render.materials` | read | List presets and parameters, or validate `{key}`. |
 | `render.prims` | read | List the primitives and their parameters. |
 | `render.draw` | mutates | `{lines:[{a,b,color}], texts:[{pos,text,color}], seconds, clear}`: immediate-mode debug geometry (also used by physics and scripts). At most 100 000 items per call and 262 144 live lines / 4096 live texts in all: a call that would go over adds nothing and fails with a hint (`clear: true`, shorter `seconds`, fewer items). `render.stats` reports `debug_lines` / `debug_texts`. |
@@ -333,7 +333,7 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
 
 ## Tests
 
-- **`cargo test -p gv_render`** (also `cargo wtest -p gv_render`) has 11 unit tests and 24
+- **`cargo test -p gv_render`** (also `cargo wtest -p gv_render`) has 11 unit tests and 25
   integration tests. They cover:
   - batching by mesh and material
   - missing meshes and bad materials are reported (no panic)
@@ -356,9 +356,10 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
   - bounded caches: generated primitives evicted and LRU-limited, decoded cooked meshes (one
     generation, within a byte budget), material table, debug items, the screenshot queue
   - failed meshes carry a hint (`assets.reload` / `assets.info`, `render.prims`)
+  - the `physics` toggle, `OverlayLines` drawn for one frame, and the empty-picture hint
   - a failed `render.camera` call leaves no trace
 - **`cargo test -p gv_gfx`** (macOS GPU) has 3 unit tests (PNG round trip, screenshots per
-  frame, the inline PNG limit; these also run under `cargo wtest`) and 12 GPU tests. They
+  frame, the inline PNG limit; these also run under `cargo wtest`) and 14 GPU tests. They
   cover:
   - the golden images `showcase`, `primitives` (every preset plus the fallback) and
     `debug_overlay`. These are 320×240 renders compared to `crates/gv_gfx/tests/golden/*.png`
@@ -371,6 +372,8 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
       before committing.
   - readback orientation and exact clear colour
   - screenshot requests completed after a render: base64 data, a path, and an error with a hint
+  - a missing golden fails unless `GV_UPDATE_GOLDEN=1` (on temp files)
+  - a screenshot of a frame that drew nothing carries a hint naming `render.debug {"physics": true}`
   - mesh generation bump re-upload and size validation
   - rendering without `RenderPlugin`
   - a failed main render still completes screenshots; large screenshot targets are released

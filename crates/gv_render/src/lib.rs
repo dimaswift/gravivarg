@@ -32,7 +32,7 @@ pub mod settings;
 pub use components::{Camera, Light, LightKind, Projection, Visual};
 pub use frame::{Batch, CameraFrame, Instance, RenderFrame};
 pub use material::{MaterialParams, MaterialTable};
-pub use settings::{DebugToggles, RenderSettings, RendererStatus, ScreenshotQueue, ScreenshotRequest};
+pub use settings::{DebugToggles, OverlayLines, RenderSettings, RendererStatus, ScreenshotQueue, ScreenshotRequest};
 
 use gv_core::{App, Stage, Transform2D};
 
