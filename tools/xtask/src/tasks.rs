@@ -273,13 +273,14 @@ pub fn ci(args: &[String]) -> Result<(), Fail> {
     s.run("engine e2e", e2e);
     s.run("mcp agent e2e", || mcp_e2e(false));
     // the browser must compute the native hash with packages fetched over HTTP, and the
-    // windowed build must load its start scene
+    // windowed build must load its start scene ("scene <id>: spawned N entities"; the boot
+    // banner's "N entities" does not count)
     s.run("web smoke: browser == native hash", || {
         let native = gravivarg_native_hash()?;
         let expect = format!("\"hash\":\"{native}\"");
         web::run(&["--smoke", "--smoke-args", "mode=nogpu ticks=600 print-hash", "--expect", &expect].map(String::from))
     });
-    s.run("web smoke: windowed start scene", || web::run(&["--smoke", "--no-build", "--expect", "entities"].map(String::from)));
+    s.run("web smoke: windowed start scene", || web::run(&["--smoke", "--no-build", "--expect", ": spawned "].map(String::from)));
     s.finish("ci")
 }
 
