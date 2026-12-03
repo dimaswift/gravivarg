@@ -72,11 +72,56 @@ pub fn lerp_transform(a: &Transform2D, b: &Transform2D, alpha: f32) -> Transform
     Transform2D { pos: (Vec2::from(a.pos) + d * alpha).to_array(), rot: b.rot - dr * (1.0 - alpha) }
 }
 
-/// Maps mesh paths to ids and decodes cooked `.gvmesh` bytes (cached per generation).
-#[derive(Default)]
+/// Generated primitive meshes, path lookups and decoded meshes unused for this many extractions
+/// are dropped (regenerated or re-decoded on demand). Matches gv_gfx's GPU mesh eviction.
+pub const MESH_CACHE_EVICT_FRAMES: u64 = 600;
+/// Bytes of generated `builtin:/prim/...?k=v` meshes kept before the least recently used ones
+/// (not drawn this frame) are dropped.
+pub const PRIM_CACHE_BUDGET: usize = 64 << 20;
+/// Distinct material keys (valid + invalid) interned before the table is rebuilt from scratch.
+pub const MAX_MATERIAL_KEYS: usize = 4096;
+const SWEEP_EVERY: u64 = 60;
+
+/// A decoded cooked mesh (or why it is not one) and the extraction clock of its last use.
+type Decoded = (Result<Arc<MeshData>, String>, u64);
+
+struct PathEntry {
+    id: Result<AssetId, String>,
+    /// Extraction clock of the last use.
+    used: u64,
+    /// Bytes of the primitive mesh this resolver generated and inserted into `Assets` (0 = not
+    /// generated here), with the generation it got there.
+    generated: usize,
+    generation: u64,
+}
+
+/// Maps mesh paths to ids, generates parametric primitives and decodes cooked `.gvmesh` bytes
+/// (cached per generation). Everything it caches is bounded: entries unused for
+/// [`MeshResolver::evict_after`] extractions are dropped, and generated primitives beyond
+/// [`MeshResolver::budget`] bytes are dropped least recently used first (they are removed from
+/// `Assets` too and regenerated when a visual uses them again).
 pub struct MeshResolver {
-    ids: HashMap<String, Result<AssetId, String>>,
-    decoded: HashMap<(AssetId, u64), Result<Arc<MeshData>, String>>,
+    clock: u64,
+    ids: HashMap<String, PathEntry>,
+    decoded: HashMap<(AssetId, u64), Decoded>,
+    generated_bytes: usize,
+    /// Byte budget for generated primitives (default [`PRIM_CACHE_BUDGET`]).
+    pub budget: usize,
+    /// Extractions without use after which an entry is dropped (default [`MESH_CACHE_EVICT_FRAMES`]).
+    pub evict_after: u64,
+}
+
+impl Default for MeshResolver {
+    fn default() -> Self {
+        MeshResolver {
+            clock: 0,
+            ids: HashMap::new(),
+            decoded: HashMap::new(),
+            generated_bytes: 0,
+            budget: PRIM_CACHE_BUDGET,
+            evict_after: MESH_CACHE_EVICT_FRAMES,
+        }
+    }
 }
 
 pub enum MeshLookup {
@@ -85,9 +130,47 @@ pub enum MeshLookup {
     Failed(String),
 }
 
+/// Primitive generation never takes the frame down: a generator panic (a bug) becomes a failed
+/// mesh, reported in `render.stats` like any bad parameter.
+fn generate_prim(spec: &str) -> Result<MeshData, String> {
+    match std::panic::catch_unwind(|| prim::generate(spec)) {
+        Ok(r) => r,
+        Err(p) => {
+            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+            Err(format!("primitive generator failed on '{spec}': {msg}"))
+        }
+    }
+}
+
+fn mesh_bytes(m: &MeshData) -> usize {
+    std::mem::size_of_val(m.vertices.as_slice()) + std::mem::size_of_val(m.indices.as_slice())
+}
+
 impl MeshResolver {
+    /// Start an extraction (advances the use clock).
+    pub fn begin_frame(&mut self) {
+        self.clock += 1;
+    }
+
+    pub fn stats(&self) -> MeshCacheStats {
+        MeshCacheStats {
+            paths: self.ids.len(),
+            generated: self.ids.values().filter(|e| e.generated > 0).count(),
+            generated_bytes: self.generated_bytes,
+            decoded: self.decoded.len(),
+        }
+    }
+
     pub fn resolve(&mut self, assets: &mut Assets, path: &str) -> MeshLookup {
-        let id = match self.ids.entry(path.to_string()).or_insert_with(|| AssetPath::parse(path).map(|p| p.id())) {
+        let clock = self.clock;
+        let entry = self.ids.entry(path.to_string()).or_insert_with(|| PathEntry {
+            id: AssetPath::parse(path).map(|p| p.id()),
+            used: clock,
+            generated: 0,
+            generation: 0,
+        });
+        entry.used = clock;
+        let id = match &entry.id {
             Ok(id) => *id,
             Err(e) => return MeshLookup::Failed(e.clone()),
         };
@@ -97,14 +180,25 @@ impl MeshResolver {
         match assets.state(id) {
             LoadState::Unknown => {
                 if let Some(spec) = path.strip_prefix(prim::PREFIX) {
-                    return match prim::generate(spec).and_then(|m| assets.insert_mesh(path, m)) {
-                        Ok(id) => match assets.mesh(id) {
-                            Some(m) => MeshLookup::Ready(id, assets.generation(id), m),
+                    // (re)generate; forget what an earlier generation of this path accounted for
+                    self.generated_bytes -= std::mem::take(&mut entry.generated);
+                    return match generate_prim(spec).and_then(|m| {
+                        let bytes = mesh_bytes(&m);
+                        assets.insert_mesh(path, m).map(|id| (id, bytes))
+                    }) {
+                        Ok((id, bytes)) => match assets.mesh(id) {
+                            Some(m) => {
+                                let generation = assets.generation(id);
+                                entry.generated = bytes;
+                                entry.generation = generation;
+                                self.generated_bytes += bytes;
+                                MeshLookup::Ready(id, generation, m)
+                            }
                             None => MeshLookup::Failed("primitive vanished after insert".into()),
                         },
                         Err(e) => {
                             // Remember the failure so we don't regenerate every frame.
-                            self.ids.insert(path.to_string(), Err(e.clone()));
+                            entry.id = Err(e.clone());
                             MeshLookup::Failed(e)
                         }
                     };
@@ -126,14 +220,60 @@ impl MeshResolver {
                     return MeshLookup::Ready(id, assets.generation(id), m);
                 }
                 let generation = assets.generation(id);
-                let r = self.decoded.entry((id, generation)).or_insert_with(|| match assets.bytes(id) {
-                    Some(b) => gv_assets::decode_mesh(&b).map(Arc::new),
-                    None => Err("asset is ready but holds neither a mesh nor bytes".into()),
+                let clock = self.clock;
+                let (r, used) = self.decoded.entry((id, generation)).or_insert_with(|| {
+                    let r = match assets.bytes(id) {
+                        Some(b) => gv_assets::decode_mesh(&b).map(Arc::new),
+                        None => Err("asset is ready but holds neither a mesh nor bytes".into()),
+                    };
+                    (r, clock)
                 });
+                *used = clock;
                 match r {
                     Ok(m) => MeshLookup::Ready(id, generation, m.clone()),
                     Err(e) => MeshLookup::Failed(format!("not a mesh: {e}")),
                 }
+            }
+        }
+    }
+
+    /// End of an extraction: drop entries unused for `evict_after` extractions (checked every
+    /// 60) and, past the byte budget, generated primitives not drawn this frame (least recently
+    /// used first). Dropped primitives leave `Assets` too.
+    pub fn end_frame(&mut self, assets: &mut Assets) {
+        let now = self.clock;
+        let over = self.generated_bytes > self.budget;
+        if !over && !now.is_multiple_of(SWEEP_EVERY) {
+            return;
+        }
+        let ttl = self.evict_after.max(1);
+        let stale: Vec<String> = self.ids.iter().filter(|(_, e)| now.saturating_sub(e.used) >= ttl).map(|(k, _)| k.clone()).collect();
+        for k in stale {
+            self.forget(&k, assets);
+        }
+        if self.generated_bytes > self.budget {
+            let mut lru: Vec<(u64, String)> =
+                self.ids.iter().filter(|(_, e)| e.generated > 0 && e.used < now).map(|(k, e)| (e.used, k.clone())).collect();
+            lru.sort();
+            for (_, k) in lru {
+                if self.generated_bytes <= self.budget {
+                    break;
+                }
+                self.forget(&k, assets);
+            }
+        }
+        self.decoded.retain(|_, (_, used)| now.saturating_sub(*used) < ttl);
+    }
+
+    fn forget(&mut self, path: &str, assets: &mut Assets) {
+        let Some(e) = self.ids.remove(path) else { return };
+        if e.generated > 0 {
+            self.generated_bytes -= e.generated;
+            // only the mesh we inserted (a game may have replaced it since)
+            if let Ok(id) = e.id
+                && assets.generation(id) == e.generation
+            {
+                assets.cancel(id);
             }
         }
     }
@@ -231,6 +371,10 @@ fn pose(app: &App, prev: &PrevTransforms, e: Entity, alpha: f32) -> Option<Trans
 
 fn camera_frame(app: &App, prev: &PrevTransforms, e: Entity, alpha: f32) -> CameraFrame {
     let c = app.world.get_cloned::<Camera>(e).unwrap_or_default();
+    camera_frame_of(app, prev, &c, Some(e), alpha)
+}
+
+fn camera_frame_of(app: &App, prev: &PrevTransforms, c: &Camera, e: Option<Entity>, alpha: f32) -> CameraFrame {
     let shift = c.follow.and_then(|f| pose(app, prev, f, alpha)).map_or(Vec3::ZERO, |t| Vec3::new(t.pos[0], t.pos[1], 0.0));
     let target = Vec3::from(c.target) + shift;
     let mut eye = Vec3::from(c.position) + shift;
@@ -242,7 +386,7 @@ fn camera_frame(app: &App, prev: &PrevTransforms, e: Entity, alpha: f32) -> Came
             p
         }
     };
-    CameraFrame { eye, target, up: Vec3::Y, projection, near: c.near, far: c.far, layers: c.layers, entity: Some(e) }
+    CameraFrame { eye, target, up: Vec3::Y, projection, near: c.near, far: c.far, layers: c.layers, entity: e }
 }
 
 /// Runtime aspect hint for the automatic camera (last rendered size, else 16:9).
@@ -255,19 +399,58 @@ fn aspect_hint(app: &App) -> f32 {
 
 /// Build the frame. Pure w.r.t. simulation state (only runtime caches change).
 pub fn extract(app: &mut App) -> RenderFrame {
-    let t0 = gv_core::perf::now();
-    let paused = app.control.paused;
-    let alpha = if paused { 1.0 } else { app.alpha() };
-    // Take runtime helpers out so we can borrow the world freely.
+    extract_impl(app, None)
+}
+
+/// The frame as it would look through camera `cam` (not necessarily in the world; `entity` is
+/// the entity it belongs to, if any). `render.camera` validates edits with it before writing.
+pub fn extract_with_camera(app: &mut App, cam: &Camera, entity: Option<Entity>) -> RenderFrame {
+    extract_impl(app, Some((cam, entity)))
+}
+
+fn extract_impl(app: &mut App, cam: Option<(&Camera, Option<Entity>)>) -> RenderFrame {
+    // Take runtime helpers out so we can borrow the world freely; they go back in even if the
+    // extraction panics (a bug), so caches are not silently lost with the unwinding frame.
     let mut table = app.world.take_runtime::<MaterialTable>().unwrap_or_default();
     let mut resolver = app.world.take_runtime::<MeshResolver>().unwrap_or_default();
     let prev = app.world.take_runtime::<PrevTransforms>().unwrap_or_default();
+    if table.len() + table.errors.len() > MAX_MATERIAL_KEYS {
+        // bounded interning: material ids are only meaningful within one frame, so start over
+        log::debug!(target: "render", "material table holds {} keys; rebuilding", table.len() + table.errors.len());
+        table = MaterialTable::default();
+    }
+    resolver.begin_frame();
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_frame(app, &mut table, &mut resolver, &prev, cam)));
+    app.world.insert_runtime(table);
+    app.world.insert_runtime(resolver);
+    app.world.insert_runtime(prev);
+    match out {
+        Ok(f) => f,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+fn build_frame(
+    app: &mut App,
+    table: &mut MaterialTable,
+    resolver: &mut MeshResolver,
+    prev: &PrevTransforms,
+    cam: Option<(&Camera, Option<Entity>)>,
+) -> RenderFrame {
+    let t0 = gv_core::perf::now();
+    let paused = app.control.paused;
+    let alpha = if paused { 1.0 } else { app.alpha() };
     let settings = app.world.runtime::<RenderSettings>().map(|s| s.clone()).unwrap_or_default();
     let debug = app.world.runtime::<DebugToggles>().map(|s| s.clone()).unwrap_or_default();
     let aspect = aspect_hint(app);
 
-    let cam_entity = active_camera(app);
-    let mut camera = cam_entity.map(|e| camera_frame(app, &prev, e, alpha)).unwrap_or_default();
+    let (auto_camera, mut camera) = match cam {
+        Some((c, e)) => (false, camera_frame_of(app, prev, c, e, alpha)),
+        None => {
+            let cam_entity = active_camera(app);
+            (cam_entity.is_none(), cam_entity.map(|e| camera_frame(app, prev, e, alpha)).unwrap_or_default())
+        }
+    };
 
     let mut frame = RenderFrame { tick: app.world.tick, alpha, settings, debug, ..Default::default() };
     let mut mesh_index: HashMap<(AssetId, u64), u32> = HashMap::new();
@@ -344,11 +527,15 @@ pub fn extract(app: &mut App) -> RenderFrame {
                 });
             }
         }
+        if let Some(assets) = assets.as_deref_mut() {
+            resolver.end_frame(assets);
+        }
     }
+    frame.stats.mesh_cache = resolver.stats();
     frame.bounds = (!bounds.is_empty()).then_some(bounds);
 
     // Automatic camera: straight-on perspective framing everything.
-    if cam_entity.is_none() {
+    if auto_camera {
         frame.auto_camera = true;
         if let Some(b) = frame.bounds {
             let p = Projection::Perspective { fov_y: 0.6 };
@@ -398,7 +585,7 @@ pub fn extract(app: &mut App) -> RenderFrame {
         });
     }
 
-    frame.lights = gather_lights(app, &prev, alpha, &frame.settings, camera.target);
+    frame.lights = gather_lights(app, prev, alpha, &frame.settings, camera.target);
     frame.materials = table.params().to_vec();
     frame.stats.instances = frame.instances.len();
     frame.stats.batches = frame.batches.len();
@@ -409,9 +596,6 @@ pub fn extract(app: &mut App) -> RenderFrame {
 
     debug_geometry(app, &mut frame, &visual_boxes);
 
-    app.world.insert_runtime(table);
-    app.world.insert_runtime(resolver);
-    app.world.insert_runtime(prev);
     frame.stats.extract_ms = (gv_core::perf::now() - t0) * 1000.0;
     frame
 }
@@ -530,6 +714,8 @@ fn debug_geometry(app: &mut App, frame: &mut RenderFrame, boxes: &[(Entity, Aabb
     if let Some(dd) = app.world.runtime::<DebugDraw>() {
         frame.lines.extend(dd.lines.iter().map(|(l, _)| l.clone()));
         frame.texts.extend(dd.texts.iter().map(|(t, _)| t.clone()));
+        frame.stats.debug_lines = dd.lines.len();
+        frame.stats.debug_texts = dd.texts.len();
     }
 }
 

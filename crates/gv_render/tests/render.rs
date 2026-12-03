@@ -306,7 +306,7 @@ fn screenshot_is_deferred_and_needs_a_renderer() {
     assert!(gv_render::take_screenshot_requests(&mut app).is_empty());
     // validation
     let h = app.handle_json(r#"{"jsonrpc":"2.0","id":3,"method":"render.screenshot","params":{"width":5}}"#);
-    assert!(h.response.unwrap().contains("16..8192"));
+    assert!(h.response.unwrap().contains(&format!("16..{}", gv_render::settings::MAX_SCREENSHOT_SIZE)));
     let h = app.handle_json(r#"{"jsonrpc":"2.0","id":4,"method":"render.screenshot","params":{"path":"x.jpg"}}"#);
     assert!(h.response.unwrap().contains(".png"));
     // deferred methods can't run synchronously
@@ -415,4 +415,198 @@ fn schemas_are_documented() {
         .unwrap();
     assert!(r.is_object() || r.is_string());
     let _ = extract::extract(&mut app);
+}
+
+// ------------------------------------------------------------------ review regressions
+
+/// render-1: primitive parameters that used to panic in `f32::clamp` inside render.extract
+/// (pausing the sim and breaking every render.* call) now draw or report a failed mesh.
+#[test]
+fn bad_primitive_parameters_never_pause_the_sim() {
+    let mut app = app();
+    spawn(&mut app, "ok", [0.0, 0.0], vis("builtin:/prim/box", ""));
+    app.update(1.0 / 60.0);
+    for mesh in ["builtin:/prim/tube?r=0", "builtin:/prim/plate?holes=256x256", "builtin:/prim/plate?w=0.03&h=0.01&holes=16x1"] {
+        spawn(&mut app, "bad", [1.0, 0.0], vis(mesh, ""));
+    }
+    app.update(1.0 / 60.0);
+    assert!(app.last_panic.is_none(), "{:?}", app.last_panic);
+    assert!(!app.control.paused);
+    assert!(app.world.has_runtime::<extract::MeshResolver>() && app.world.has_runtime::<gv_render::MaterialTable>());
+    let s = app.call("render.stats", json!({})).unwrap();
+    assert_eq!(s["stats"]["drawn"], 3, "box, tiny tube, small strip: {s}");
+    let missing = s["stats"]["missing"].as_array().unwrap();
+    assert_eq!(missing.len(), 1);
+    assert!(missing[0]["state"].as_str().unwrap().contains("limit"), "{missing:?}");
+    app.call("render.pick", json!({"x": 10, "y": 10})).unwrap();
+}
+
+/// render-4: every distinct parametric primitive used to stay in Assets (pinned, in-memory)
+/// forever. Unused ones are dropped after `evict_after` extractions and regenerated on demand.
+#[test]
+fn unused_generated_primitives_are_evicted() {
+    let mut app = app();
+    let bytes = |app: &App| app.world.runtime::<gv_assets::Assets>().unwrap().stats().bytes_cached;
+    let entries = |app: &App| app.world.runtime::<gv_assets::Assets>().unwrap().stats().entries;
+    app.update(1.0 / 60.0);
+    let (b0, n0) = (bytes(&app), entries(&app));
+    let mut es = Vec::new();
+    for i in 0..40 {
+        es.push(spawn(&mut app, "s", [i as f32, 0.0], vis(&format!("builtin:/prim/sphere?r=0.{}&seg=48", 100 + i), "")));
+    }
+    app.update(1.0 / 60.0);
+    assert_eq!(frame(&app).stats.drawn, 40);
+    assert_eq!(frame(&app).stats.mesh_cache.generated, 40);
+    assert!(bytes(&app) > b0 + 40 * 50_000, "{} vs {b0}", bytes(&app));
+    for e in es {
+        app.world.despawn(e);
+    }
+    for _ in 0..(extract::MESH_CACHE_EVICT_FRAMES + 61) {
+        app.update(1.0 / 60.0);
+    }
+    assert_eq!((bytes(&app), entries(&app)), (b0, n0), "generated meshes left Assets");
+    let st = frame(&app).stats.mesh_cache;
+    assert_eq!((st.generated, st.generated_bytes), (0, 0));
+    // used again: regenerated, drawn
+    spawn(&mut app, "again", [0.0, 0.0], vis("builtin:/prim/sphere?r=0.105&seg=48", ""));
+    app.update(1.0 / 60.0);
+    assert_eq!(frame(&app).stats.drawn, 1);
+    assert_eq!(frame(&app).stats.mesh_cache.generated, 1);
+    // default primitives (registered at startup) are never evicted
+    let a = app.world.runtime::<gv_assets::Assets>().unwrap();
+    assert!(a.mesh(gv_assets::AssetPath::parse("builtin:/prim/box").unwrap().id()).is_some());
+}
+
+/// render-4: past the byte budget, generated primitives not drawn this frame go first.
+#[test]
+fn generated_primitives_respect_the_byte_budget() {
+    let mut app = app();
+    app.world.runtime_mut::<extract::MeshResolver>().unwrap().budget = 1 << 20;
+    let mut last = None;
+    for i in 0..30 {
+        if let Some(e) = last.take() {
+            app.world.despawn(e);
+        }
+        last = Some(spawn(&mut app, "s", [0.0, 0.0], vis(&format!("builtin:/prim/sphere?r=0.{}&seg=64", 100 + i), "")));
+        app.update(1.0 / 60.0);
+        assert_eq!(frame(&app).stats.drawn, 1);
+    }
+    let st = frame(&app).stats.mesh_cache;
+    assert!(st.generated_bytes <= 1 << 20, "{st:?}");
+    assert!(st.generated < 30, "{st:?}");
+}
+
+/// render-4: distinct material keys (e.g. a tint animated by a script) no longer grow the
+/// interning table without bound.
+#[test]
+fn material_interning_is_bounded() {
+    let mut app = app();
+    let e = spawn(&mut app, "m", [0.0, 0.0], vis("builtin:/prim/box", "pm/brass"));
+    for i in 0..(extract::MAX_MATERIAL_KEYS + 200) {
+        app.world.insert(e, vis("builtin:/prim/box", &format!("pm/brass?tint=#{:06x}", i)));
+        app.update(1.0 / 60.0);
+    }
+    let n = app.world.runtime::<gv_render::MaterialTable>().unwrap().len();
+    assert!(n <= extract::MAX_MATERIAL_KEYS + 1, "{n}");
+    let f = frame(&app);
+    assert_eq!(f.material(f.instances[0].material).preset, "brass");
+}
+
+/// render-7: a failed render.camera call changes nothing (no spawned camera, no partially
+/// applied edits).
+#[test]
+fn failed_camera_calls_leave_no_trace() {
+    let mut app = app();
+    let n0 = app.world.entity_count();
+    let h0 = app.state_hash_hex();
+    let e = app.call("render.camera", json!({"near": 600})).unwrap_err();
+    assert!(e.message.contains("far"), "{e:?}");
+    let e = app.call("render.camera", json!({"fit": true, "position": [1, 2, 3], "zoom": 3})).unwrap_err();
+    assert_eq!(e.code, codes::BAD_STATE);
+    assert_eq!(app.world.entity_count(), n0);
+    assert_eq!(app.state_hash_hex(), h0);
+    let q = app.call("world.query", json!({"with": ["render.Camera"]})).unwrap();
+    assert_eq!(q["total"], 0, "{q}");
+    // an existing camera keeps its values when the edit fails
+    spawn(&mut app, "a", [0.0, 0.0], vis("builtin:/prim/box", ""));
+    let r = app.call("render.camera", json!({"zoom": 2.0})).unwrap();
+    assert_eq!(r["created"], true);
+    let before = app.call("render.camera", json!({})).unwrap()["camera"].clone();
+    assert!(app.call("render.camera", json!({"zoom": 5.0, "near": 900})).is_err());
+    assert!(app.call("render.camera", json!({"zoom": 5.0, "layers": 0, "fit": true})).is_err(), "nothing visible on no layer");
+    assert_eq!(app.call("render.camera", json!({})).unwrap()["camera"], before);
+    // and the successful path still fits, without spawning another camera
+    let r = app.call("render.camera", json!({"fit": true})).unwrap();
+    assert_eq!(r["created"], false);
+    assert_eq!(app.call("world.query", json!({"with": ["render.Camera"]})).unwrap()["total"], 1);
+}
+
+/// render-10: the total of live debug items is capped (all-or-nothing per call) and reported.
+#[test]
+fn debug_draw_total_is_bounded() {
+    use gv_render::settings::{DebugDraw, DebugText, MAX_DEBUG_LINES, MAX_DEBUG_TEXTS};
+    let mut app = app();
+    let line = json!({"a": [0, 0, 0], "b": [1, 1, 0]});
+    let lines: Vec<_> = (0..100_000).map(|_| line.clone()).collect();
+    let mut ok = 0;
+    let mut err = None;
+    for _ in 0..4 {
+        match app.call("render.draw", json!({"lines": lines, "seconds": 3600})) {
+            Ok(v) => {
+                ok += 1;
+                assert!(v["total_lines"].as_u64().unwrap() as usize <= MAX_DEBUG_LINES);
+            }
+            Err(e) => err = Some(e),
+        }
+    }
+    assert_eq!(ok, MAX_DEBUG_LINES / 100_000);
+    let e = err.expect("the call over the cap fails");
+    assert_eq!(e.code, codes::BAD_STATE);
+    assert!(e.data["hint"].as_str().unwrap().contains("clear"), "{e:?}");
+    let s = app.call("render.stats", json!({})).unwrap();
+    assert_eq!(s["stats"]["debug_lines"], ok * 100_000);
+    // clear:true replaces instead of adding
+    let r = app.call("render.draw", json!({"lines": lines, "seconds": 1, "clear": true})).unwrap();
+    assert_eq!(r["total_lines"], 100_000);
+    // texts too, and code that adds directly is capped as well
+    let mut dd = app.world.runtime_mut::<DebugDraw>().unwrap();
+    for _ in 0..MAX_DEBUG_TEXTS + 10 {
+        dd.text(DebugText { pos: [0.0; 3], text: "x".into(), color: [1.0; 4] }, 10.0);
+    }
+    assert_eq!(dd.texts.len(), MAX_DEBUG_TEXTS);
+    assert_eq!(dd.dropped, 10);
+}
+
+/// gap3-7: queued screenshots are bounded in count and pixels (every queued shot is rendered,
+/// read back and encoded in one frame; in the browser that exhausted the heap and aborted).
+#[test]
+fn screenshot_queue_is_bounded() {
+    use gv_render::settings::{MAX_PENDING_SCREENSHOT_PIXELS, MAX_PENDING_SCREENSHOTS, MAX_SCREENSHOT_SIZE};
+    let mut app = app();
+    gv_render::set_renderer_active(&mut app, "test");
+    let shot = |app: &mut App, id: u32, w: u32, h: u32| -> Option<Value> {
+        let h = app
+            .handle_json(&format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"render.screenshot","params":{{"width":{w},"height":{h}}}}}"#));
+        h.response.map(|r| serde_json::from_str(&r).unwrap())
+    };
+    let max = MAX_SCREENSHOT_SIZE;
+    let fit = (MAX_PENDING_SCREENSHOT_PIXELS / (max as u64 * max as u64)) as u32;
+    for i in 0..fit {
+        assert!(shot(&mut app, i, max, max).is_none(), "max-size shot {i} is queued");
+    }
+    let r = shot(&mut app, 100, max, max).expect("refused at once");
+    assert_eq!(r["error"]["code"], codes::BAD_STATE);
+    assert!(r["error"]["data"]["hint"].as_str().unwrap().contains("wait"), "{r}");
+    // once gv_gfx took them there is room again; small shots are limited by count
+    assert_eq!(gv_render::take_screenshot_requests(&mut app).len(), fit as usize);
+    for i in 0..MAX_PENDING_SCREENSHOTS as u32 {
+        assert!(shot(&mut app, 200 + i, 16, 16).is_none());
+    }
+    assert!(shot(&mut app, 999, 16, 16).unwrap()["error"].is_object());
+    // a lost GPU context refuses with its own error (not the GPU-memory hint)
+    gv_render::take_screenshot_requests(&mut app);
+    app.world.runtime_mut::<gv_render::RendererStatus>().unwrap().context_lost = true;
+    let r = shot(&mut app, 1000, 64, 64).unwrap();
+    assert!(r["error"]["message"].as_str().unwrap().contains("context"), "{r}");
+    assert!(r["error"]["data"]["hint"].as_str().unwrap().contains("reload"), "{r}");
 }

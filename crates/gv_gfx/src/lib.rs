@@ -238,6 +238,7 @@ impl Gfx {
             height: img.height,
             mime: "image/png".into(),
             data: None,
+            data_omitted: None,
             path: None,
             bytes: png.len(),
             tick: app.world.tick,

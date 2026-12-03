@@ -35,6 +35,17 @@ pub const PREFIX: &str = "builtin:/prim/";
 /// Material baked into primitive submeshes (used when `Visual.material` is empty).
 pub const PRIM_MATERIAL: &str = "pm/steel_brushed";
 
+/// Most triangles one generated primitive may have. Generation runs synchronously inside the
+/// Frame-stage extraction, so bigger requests are refused (an error naming the limit) instead
+/// of stalling the frame for seconds and allocating hundreds of MB (an OOM abort on wasm).
+pub const MAX_PRIM_TRIANGLES: usize = 200_000;
+
+/// Triangles a plate with an `nx × ny` hole grid has, at most (per cell: 36 hole-polygon
+/// segments × 2 faces × 2 triangles + 36 wall quads; plus the outer walls).
+fn plate_triangles(nx: u32, ny: u32) -> usize {
+    nx as usize * ny as usize * 216 + 8
+}
+
 struct Builder {
     v: Vec<Vertex>,
     i: Vec<u32>,
@@ -199,7 +210,9 @@ pub fn sphere(r: f32, seg: usize) -> MeshData {
 
 pub fn tube(r: f32, inner: f32, h: f32, seg: usize) -> MeshData {
     let ro = r.abs().max(1e-4);
-    let ri = inner.abs().clamp(1e-4, ro * 0.98);
+    // never `clamp` with input-derived bounds (it panics when min > max): ro * 0.98 < 1e-4 for
+    // tiny radii
+    let ri = inner.abs().max(1e-4).min(ro * 0.98);
     let hz = (h * 0.5).abs().max(1e-4);
     let segs = [
         flat(Vec2::new(ro, -hz), Vec2::new(ro, hz), Vec2::new(1.0, 0.0)),
@@ -322,7 +335,9 @@ pub fn plate(w: f32, h: f32, t: f32, nx: u32, ny: u32, hole_r: f32) -> MeshData 
     }
     let (nx, ny) = (nx.min(256), ny.min(256));
     let (cw, ch) = (w / nx as f32, h / ny as f32);
-    let r = hole_r.abs().clamp(1e-3, 0.45 * cw.min(ch));
+    // at most 45% of the cell; the 1 mm floor gives way in cells under ~2.2 mm (no clamp panic)
+    let r_max = 0.45 * cw.min(ch);
+    let r = hole_r.abs().max(1e-3).min(r_max);
     // Angle set symmetric under x/y mirroring (multiple of 4) + the cell corners, so the points
     // on shared cell edges coincide (no T-junctions between neighbouring cells).
     let k = 32usize;
@@ -439,6 +454,13 @@ pub fn generate(spec: &str) -> Result<MeshData, String> {
                 let p = |s: &str| s.parse::<u32>().map_err(|_| format!("holes={holes}: '{s}' is not an integer"));
                 (p(a)?.min(256), p(b)?.min(256))
             };
+            let tris = plate_triangles(nx, ny);
+            if tris > MAX_PRIM_TRIANGLES {
+                let max_cells = (MAX_PRIM_TRIANGLES - 8) / 216;
+                return Err(format!(
+                    "primitive '{spec}' would have about {tris} triangles (limit {MAX_PRIM_TRIANGLES} per primitive): use fewer holes (nx*ny <= {max_cells}, e.g. holes=30x30) or several plates"
+                ));
+            }
             plate(num("w")?, num("h")?, num("t")?, nx, ny, num("hole_r")?)
         }
         "arrow" => arrow(num("len")?, num("w")?, num("t")?),
@@ -447,6 +469,9 @@ pub fn generate(spec: &str) -> Result<MeshData, String> {
     };
     if mesh.vertices.is_empty() {
         return Err(format!("primitive '{spec}' produced no geometry (degenerate parameters)"));
+    }
+    if mesh.indices.len() / 3 > MAX_PRIM_TRIANGLES {
+        return Err(format!("primitive '{spec}' has {} triangles (limit {MAX_PRIM_TRIANGLES}): lower seg/teeth", mesh.indices.len() / 3));
     }
     mesh.validate()?;
     Ok(mesh)
@@ -539,5 +564,66 @@ mod tests {
         assert!(generate("blob").unwrap_err().contains("available"));
         let b = generate("box?w=2&h=0.5&d=0.25&bevel=0").unwrap();
         assert_eq!(b.aabb, [[-1.0, -0.25, -0.125], [1.0, 0.25, 0.125]]);
+    }
+
+    /// Agent/mod input never panics the generator (it runs inside render.extract): every
+    /// primitive with boundary values gives Ok or Err. Regression: `tube?r=0` and dense plates
+    /// panicked in `f32::clamp` (min > max).
+    #[test]
+    fn boundary_parameters_never_panic() {
+        let values = ["0", "0.0001", "0.000101", "0.001", "0.5", "1000"];
+        let ints = |lo: &str, hi: &str| vec![lo.to_string(), hi.to_string()];
+        for (name, defaults, _) in PRIMS {
+            let keys: Vec<&str> = defaults.split(' ').filter_map(|d| d.split_once('=')).map(|(k, _)| k).collect();
+            for k in &keys {
+                let vals: Vec<String> = match (*name, *k) {
+                    (_, "seg") => ints("3", "512"),
+                    ("gear", "teeth") => ints("4", "400"),
+                    ("gear", "hub") => ints("0", "1"),
+                    ("plate", "holes") => vec!["0".into(), "1x1".into(), "16x1".into(), "30x30".into(), "256x256".into()],
+                    _ => values.iter().map(|v| v.to_string()).collect(),
+                };
+                for v in vals {
+                    for others in ["", "0", "1000"] {
+                        let mut q = format!("{name}?{k}={v}");
+                        if !others.is_empty() {
+                            for o in keys.iter().filter(|o| *o != k && !matches!(**o, "seg" | "teeth" | "hub" | "holes")) {
+                                q.push_str(&format!("&{o}={others}"));
+                            }
+                        }
+                        match std::panic::catch_unwind(|| generate(&q)) {
+                            Ok(Ok(m)) => assert!(m.indices.len() / 3 <= MAX_PRIM_TRIANGLES, "{q}"),
+                            Ok(Err(e)) => assert!(!e.is_empty(), "{q}"),
+                            Err(_) => panic!("generate({q}) panicked"),
+                        }
+                    }
+                }
+            }
+        }
+        // the reported cases now produce (tiny) geometry
+        assert!(generate("tube?r=0").is_ok());
+        assert!(generate("tube?r=0.0001").is_ok());
+        assert!(generate("plate?w=0.03&h=0.01&holes=16x1").is_ok());
+    }
+
+    /// Output size is bounded: a dense plate is refused quickly with the limit in the message
+    /// instead of generating millions of triangles on the main thread.
+    #[test]
+    fn triangle_budget_refuses_huge_primitives() {
+        let e = generate("plate?w=1000&h=1000&holes=256x256").unwrap_err();
+        assert!(e.contains("limit") && e.contains("fewer holes"), "{e}");
+        assert!(generate("plate?holes=64x64").unwrap_err().contains(&MAX_PRIM_TRIANGLES.to_string()));
+        let ok = generate("plate?w=3&h=3&holes=30x30").unwrap();
+        assert!(ok.indices.len() / 3 <= MAX_PRIM_TRIANGLES);
+        assert!(plate_triangles(30, 30) <= MAX_PRIM_TRIANGLES && plate_triangles(31, 31) > MAX_PRIM_TRIANGLES);
+        // the estimate is an upper bound of what plate() emits
+        for (nx, ny, w, h) in [(4, 2, 1.0, 0.5), (3, 3, 1.0, 1.0), (7, 1, 2.0, 0.1)] {
+            let m = plate(w, h, 0.05, nx, ny, 0.02);
+            assert!(m.indices.len() / 3 <= plate_triangles(nx, ny), "{nx}x{ny}: {} > {}", m.indices.len() / 3, plate_triangles(nx, ny));
+        }
+        // the largest seg/teeth variants stay within the budget
+        for q in ["sphere?seg=256", "cylinder?seg=512", "tube?seg=512", "gear?teeth=400"] {
+            assert!(generate(q).unwrap().indices.len() / 3 <= MAX_PRIM_TRIANGLES, "{q}");
+        }
     }
 }
