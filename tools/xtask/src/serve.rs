@@ -174,6 +174,20 @@ pub fn host_ok(host: Option<&str>) -> bool {
     name == "localhost" || name == "[::1]" || name.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Dev routes (`/__gv/*`) refuse cross-site callers: another web page must not read the bridge
+/// token or inject lines into the page log the agent reads. A missing Origin (curl, same-origin
+/// GET) is fine; a present one must be a loopback `http(s)` origin, and `Sec-Fetch-Site` must not
+/// say `cross-site`.
+pub fn dev_caller_ok(origin: Option<&str>, fetch_site: Option<&str>) -> bool {
+    if fetch_site.is_some_and(|s| s.eq_ignore_ascii_case("cross-site")) {
+        return false;
+    }
+    match origin {
+        None => true,
+        Some(o) => o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")).is_some_and(|rest| host_ok(Some(rest))),
+    }
+}
+
 pub fn inject_hook(html: &str) -> String {
     let tag = "<script src=\"/__gv/hook.js\"></script>";
     let lower = html.to_ascii_lowercase();
@@ -205,6 +219,8 @@ struct Req {
     method: String,
     target: String,
     host: Option<String>,
+    origin: Option<String>,
+    fetch_site: Option<String>,
     range: Option<String>,
     content_length: usize,
 }
@@ -216,7 +232,15 @@ fn read_head(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Req>> {
     }
     let mut parts = line.split_whitespace();
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else { return Ok(None) };
-    let mut req = Req { method: method.to_string(), target: target.to_string(), host: None, range: None, content_length: 0 };
+    let mut req = Req {
+        method: method.to_string(),
+        target: target.to_string(),
+        host: None,
+        origin: None,
+        fetch_site: None,
+        range: None,
+        content_length: 0,
+    };
     let mut total = line.len();
     loop {
         let mut h = String::new();
@@ -229,6 +253,8 @@ fn read_head(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Req>> {
             let v = v.trim().to_string();
             match k.trim().to_ascii_lowercase().as_str() {
                 "host" => req.host = Some(v),
+                "origin" => req.origin = Some(v),
+                "sec-fetch-site" => req.fetch_site = Some(v),
                 "range" => req.range = Some(v),
                 "content-length" => req.content_length = v.parse().unwrap_or(0),
                 _ => {}
@@ -265,6 +291,9 @@ fn handle(stream: TcpStream, cfg: &Config, log: &PageLog) -> std::io::Result<()>
     }
     let path = req.target.split('?').next().unwrap_or("/");
     if cfg.dev && path.starts_with("/__gv/") {
+        if !dev_caller_ok(req.origin.as_deref(), req.fetch_site.as_deref()) {
+            return respond(&mut w, "403 Forbidden", "text/plain", &[], b"dev routes are same-origin only\n", head);
+        }
         return dev_route(&mut w, &mut r, cfg, log, &req, path);
     }
     if req.method != "GET" && !head {
@@ -370,6 +399,10 @@ mod tests {
         assert_eq!(resolve(d, "/x/%zz"), None);
         assert!(host_ok(Some("127.0.0.1:8080")) && host_ok(Some("localhost")) && host_ok(Some("[::1]:9")));
         assert!(!host_ok(Some("evil.example:8080")) && !host_ok(Some("127.0.0.1.evil.com")) && !host_ok(None));
+        assert!(dev_caller_ok(None, None) && dev_caller_ok(Some("http://127.0.0.1:8080"), Some("same-origin")));
+        assert!(dev_caller_ok(Some("http://localhost:3000"), None) && dev_caller_ok(Some("https://[::1]:9"), None));
+        assert!(!dev_caller_ok(Some("https://evil.example"), None) && !dev_caller_ok(Some("null"), None));
+        assert!(!dev_caller_ok(None, Some("cross-site")) && !dev_caller_ok(Some("http://127.0.0.1.evil.com"), None));
         assert_eq!(mime(Path::new("a/b.wasm")), "application/wasm");
         assert!(inject_hook("<html><HEAD><title>x</title>").contains("<HEAD><script src=\"/__gv/hook.js\"></script><title>"));
     }
@@ -411,6 +444,12 @@ mod tests {
         assert_eq!(ev.len(), 2);
         assert_eq!((ev[0].kind.as_str(), ev[0].msg.as_str()), ("warn", "line one\nline two"));
         assert_eq!(ev[1].kind, "boot");
+        // Another web page must not read the token or inject log lines.
+        let r = get(port, &format!("POST /__gv/log HTTP/1.1\r\n{h}Origin: https://evil.example\r\nContent-Length: 5\r\n\r\nboot\tx"));
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        let r = get(port, &format!("GET /__gv/bridge HTTP/1.1\r\n{h}Sec-Fetch-Site: cross-site\r\n\r\n"));
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        assert_eq!(log.snapshot().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

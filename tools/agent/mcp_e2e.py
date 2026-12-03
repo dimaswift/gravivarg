@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 
+sys.dont_write_bytecode = True  # keep tools/agent clean
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gvmcp import GvMcp, ToolError  # noqa: E402
 

@@ -1,0 +1,248 @@
+# Tooling: `cargo xtask`, the agent client, `.mcp.json`
+
+## Purpose
+
+This page covers one command runner for everything that is not a plain `cargo build`:
+bootstrapping the toolchain, the CI gate, the test suites (native, wasm under node, end to end,
+and a scripted MCP agent), the web build, its dev server and smoke test, golden files, and
+installing gv-mcp. `tools/xtask` uses only std and has no dependencies, so it builds in seconds
+and cannot break when a dependency does. `cargo xtask` is an alias in `.cargo/config.toml`
+for `run --quiet -p xtask --`. `cargo xtask help` prints the command list.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `bootstrap [--check] [--dest P]` | Installs the pinned `tools/bin/sokol-shdc` and checks the toolchain. Every problem is printed with the exact command that fixes it. Exit status 1 if anything is FAIL. `--check` installs nothing. |
+| `check` | The CI gate, in four steps: `fmt --check` per workspace member (never `third_party/`), `clippy --workspace --all-targets -D warnings`, `cargo test --workspace`, and the wasm tests. It prints a timed summary. |
+| `fmt [--check]` | `cargo fmt -p <member>` for every workspace member. It parses the root `Cargo.toml` `members` globs, so vendored crates are never reformatted. |
+| `test [native\|wasm\|e2e\|mcp\|all] [--no-web]` | `native`: `cargo test --workspace`. `wasm`: `cargo test --target wasm32-unknown-emscripten -p …` for the cross-platform crates (the default list is in `tasks.rs`; override with `GV_WASM_CRATES=a,b`), run under node. `e2e`: see below. `mcp`: the scripted agent session. `all`: every suite, with a summary. |
+| `web [options]` | Builds `wasm32-unknown-emscripten` and assembles `dist/web`. Can also serve it and smoke-test it. See below. |
+| `serve [--dir D] [--port N]` | Serves an existing directory (default `dist/web`) with the dev server. |
+| `cook [args…]` | `cargo run -p gv_cook -- args…` (the asset cooker). |
+| `golden [--update]` | Runs every test whose name contains `golden`, natively and as wasm. `--update` sets `GV_UPDATE_GOLDEN=1`, so native golden tests rewrite their expected files. Review the diff, then commit it. |
+| `mcp [--install]` | `cargo build -p gv-mcp`. `--install` builds a release binary and copies it to `tools/bin/gv-mcp` for `.mcp.json`. |
+| `ci` | `check`, then `test e2e`, `test mcp` and `web --smoke`. |
+
+Exit codes: 0 means success, 1 means a task failed, and 2 means a usage error. A usage error
+prints `run cargo xtask help`. Each command is echoed as `$ cargo …` before it runs.
+
+### bootstrap
+
+- **sokol-shdc pin:** `floooh/sokol-tools-bin` at `4f5b2796806875dcf0a5a5dfa9f9dab462726a5e`,
+  `bin/osx_arm64/sokol-shdc`, sha256
+  `54b98765886f4abd3bb86ffcf8c75c5073073a7fb009e7f693fb2f4d9ce3baa6`. Older shdc builds emit code
+  for an incompatible sokol API.
+- **Install order:**
+  1. An existing `tools/bin/sokol-shdc` with the right hash is kept.
+  2. Otherwise a **local** verified copy is used: `$GV_SOKOL_SHDC`, then the main checkout's
+     `tools/bin/` (found through `git rev-parse --git-common-dir`). Worktrees do not share
+     ignored files.
+  3. Only if neither exists is the file downloaded with `curl` to a temp file, checked against
+     the sha256, and then moved into place.
+
+  An unverified binary is never installed.
+- **Toolchain checks:**
+  - `rustc`;
+  - the `wasm32-unknown-emscripten` target;
+  - `emcc` 4.0.x;
+  - `node` ≥ 20;
+  - Chrome (warns only; `GV_CHROME` overrides the path);
+  - `solidcraft-cli` (warns only);
+  - `python3` (warns only; needed for `test mcp`).
+- Only macOS arm64 is pinned. Other platforms get a FAIL with instructions on how to pin one.
+
+### test e2e
+
+1. `cargo test -p gv-mcp --test e2e`: the real gv-mcp binary over stdio against an in-process
+   App and Hub engine.
+2. **Echo engine parity:** builds `gv_control`'s `echo_engine` example natively and for wasm.
+   It runs `--ticks=600 --print-hash` natively and under node, and requires equal hashes.
+3. **gravivarg nogpu replay:** runs `cargo run -p gravivarg -- --mode=nogpu --ticks=600
+   --print-hash` twice and requires equal hashes. If the binary prints no `hash=` line yet, the
+   step is skipped with a warning.
+
+### test mcp
+
+Builds gv-mcp, the native echo engine and the wasm echo engine. Then it runs
+`python3 tools/agent/mcp_e2e.py --gv-mcp … --engine … --node-engine …`. The web part needs
+Chrome, and is skipped with a warning when Chrome is missing or `--no-web` is given. The output
+is one `ok <check> (<seconds>)` line per check, then `mcp e2e: 18 checks passed in N s`.
+
+### web
+
+```
+cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--port N] [--smoke]
+                [--package P (--bin B | --example E)] [--no-build]
+                [--smoke-args "k=v ..."] [--expect TEXT] [--timeout S] [--dist DIR]
+```
+
+- **Build:** `cargo build -p <package> --target wasm32-unknown-emscripten --profile <profile>`.
+  The defaults are package `gravivarg` and profile `web-dev`. `--release` selects `web-size`.
+- **Assemble into `dist/web`** (or `--dist`):
+  - the contents of `web/`;
+  - the page shell. `web/index.html` is used for the game. Anything else, and the game when
+    there is no `web/index.html`, gets a generated shell;
+  - `<name>.js` and `<name>.wasm`;
+  - `packages/`;
+  - `build.json` (artifact, profile, shell, byte sizes).
+
+  The sizes are printed.
+- **`--serve` / `--open`:** a std-only HTTP/1.1 server on **127.0.0.1** (default port 8080; it
+  falls back to a free port if that is taken). It provides:
+  - correct MIME types (`application/wasm` for streaming compile);
+  - single `Range` requests (for async asset IO);
+  - `HEAD`, and `Cache-Control: no-store`;
+  - path-traversal rejection, and a `Host` check against DNS rebinding.
+
+  It has dev routes under `/__gv/`:
+  - `hook.js`: injected into HTML. It forwards console output, uncaught errors and the
+    emscripten boot to the terminal.
+  - `POST /__gv/log`: receives the hook's lines (`kind<TAB>msg`).
+  - `GET /__gv/bridge`: the gv-mcp bridge address and token from `.gravivarg/bridge.json`, or
+    `$GV_STATE_DIR/bridge.json`.
+
+  The dev routes reject callers with a non-loopback `Origin` or `Sec-Fetch-Site: cross-site`
+  (403). Another web page the user has open can therefore neither read the token nor inject
+  lines into the page log that the agent reads.
+
+  With `GV_EXIT_ON_STDIN_EOF=1`, the server exits when its stdin closes. gv-mcp sets this, so
+  dev servers die with it.
+- **`--smoke`:** opens the page in headless Chrome (`--headless=new`, a throwaway profile) with
+  `?<smoke-args>`. It requires three things: the emscripten runtime boots, `--expect TEXT`
+  appears in the console if given, and nothing goes wrong within a 1.5 s settle time (no
+  uncaught error, abort, or Rust `panicked at`). The timeout is 90 s by default.
+
+Example (measured 2.74 MB wasm, booted in 0.8 s):
+
+```
+cargo xtask web --package gv_control --example echo_engine --dist target/web-smoke/dist --smoke \
+    --smoke-args "ticks=600 print-hash" --expect hash=c05381534d0a3173
+```
+
+### URL parameter convention (web)
+
+The generated shell and the game's `web/index.html` (see integration notes) turn the page query
+into program arguments:
+
+- `?key=value` becomes `--key=value`;
+- `?flag` becomes `--flag`;
+- `?arg=<raw>` passes one raw argument and can repeat;
+- `?control=auto` makes the shell fetch `/__gv/bridge` and pass
+  `--control=ws://127.0.0.1:<port>/engine`, with the token in `--control-token`.
+
+`cargo xtask web --smoke-args "k=v k2 --k3=v3"` builds `?k=v&k2&k3=v3`, following the same rule.
+
+## Agent client (`tools/agent`)
+
+`tools/agent/gvmcp.py` is a minimal MCP stdio client using only the Python standard library. It
+is used for scripted agent sessions and tests, and drives gv-mcp exactly as Claude Code does:
+
+```python
+from gvmcp import GvMcp, ToolError
+with GvMcp(["target/debug/gv-mcp", "--port", "0"], env={...}) as m:
+    m.call("engine_launch", mode="nogpu")          # parsed JSON result; raises ToolError on isError
+    print(m.call("step", ticks=60, hash=True)["hash"])
+    err = m.expect_error("call", method="nope")    # ToolError with .code / .error / .payload
+    png, caption = m.screenshot(width=160, height=90)
+```
+
+`request()` sends raw JSON-RPC, `tool()` returns the raw result, and `McpError` reports protocol
+errors.
+
+`tools/agent/mcp_e2e.py` is the scripted session behind `cargo xtask test mcp`, with 18 checks:
+
+- initialize, the instructions and the tool schemas;
+- NO_ENGINE;
+- `engine_launch nogpu` with the prebuilt echo engine;
+- a reference hash;
+- discover;
+- call and structured errors;
+- atomic batch rollback;
+- snapshot replay determinism;
+- deferred replies;
+- a screenshot, both the image and the saved PNG;
+- logs: filters, cursor, and the bridge buffer;
+- `engine_attach` of an engine started by hand with `--control=auto`;
+- the wasm build under node, with native == wasm hash;
+- a crash (SIGKILL), after which logs fall back to the bridge and stderr;
+- a launch failure;
+- `engine_launch web` in headless Chrome;
+- MCP latency;
+- `engine_list`, then stop everything and shut down cleanly.
+
+The state goes to a temp dir. The script never writes bytecode into the repo.
+
+## `.mcp.json`
+
+```json
+{"mcpServers": {"gravivarg": {"command": "sh", "args": ["-c",
+  "cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && if [ -x tools/bin/gv-mcp ]; then exec tools/bin/gv-mcp; else exec cargo run --quiet -p gv-mcp; fi"]}}}
+```
+
+- The command `cd`s to the repo root, so it works from any subdirectory, and in a worktree it
+  uses that worktree.
+- It prefers the installed binary (`cargo xtask mcp --install`), which starts instantly and
+  holds no cargo lock.
+- It falls back to `cargo run --quiet -p gv-mcp`, which is slow on the first start.
+- `exec` keeps one process, so the client's signals reach gv-mcp directly.
+
+## Environment variables
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `GV_CHROME` | xtask, gv-mcp | Chrome or Chromium binary |
+| `GV_WASM_CRATES` | xtask | Comma list of crates for `test wasm` |
+| `GV_SOKOL_SHDC` | xtask bootstrap | A local sokol-shdc to install (sha-verified) |
+| `GV_UPDATE_GOLDEN` | golden tests | Rewrite expected files (native) |
+| `GV_STATE_DIR` | gv-mcp, dev server | State dir (default `<root>/.gravivarg`) |
+| `GV_ROOT`, `GV_BRIDGE_PORT` | gv-mcp | Project root and bridge port |
+| `GV_ENGINE_BIN` | gv-mcp | Prebuilt engine for native `engine_launch` |
+| `GV_WEB_XTASK_ARGS` | gv-mcp | Extra `cargo xtask web` args for web launches (tests: `--package gv_control --example echo_engine --no-build`) |
+| `GV_EXIT_ON_STDIN_EOF` | dev server | Exit when stdin closes |
+| `GV_CONTROL_URL`, `GV_CONTROL_TOKEN`, `GV_CONTROL_NAME`, `GV_CONTROL_LOG` | engine (gv_control) | Control URL (or `auto`), token, client name, and the log push level |
+| `GV_CONTROL_PARENT_PID` | engine (gv_control) | Set by gv-mcp. The engine exits when that launcher dies. |
+
+## Determinism notes
+
+The xtask commands do not touch simulation code. Determinism is checked by these steps:
+
+- `test e2e`: echo native == wasm, and two gravivarg nogpu runs that must match;
+- `golden`: expected hashes, natively and under node;
+- `test mcp`: replay from a snapshot, and native == wasm through the bridge.
+
+## Measured performance
+
+- `cargo xtask help` takes 0.45 s, warm. Almost all of that is cargo's own startup.
+- `cargo xtask test mcp` with up-to-date builds takes 4.2 s in total. The 18-check session
+  itself takes 3.5 s, of which the Chrome web launch is 1.5 s and the node wasm attach is 0.6 s.
+- `web --smoke` of the echo engine: booted in 0.8 s, with a 2.74 MB wasm (web-dev).
+
+## Tests
+
+`cargo test -p xtask` runs 12 unit tests:
+
+- SHA-256 test vectors;
+- workspace member parsing;
+- option parsing;
+- `find_hash`;
+- that the wasm crate list contains only workspace members;
+- the fallback shell and query mapping;
+- tool version parsing;
+- that the sokol-shdc pin is consistent;
+- that bootstrap installs only sha-verified local copies;
+- the static server: Range parsing, path traversal and the Host check, and a live server test
+  covering MIME types, 206 and 416, HTML hook injection, and `/__gv/bridge`.
+
+`cargo xtask bootstrap --check`, `test mcp`, and `web --smoke` were run by hand. The download
+path of `bootstrap` was not run: the local-copy path installed the binary.
+
+## Known limits
+
+- `check` and `test native` run the **whole** workspace. A failure in another crate fails the
+  gate. That is intended for CI, but slow for focused work, so use `cargo test -p <crate>`.
+- The dev server does not send COOP/COEP headers, so the web build cannot use
+  `SharedArrayBuffer` threads.
+- `bootstrap` pins sokol-shdc for macOS arm64 only.
+- `tools/bin/gv-mcp` can go stale. Re-run `cargo xtask mcp --install` after you change gv-mcp.
+- `test mcp` needs `python3`. The web part needs Chrome.

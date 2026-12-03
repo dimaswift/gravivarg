@@ -412,6 +412,37 @@ fn golden_hash_of_a_scripted_session() {
     b.step(120);
     assert_eq!(b.state_hash_hex(), hash, "hub path and direct calls must agree");
     eprintln!("golden control hash = {hash}");
-    assert_eq!(hash, GOLDEN);
+    // `cargo xtask golden --update` (GV_UPDATE_GOLDEN=1) rewrites the expected value natively.
+    #[cfg(not(target_os = "emscripten"))]
+    if std::env::var_os("GV_UPDATE_GOLDEN").is_some() {
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/control_session.hash"), format!("{hash}\n")).unwrap();
+        return;
+    }
+    assert_eq!(hash, GOLDEN.trim(), "golden changed: if intended, run `cargo xtask golden --update`");
 }
-const GOLDEN: &str = "ec09b81672e53cae";
+const GOLDEN: &str = include_str!("golden/control_session.hash");
+
+/// Cost of the per-frame pump when nothing arrives, and of one request through the hub
+/// (dispatch + JSON in/out) without a transport. Numbers go to docs/systems/control.md.
+#[test]
+fn pump_costs() {
+    let mut a = app();
+    let (mut hub, peer) = hub_with(quiet(), None);
+    connect(&mut hub, &peer, &mut a);
+    let n = 20_000u32;
+    let t0 = gv_core::perf::now();
+    for _ in 0..n {
+        hub.pump(&mut a);
+    }
+    let idle_us = (gv_core::perf::now() - t0) * 1e6 / n as f64;
+    let m = 2_000u64;
+    let t0 = gv_core::perf::now();
+    for i in 0..m {
+        peer.request(i + 1, "sim.status", json!({}));
+        hub.pump(&mut a);
+        peer.take_raw();
+    }
+    let req_us = (gv_core::perf::now() - t0) * 1e6 / m as f64;
+    eprintln!("idle pump {idle_us:.2} us; sim.status through the hub {req_us:.1} us");
+    assert!(idle_us < 200.0 && req_us < 5_000.0, "idle {idle_us} us, request {req_us} us");
+}
