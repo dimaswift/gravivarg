@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>gravivarg</title>
+<!--
+  Page shell for the wasm build (cargo build --target wasm32-unknown-emscripten -p gravivarg).
+  Serve this file next to gravivarg.js + gravivarg.wasm over http(s).
+  URL params become engine arguments (parsed in Rust, gv_platform::web):
+    ?mode=nogpu&ticks=600&print-hash   →  --mode=nogpu --ticks=600 --print-hash
+    ?arg=--seed%3D7                    →  --seed=7
+  Hooks the engine calls (crates/gv_platform/js/gv_platform.js): Module.gvStatus(text),
+  Module.gvProgress(0..1), Module.gvReady(), Module.gvError(text), Module.gvExit(code).
+  window.gravivarg exposes {status, ready, exitCode, errors, logs} for smoke tests.
+-->
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #14161c; color: #d8dde6;
+               font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  #canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; outline: none;
+            touch-action: none; }
+  .overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+             flex-direction: column; gap: 12px; pointer-events: none; }
+  #loading { background: #14161c; }
+  #loading.hidden { display: none; }
+  #bar { width: min(420px, 70vw); height: 6px; border-radius: 3px; background: #2a2f3a; overflow: hidden; }
+  #bar > div { width: 0%; height: 100%; background: #6fa3ff; }
+  #status { opacity: .8; min-height: 1.4em; text-align: center; max-width: 80vw; }
+  #error { display: none; background: rgba(20, 8, 10, .92); pointer-events: auto; }
+  #error.shown { display: flex; }
+  #error pre { color: #ffb4b4; white-space: pre-wrap; max-width: min(900px, 90vw); max-height: 60vh;
+               overflow: auto; margin: 0; padding: 12px; border: 1px solid #5a2a30; border-radius: 6px; }
+  #error button { pointer-events: auto; background: #2a2f3a; color: inherit; border: 1px solid #444b5a;
+                  border-radius: 4px; padding: 4px 12px; font: inherit; cursor: pointer; }
+  #hint { position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); padding: 4px 10px;
+          border-radius: 4px; background: rgba(0, 0, 0, .5); font-size: 12px; opacity: .8;
+          pointer-events: none; display: none; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+<div id="loading" class="overlay"><div>gravivarg</div><div id="bar"><div></div></div><div id="status">loading…</div></div>
+<div id="error" class="overlay"><div>the engine stopped</div><pre id="errtext"></pre>
+  <button onclick="document.getElementById('error').classList.remove('shown')">dismiss</button></div>
+<div id="hint">click or press a key to enable sound</div>
+<script>
+'use strict';
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const state = window.gravivarg = { status: 'loading', ready: false, exitCode: null, errors: [], logs: [] };
+  const keepLog = (line) => { state.logs.push(line); if (state.logs.length > 500) state.logs.shift(); };
+
+  function setStatus(text) {
+    if (!text) return;
+    state.status = text;
+    $('status').textContent = text;
+  }
+  function setProgress(p) {
+    $('bar').firstElementChild.style.width = (Math.max(0, Math.min(1, p)) * 100).toFixed(1) + '%';
+  }
+  function showError(text) {
+    state.errors.push(String(text));
+    console.error(text);
+    const pre = $('errtext');
+    pre.textContent = (pre.textContent ? pre.textContent + '\n\n' : '') + text;
+    $('error').classList.add('shown');
+    $('loading').classList.add('hidden');
+  }
+  function ready() {
+    if (state.ready) return;
+    state.ready = true;
+    setStatus('running');
+    $('loading').classList.add('hidden');
+    $('canvas').focus();
+    // browsers start audio only after a user gesture (sokol_audio resumes it on the first one)
+    const hint = $('hint');
+    hint.style.display = 'block';
+    const gone = () => { hint.style.display = 'none'; };
+    ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => window.addEventListener(ev, gone, { once: true }));
+  }
+
+  window.addEventListener('error', (e) => showError(e.message + (e.filename ? ` (${e.filename}:${e.lineno})` : '')));
+  window.addEventListener('unhandledrejection', (e) => showError('unhandled rejection: ' + (e.reason && e.reason.stack || e.reason)));
+
+  // Download the wasm ourselves to show progress (XHR: progress events, and the request stays
+  // "in flight" until complete, which headless Chrome's virtual time respects), then instantiate.
+  function instantiateWasm(imports, done) {
+    const url = 'gravivarg.wasm';
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', url);
+    xhr.responseType = 'arraybuffer';
+    xhr.onprogress = (e) => {
+      if (!e.lengthComputable) { setStatus(`downloading ${(e.loaded / 1048576).toFixed(1)} MB`); return; }
+      setProgress(0.9 * e.loaded / e.total);
+      setStatus(`downloading ${(e.loaded / 1048576).toFixed(1)} / ${(e.total / 1048576).toFixed(1)} MB`);
+    };
+    xhr.onerror = () => showError(`failed to download ${url} (network error)`);
+    xhr.onload = () => {
+      if (xhr.status !== 200 && xhr.status !== 0) { showError(`failed to download ${url}: HTTP ${xhr.status}`); return; }
+      setStatus('compiling…'); setProgress(0.95);
+      WebAssembly.instantiate(xhr.response, imports)
+        .then(({ instance, module }) => done(instance, module))
+        .catch((e) => showError('failed to start the engine: ' + e));
+    };
+    xhr.send();
+    return {};
+  }
+
+  window.Module = {
+    canvas: $('canvas'),
+    // arguments come from the URL inside Rust (gv_platform::web::args), not from here
+    arguments: [],
+    instantiateWasm,
+    print: (text) => { keepLog(text); console.log(text); },
+    printErr: (text) => { keepLog(text); console.warn(text); },
+    setStatus: (text) => setStatus(text),
+    onRuntimeInitialized: () => { setStatus('starting…'); setProgress(1); },
+    onAbort: (what) => showError('aborted: ' + what),
+    gvStatus: (text) => { setStatus(text); if (text === 'running') ready(); },
+    gvProgress: (p) => setProgress(p),
+    gvReady: () => ready(),
+    gvError: (text) => showError(text),
+    gvExit: (code) => {
+      state.exitCode = code;
+      setStatus(`exited (code ${code})`);
+      if (code !== 0) showError(`engine exited with code ${code} (see the console / log)`);
+    },
+  };
+})();
+</script>
+<script async src="gravivarg.js"></script>
+</body>
+</html>

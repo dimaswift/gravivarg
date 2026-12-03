@@ -11,4 +11,11 @@ gv_core.workspace = true
 gv_assets.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+schemars.workspace = true
 log.workspace = true
+base64.workspace = true
+# Decoders (pure Rust; build for wasm32-unknown-emscripten). Licenses: Apache-2.0 / MIT+Apache / MIT+Apache.
+hound = "3.5.1"
+lewton = "0.10.2"
+# qoaudio (MIT/Apache) rather than `qoa` (AGPL-3.0).
+qoaudio = { version = "0.7.0", default-features = false }

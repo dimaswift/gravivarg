@@ -1,34 +1,1290 @@
-//! # gv_audio — mixer + decoding (platform-agnostic)
+//! # gv_audio — mixer, decoders, procedural sounds, `audio.*` API (platform-agnostic)
 //!
-//! **Status: stub.** To implement (docs/ARCHITECTURE.md §10, spike: web-platform):
-//! - Main thread owns `AudioPlugin` state; commands go to the mixer through an SPSC ring; the
-//!   platform audio callback (CoreAudio thread natively, ScriptProcessor on web) calls
-//!   `MixerHandle::render(&mut [f32], channels)`. Never allocate or lock in `render`.
-//! - Decoders: WAV (hound), OGG Vorbis (lewton), QOA; decoded on load (or streamed for music).
-//! - Procedural sounds for a mechanical game (clicks, ratchets, motors) from parameters.
-//! - Reacts to `core::Signal` (e.g. contact impulse → impact sound) in PostTick; never affects
-//!   simulation state. Headless/tests: offline render into a buffer (deterministic, testable).
-//! - API: audio.play {sound, volume?, pan?, pitch?, loop?}, audio.stop, audio.voices,
-//!   audio.set_bus {bus, volume}, audio.status, audio.render_offline {seconds} (tests).
+//! - The main thread owns [`AudioRuntime`] (a runtime resource): the sound bank, a mirror of the
+//!   voices, and the command side of the mixer. Commands go to the mixer through a lock-free
+//!   SPSC ring; voice-end events come back through another ring.
+//! - The platform audio callback (CoreAudio thread natively, ScriptProcessor on the web) owns
+//!   the [`MixerHandle`] and calls [`MixerHandle::render`] (no allocation, no locks).
+//!   gv_engine hands it over with [`take_mixer`] + [`set_output`]. Without a device the mixer
+//!   stays in-process: voices advance only through `audio.render_offline` (deterministic,
+//!   bit-identical natively and in wasm) or a *virtual* real-time output ([`set_virtual_output`]).
+//! - Sounds: `synth:<kind>?k=v` procedural sounds ([`synth`]: click, clank, ratchet, motor,
+//!   tone, noise) or asset paths decoded from gv_assets bytes ([`sound`]: WAV, Ogg Vorbis, QOA).
+//! - `audio.Emitter` makes entities play sounds when they receive a `core::Signal` (read in
+//!   `PostTick`); audio never mutates simulation state.
 //!
-//! CONTRACT: [`AudioPlugin`], [`MixerHandle`] (`render` signature is fixed).
-#[derive(Default)]
-pub struct AudioPlugin {}
-impl gv_core::Plugin for AudioPlugin {
-    fn name(&self) -> &'static str {
-        "audio"
+//! CONTRACT: [`AudioPlugin`], [`MixerHandle`] (`render(&mut self, out: &mut [f32], channels)`).
+pub mod dmath;
+pub mod mixer;
+pub mod ring;
+pub mod sound;
+pub mod synth;
+
+pub use mixer::{Bus, EndReason, MAX_VOICES, MixerHandle};
+pub use sound::{SoundData, SoundInfo};
+
+use base64::Engine as _;
+use gv_assets::{AssetId, AssetPath, Assets, LoadState, Priority};
+use gv_core::{ApiError, App, Component, JsonSchema, Plugin, Signal, Stage, Transform2D, spec};
+use mixer::{Cmd, MixerControl, VoiceParams};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, atomic::Ordering::Relaxed},
+};
+
+/// Emitter plays started per tick at most (after merging identical sounds); the rest are dropped.
+pub const MAX_EMITTER_PLAYS_PER_TICK: usize = 16;
+/// Voices waiting for their sound to load, at most.
+pub const MAX_PENDING: usize = 256;
+/// Emitter plays still waiting for their sound after this many frames are dropped (a late
+/// impact sound is worse than none).
+const EMITTER_PENDING_FRAMES: u32 = 30;
+const MAX_WARNINGS: usize = 32;
+
+// ------------------------------------------------------------------------------------ components
+
+fn one() -> f32 {
+    1.0
+}
+fn min_volume_default() -> f32 {
+    0.01
+}
+
+/// Plays sounds when its entity receives `core::Signal`s (from physics contacts, scripts...).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Emitter {
+    /// Signal name → sound reference (`"synth:clank?freq=300"`, `"core:/sfx/hit.ogg"`). The key
+    /// `"*"` matches any signal without its own entry.
+    #[serde(default)]
+    pub sounds: BTreeMap<String, String>,
+    /// Linear gain 0..4 for every sound of this emitter (default 1).
+    #[serde(default = "one")]
+    pub volume: f32,
+    /// Playback-rate multiplier 0.05..8 (default 1).
+    #[serde(default = "one")]
+    pub pitch: f32,
+    /// Random pitch variation ±fraction (0..0.5, default 0); reproducible (derived from tick,
+    /// entity and signal name, not from the simulation RNG).
+    #[serde(default)]
+    pub pitch_jitter: f32,
+    /// Mixer bus: sfx (default) | music | ui | master.
+    #[serde(default)]
+    pub bus: Bus,
+    /// Attenuate and pan by position relative to the `audio.Listener` entity (both need
+    /// `core.Transform2D`). Without a listener the sound plays centred at full volume.
+    #[serde(default)]
+    pub spatial: bool,
+    /// JSON pointer into the signal's `data` whose number scales the volume, e.g. `"/impulse"`.
+    /// The scaled value (|x| × volume_scale) is clamped to 0..1 and multiplies `volume`.
+    #[serde(default)]
+    pub volume_from: Option<String>,
+    /// Multiplier for the `volume_from` number (default 1).
+    #[serde(default = "one")]
+    pub volume_scale: f32,
+    /// Plays quieter than this final volume are skipped (default 0.01): tiny contacts stay silent.
+    #[serde(default = "min_volume_default")]
+    pub min_volume: f32,
+}
+
+impl Default for Emitter {
+    fn default() -> Self {
+        Emitter {
+            sounds: BTreeMap::new(),
+            volume: 1.0,
+            pitch: 1.0,
+            pitch_jitter: 0.0,
+            bus: Bus::Sfx,
+            spatial: false,
+            volume_from: None,
+            volume_scale: 1.0,
+            min_volume: 0.01,
+        }
     }
-    fn build(&self, _app: &mut gv_core::App) {
-        log::debug!(target: "audio", "AudioPlugin: stub (not implemented yet)");
+}
+impl Component for Emitter {
+    const NAME: &'static str = "audio.Emitter";
+}
+
+fn listener_range() -> f32 {
+    30.0
+}
+fn listener_inner() -> f32 {
+    3.0
+}
+fn listener_pan_width() -> f32 {
+    10.0
+}
+
+/// The "ears" for spatial emitters (usually on the camera or the player). First one found wins.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Listener {
+    /// Distance (m) at and beyond which spatial sounds are silent (default 30).
+    #[serde(default = "listener_range")]
+    pub range: f32,
+    /// Distance (m) within which spatial sounds play at full volume (default 3).
+    #[serde(default = "listener_inner")]
+    pub inner: f32,
+    /// Horizontal offset (m) that pans a sound fully left/right (default 10).
+    #[serde(default = "listener_pan_width")]
+    pub pan_width: f32,
+}
+impl Default for Listener {
+    fn default() -> Self {
+        Listener { range: 30.0, inner: 3.0, pan_width: 10.0 }
+    }
+}
+impl Component for Listener {
+    const NAME: &'static str = "audio.Listener";
+}
+
+/// Spatial gain and pan for a source at `src` heard by `l` at `at`.
+pub fn spatialize(l: &Listener, at: [f32; 2], src: [f32; 2]) -> (f32, f32) {
+    let dx = src[0] - at[0];
+    let dy = src[1] - at[1];
+    let d = (dx * dx + dy * dy).sqrt();
+    let range = l.range.max(0.001);
+    let inner = l.inner.clamp(0.0, range);
+    let gain = if d <= inner {
+        1.0
+    } else if d >= range {
+        0.0
+    } else {
+        let t = (range - d) / (range - inner);
+        t * t
+    };
+    let pan = if l.pan_width > 0.0 { (dx / l.pan_width).clamp(-1.0, 1.0) } else { 0.0 };
+    (gain, pan)
+}
+
+// -------------------------------------------------------------------------------------- runtime
+
+/// Where the mixer output goes.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct OutputInfo {
+    /// `"none"` (no device: voices advance only via `audio.render_offline`), `"virtual"` (real-time
+    /// clock, no sound), `"attached"` (handed to a device that has not reported yet), or the
+    /// device backend (`"coreaudio"`, `"webaudio"`).
+    pub backend: String,
+    pub sample_rate: u32,
+    pub channels: u32,
+    /// Web: the AudioContext waits for a user gesture (click/key); emitter sounds are skipped.
+    pub suspended: bool,
+}
+
+/// State of a voice in `audio.voices`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceState {
+    /// Sent to the mixer.
+    Playing,
+    /// Waiting for its sound to finish loading.
+    Pending,
+    /// Fading out after `audio.stop`.
+    Stopping,
+}
+
+/// One voice as the main thread sees it.
+#[derive(Clone, Debug, Serialize)]
+pub struct VoiceInfo {
+    pub voice: u32,
+    /// Canonical sound key.
+    pub sound: String,
+    pub state: VoiceState,
+    pub bus: Bus,
+    pub volume: f32,
+    pub pan: f32,
+    pub pitch: f32,
+    #[serde(rename = "loop")]
+    pub looping: bool,
+    /// Sound length in seconds at pitch 1 (None while pending).
+    pub duration_s: Option<f64>,
+    /// Seconds of output rendered since the voice started.
+    pub elapsed_s: f64,
+    /// Entity whose `audio.Emitter` started it (None = API/script).
+    pub entity: Option<gv_core::Entity>,
+    #[serde(skip)]
+    started_frame: u64,
+}
+
+/// Counters since startup.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AudioStats {
+    /// Voices sent to the mixer.
+    pub played: u64,
+    pub finished: u64,
+    pub stopped: u64,
+    /// Ended early because all voice slots were busy.
+    pub stolen: u64,
+    /// Never started: all voice slots held looping voices.
+    pub rejected: u64,
+    /// Plays started by `audio.Emitter`s.
+    pub emitter_plays: u64,
+    /// Emitter plays merged into another play of the same sound in the same tick.
+    pub emitter_merged: u64,
+    /// Emitter plays dropped (per-tick cap, suspended output, load timeout, errors).
+    pub emitter_dropped: u64,
+    /// Sounds that failed to load or decode.
+    pub load_failures: u64,
+    /// Commands refused because the mixer queue was full.
+    pub queue_full: u64,
+}
+
+#[derive(Clone)]
+enum Slot {
+    Loading(AssetId),
+    Ready(Arc<SoundData>),
+    Failed(String),
+}
+
+struct Pending {
+    id: u32,
+    key: String,
+    params: VoiceParams,
+    looping: Option<bool>,
+    /// Frames left before an emitter play is dropped (None = API play, waits).
+    frames_left: Option<u32>,
+}
+
+/// Options for [`AudioRuntime::play`].
+#[derive(Clone, Copy, Debug)]
+pub struct PlayOpts {
+    pub volume: f32,
+    pub pan: f32,
+    pub pitch: f32,
+    /// None = the sound's own hint (procedural motor loops).
+    pub looping: Option<bool>,
+    pub bus: Bus,
+    pub entity: Option<gv_core::Entity>,
+}
+impl Default for PlayOpts {
+    fn default() -> Self {
+        PlayOpts { volume: 1.0, pan: 0.0, pitch: 1.0, looping: None, bus: Bus::Sfx, entity: None }
     }
 }
 
-/// Handed to the platform audio callback. `Send`; `render` must be real-time safe.
+/// Result of `audio.play`.
+#[derive(Clone, Debug, Serialize)]
+pub struct PlayResult {
+    pub voice: u32,
+    /// Canonical sound key (use it with `audio.stop {sound}`).
+    pub sound: String,
+    pub state: VoiceState,
+    #[serde(rename = "loop")]
+    pub looping: bool,
+    pub duration_s: Option<f64>,
+}
+
+/// Main-thread audio state (runtime resource; never serialized, never hashed).
+pub struct AudioRuntime {
+    ctl: MixerControl,
+    /// The mixer while no device owns it.
+    local: Option<MixerHandle>,
+    output: OutputInfo,
+    virtual_clock: Option<f64>,
+    bank: BTreeMap<String, Slot>,
+    voices: BTreeMap<u32, VoiceInfo>,
+    pending: Vec<Pending>,
+    next_id: u32,
+    bus_gain: [f32; 4],
+    stats: AudioStats,
+    warnings: BTreeSet<String>,
+    scratch: Vec<f32>,
+    frames_seen: u64,
+}
+
+impl Default for AudioRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn err_queue_full() -> ApiError {
+    ApiError::bad_state("audio command queue is full")
+        .hint("the audio device is not consuming commands (web: click the page to start audio); retry later or audio.stop {all:true}")
+}
+
+impl AudioRuntime {
+    pub fn new() -> Self {
+        let (ctl, local) = mixer::channel(mixer::DEFAULT_RATE);
+        AudioRuntime {
+            ctl,
+            local: Some(local),
+            output: OutputInfo { backend: "none".into(), sample_rate: mixer::DEFAULT_RATE, channels: 2, suspended: false },
+            virtual_clock: None,
+            bank: BTreeMap::new(),
+            voices: BTreeMap::new(),
+            pending: Vec::new(),
+            next_id: 1,
+            bus_gain: [1.0; 4],
+            stats: AudioStats::default(),
+            warnings: BTreeSet::new(),
+            scratch: Vec::new(),
+            frames_seen: 0,
+        }
+    }
+
+    pub fn output(&self) -> &OutputInfo {
+        &self.output
+    }
+    pub fn stats(&self) -> &AudioStats {
+        &self.stats
+    }
+    pub fn voices(&self) -> impl Iterator<Item = &VoiceInfo> {
+        self.voices.values()
+    }
+    fn rate(&self) -> u32 {
+        self.ctl.shared.sample_rate.load(Relaxed).max(1)
+    }
+
+    fn warn(&mut self, msg: String) {
+        if self.warnings.len() < MAX_WARNINGS && self.warnings.insert(msg.clone()) {
+            log::warn!(target: "audio", "{msg}");
+        }
+    }
+
+    fn send(&mut self, cmd: Cmd) -> Result<(), ApiError> {
+        match self.ctl.cmds.push(cmd) {
+            Ok(()) => Ok(()),
+            Err(cmd) => {
+                if let Some(m) = self.local.as_mut() {
+                    m.process_commands();
+                    if self.ctl.cmds.push(cmd).is_ok() {
+                        return Ok(());
+                    }
+                }
+                self.stats.queue_full += 1;
+                Err(err_queue_full())
+            }
+        }
+    }
+
+    fn next_voice_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        id
+    }
+
+    /// Canonical key for a sound reference without loading anything.
+    pub fn key_of(sound: &str) -> Result<String, ApiError> {
+        let s = sound.trim();
+        if s.is_empty() {
+            return Err(ApiError::invalid("empty sound reference").hint(SOUND_HINT));
+        }
+        if s.starts_with("synth:") {
+            let spec = synth::SynthSpec::parse(s).map_err(|e| ApiError::invalid(e.message).hint(e.hint))?;
+            return Ok(spec.canonical());
+        }
+        if s.contains(":/") || s.starts_with('/') {
+            let p = AssetPath::parse(s).map_err(|e| ApiError::invalid(e).hint(SOUND_HINT))?;
+            return Ok(p.to_string());
+        }
+        Ok(s.to_string())
+    }
+
+    /// Find or start loading a sound. Synth sounds are rendered now; asset sounds are requested
+    /// from gv_assets and decoded when their bytes are ready.
+    fn resolve(&mut self, sound: &str, assets: Option<&mut Assets>) -> Result<(String, Slot), ApiError> {
+        let s = sound.trim();
+        if let Some(slot) = self.bank.get(s) {
+            return Ok((s.to_string(), slot.clone()));
+        }
+        let key = Self::key_of(s)?;
+        if let Some(slot) = self.bank.get(&key) {
+            return Ok((key, slot.clone()));
+        }
+        let slot = if key.starts_with("synth:") {
+            let spec = synth::SynthSpec::parse(&key).map_err(|e| ApiError::invalid(e.message).hint(e.hint))?;
+            Slot::Ready(Arc::new(spec.render()))
+        } else if key.contains(":/") || key.starts_with('/') {
+            let Some(assets) = assets else {
+                return Err(ApiError::unsupported(format!("cannot load '{key}': no asset system in this app"))
+                    .hint("add gv_assets::AssetsPlugin, or use synth: sounds (audio.synths)"));
+            };
+            let id = assets.request(&key, Priority::Normal).map_err(|e| ApiError::invalid(e).hint(SOUND_HINT))?;
+            self.check_asset(&key, id, assets)
+        } else {
+            return Err(ApiError::not_found("sound", &key)
+                .with("similar", json!(gv_core::registry::similar(&key, self.bank.keys().map(String::as_str))))
+                .hint(SOUND_HINT));
+        };
+        self.bank.insert(key.clone(), slot.clone());
+        Ok((key, slot))
+    }
+
+    fn check_asset(&mut self, key: &str, id: AssetId, assets: &Assets) -> Slot {
+        match assets.state(id) {
+            LoadState::Ready => match assets.bytes(id) {
+                Some(b) => match sound::decode(&b) {
+                    Ok(d) => Slot::Ready(Arc::new(d)),
+                    Err(e) => {
+                        self.stats.load_failures += 1;
+                        Slot::Failed(format!("decode '{key}': {e}"))
+                    }
+                },
+                None => {
+                    self.stats.load_failures += 1;
+                    Slot::Failed(format!("'{key}' is not a byte asset"))
+                }
+            },
+            LoadState::Failed(e) => {
+                self.stats.load_failures += 1;
+                Slot::Failed(e)
+            }
+            LoadState::Unknown | LoadState::Queued | LoadState::Loading => Slot::Loading(id),
+        }
+    }
+
+    /// Start a voice (or queue it until its sound has loaded).
+    pub fn play(&mut self, assets: Option<&mut Assets>, sound: &str, opts: PlayOpts) -> Result<PlayResult, ApiError> {
+        let (key, slot) = self.resolve(sound, assets)?;
+        let params =
+            VoiceParams { volume: opts.volume, pan: opts.pan, pitch: opts.pitch, looping: opts.looping.unwrap_or(false), bus: opts.bus };
+        match slot {
+            Slot::Failed(e) => Err(ApiError::not_found("sound", &key)
+                .with("error", json!(e))
+                .hint("check the asset path and format (WAV/OGG/QOA); audio.sounds lists loaded sounds")),
+            Slot::Ready(data) => {
+                let looping = opts.looping.unwrap_or(data.loop_hint);
+                let duration_s = Some(data.duration_s());
+                let id = self.next_voice_id();
+                self.send(Cmd::Play { id, sound: data, params: VoiceParams { looping, ..params } })?;
+                self.stats.played += 1;
+                self.voices.insert(
+                    id,
+                    VoiceInfo {
+                        voice: id,
+                        sound: key.clone(),
+                        state: VoiceState::Playing,
+                        bus: opts.bus,
+                        volume: opts.volume,
+                        pan: opts.pan,
+                        pitch: opts.pitch,
+                        looping,
+                        duration_s,
+                        elapsed_s: 0.0,
+                        entity: opts.entity,
+                        started_frame: self.ctl.shared.frames.load(Relaxed),
+                    },
+                );
+                Ok(PlayResult { voice: id, sound: key, state: VoiceState::Playing, looping, duration_s })
+            }
+            Slot::Loading(_) => {
+                if self.pending.len() >= MAX_PENDING {
+                    return Err(ApiError::bad_state(format!("{MAX_PENDING} voices already wait for sounds to load"))
+                        .hint("preload with audio.load and play when audio.sounds reports them ready"));
+                }
+                let id = self.next_voice_id();
+                self.pending.push(Pending {
+                    id,
+                    key: key.clone(),
+                    params,
+                    looping: opts.looping,
+                    frames_left: opts.entity.map(|_| EMITTER_PENDING_FRAMES),
+                });
+                self.voices.insert(
+                    id,
+                    VoiceInfo {
+                        voice: id,
+                        sound: key.clone(),
+                        state: VoiceState::Pending,
+                        bus: opts.bus,
+                        volume: opts.volume,
+                        pan: opts.pan,
+                        pitch: opts.pitch,
+                        looping: opts.looping.unwrap_or(false),
+                        duration_s: None,
+                        elapsed_s: 0.0,
+                        entity: opts.entity,
+                        started_frame: 0,
+                    },
+                );
+                Ok(PlayResult {
+                    voice: id,
+                    sound: key,
+                    state: VoiceState::Pending,
+                    looping: opts.looping.unwrap_or(false),
+                    duration_s: None,
+                })
+            }
+        }
+    }
+
+    /// Stop one voice (fade in seconds). Returns false if it does not exist.
+    pub fn stop_voice(&mut self, id: u32, fade_s: f32) -> Result<bool, ApiError> {
+        if let Some(i) = self.pending.iter().position(|p| p.id == id) {
+            self.pending.remove(i);
+            self.voices.remove(&id);
+            return Ok(true);
+        }
+        let fade_frames = (fade_s.max(0.0) * self.rate() as f32) as u32;
+        match self.voices.get(&id).map(|v| v.state) {
+            Some(VoiceState::Playing) | Some(VoiceState::Stopping) => {
+                self.send(Cmd::Stop { id, fade_frames })?;
+                if let Some(v) = self.voices.get_mut(&id) {
+                    v.state = VoiceState::Stopping;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn drain_events(&mut self) {
+        while let Some(ev) = self.ctl.events.pop() {
+            match ev.reason {
+                EndReason::Finished => self.stats.finished += 1,
+                EndReason::Stopped => self.stats.stopped += 1,
+                EndReason::Stolen => self.stats.stolen += 1,
+                EndReason::Rejected => self.stats.rejected += 1,
+            }
+            self.voices.remove(&ev.id);
+            // ev.sound (Arc) drops here, on the main thread
+        }
+    }
+
+    fn poll_loading(&mut self, assets: Option<&mut Assets>) {
+        let loading: Vec<(String, AssetId)> =
+            self.bank.iter().filter_map(|(k, s)| if let Slot::Loading(id) = s { Some((k.clone(), *id)) } else { None }).collect();
+        if let Some(assets) = assets {
+            for (key, id) in loading {
+                let slot = self.check_asset(&key, id, assets);
+                if let Slot::Failed(e) = &slot {
+                    self.warn(format!("sound '{key}' failed to load: {e}"));
+                }
+                self.bank.insert(key, slot);
+            }
+        }
+        // start pending voices whose sound is ready
+        let mut i = 0;
+        while i < self.pending.len() {
+            let p = &mut self.pending[i];
+            match self.bank.get(&p.key) {
+                Some(Slot::Ready(data)) => {
+                    let data = data.clone();
+                    let p = self.pending.remove(i);
+                    let looping = p.looping.unwrap_or(data.loop_hint);
+                    let started = self.ctl.shared.frames.load(Relaxed);
+                    match self.send(Cmd::Play { id: p.id, sound: data.clone(), params: VoiceParams { looping, ..p.params } }) {
+                        Ok(()) => {
+                            self.stats.played += 1;
+                            if let Some(v) = self.voices.get_mut(&p.id) {
+                                v.state = VoiceState::Playing;
+                                v.looping = looping;
+                                v.duration_s = Some(data.duration_s());
+                                v.started_frame = started;
+                            }
+                        }
+                        Err(_) => {
+                            self.voices.remove(&p.id);
+                        }
+                    }
+                }
+                Some(Slot::Loading(_)) => {
+                    if let Some(f) = p.frames_left.as_mut() {
+                        if *f == 0 {
+                            let p = self.pending.remove(i);
+                            self.voices.remove(&p.id);
+                            self.stats.emitter_dropped += 1;
+                            continue;
+                        }
+                        *f -= 1;
+                    }
+                    i += 1;
+                }
+                _ => {
+                    let p = self.pending.remove(i);
+                    self.voices.remove(&p.id);
+                    if p.frames_left.is_some() {
+                        self.stats.emitter_dropped += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Main-thread housekeeping, once per frame (the `audio.update` system).
+    pub fn frame(&mut self, assets: Option<&mut Assets>) {
+        self.frames_seen += 1;
+        self.poll_loading(assets);
+        if let Some(m) = self.local.as_mut() {
+            match self.virtual_clock {
+                Some(last) => {
+                    // `last` = time up to which audio has been rendered; whole frames only, so
+                    // very short frames accumulate instead of rounding to zero.
+                    let now = gv_core::perf::now();
+                    let last = last.max(now - 0.25);
+                    let rate = m.sample_rate() as f64;
+                    let frames = ((now - last).max(0.0) * rate) as usize;
+                    self.virtual_clock = Some(last + frames as f64 / rate);
+                    if frames > 0 {
+                        self.scratch.resize(frames * 2, 0.0);
+                        m.render(&mut self.scratch, 2);
+                    } else {
+                        m.process_commands();
+                    }
+                }
+                None => m.process_commands(),
+            }
+        }
+        self.drain_events();
+    }
+
+    fn elapsed_of(&self, v: &VoiceInfo) -> f64 {
+        if v.state == VoiceState::Pending {
+            return 0.0;
+        }
+        self.ctl.shared.frames.load(Relaxed).saturating_sub(v.started_frame) as f64 / self.rate() as f64
+    }
+}
+
+fn hint_of(e: &ApiError) -> String {
+    e.data.get("hint").and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+const SOUND_HINT: &str = "a sound is 'synth:<kind>?k=v' (audio.synths lists kinds and params) or an asset path '<package>:/<path>.wav|.ogg|.qoa'; audio.sounds lists loaded sounds";
+
+// ------------------------------------------------------------------- engine-facing functions
+
+/// Take the mixer to hand it to an audio device (`gv_platform::audio::AudioDevice::start`).
+/// None if it is already attached or the plugin is missing. Follow with [`set_output`].
+pub fn take_mixer(app: &mut App) -> Option<MixerHandle> {
+    let mut rt = app.world.runtime_mut::<AudioRuntime>()?;
+    let m = rt.local.take()?;
+    rt.virtual_clock = None;
+    rt.output.backend = "attached".into();
+    Some(m)
+}
+
+/// Record the device the mixer now renders for (its real sample rate, channels, backend).
+pub fn set_output(app: &mut App, info: OutputInfo) {
+    if let Some(mut rt) = app.world.runtime_mut::<AudioRuntime>() {
+        rt.ctl.shared.sample_rate.store(info.sample_rate.max(1), Relaxed);
+        rt.output = info;
+    }
+}
+
+/// Web: the AudioContext is suspended until a user gesture.
+pub fn set_suspended(app: &mut App, suspended: bool) {
+    if let Some(mut rt) = app.world.runtime_mut::<AudioRuntime>() {
+        rt.output.suspended = suspended;
+    }
+}
+
+/// The device is gone: start a fresh in-process mixer (playing voices are dropped).
+pub fn detach_output(app: &mut App) {
+    if let Some(mut rt) = app.world.runtime_mut::<AudioRuntime>() {
+        let rate = rt.rate();
+        let (ctl, local) = mixer::channel(rate);
+        rt.ctl = ctl;
+        rt.local = Some(local);
+        rt.voices.retain(|_, v| v.state == VoiceState::Pending);
+        rt.output = OutputInfo { backend: "none".into(), sample_rate: rate, channels: 2, suspended: false };
+        let gains = rt.bus_gain;
+        for b in Bus::ALL {
+            let _ = rt.send(Cmd::BusGain { bus: b, gain: gains[b.index()] });
+        }
+    }
+}
+
+/// Without a device: advance voices on the real-time clock (no sound) instead of only through
+/// `audio.render_offline`. Ignored while a device owns the mixer.
+pub fn set_virtual_output(app: &mut App, on: bool) {
+    if let Some(mut rt) = app.world.runtime_mut::<AudioRuntime>() {
+        if rt.local.is_none() {
+            return;
+        }
+        rt.virtual_clock = on.then(gv_core::perf::now);
+        rt.output.backend = if on { "virtual" } else { "none" }.into();
+    }
+}
+
+/// Register an in-memory sound under `key` (procedural game sounds, tests). Replaces any
+/// previous sound with that key (voices already playing keep the old data).
+pub fn insert_sound(app: &mut App, key: &str, data: SoundData) -> Result<(), String> {
+    let mut rt = app.world.runtime_mut::<AudioRuntime>().ok_or("AudioPlugin is not installed")?;
+    let key = AudioRuntime::key_of(key).map_err(|e| e.message)?;
+    rt.bank.insert(key, Slot::Ready(Arc::new(data)));
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------- systems
+
+fn jitter(tick: u64, entity: gv_core::Entity, name: &str) -> f32 {
+    let mut b = Vec::with_capacity(16 + name.len());
+    b.extend_from_slice(&tick.to_le_bytes());
+    b.extend_from_slice(&entity.to_bits().to_le_bytes());
+    b.extend_from_slice(name.as_bytes());
+    let h = gv_core::snapshot::fnv1a(&b);
+    ((h >> 40) as u32) as f32 / 16_777_216.0 * 2.0 - 1.0
+}
+
+struct EmitReq {
+    entity: gv_core::Entity,
+    volume: f32,
+    pan: f32,
+    pitch: f32,
+}
+
+/// PostTick: turn this tick's signals into plays. Reads the world, writes only [`AudioRuntime`].
+fn emitter_system(app: &mut App) {
+    if !app.world.has_runtime::<AudioRuntime>() {
+        return;
+    }
+    let tick = app.world.tick;
+    let mut reqs: BTreeMap<(String, Bus), EmitReq> = BTreeMap::new();
+    let mut merged = 0u64;
+    let mut warnings: Vec<String> = Vec::new();
+    {
+        let signals = app.events::<Signal>();
+        if signals.is_empty() {
+            return;
+        }
+        let emitters = app.world.store::<Emitter>();
+        if emitters.is_empty() {
+            return;
+        }
+        let listener = {
+            let ls = app.world.store::<Listener>();
+            ls.iter().find_map(|(e, l)| app.world.get::<Transform2D>(e).map(|t| (l.clone(), t.pos)))
+        };
+        for sig in signals.iter() {
+            let Some(em) = emitters.get(sig.entity) else { continue };
+            let Some(sound) = em.sounds.get(sig.name.as_ref()).or_else(|| em.sounds.get("*")) else { continue };
+            let mut volume = if em.volume.is_finite() { em.volume.clamp(0.0, 4.0) } else { 1.0 };
+            if let Some(ptr) = &em.volume_from {
+                match sig.data.pointer(ptr).and_then(Value::as_f64) {
+                    Some(x) => volume *= ((x.abs() as f32) * em.volume_scale).clamp(0.0, 1.0),
+                    None => warnings.push(format!(
+                        "audio.Emitter on {}: volume_from '{ptr}' is not a number in signal '{}' data {} (playing at base volume)",
+                        sig.entity, sig.name, sig.data
+                    )),
+                }
+            }
+            let mut pan = 0.0;
+            if em.spatial
+                && let Some((l, at)) = &listener
+                && let Some(t) = app.world.get::<Transform2D>(sig.entity)
+            {
+                let (g, p) = spatialize(l, *at, t.pos);
+                volume *= g;
+                pan = p;
+            }
+            if volume.is_nan() || volume <= 0.0 || volume < em.min_volume.max(0.0) {
+                continue;
+            }
+            let mut pitch = if em.pitch.is_finite() { em.pitch.clamp(0.05, 8.0) } else { 1.0 };
+            if em.pitch_jitter > 0.0 {
+                pitch *= 1.0 + em.pitch_jitter.min(0.5) * jitter(tick, sig.entity, &sig.name);
+            }
+            let req = EmitReq { entity: sig.entity, volume, pan, pitch };
+            match reqs.entry((sound.clone(), em.bus)) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(req);
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    merged += 1;
+                    if req.volume > o.get().volume {
+                        o.insert(req);
+                    }
+                }
+            }
+        }
+    }
+    let Some(mut rt) = app.world.runtime_mut::<AudioRuntime>() else { return };
+    let mut assets = app.world.runtime_mut::<Assets>();
+    rt.stats.emitter_merged += merged;
+    for w in warnings {
+        rt.warn(w);
+    }
+    if rt.output.suspended {
+        rt.stats.emitter_dropped += reqs.len() as u64;
+        return;
+    }
+    for (i, ((sound, bus), r)) in reqs.into_iter().enumerate() {
+        if i >= MAX_EMITTER_PLAYS_PER_TICK {
+            rt.stats.emitter_dropped += 1;
+            continue;
+        }
+        let opts = PlayOpts { volume: r.volume, pan: r.pan, pitch: r.pitch, looping: Some(false), bus, entity: Some(r.entity) };
+        match rt.play(assets.as_deref_mut(), &sound, opts) {
+            Ok(_) => rt.stats.emitter_plays += 1,
+            Err(e) => {
+                rt.stats.emitter_dropped += 1;
+                rt.warn(format!("audio.Emitter on {}: cannot play '{sound}': {} ({})", r.entity, e.message, hint_of(&e)));
+            }
+        }
+    }
+}
+
+/// Frame: load/decode, start pending voices, advance an in-process mixer, collect ended voices.
+fn update_system(app: &mut App) {
+    let preload: Vec<String> = {
+        let Some(rt) = app.world.runtime::<AudioRuntime>() else { return };
+        if rt.frames_seen.is_multiple_of(60) {
+            let emitters = app.world.store::<Emitter>();
+            let mut refs = BTreeSet::new();
+            for (_, em) in emitters.iter() {
+                for s in em.sounds.values() {
+                    if !rt.bank.contains_key(s.as_str()) {
+                        refs.insert(s.clone());
+                    }
+                }
+            }
+            refs.into_iter().collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let Some(mut rt) = app.world.runtime_mut::<AudioRuntime>() else { return };
+    let mut assets = app.world.runtime_mut::<Assets>();
+    for s in preload {
+        if let Err(e) = rt.resolve(&s, assets.as_deref_mut()) {
+            rt.warn(format!("audio.Emitter sound '{s}': {} ({})", e.message, hint_of(&e)));
+            // remember the bad reference so it is not retried every second
+            rt.bank.insert(s, Slot::Failed(e.message));
+        }
+    }
+    rt.frame(assets.as_deref_mut());
+    let voices = rt.voices.len() as f64;
+    drop(rt);
+    drop(assets);
+    app.perf.gauge("audio.voices", voices);
+}
+
+// ----------------------------------------------------------------------------------------- API
+
+fn default_fade() -> f32 {
+    0.01
+}
+fn default_channels() -> u32 {
+    2
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlayParams {
+    /// Sound: `synth:<kind>?k=v` (see audio.synths) or an asset path like `core:/sfx/hit.ogg`
+    /// (WAV, Ogg Vorbis or QOA).
+    pub sound: String,
+    /// Linear gain 0..4 (default 1).
+    #[serde(default = "one")]
+    pub volume: f32,
+    /// Stereo balance -1 (left) .. 1 (right), default 0.
+    #[serde(default)]
+    pub pan: f32,
+    /// Playback rate 0.05..8 (2 = an octave up and twice as fast), default 1.
+    #[serde(default = "one")]
+    pub pitch: f32,
+    /// Loop until stopped. Default: the sound's own hint (synth:motor loops, others don't).
+    #[serde(default, rename = "loop")]
+    pub looping: Option<bool>,
+    /// Bus: sfx (default) | music | ui | master.
+    #[serde(default)]
+    pub bus: Bus,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StopParams {
+    /// Stop this voice (id from audio.play / audio.voices).
+    #[serde(default)]
+    pub voice: Option<u32>,
+    /// Stop every voice playing this sound.
+    #[serde(default)]
+    pub sound: Option<String>,
+    /// Stop every voice on this bus.
+    #[serde(default)]
+    pub bus: Option<Bus>,
+    /// Stop every voice.
+    #[serde(default)]
+    pub all: bool,
+    /// Fade-out time in seconds, 0..10 (default 0.01; 0 = cut).
+    #[serde(default = "default_fade")]
+    pub fade: f32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetVoiceParams {
+    /// Voice id from audio.play / audio.voices.
+    pub voice: u32,
+    /// New linear gain 0..4.
+    #[serde(default)]
+    pub volume: Option<f32>,
+    /// New balance -1..1.
+    #[serde(default)]
+    pub pan: Option<f32>,
+    /// New playback rate 0.05..8 (motor rpm, engine revs).
+    #[serde(default)]
+    pub pitch: Option<f32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetBusParams {
+    /// master | sfx | music | ui.
+    pub bus: Bus,
+    /// Linear gain 0..4 (smoothed over a few ms).
+    pub volume: f32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VoicesParams {
+    /// Only voices on this bus.
+    #[serde(default)]
+    pub bus: Option<Bus>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NoParams {}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoadParams {
+    /// Sound references to load/synthesize ahead of time (max 256).
+    pub sounds: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenderOfflineParams {
+    /// Seconds of audio to render, 0 < seconds ≤ 60. Advances every voice by that much.
+    pub seconds: f64,
+    /// Output channels 1 | 2 (default 2).
+    #[serde(default = "default_channels")]
+    pub channels: u32,
+    /// Change the mixer's sample rate first (8000..192000 Hz; default: keep, 48000 initially).
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    /// Include the audio as a base64 16-bit WAV (seconds ≤ 10).
+    #[serde(default)]
+    pub wav: bool,
+}
+
+/// Result of `audio.render_offline`.
+#[derive(Clone, Debug, Serialize)]
+pub struct RenderResult {
+    pub frames: usize,
+    pub sample_rate: u32,
+    pub channels: u32,
+    /// Max |sample| of the output (after the limiter, ≤ 1).
+    pub peak: f32,
+    pub rms: f64,
+    /// Samples whose mix exceeded 1.0 before the limiter.
+    pub clipped: u64,
+    /// FNV-1a of the f32 output bits (deterministic: identical natively and in wasm).
+    pub hash: String,
+    pub voices_before: usize,
+    pub voices_after: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wav_base64: Option<String>,
+}
+
+fn check_range(name: &str, v: f32, lo: f32, hi: f32) -> Result<f32, ApiError> {
+    if v.is_finite() && (lo..=hi).contains(&v) {
+        Ok(v)
+    } else {
+        Err(ApiError::invalid(format!("{name} = {v} is out of range {lo}..{hi}")).hint(format!("pass {name} between {lo} and {hi}")))
+    }
+}
+
+fn runtime(app: &App) -> Result<std::cell::RefMut<'_, AudioRuntime>, ApiError> {
+    app.world.runtime_mut::<AudioRuntime>().ok_or_else(|| ApiError::internal("AudioRuntime missing").hint("add gv_audio::AudioPlugin"))
+}
+
+fn sound_entry(key: &str, slot: &Slot) -> Value {
+    match slot {
+        Slot::Ready(d) => {
+            json!({"sound": key, "state": "ready", "channels": d.channels, "sample_rate": d.rate, "duration_s": d.duration_s(), "bytes": d.bytes(), "loop": d.loop_hint})
+        }
+        Slot::Loading(_) => json!({"sound": key, "state": "loading"}),
+        Slot::Failed(e) => json!({"sound": key, "state": "failed", "error": e}),
+    }
+}
+
+/// Render `seconds` from the in-process mixer (the `audio.render_offline` implementation).
+pub fn render_offline(app: &mut App, p: RenderOfflineParams) -> Result<RenderResult, ApiError> {
+    let mut rt = runtime(app)?;
+    let rt = &mut *rt;
+    if !(p.seconds.is_finite() && p.seconds > 0.0 && p.seconds <= 60.0) {
+        return Err(ApiError::invalid(format!("seconds = {} must be in (0, 60]", p.seconds))
+            .hint("render at most 60 s per call; call again to continue"));
+    }
+    if !(1..=2).contains(&p.channels) {
+        return Err(ApiError::invalid(format!("channels = {} (1 or 2)", p.channels)).hint("use channels 1 (mono) or 2 (stereo)"));
+    }
+    if p.wav && p.seconds > 10.0 {
+        return Err(ApiError::invalid("wav output is limited to 10 s").hint("render ≤ 10 s with wav:true, or drop wav for stats only"));
+    }
+    if let Some(r) = p.sample_rate
+        && !(8000..=192_000).contains(&r)
+    {
+        return Err(ApiError::invalid(format!("sample_rate = {r} is out of range 8000..192000")).hint("typical rates: 44100, 48000"));
+    }
+    let backend = rt.output.backend.clone();
+    let Some(m) = rt.local.as_mut() else {
+        return Err(ApiError::bad_state(format!("the mixer is attached to the live audio device ({backend})"))
+            .hint("render_offline needs an unattached mixer: run with --mode=nogpu or --mode=headless, or --audio=off"));
+    };
+    if let Some(r) = p.sample_rate {
+        m.set_sample_rate(r);
+    }
+    let rate = m.sample_rate();
+    m.process_commands();
+    let voices_before = m.active_voices();
+    let ch = p.channels as usize;
+    let frames = (p.seconds * rate as f64).round() as usize;
+    let mut out = vec![0.0f32; frames * ch];
+    let clipped0 = rt.ctl.shared.clipped.load(Relaxed);
+    for chunk in out.chunks_mut(4096 * ch) {
+        m.render(chunk, ch);
+    }
+    let voices_after = m.active_voices();
+    let clipped = rt.ctl.shared.clipped.load(Relaxed) - clipped0;
+    let peak = out.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+    let rms = if out.is_empty() { 0.0 } else { (out.iter().map(|&x| x as f64 * x as f64).sum::<f64>() / out.len() as f64).sqrt() };
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for x in &out {
+        bytes.extend_from_slice(&x.to_bits().to_le_bytes());
+    }
+    let hash = gv_core::snapshot::hash_hex(gv_core::snapshot::fnv1a(&bytes));
+    let wav_base64 = p.wav.then(|| base64::engine::general_purpose::STANDARD.encode(sound::encode_wav16(ch as u16, rate, &out)));
+    rt.output.sample_rate = rate;
+    rt.drain_events();
+    Ok(RenderResult { frames, sample_rate: rate, channels: p.channels, peak, rms, clipped, hash, voices_before, voices_after, wav_base64 })
+}
+
+fn register_api(app: &mut App) {
+    app.api.add(
+        "audio.play",
+        spec("audio", "Play a sound (synth:<kind>?k=v or an asset path); returns the voice id")
+            .example(json!({"sound": "synth:clank?freq=300", "volume": 0.8, "pan": -0.3})),
+        |app, p: PlayParams| {
+            check_range("volume", p.volume, 0.0, 4.0)?;
+            check_range("pan", p.pan, -1.0, 1.0)?;
+            check_range("pitch", p.pitch, 0.05, 8.0)?;
+            let mut rt = runtime(app)?;
+            let mut assets = app.world.runtime_mut::<Assets>();
+            let opts = PlayOpts { volume: p.volume, pan: p.pan, pitch: p.pitch, looping: p.looping, bus: p.bus, entity: None };
+            rt.play(assets.as_deref_mut(), &p.sound, opts)
+        },
+    );
+    app.api.add(
+        "audio.stop",
+        spec("audio", "Stop voices: one voice, every voice of a sound, a bus, or all (with fade)")
+            .example(json!({"voice": 3, "fade": 0.1})),
+        |app, p: StopParams| {
+            let selectors = p.voice.is_some() as u8 + p.sound.is_some() as u8 + p.bus.is_some() as u8 + p.all as u8;
+            if selectors != 1 {
+                return Err(ApiError::invalid("give exactly one of voice | sound | bus | all:true")
+                    .hint("e.g. {\"voice\": 3} or {\"sound\": \"synth:motor\"} or {\"all\": true}"));
+            }
+            check_range("fade", p.fade, 0.0, 10.0)?;
+            let mut rt = runtime(app)?;
+            let mut stopped = Vec::new();
+            if let Some(id) = p.voice {
+                if !rt.stop_voice(id, p.fade)? {
+                    let ids: Vec<u32> = rt.voices.keys().copied().take(20).collect();
+                    return Err(ApiError::not_found("voice", id)
+                        .with("voices", json!(ids))
+                        .hint("audio.voices lists live voices; one-shot voices end by themselves"));
+                }
+                stopped.push(id);
+            } else {
+                let key = match &p.sound {
+                    Some(s) => Some(AudioRuntime::key_of(s)?),
+                    None => None,
+                };
+                let ids: Vec<u32> = rt
+                    .voices
+                    .values()
+                    .filter(|v| p.all || key.as_deref().is_some_and(|k| v.sound == k) || p.bus.is_some_and(|b| v.bus == b))
+                    .map(|v| v.voice)
+                    .collect();
+                for id in ids {
+                    if rt.stop_voice(id, p.fade)? {
+                        stopped.push(id);
+                    }
+                }
+            }
+            Ok(json!({ "stopped": stopped }))
+        },
+    );
+    app.api.add(
+        "audio.set_voice",
+        spec("audio", "Change a playing voice's volume / pan / pitch (smoothed)").example(json!({"voice": 3, "pitch": 1.5})),
+        |app, p: SetVoiceParams| {
+            if p.volume.is_none() && p.pan.is_none() && p.pitch.is_none() {
+                return Err(ApiError::invalid("nothing to change").hint("pass at least one of volume, pan, pitch"));
+            }
+            if let Some(v) = p.volume {
+                check_range("volume", v, 0.0, 4.0)?;
+            }
+            if let Some(v) = p.pan {
+                check_range("pan", v, -1.0, 1.0)?;
+            }
+            if let Some(v) = p.pitch {
+                check_range("pitch", v, 0.05, 8.0)?;
+            }
+            let mut rt = runtime(app)?;
+            let Some(state) = rt.voices.get(&p.voice).map(|v| v.state) else {
+                return Err(ApiError::not_found("voice", p.voice).hint("audio.voices lists live voices"));
+            };
+            if state == VoiceState::Pending {
+                if let Some(pe) = rt.pending.iter_mut().find(|x| x.id == p.voice) {
+                    pe.params.volume = p.volume.unwrap_or(pe.params.volume);
+                    pe.params.pan = p.pan.unwrap_or(pe.params.pan);
+                    pe.params.pitch = p.pitch.unwrap_or(pe.params.pitch);
+                }
+            } else {
+                rt.send(Cmd::Set { id: p.voice, volume: p.volume, pan: p.pan, pitch: p.pitch })?;
+            }
+            let v = rt.voices.get_mut(&p.voice).expect("checked above");
+            v.volume = p.volume.unwrap_or(v.volume);
+            v.pan = p.pan.unwrap_or(v.pan);
+            v.pitch = p.pitch.unwrap_or(v.pitch);
+            Ok(v.clone())
+        },
+    );
+    app.api.add(
+        "audio.voices",
+        spec("audio", "Live voices: id, sound, state, bus, volume/pan/pitch, loop, elapsed"),
+        |app, p: VoicesParams| {
+            let rt = runtime(app)?;
+            let voices: Vec<VoiceInfo> = rt
+                .voices
+                .values()
+                .filter(|v| p.bus.is_none_or(|b| v.bus == b))
+                .map(|v| VoiceInfo { elapsed_s: rt.elapsed_of(v), ..v.clone() })
+                .collect();
+            Ok(json!({"count": voices.len(), "max": MAX_VOICES, "voices": voices}))
+        },
+    );
+    app.api.add(
+        "audio.set_bus",
+        spec("audio", "Set a bus gain (master | sfx | music | ui)").example(json!({"bus": "music", "volume": 0.5})),
+        |app, p: SetBusParams| {
+            check_range("volume", p.volume, 0.0, 4.0)?;
+            let mut rt = runtime(app)?;
+            rt.send(Cmd::BusGain { bus: p.bus, gain: p.volume })?;
+            let previous = std::mem::replace(&mut rt.bus_gain[p.bus.index()], p.volume);
+            Ok(json!({"bus": p.bus, "volume": p.volume, "previous": previous}))
+        },
+    );
+    app.api.add(
+        "audio.status",
+        spec("audio", "Output device, bus gains, voice/sound counts, mixer load and counters"),
+        |app, _: NoParams| {
+            let rt = runtime(app)?;
+            let sh = &rt.ctl.shared;
+            let frames = sh.frames.load(Relaxed);
+            let render_s = sh.render_ns.load(Relaxed) as f64 * 1e-9;
+            let audio_s = frames as f64 / rt.rate() as f64;
+            let (mut ready, mut loading, mut failed, mut bytes) = (0, 0, 0, 0usize);
+            for s in rt.bank.values() {
+                match s {
+                    Slot::Ready(d) => {
+                        ready += 1;
+                        bytes += d.bytes();
+                    }
+                    Slot::Loading(_) => loading += 1,
+                    Slot::Failed(_) => failed += 1,
+                }
+            }
+            let buses: BTreeMap<&str, f32> = Bus::ALL.iter().map(|b| (b.name(), rt.bus_gain[b.index()])).collect();
+            Ok(json!({
+                "output": rt.output,
+                "mixer_rate": rt.rate(),
+                "buses": buses,
+                "voices": rt.voices.len(),
+                "pending": rt.pending.len(),
+                "max_voices": MAX_VOICES,
+                "sounds": {"ready": ready, "loading": loading, "failed": failed, "bytes": bytes},
+                "mixer": {
+                    "frames_rendered": frames,
+                    "seconds_rendered": audio_s,
+                    "active_voices": sh.active.load(Relaxed),
+                    "peak": f32::from_bits(sh.peak_bits.load(Relaxed)),
+                    "clipped": sh.clipped.load(Relaxed),
+                    "callbacks": sh.renders.load(Relaxed),
+                    "cpu_load": if audio_s > 0.0 { render_s / audio_s } else { 0.0 },
+                },
+                "stats": rt.stats,
+                "warnings": rt.warnings,
+            }))
+        },
+    );
+    app.api.add(
+        "audio.sounds",
+        spec("audio", "Sounds in the bank: ready / loading / failed, format, duration, bytes"),
+        |app, _: NoParams| {
+            let rt = runtime(app)?;
+            Ok(Value::Array(rt.bank.iter().map(|(k, s)| sound_entry(k, s)).collect()))
+        },
+    );
+    app.api.add(
+        "audio.synths",
+        spec("audio", "Procedural sound kinds and their parameters (for synth:<kind>?k=v)"),
+        |_app, _: NoParams| Ok(synth::describe()),
+    );
+    app.api.add(
+        "audio.load",
+        spec("audio", "Preload / synthesize sounds so the first play is instant")
+            .example(json!({"sounds": ["synth:click", "core:/sfx/hit.ogg"]})),
+        |app, p: LoadParams| {
+            if p.sounds.len() > 256 {
+                return Err(ApiError::invalid(format!("{} sounds (max 256 per call)", p.sounds.len())).hint("split into several calls"));
+            }
+            let mut rt = runtime(app)?;
+            let mut assets = app.world.runtime_mut::<Assets>();
+            let out: Vec<Value> = p
+                .sounds
+                .iter()
+                .map(|s| match rt.resolve(s, assets.as_deref_mut()) {
+                    Ok((k, slot)) => sound_entry(&k, &slot),
+                    Err(e) => json!({"sound": s, "state": "failed", "error": e.message, "hint": hint_of(&e)}),
+                })
+                .collect();
+            Ok(Value::Array(out))
+        },
+    );
+    app.api.add(
+        "audio.render_offline",
+        spec("audio", "Render N seconds from the unattached mixer (no device): stats, hash, optional WAV")
+            .control_only()
+            .example(json!({"seconds": 1.0})),
+        render_offline,
+    );
+}
+
+// ---------------------------------------------------------------------------------------- plugin
+
+/// Audio subsystem: components, runtime, systems, `audio.*` API.
 #[derive(Default)]
-pub struct MixerHandle;
-impl MixerHandle {
-    /// Fill interleaved `out` (len = frames × channels) with the next block. STUB: silence.
-    pub fn render(&mut self, out: &mut [f32], _channels: usize) {
-        out.fill(0.0);
+pub struct AudioPlugin {}
+
+impl Plugin for AudioPlugin {
+    fn name(&self) -> &'static str {
+        "audio"
+    }
+    fn build(&self, app: &mut App) {
+        app.world
+            .register::<Emitter>(
+                "Plays sounds when the entity receives signals: {sounds: {signal_name: sound}, volume, pitch, pitch_jitter, bus, spatial, volume_from, volume_scale, min_volume}. Never affects simulation.",
+            )
+            .register::<Listener>("Ears for spatial audio.Emitter sounds (needs core.Transform2D): range, inner, pan_width in metres.");
+        app.world.insert_runtime(AudioRuntime::new());
+        // Late in PostTick so signals sent by PostTick systems (script dispatch) are seen; event
+        // queues are cleared at i32::MAX.
+        app.add_system(Stage::PostTick, "audio.emitters", i32::MAX - 100, emitter_system);
+        // After assets.poll (-1000).
+        app.add_system(Stage::Frame, "audio.update", -900, update_system);
+        register_api(app);
     }
 }

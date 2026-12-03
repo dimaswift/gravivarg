@@ -1,0 +1,407 @@
+//! Engine configuration from command-line arguments (`--key=value`, `--key value`, `--flag`) and
+//! `GV_*` environment variables. On the web, URL query parameters arrive as arguments
+//! (`?mode=nogpu&ticks=600` → `--mode=nogpu --ticks=600`, see `gv_platform::web`).
+use gv_control::ControlConfig;
+use std::{fmt, path::PathBuf};
+
+/// How the engine runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    /// sokol_app window + GPU rendering + audio device (native and web).
+    Windowed,
+    /// No window; offscreen GPU rendering (screenshots) when available, else like `nogpu`.
+    Headless,
+    /// Pure simulation: no window, no GPU. Fastest; tests, CI and agents' logic work.
+    #[serde(rename = "nogpu")]
+    NoGpu,
+}
+
+impl RunMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            RunMode::Windowed => "windowed",
+            RunMode::Headless => "headless",
+            RunMode::NoGpu => "nogpu",
+        }
+    }
+    fn parse(s: &str) -> Option<RunMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "windowed" | "window" => Some(RunMode::Windowed),
+            "headless" => Some(RunMode::Headless),
+            "nogpu" | "no-gpu" | "no_gpu" => Some(RunMode::NoGpu),
+            _ => None,
+        }
+    }
+}
+
+/// Where audio goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioMode {
+    /// Open the audio device (sokol_audio). Falls back to `virtual` if it cannot start.
+    Device,
+    /// No device; voices advance on the real-time clock (silent).
+    Virtual,
+    /// No device and no clock: voices advance only through `audio.render_offline`.
+    Off,
+}
+
+impl AudioMode {
+    fn parse(s: &str) -> Option<AudioMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "device" | "on" | "true" | "1" => Some(AudioMode::Device),
+            "virtual" => Some(AudioMode::Virtual),
+            "off" | "false" | "0" | "none" => Some(AudioMode::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Everything `gv_engine::run` needs. `Default` = windowed, 1280×720, packages from `packages/`.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    /// Directories containing package folders (`--packages=a,b`; env `GV_PACKAGES`).
+    pub package_roots: Vec<PathBuf>,
+    /// Simulation RNG seed (`--seed`; env `GV_SEED`).
+    pub seed: u64,
+    /// `--mode=windowed|headless|nogpu` (env `GV_MODE`).
+    pub mode: RunMode,
+    /// `--ticks=N`: exit once the simulation reaches tick N. In headless/nogpu the ticks run as
+    /// fast as possible; windowed runs them in real time.
+    pub ticks: Option<u64>,
+    /// `--print-hash`: print `{"tick":N,"hash":"…"}` on stdout at exit.
+    pub print_hash: bool,
+    /// `--scene=<asset path>`: loaded through `scene.load` after startup.
+    pub scene: Option<String>,
+    /// `--control=<ws url>`, `--control-token=<t>` (env `GV_CONTROL_URL` / `GV_CONTROL_TOKEN`).
+    pub control: ControlConfig,
+    /// Window / offscreen size in pixels (`--width`, `--height`).
+    pub width: u32,
+    pub height: u32,
+    /// `--screenshot=<file.png>`: render one frame at exit and save it (needs a GPU).
+    pub screenshot: Option<PathBuf>,
+    /// `--exit-after=<seconds>` of real time.
+    pub exit_after: Option<f64>,
+    /// `--timescale=<x>` (0..64).
+    pub timescale: f64,
+    /// `--paused`: start paused (agents step with `sim.step`).
+    pub paused: bool,
+    /// `--audio=device|virtual|off`; None = device when windowed, virtual otherwise.
+    pub audio: Option<AudioMode>,
+    /// `--title=<text>`.
+    pub title: String,
+    /// `--fullscreen`.
+    pub fullscreen: bool,
+    /// `--msaa=<1|2|4|8>` window sample count.
+    pub msaa: u32,
+    /// `--log=error|warn|info|debug|trace|off`: stderr echo level (env `GV_LOG`).
+    pub log: Option<String>,
+    /// The arguments this config was parsed from.
+    pub args: Vec<String>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig {
+            package_roots: vec![PathBuf::from("packages")],
+            seed: 0,
+            mode: RunMode::Windowed,
+            ticks: None,
+            print_hash: false,
+            scene: None,
+            control: ControlConfig { url: None, token: None, client_name: default_client_name() },
+            width: 1280,
+            height: 720,
+            screenshot: None,
+            exit_after: None,
+            timescale: 1.0,
+            paused: false,
+            audio: None,
+            title: "gravivarg".into(),
+            fullscreen: false,
+            msaa: 4,
+            log: None,
+            args: Vec::new(),
+        }
+    }
+}
+
+fn default_client_name() -> String {
+    if cfg!(target_os = "emscripten") { "gravivarg-web".into() } else { "gravivarg-native".into() }
+}
+
+/// Bad arguments, or `--help` (then `help` is true and `message` is the usage text).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfigError {
+    pub message: String,
+    pub help: bool,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.help { f.write_str(&self.message) } else { write!(f, "{}\n(run with --help for all options)", self.message) }
+    }
+}
+impl std::error::Error for ConfigError {}
+
+struct Opt {
+    name: &'static str,
+    value: Option<&'static str>,
+    doc: &'static str,
+}
+
+const OPTS: &[Opt] = &[
+    Opt { name: "mode", value: Some("windowed|headless|nogpu"), doc: "run mode (default windowed; env GV_MODE)" },
+    Opt { name: "ticks", value: Some("N"), doc: "exit when the simulation reaches tick N (fast in headless/nogpu)" },
+    Opt { name: "print-hash", value: None, doc: "print {\"tick\":N,\"hash\":\"…\"} on stdout at exit" },
+    Opt { name: "seed", value: Some("N"), doc: "simulation RNG seed (default 0; env GV_SEED)" },
+    Opt { name: "scene", value: Some("PATH"), doc: "scene asset to load after startup (scene.load)" },
+    Opt { name: "packages", value: Some("DIR[,DIR…]"), doc: "package roots (default packages; env GV_PACKAGES)" },
+    Opt { name: "control", value: Some("URL"), doc: "agent bridge websocket, e.g. ws://127.0.0.1:47800/engine (env GV_CONTROL_URL)" },
+    Opt { name: "control-token", value: Some("TOKEN"), doc: "agent bridge token (env GV_CONTROL_TOKEN)" },
+    Opt { name: "width", value: Some("PX"), doc: "window / offscreen width (default 1280)" },
+    Opt { name: "height", value: Some("PX"), doc: "window / offscreen height (default 720)" },
+    Opt { name: "screenshot", value: Some("FILE.png"), doc: "render one frame at exit and save it (needs a GPU)" },
+    Opt { name: "exit-after", value: Some("SECONDS"), doc: "quit after this much real time" },
+    Opt { name: "timescale", value: Some("X"), doc: "simulation speed multiplier (default 1)" },
+    Opt { name: "paused", value: None, doc: "start paused (step with sim.step)" },
+    Opt { name: "audio", value: Some("device|virtual|off"), doc: "audio output (default device when windowed, else virtual)" },
+    Opt { name: "title", value: Some("TEXT"), doc: "window title" },
+    Opt { name: "fullscreen", value: None, doc: "start fullscreen" },
+    Opt { name: "msaa", value: Some("1|2|4|8"), doc: "window MSAA sample count (default 4)" },
+    Opt { name: "log", value: Some("LEVEL|off"), doc: "stderr log echo: error|warn|info|debug|trace|off (env GV_LOG)" },
+    Opt { name: "help", value: None, doc: "this text" },
+];
+
+/// Usage text for `--help`.
+pub fn usage() -> String {
+    let mut s = String::from("gravivarg engine options (also as URL params on the web: ?mode=nogpu&ticks=600):\n");
+    for o in OPTS {
+        let flag = match o.value {
+            Some(v) => format!("--{}={v}", o.name),
+            None => format!("--{}", o.name),
+        };
+        s.push_str(&format!("  {flag:<34} {}\n", o.doc));
+    }
+    s
+}
+
+fn bad(msg: impl Into<String>) -> ConfigError {
+    ConfigError { message: msg.into(), help: false }
+}
+
+fn num<T: std::str::FromStr>(key: &str, v: &str) -> Result<T, ConfigError> {
+    v.trim().parse::<T>().map_err(|_| bad(format!("--{key}: '{v}' is not a valid number")))
+}
+
+impl EngineConfig {
+    /// Parse arguments (without the program name), with `GV_*` environment variables as defaults.
+    pub fn from_args(args: &[String]) -> Result<EngineConfig, ConfigError> {
+        Self::from_args_and_env(args, &|k| std::env::var(k).ok())
+    }
+
+    /// Arguments of this process (`gv_platform::web::args`: argv + the page URL query on web).
+    pub fn from_env() -> Result<EngineConfig, ConfigError> {
+        Self::from_args(&gv_platform::web::args())
+    }
+
+    /// [`EngineConfig::from_args`] with an explicit environment lookup (tests).
+    pub fn from_args_and_env(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<EngineConfig, ConfigError> {
+        let mut cfg = EngineConfig::default();
+        // environment first, arguments override
+        let mut pairs: Vec<(String, Option<String>, &'static str)> = Vec::new();
+        for (var, key) in [("GV_MODE", "mode"), ("GV_SEED", "seed"), ("GV_PACKAGES", "packages"), ("GV_LOG", "log")] {
+            if let Some(v) = env(var).filter(|v| !v.trim().is_empty()) {
+                pairs.push((key.to_string(), Some(v), "env"));
+            }
+        }
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].trim();
+            i += 1;
+            if a.is_empty() {
+                continue;
+            }
+            if a == "-h" || a == "--help" || a == "-help" {
+                return Err(ConfigError { message: usage(), help: true });
+            }
+            let Some(body) = a.strip_prefix("--") else {
+                return Err(bad(format!("unexpected argument '{a}' (options look like --key=value)")));
+            };
+            let (key, value) = match body.split_once('=') {
+                Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                None => (body.to_string(), None),
+            };
+            let key = key.replace('_', "-").to_ascii_lowercase();
+            let Some(opt) = OPTS.iter().find(|o| o.name == key) else {
+                let similar = gv_core::registry::similar(&key, OPTS.iter().map(|o| o.name));
+                let hint = if similar.is_empty() { String::new() } else { format!(" (did you mean --{}?)", similar.join(", --")) };
+                return Err(bad(format!("unknown option --{key}{hint}")));
+            };
+            let value = match (opt.value, value) {
+                (Some(_), Some(v)) => Some(v),
+                (Some(_), None) => match args.get(i) {
+                    Some(next) if !next.starts_with("--") => {
+                        i += 1;
+                        Some(next.clone())
+                    }
+                    _ => return Err(bad(format!("--{key} needs a value: --{key}={}", opt.value.unwrap_or("VALUE")))),
+                },
+                // flags accept =true/=false (URL params like ?paused=1)
+                (None, Some(v)) => match v.trim().to_ascii_lowercase().as_str() {
+                    "" | "1" | "true" | "yes" | "on" => None,
+                    "0" | "false" | "no" | "off" => Some("false".to_string()),
+                    _ => return Err(bad(format!("--{key} is a flag; use --{key} or --{key}=false"))),
+                },
+                (None, None) => None,
+            };
+            pairs.push((key, value, "arg"));
+        }
+        let mut control_args: Vec<String> = Vec::new();
+        for (key, value, _src) in pairs {
+            let v = value.clone().unwrap_or_default();
+            let flag_on = value.as_deref() != Some("false");
+            match key.as_str() {
+                "mode" => {
+                    cfg.mode = RunMode::parse(&v).ok_or_else(|| bad(format!("--mode: '{v}' (expected windowed, headless or nogpu)")))?
+                }
+                "ticks" => cfg.ticks = Some(num(&key, &v)?),
+                "print-hash" => cfg.print_hash = flag_on,
+                "seed" => cfg.seed = num(&key, &v)?,
+                "scene" => cfg.scene = Some(v).filter(|s| !s.trim().is_empty()),
+                "packages" => {
+                    cfg.package_roots = v.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+                }
+                "control" => control_args.push(format!("--control={v}")),
+                "control-token" => control_args.push(format!("--control-token={v}")),
+                "width" | "height" => {
+                    let px: u32 = num(&key, &v)?;
+                    if !(16..=16384).contains(&px) {
+                        return Err(bad(format!("--{key}={px} is out of range 16..16384")));
+                    }
+                    if key == "width" {
+                        cfg.width = px;
+                    } else {
+                        cfg.height = px;
+                    }
+                }
+                "screenshot" => cfg.screenshot = Some(PathBuf::from(v)),
+                "exit-after" => {
+                    let s: f64 = num(&key, &v)?;
+                    if !(s.is_finite() && s >= 0.0) {
+                        return Err(bad(format!("--exit-after={v}: expected seconds ≥ 0")));
+                    }
+                    cfg.exit_after = Some(s);
+                }
+                "timescale" => {
+                    let t: f64 = num(&key, &v)?;
+                    if !(t.is_finite() && (0.0..=64.0).contains(&t)) {
+                        return Err(bad(format!("--timescale={v}: expected 0..64")));
+                    }
+                    cfg.timescale = t;
+                }
+                "paused" => cfg.paused = flag_on,
+                "audio" => {
+                    cfg.audio = Some(AudioMode::parse(&v).ok_or_else(|| bad(format!("--audio: '{v}' (expected device, virtual or off)")))?)
+                }
+                "title" => cfg.title = v,
+                "fullscreen" => cfg.fullscreen = flag_on,
+                "msaa" => {
+                    let n: u32 = num(&key, &v)?;
+                    if ![1, 2, 4, 8].contains(&n) {
+                        return Err(bad(format!("--msaa={n}: expected 1, 2, 4 or 8")));
+                    }
+                    cfg.msaa = n;
+                }
+                "log" => {
+                    let l = v.trim().to_ascii_lowercase();
+                    if l != "off" && gv_core::log::parse_level(&l).is_none() {
+                        return Err(bad(format!("--log={v}: expected error, warn, info, debug, trace or off")));
+                    }
+                    cfg.log = Some(l);
+                }
+                _ => {}
+            }
+        }
+        // gv_control reads --control/--control-token, then GV_CONTROL_URL / GV_CONTROL_TOKEN
+        cfg.control = ControlConfig::from_env_and_args(&control_args);
+        cfg.control.client_name = default_client_name();
+        cfg.args = args.to_vec();
+        Ok(cfg)
+    }
+
+    /// Effective audio mode (explicit, else device when windowed, virtual otherwise).
+    pub fn audio_mode(&self) -> AudioMode {
+        self.audio.unwrap_or(if self.mode == RunMode::Windowed { AudioMode::Device } else { AudioMode::Virtual })
+    }
+
+    /// Headless/nogpu with `--ticks`: run ticks as fast as possible instead of in real time.
+    pub fn fast(&self) -> bool {
+        self.mode != RunMode::Windowed && self.ticks.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<EngineConfig, ConfigError> {
+        let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        EngineConfig::from_args_and_env(&a, &|_| None)
+    }
+
+    #[test]
+    fn parses_all_forms() {
+        let c = parse(&["--mode=nogpu", "--ticks", "600", "--print-hash", "--seed=7", "--width=640", "--paused=1", "--audio=off"]).unwrap();
+        assert_eq!(c.mode, RunMode::NoGpu);
+        assert_eq!(c.ticks, Some(600));
+        assert!(c.print_hash && c.paused && c.fast());
+        assert_eq!((c.seed, c.width, c.height), (7, 640, 720));
+        assert_eq!(c.audio_mode(), AudioMode::Off);
+        let c = parse(&["--packages=a, b;c", "--print_hash=false", "--exit-after=2.5", "--scene=core:/s.scene.json"]).unwrap();
+        assert_eq!(c.package_roots, vec![PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c")]);
+        assert!(!c.print_hash);
+        assert_eq!(c.exit_after, Some(2.5));
+        assert_eq!(c.scene.as_deref(), Some("core:/s.scene.json"));
+        assert_eq!(c.mode, RunMode::Windowed);
+        assert_eq!(c.audio_mode(), AudioMode::Device);
+        assert!(!c.fast());
+    }
+
+    #[test]
+    fn errors_are_helpful() {
+        let e = parse(&["--tick=5"]).unwrap_err();
+        assert!(e.message.contains("did you mean --ticks"), "{e}");
+        assert!(parse(&["--mode=gpu"]).unwrap_err().message.contains("windowed"));
+        assert!(parse(&["--ticks=abc"]).unwrap_err().message.contains("not a valid number"));
+        assert!(parse(&["--ticks"]).unwrap_err().message.contains("needs a value"));
+        assert!(parse(&["nogpu"]).unwrap_err().message.contains("unexpected argument"));
+        assert!(parse(&["--paused=maybe"]).is_err());
+        assert!(parse(&["--width=3"]).is_err());
+        assert!(parse(&["--timescale=-1"]).is_err());
+        assert!(parse(&["--log=loud"]).is_err());
+        let h = parse(&["--help"]).unwrap_err();
+        assert!(h.help && h.message.contains("--mode="));
+    }
+
+    #[test]
+    fn env_defaults_and_args_override() {
+        let env = |k: &str| match k {
+            "GV_MODE" => Some("headless".to_string()),
+            "GV_SEED" => Some("9".to_string()),
+            _ => None,
+        };
+        let c = EngineConfig::from_args_and_env(&[], &env).unwrap();
+        assert_eq!((c.mode, c.seed), (RunMode::Headless, 9));
+        let c = EngineConfig::from_args_and_env(&["--mode=nogpu".to_string()], &env).unwrap();
+        assert_eq!((c.mode, c.seed), (RunMode::NoGpu, 9));
+    }
+
+    #[test]
+    fn control_args_reach_control_config() {
+        let c = parse(&["--control=ws://127.0.0.1:1/engine", "--control-token", "abc"]).unwrap();
+        assert_eq!(c.control.url.as_deref(), Some("ws://127.0.0.1:1/engine"));
+        assert_eq!(c.control.token.as_deref(), Some("abc"));
+    }
+}
