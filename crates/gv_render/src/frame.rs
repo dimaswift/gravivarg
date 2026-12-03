@@ -295,7 +295,24 @@ pub struct FrameStats {
     pub missing: Vec<MissingMesh>,
     /// Material keys that failed to parse (they draw the magenta fallback).
     pub material_errors: Vec<String>,
+    /// Live `render.draw` lines and texts (bounded by `MAX_DEBUG_LINES` / `MAX_DEBUG_TEXTS`).
+    pub debug_lines: usize,
+    pub debug_texts: usize,
+    /// What the mesh resolver caches (generated primitives are evicted when unused).
+    pub mesh_cache: MeshCacheStats,
     pub extract_ms: f64,
+}
+
+/// What the extraction's mesh resolver holds (`render.stats` → `stats.mesh_cache`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct MeshCacheStats {
+    /// Paths with a cached lookup (ok or failed).
+    pub paths: usize,
+    /// Parametric primitives generated and currently held in `Assets`.
+    pub generated: usize,
+    pub generated_bytes: usize,
+    /// Cooked meshes decoded from bytes.
+    pub decoded: usize,
 }
 
 /// Everything gv_gfx needs for one frame. Stored as a runtime resource by extraction.

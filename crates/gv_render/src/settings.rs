@@ -99,10 +99,59 @@ pub struct RendererStatus {
     /// Meshes resident on the GPU.
     pub gpu_meshes: usize,
     pub gpu_mesh_bytes: usize,
+    /// Meshes whose GPU upload failed; the `gpu_failed_transient` ones (buffer pool or GPU memory
+    /// exhausted) are retried after 60 frames or as soon as unused meshes are evicted.
+    pub gpu_failed_meshes: usize,
+    pub gpu_failed_transient: usize,
+    /// Bytes of the per-frame stream buffers (instances, debug lines; they shrink again after a
+    /// burst) and of the offscreen render targets held between frames.
+    pub gpu_stream_bytes: usize,
+    pub gpu_target_bytes: usize,
     /// CPU time of the last render call (ms), excluding readback.
     pub render_ms: f64,
     /// Last readback + PNG encode (ms).
     pub screenshot_ms: f64,
+    /// Why the last per-frame render failed (None once one succeeds). Screenshots are still
+    /// rendered on demand at their own size.
+    pub error: Option<String>,
+    /// The GPU context is lost (WebGL: GPU driver reset, too many contexts, tab backgrounded on
+    /// mobile). Nothing is drawn and `render.screenshot` fails until the browser restores the
+    /// context; the renderer then recreates its GPU resources by itself.
+    pub context_lost: bool,
+    /// Context losses seen since startup.
+    pub context_losses: u32,
+}
+
+/// Largest screenshot edge in pixels. The browser gets 4096: the wasm heap (2 GB at most) never
+/// shrinks, and one 8192² capture needs ~0.6 GB of it.
+pub const MAX_SCREENSHOT_SIZE: u32 = if cfg!(target_os = "emscripten") { 4096 } else { 8192 };
+/// Pixels of `render.screenshot` requests that may wait for a render at once (two max-size
+/// shots); more are refused with a hint instead of exhausting memory.
+pub const MAX_PENDING_SCREENSHOT_PIXELS: u64 = 2 * (MAX_SCREENSHOT_SIZE as u64) * (MAX_SCREENSHOT_SIZE as u64);
+/// `render.screenshot` requests that may wait at once.
+pub const MAX_PENDING_SCREENSHOTS: usize = 64;
+/// Largest PNG returned inline (base64 in `data`, ~4/3 of this): bigger replies would exceed
+/// what JSON-RPC links carry in one message (gv-mcp's WebSocket frame limit is 16 MiB). Larger
+/// shots need a `path` (native).
+pub const MAX_INLINE_SCREENSHOT_BYTES: usize = 8 << 20;
+
+/// Pixel size a screenshot request renders at: the requested size; one dimension given keeps
+/// the aspect of the last rendered target; neither = that target's size (else 1280×720). Never
+/// larger than [`MAX_SCREENSHOT_SIZE`].
+pub fn screenshot_size(status: Option<&RendererStatus>, w: Option<u32>, h: Option<u32>) -> (u32, u32) {
+    let (sw, sh) = status.map_or((0, 0), |s| (s.width, s.height));
+    let (dw, dh) = if sw > 0 && sh > 0 { (sw, sh) } else { (1280, 720) };
+    let aspect = dw as f64 / dh as f64;
+    let clamp = |v: f64| (v.round() as u32).clamp(16, MAX_SCREENSHOT_SIZE);
+    match (w, h) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, clamp(w as f64 / aspect)),
+        (None, Some(h)) => (clamp(h as f64 * aspect), h),
+        (None, None) => {
+            let s = (MAX_SCREENSHOT_SIZE as f64 / dw.max(dh) as f64).min(1.0);
+            (clamp(dw as f64 * s), clamp(dh as f64 * s))
+        }
+    }
 }
 
 /// One queued `render.screenshot` request.
@@ -152,20 +201,40 @@ pub fn yellow() -> [f32; 4] {
     [1.0, 0.85, 0.2, 1.0]
 }
 
-/// Persistent debug items with an expiry (seconds of real time; not simulation).
+/// Live debug lines at most (each is extracted and uploaded every frame).
+pub const MAX_DEBUG_LINES: usize = 262_144;
+/// Live debug texts at most.
+pub const MAX_DEBUG_TEXTS: usize = 4096;
+
+/// Persistent debug items with an expiry (seconds of real time; not simulation). Bounded by
+/// [`MAX_DEBUG_LINES`] / [`MAX_DEBUG_TEXTS`]: items beyond are dropped (and counted).
 #[derive(Default, Debug)]
 pub struct DebugDraw {
     pub lines: Vec<(DebugLine, f64)>,
     pub texts: Vec<(DebugText, f64)>,
+    /// Items refused because the limit was reached.
+    pub dropped: u64,
 }
 
 impl DebugDraw {
-    /// Add a line that lives for `seconds` (0 = one extracted frame).
-    pub fn line(&mut self, l: DebugLine, seconds: f64) {
+    /// Add a line that lives for `seconds` (0 = one extracted frame). False (dropped) when
+    /// [`MAX_DEBUG_LINES`] are live.
+    pub fn line(&mut self, l: DebugLine, seconds: f64) -> bool {
+        if self.lines.len() >= MAX_DEBUG_LINES {
+            self.dropped += 1;
+            return false;
+        }
         self.lines.push((l, gv_core::perf::now() + seconds.max(0.0)));
+        true
     }
-    pub fn text(&mut self, t: DebugText, seconds: f64) {
+    /// Add a text; false (dropped) when [`MAX_DEBUG_TEXTS`] are live.
+    pub fn text(&mut self, t: DebugText, seconds: f64) -> bool {
+        if self.texts.len() >= MAX_DEBUG_TEXTS {
+            self.dropped += 1;
+            return false;
+        }
         self.texts.push((t, gv_core::perf::now() + seconds.max(0.0)));
+        true
     }
     pub fn clear(&mut self) {
         self.lines.clear();

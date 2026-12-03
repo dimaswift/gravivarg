@@ -11,7 +11,7 @@
 //  * Page shell hooks are optional `Module.gv*` callbacks (web/index.html defines them), so
 //    the same build also runs under node (tests, nogpu) where there is no document.
 addToLibrary({
-  $GVPlatform: { visible: true, hooked: false },
+  $GVPlatform: { visible: true, hooked: false, dpr: 1 },
 
   gv_platform_init__deps: ['$GVPlatform', 'gv_platform_on_visibility'],
   gv_platform_init: () => {
@@ -24,6 +24,28 @@ addToLibrary({
       GVPlatform.visible = v;
       try { _gv_platform_on_visibility(v ? 1 : 0); } catch (e) { console.error('gv_platform_on_visibility:', e); }
     });
+    // sokol_app recomputes the canvas backing size and dpi_scale only on window 'resize'. A
+    // devicePixelRatio change alone (window moved to another monitor, browser zoom that keeps
+    // the CSS size) fires no resize, so turn it into one. Browsers report it through a
+    // matchMedia query on the current resolution (re-armed after every change, since it only
+    // matches the old ratio); some (headless Chrome's device emulation) never fire that, so a
+    // cheap poll backs it up.
+    if (typeof window != 'undefined') {
+      GVPlatform.dpr = window.devicePixelRatio || 1;
+      const check = () => {
+        const d = window.devicePixelRatio || 1;
+        if (d == GVPlatform.dpr) return;
+        GVPlatform.dpr = d;
+        window.dispatchEvent(new Event('resize'));
+      };
+      const arm = () => {
+        if (typeof matchMedia != 'function') return;
+        const mq = matchMedia(`(resolution: ${GVPlatform.dpr}dppx)`);
+        if (mq.addEventListener) mq.addEventListener('change', () => { check(); arm(); }, { once: true });
+      };
+      arm();
+      setInterval(check, 500);
+    }
   },
 
   // Copy location.search (UTF-8, NUL-terminated) into buf if it fits; returns its byte length.

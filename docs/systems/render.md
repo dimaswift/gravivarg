@@ -44,11 +44,11 @@ centre). Lights beyond these limits are counted in `render.stats`.
 |---|---|
 | `RenderSettings` | `clear_color`, `backdrop`, `backdrop_color`, `backdrop_z` (-0.6), `grid`, `grid_spacing` (0.1 m; a major line every 10), `sky_color`, `ground_color`, `ambient` (0.55), `exposure` (1), `shadows`, `shadow_map_size` (2048; 512..4096), `shadow_softness` (1.5 texel PCF radius; 0..4), `default_lights`, `vignette` (0.35), `msaa` (4). Colours are sRGB 0..1. |
 | `DebugToggles` | `stats`, `aabbs`, `names`, `origins`, `lights`, `camera` |
-| `RendererStatus` | Written by gv_gfx: `active`, `backend`, `width`, `height`, `frames`, `draw_calls`, `triangles`, `gpu_meshes`, `gpu_mesh_bytes`, `render_ms`, `screenshot_ms` |
-| `ScreenshotQueue` | Pending `ScreenshotRequest {token, width, height, path, include_data}` |
-| `DebugDraw` | Timed debug lines and texts (wall-clock expiry) |
-| `MaterialTable` | Interned material keys → `MaterialParams` (dense `MaterialId`) |
-| `MeshResolver` | Path → `AssetId`, decoded cooked `.gvmesh` cached per generation, generates `builtin:/prim/...` variants on first use |
+| `RendererStatus` | Written by gv_gfx: `active`, `backend`, `width`, `height`, `frames`, `draw_calls`, `triangles`, `gpu_meshes`, `gpu_mesh_bytes`, `gpu_failed_meshes`, `gpu_failed_transient` (uploads that failed for lack of buffers/memory; retried), `gpu_stream_bytes`, `gpu_target_bytes`, `render_ms`, `screenshot_ms`, `error` (why the last per-frame render failed; null once one succeeds), `context_lost`, `context_losses` |
+| `ScreenshotQueue` | Pending `ScreenshotRequest {token, width, height, path, include_data}` (bounded, see `render.screenshot`) |
+| `DebugDraw` | Timed debug lines and texts (wall-clock expiry). At most 262 144 live lines and 4096 texts; more are dropped and counted in `dropped` |
+| `MaterialTable` | Interned material keys → `MaterialParams` (dense `MaterialId`). Rebuilt from scratch past 4096 distinct keys (valid + invalid), so a script animating `tint` cannot grow it forever |
+| `MeshResolver` | Path → `AssetId`, decoded cooked `.gvmesh` cached per generation, generates `builtin:/prim/...` variants on first use. Bounded: entries unused for 600 extractions are dropped (generated primitives leave `Assets` too and are regenerated on demand); generated primitives are kept within 64 MiB, least recently used first. `render.stats` reports `stats.mesh_cache {paths, generated, generated_bytes, decoded}` |
 | `PrevTransforms` | `core.Transform2D` captured at the start of the last tick (for interpolation) |
 | `RenderFrame` | Extraction output: camera, meshes, sorted instances, batches, material snapshot, lights, bounds, settings, debug lines and texts, `FrameStats` |
 
@@ -123,18 +123,23 @@ Startup; parametrised variants are generated and cached on first use.
 
 All primitives are closed, outward-facing meshes. Unit tests check their volumes.
 
+Any parameter value is safe: sizes are clamped (a tube's `r=0` becomes a 0.1 mm tube, a plate's
+`hole_r` shrinks to fit its cells), and a generator panic would only fail that mesh. A primitive
+over 200 000 triangles is refused with a hint (for example `plate?holes=256x256`: at most about
+925 holes per plate) and shows up in `render.stats.missing`.
+
 ## API methods (domain `render`)
 
 | Method | Kind | Summary |
 |---|---|---|
-| `render.camera` | mutates | Get or set the active camera; spawns one if none exists. `fit: true` frames all visible parts. Also accepts `entity`, `unfollow`. |
+| `render.camera` | mutates | Get or set the active camera; spawns one if none exists. `fit: true` frames all visible parts. Also accepts `entity`, `unfollow`. The whole edit is validated first (`far > near`, `fit` needs something visible on the camera's layers): a failed call spawns and changes nothing. |
 | `render.settings` | mutates | Get or set `RenderSettings`; `reset: true` restores the defaults. Values are range-checked and errors carry a hint. |
 | `render.debug` | mutates | Toggle overlays: `all`, `stats`, `aabbs`, `names`, `origins`, `lights`, `camera`. |
 | `render.stats` | read | Visuals, drawn, hidden, instances, batches, triangles, missing meshes (with state), material errors, camera, `extract_ms` and the GPU `RendererStatus`. |
-| `render.screenshot` | **deferred** | `{width?, height?, path?, include_data?}`. Replies after the next rendered frame with `{width, height, mime, data?, path?, bytes, tick, backend}`. Fails immediately (`unsupported` with a hint) when no renderer is attached (nogpu); sizes are 16..8192, `path` must end in `.png`. |
+| `render.screenshot` | **deferred** | `{width?, height?, path?, include_data?}`. Replies after the next rendered frame with `{width, height, mime, data?, data_omitted?, path?, bytes, tick, backend}`. Fails immediately (`unsupported` with a hint) when no renderer is attached (nogpu), and with `bad_state` while the GPU context is lost. Sizes are 16..8192 (16..4096 in the browser, where the wasm heap is at most 2 GB and never shrinks); `path` must end in `.png`. At most 64 requests and two max-size shots' worth of pixels may wait at once; more are refused with "wait for the pending replies". PNGs over 8 MiB are never inlined (the control link carries 16 MiB per message): with a `path` the reply has `data_omitted` instead of `data`, without one the call fails with a hint to pass a path or ask for a smaller size. |
 | `render.materials` | read | List presets and parameters, or validate `{key}`. |
 | `render.prims` | read | List the primitives and their parameters. |
-| `render.draw` | mutates | `{lines:[{a,b,color}], texts:[{pos,text,color}], seconds, clear}`: immediate-mode debug geometry (also used by physics and scripts). |
+| `render.draw` | mutates | `{lines:[{a,b,color}], texts:[{pos,text,color}], seconds, clear}`: immediate-mode debug geometry (also used by physics and scripts). At most 100 000 items per call and 262 144 live lines / 4096 live texts in all: a call that would go over adds nothing and fails with a hint (`clear: true`, shorter `seconds`, fewer items). `render.stats` reports `debug_lines` / `debug_texts`. |
 | `render.pick` | read | Which entity is under pixel (x, y)? Uses an exact ray/triangle test against the drawn meshes. |
 | `render.project` | read | World points or entity origins → pixel coordinates (top-left origin), depth and on-screen flag. |
 
@@ -170,7 +175,13 @@ Extraction works as follows:
 - `attach(&mut app)`
 - `render_to_swapchain(&mut self, app, sg::Swapchain)`: begins and ends the passes and calls
   `sg::commit`.
-- `render_offscreen(&mut self, app, w, h) -> Result<Image, String>`
+- `render_offscreen(&mut self, app, w, h) -> Result<Image, String>`. Queued screenshots are
+  completed even when this render fails; the failure stays in `RendererStatus.error` until a
+  render succeeds.
+- `fulfil_screenshots(app)`: completes queued screenshots without a main render (cheap when
+  none are queued). gv_engine calls it every frame when headless rendering per frame is off
+  (fast mode, or after a failed main render).
+- `context_lost()`, and `set_context_lost_override(Option<bool>)` for tests.
 - `shutdown()`
 - `headless::{setup, shutdown}`. On macOS this is a bare `MTLCreateSystemDefaultDevice` with no
   window; on emscripten it is a WebGL2 context on `#canvas`.
@@ -179,11 +190,15 @@ Extraction works as follows:
 **Per frame (`Renderer::draw`)**:
 
 1. Upload new meshes. The cache is keyed by `(AssetId, generation)`, uses u32 indices, and
-   evicts meshes unused for 600 frames. Failed uploads are remembered and not retried every
-   frame.
+   evicts meshes unused for 600 frames. An empty mesh is never retried. When an upload fails
+   for lack of buffers or GPU memory, the meshes not drawn this frame are freed and the upload
+   is tried once more. If it still fails, it is retried after 60 frames, or sooner when
+   eviction frees buffers. `gpu_failed_meshes` and `gpu_failed_transient` report this.
 2. Write the per-instance data (3 model rows, tint, scale and seed; 80 bytes) and the debug
    lines into growable `write_transient` streams. Each batch binds the stream at an offset,
-   because WebGL2 has no base_instance.
+   because WebGL2 has no base_instance. A stream shrinks back to 64 KiB when a whole 600-frame
+   window uses less than a quarter of it, for example after a burst of `render.draw` lines
+   (`gpu_stream_bytes`).
 3. **Shadow pass** (when shadows are on and a shadow-casting directional light exists). Depth
    only, `shadow_map_size`², slope bias. The light frustum is fitted to the casters plus their
    shadow reach on the backdrop, intersected with the camera footprint, and snapped to texels
@@ -214,18 +229,37 @@ The shadow map uses hardware comparison sampling with 3×3 PCF.
 - **WebGL2**: use a private READ framebuffer with `glReadPixels`, flip the rows, then
   `sg::reset_state_cache`.
 
-The output is top-left-first RGBA8 (tested).
+The output is top-left-first RGBA8 (tested). The pixel buffer is reserved fallibly: when memory
+runs out, the screenshot fails with an error instead of aborting the wasm runtime.
 
 **Screenshots**: `fulfil_screenshots` runs after every `render_to_swapchain` or
-`render_offscreen`:
+`render_offscreen`, and every frame in headless runs that do not render per frame:
 
 - It renders each queued request offscreen at the requested size. The size defaults to the
-  last target size; if only one dimension is given, the aspect ratio is kept.
+  last target size, scaled down to the size limit; if only one dimension is given, the aspect
+  ratio is kept (`gv_render::settings::screenshot_size`).
+- One call serves the first request, then further ones while their total stays within
+  4096² pixels. The rest stay queued, in order, for the next frame. This bounds the memory peak.
+- A screenshot reuses the main offscreen target when the size matches. Otherwise it renders
+  into its own target, which is released after the frame's screenshots when it is larger than
+  1920×1080. An 8192² target with 4x MSAA would otherwise pin about 2.25 GiB of GPU memory.
+  `gpu_target_bytes` reports the targets held.
 - It encodes a PNG and optionally writes it to `path` (directories are created and the path is
-  canonicalized).
+  canonicalized). PNGs over 8 MiB are not inlined (see `render.screenshot`).
 - It completes the `ReplyToken`.
 
-Errors also complete the token: an invalid size, or an unwritable path with a hint.
+Errors also complete the token: an invalid size, an unwritable path, or a lost context, each
+with a hint.
+
+**GPU context loss (WebGL)**: every render call polls `emscripten_is_webgl_context_lost`.
+
+- While the context is lost, nothing is drawn. `RendererStatus.context_lost` is true and
+  `context_losses` counts losses. `render.screenshot` fails at once, and queued requests fail
+  with the same `bad_state` error ("reload the page if it stays lost").
+- When the browser restores the context, gv_gfx destroys its targets and renderer, runs
+  `sg::shutdown` and then `sg::setup` with the same desc (`sg::query_desc`), and creates a new
+  `Renderer`. Meshes are uploaded again on use.
+- Natively contexts are never lost. The test override drives the same path on Metal.
 
 ## The start scene (mechanical showcase)
 
@@ -293,7 +327,7 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
 
 ## Tests
 
-- **`cargo test -p gv_render`** (also `cargo wtest -p gv_render`) has 9 unit tests and 15
+- **`cargo test -p gv_render`** (also `cargo wtest -p gv_render`) has 11 unit tests and 22
   integration tests. They cover:
   - batching by mesh and material
   - missing meshes and bad materials are reported (no panic)
@@ -312,7 +346,12 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
   - schemas
   - primitive validity and volumes
   - material key parsing
-- **`cargo test -p gv_gfx`** (macOS GPU) has a PNG round-trip unit test and 7 GPU tests. They
+  - boundary primitive parameters never panic, and the triangle budget
+  - bounded caches: generated primitives evicted and LRU-limited, material table, debug items,
+    the screenshot queue
+  - a failed `render.camera` call leaves no trace
+- **`cargo test -p gv_gfx`** (macOS GPU) has 3 unit tests (PNG round trip, screenshots per
+  frame, the inline PNG limit; these also run under `cargo wtest`) and 12 GPU tests. They
   cover:
   - the golden images `showcase`, `primitives` (every preset plus the fallback) and
     `debug_overlay`. These are 320×240 renders compared to `crates/gv_gfx/tests/golden/*.png`
@@ -324,6 +363,10 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
   - screenshot requests completed after a render: base64 data, a path, and an error with a hint
   - mesh generation bump re-upload and size validation
   - rendering without `RenderPlugin`
+  - a failed main render still completes screenshots; large screenshot targets are released
+  - uploads that failed while the buffer pool was full are retried; streams shrink after a burst
+  - context loss and restore (via the override): screenshots fail with the context error, and
+    the rebuilt renderer draws the same picture
 - **`cargo build --target wasm32-unknown-emscripten -p gv_gfx`** and `cargo wtest -p gv_gfx`
   (the GPU tests are cfg'd to macOS).
 - Manual check: `cargo run -p gv_gfx --example shot -- --out /tmp/x.png`. Options:
@@ -355,8 +398,10 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
   - Output is sRGB-encoded in the shader into an RGBA8 (UNORM) target; no sRGB framebuffer
     formats are used.
 - **Resources and limits:**
-  - Mesh eviction is based on frame count (600 frames unused); there is no memory budget yet.
+  - GPU mesh eviction is based on frame count (600 frames unused). There is no GPU memory
+    budget; the CPU-side generated primitives have one (64 MiB).
   - MSAA 8 is accepted by the API but clamped to 4 by the offscreen target.
-  - The maximum offscreen size is 8192².
+  - The maximum offscreen size is 8192² (`--width`/`--height` are limited to it at startup);
+    screenshots are limited to 4096² in the browser.
 - **Windowed screenshots** re-render offscreen after the swapchain frame (one extra
   `sg::commit` per request).

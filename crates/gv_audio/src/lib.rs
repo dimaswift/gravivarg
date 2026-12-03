@@ -42,6 +42,13 @@ pub const MAX_PENDING: usize = 256;
 /// impact sound is worse than none).
 const EMITTER_PENDING_FRAMES: u32 = 30;
 const MAX_WARNINGS: usize = 32;
+/// Synthesized sounds no voice plays, and failed sounds, are dropped from the bank after this
+/// many frames without use (synth sounds are rendered again on the next play).
+pub const SOUND_EVICT_FRAMES: u64 = 600;
+/// Bytes of synthesized sounds kept in the bank; past it the least recently used ones that no
+/// voice plays are dropped at the next frame.
+pub const SYNTH_BUDGET_BYTES: usize = 64 << 20;
+const SWEEP_EVERY: u64 = 60;
 
 // ------------------------------------------------------------------------------------ components
 
@@ -231,6 +238,10 @@ pub struct AudioStats {
     pub load_failures: u64,
     /// Commands refused because the mixer queue was full.
     pub queue_full: u64,
+    /// Sounds dropped from the bank (idle synth sounds, stale failures).
+    pub sounds_evicted: u64,
+    /// Asset-backed sounds decoded again because their asset changed (hot reload).
+    pub sounds_reloaded: u64,
 }
 
 #[derive(Clone)]
@@ -238,6 +249,37 @@ enum Slot {
     Loading(AssetId),
     Ready(Arc<SoundData>),
     Failed(String),
+}
+
+/// A sound in the bank.
+struct BankEntry {
+    slot: Slot,
+    /// Asset-backed sounds: the asset and the generation the slot reflects. When the asset's
+    /// generation changes (hot reload) or a failed asset is loading again, the sound is decoded
+    /// again; voices already playing keep the old data.
+    source: Option<(AssetId, u64)>,
+    /// Rendered from a `synth:` spec here (can be dropped and rendered again).
+    synth: bool,
+    /// `frames_seen` at the last play / load / emitter reference.
+    used: u64,
+}
+
+impl BankEntry {
+    fn synth_bytes(&self) -> usize {
+        match &self.slot {
+            Slot::Ready(d) if self.synth => d.bytes(),
+            _ => 0,
+        }
+    }
+    /// Dropping it frees memory and loses nothing: an idle synth sound, or a failure (both are
+    /// recreated on the next use). Never a sound a voice or a queued command still holds.
+    fn evictable(&self) -> bool {
+        match &self.slot {
+            Slot::Ready(d) => self.synth && Arc::strong_count(d) == 1,
+            Slot::Failed(_) => true,
+            Slot::Loading(_) => false,
+        }
+    }
 }
 
 struct Pending {
@@ -285,7 +327,9 @@ pub struct AudioRuntime {
     local: Option<MixerHandle>,
     output: OutputInfo,
     virtual_clock: Option<f64>,
-    bank: BTreeMap<String, Slot>,
+    bank: BTreeMap<String, BankEntry>,
+    /// Bytes of the synthesized sounds in the bank.
+    synth_bytes: usize,
     voices: BTreeMap<u32, VoiceInfo>,
     pending: Vec<Pending>,
     next_id: u32,
@@ -316,6 +360,7 @@ impl AudioRuntime {
             output: OutputInfo { backend: "none".into(), sample_rate: mixer::DEFAULT_RATE, channels: 2, suspended: false },
             virtual_clock: None,
             bank: BTreeMap::new(),
+            synth_bytes: 0,
             voices: BTreeMap::new(),
             pending: Vec::new(),
             next_id: 1,
@@ -347,11 +392,16 @@ impl AudioRuntime {
     }
 
     fn send(&mut self, cmd: Cmd) -> Result<(), ApiError> {
+        // Every queued command ends at most one voice, so with the event ring drained before
+        // each push the events in flight never exceed the queued commands plus the live voices
+        // (1024 + 64), which the event ring and the mixer's overflow hold: no voice end is lost.
+        self.drain_events();
         match self.ctl.cmds.push(cmd) {
             Ok(()) => Ok(()),
             Err(cmd) => {
                 if let Some(m) = self.local.as_mut() {
                     m.process_commands();
+                    self.drain_events();
                     if self.ctl.cmds.push(cmd).is_ok() {
                         return Ok(());
                     }
@@ -389,30 +439,115 @@ impl AudioRuntime {
     /// from gv_assets and decoded when their bytes are ready.
     fn resolve(&mut self, sound: &str, assets: Option<&mut Assets>) -> Result<(String, Slot), ApiError> {
         let s = sound.trim();
-        if let Some(slot) = self.bank.get(s) {
-            return Ok((s.to_string(), slot.clone()));
+        let key = if self.bank.contains_key(s) { s.to_string() } else { Self::key_of(s)? };
+        let now = self.frames_seen;
+        if self.bank.contains_key(&key) {
+            if let Some(assets) = assets.as_deref() {
+                self.refresh(&key, assets);
+            }
+            if let Some(e) = self.bank.get_mut(&key) {
+                e.used = now;
+                return Ok((key, e.slot.clone()));
+            }
         }
-        let key = Self::key_of(s)?;
-        if let Some(slot) = self.bank.get(&key) {
-            return Ok((key, slot.clone()));
-        }
-        let slot = if key.starts_with("synth:") {
+        let (slot, source, synth) = if key.starts_with("synth:") {
             let spec = synth::SynthSpec::parse(&key).map_err(|e| ApiError::invalid(e.message).hint(e.hint))?;
-            Slot::Ready(Arc::new(spec.render()))
+            (Slot::Ready(Arc::new(spec.render())), None, true)
         } else if key.contains(":/") || key.starts_with('/') {
             let Some(assets) = assets else {
                 return Err(ApiError::unsupported(format!("cannot load '{key}': no asset system in this app"))
                     .hint("add gv_assets::AssetsPlugin, or use synth: sounds (audio.synths)"));
             };
             let id = assets.request(&key, Priority::Normal).map_err(|e| ApiError::invalid(e).hint(SOUND_HINT))?;
-            self.check_asset(&key, id, assets)
+            (self.check_asset(&key, id, assets), Some((id, assets.generation(id))), false)
         } else {
             return Err(ApiError::not_found("sound", &key)
                 .with("similar", json!(gv_core::registry::similar(&key, self.bank.keys().map(String::as_str))))
                 .hint(SOUND_HINT));
         };
-        self.bank.insert(key.clone(), slot.clone());
+        self.put(key.clone(), BankEntry { slot: slot.clone(), source, synth, used: now });
         Ok((key, slot))
+    }
+
+    /// `audio.load`: [`Self::resolve`], except that a sound that failed is tried again (the
+    /// asset is requested again, so a file fixed on disk is picked up).
+    fn load(&mut self, sound: &str, assets: Option<&mut Assets>) -> Result<(String, Slot), ApiError> {
+        let s = sound.trim();
+        for k in [Some(s.to_string()), Self::key_of(s).ok()].into_iter().flatten() {
+            if matches!(self.bank.get(&k).map(|e| &e.slot), Some(Slot::Failed(_))) {
+                self.bank.remove(&k);
+            }
+        }
+        self.resolve(s, assets)
+    }
+
+    /// Insert or replace a bank entry (keeps the synth byte count).
+    fn put(&mut self, key: String, e: BankEntry) {
+        self.synth_bytes += e.synth_bytes();
+        if let Some(old) = self.bank.insert(key, e) {
+            self.synth_bytes -= old.synth_bytes();
+        }
+    }
+
+    /// Does this asset-backed sound no longer reflect its asset? (A new generation: hot reload
+    /// or a replaced asset; or a failed asset that is loading again, e.g. after assets.reload.)
+    fn stale(e: &BankEntry, assets: &Assets) -> bool {
+        let Some((id, generation)) = e.source else { return false };
+        match &e.slot {
+            Slot::Loading(_) => false,
+            Slot::Ready(_) => assets.generation(id) != generation,
+            Slot::Failed(_) => assets.generation(id) != generation || matches!(assets.state(id), LoadState::Queued | LoadState::Loading),
+        }
+    }
+
+    /// Decode a stale asset-backed sound again (see [`Self::stale`]).
+    fn refresh(&mut self, key: &str, assets: &Assets) {
+        let Some((id, _)) = self.bank.get(key).filter(|e| Self::stale(e, assets)).and_then(|e| e.source) else { return };
+        let slot = self.check_asset(key, id, assets);
+        self.stats.sounds_reloaded += 1;
+        if let Some(e) = self.bank.get_mut(key) {
+            e.slot = slot;
+            e.source = Some((id, assets.generation(id)));
+        }
+    }
+
+    /// Drop idle synthesized sounds and stale failures (see [`SOUND_EVICT_FRAMES`],
+    /// [`SYNTH_BUDGET_BYTES`]). Main thread only, after `drain_events`, so the last reference
+    /// to a sound is never dropped on the audio thread.
+    fn evict_sounds(&mut self) {
+        let now = self.frames_seen;
+        let over = self.synth_bytes > SYNTH_BUDGET_BYTES;
+        if !over && !now.is_multiple_of(SWEEP_EVERY) {
+            return;
+        }
+        let idle = |e: &BankEntry| e.evictable() && now.saturating_sub(e.used) >= SOUND_EVICT_FRAMES;
+        let mut gone: Vec<String> = self.bank.iter().filter(|(_, e)| idle(e)).map(|(k, _)| k.clone()).collect();
+        let mut bytes = self.synth_bytes - self.bank.values().filter(|e| idle(e)).map(BankEntry::synth_bytes).sum::<usize>();
+        if bytes > SYNTH_BUDGET_BYTES {
+            // least recently used first; sounds that voices play are never candidates
+            let mut lru: Vec<(u64, &String, usize)> = self
+                .bank
+                .iter()
+                .filter(|(_, e)| !idle(e) && e.evictable() && e.synth_bytes() > 0)
+                .map(|(k, e)| (e.used, k, e.synth_bytes()))
+                .collect();
+            lru.sort();
+            let mut extra = Vec::new();
+            for (_, k, b) in lru {
+                if bytes <= SYNTH_BUDGET_BYTES {
+                    break;
+                }
+                bytes -= b;
+                extra.push(k.clone());
+            }
+            gone.extend(extra);
+        }
+        for k in gone {
+            if let Some(e) = self.bank.remove(&k) {
+                self.synth_bytes -= e.synth_bytes();
+                self.stats.sounds_evicted += 1;
+            }
+        }
     }
 
     fn check_asset(&mut self, key: &str, id: AssetId, assets: &Assets) -> Slot {
@@ -444,9 +579,10 @@ impl AudioRuntime {
         let params =
             VoiceParams { volume: opts.volume, pan: opts.pan, pitch: opts.pitch, looping: opts.looping.unwrap_or(false), bus: opts.bus };
         match slot {
-            Slot::Failed(e) => Err(ApiError::not_found("sound", &key)
-                .with("error", json!(e))
-                .hint("check the asset path and format (WAV/OGG/QOA); audio.sounds lists loaded sounds")),
+            Slot::Failed(e) => Err(ApiError::bad_state(format!("sound '{key}' failed to load: {e}")).with("error", json!(e)).hint(
+                "check the asset path and format (WAV/OGG/QOA); after fixing the file, assets.reload {path} (or audio.load) \
+                 picks it up; audio.sounds shows the state",
+            )),
             Slot::Ready(data) => {
                 let looping = opts.looping.unwrap_or(data.loop_hint);
                 let duration_s = Some(data.duration_s());
@@ -547,22 +683,37 @@ impl AudioRuntime {
     }
 
     fn poll_loading(&mut self, assets: Option<&mut Assets>) {
-        let loading: Vec<(String, AssetId)> =
-            self.bank.iter().filter_map(|(k, s)| if let Slot::Loading(id) = s { Some((k.clone(), *id)) } else { None }).collect();
         if let Some(assets) = assets {
-            for (key, id) in loading {
+            // loading sounds, and asset-backed sounds whose asset changed (hot reload)
+            let work: Vec<(String, bool)> = self
+                .bank
+                .iter()
+                .filter_map(|(k, e)| match e.slot {
+                    Slot::Loading(_) => Some((k.clone(), true)),
+                    _ => Self::stale(e, assets).then(|| (k.clone(), false)),
+                })
+                .collect();
+            for (key, loading) in work {
+                if !loading {
+                    self.refresh(&key, assets);
+                    continue;
+                }
+                let Some(Slot::Loading(id)) = self.bank.get(&key).map(|e| e.slot.clone()) else { continue };
                 let slot = self.check_asset(&key, id, assets);
                 if let Slot::Failed(e) = &slot {
                     self.warn(format!("sound '{key}' failed to load: {e}"));
                 }
-                self.bank.insert(key, slot);
+                if let Some(e) = self.bank.get_mut(&key) {
+                    e.slot = slot;
+                    e.source = Some((id, assets.generation(id)));
+                }
             }
         }
         // start pending voices whose sound is ready
         let mut i = 0;
         while i < self.pending.len() {
             let p = &mut self.pending[i];
-            match self.bank.get(&p.key) {
+            match self.bank.get(&p.key).map(|e| &e.slot) {
                 Some(Slot::Ready(data)) => {
                     let data = data.clone();
                     let p = self.pending.remove(i);
@@ -631,6 +782,7 @@ impl AudioRuntime {
             }
         }
         self.drain_events();
+        self.evict_sounds();
     }
 
     fn elapsed_of(&self, v: &VoiceInfo) -> f64 {
@@ -707,7 +859,8 @@ pub fn set_virtual_output(app: &mut App, on: bool) {
 pub fn insert_sound(app: &mut App, key: &str, data: SoundData) -> Result<(), String> {
     let mut rt = app.world.runtime_mut::<AudioRuntime>().ok_or("AudioPlugin is not installed")?;
     let key = AudioRuntime::key_of(key).map_err(|e| e.message)?;
-    rt.bank.insert(key, Slot::Ready(Arc::new(data)));
+    let used = rt.frames_seen;
+    rt.put(key, BankEntry { slot: Slot::Ready(Arc::new(data)), source: None, synth: false, used });
     Ok(())
 }
 
@@ -822,19 +975,13 @@ fn emitter_system(app: &mut App) {
 
 /// Frame: load/decode, start pending voices, advance an in-process mixer, collect ended voices.
 fn update_system(app: &mut App) {
+    // Every second: load the sounds emitters reference (and keep them from being evicted).
     let preload: Vec<String> = {
         let Some(rt) = app.world.runtime::<AudioRuntime>() else { return };
-        if rt.frames_seen.is_multiple_of(60) {
+        if rt.frames_seen.is_multiple_of(SWEEP_EVERY) {
             let emitters = app.world.store::<Emitter>();
-            let mut refs = BTreeSet::new();
-            for (_, em) in emitters.iter() {
-                for s in em.sounds.values() {
-                    if !rt.bank.contains_key(s.as_str()) {
-                        refs.insert(s.clone());
-                    }
-                }
-            }
-            refs.into_iter().collect()
+            let refs: BTreeSet<&String> = emitters.iter().flat_map(|(_, em)| em.sounds.values()).collect();
+            refs.into_iter().cloned().collect()
         } else {
             Vec::new()
         }
@@ -845,7 +992,8 @@ fn update_system(app: &mut App) {
         if let Err(e) = rt.resolve(&s, assets.as_deref_mut()) {
             rt.warn(format!("audio.Emitter sound '{s}': {} ({})", e.message, hint_of(&e)));
             // remember the bad reference so it is not retried every second
-            rt.bank.insert(s, Slot::Failed(e.message));
+            let used = rt.frames_seen;
+            rt.put(s, BankEntry { slot: Slot::Failed(e.message), source: None, synth: false, used });
         }
     }
     rt.frame(assets.as_deref_mut());
@@ -1145,7 +1293,10 @@ fn register_api(app: &mut App) {
             } else {
                 rt.send(Cmd::Set { id: p.voice, volume: p.volume, pan: p.pan, pitch: p.pitch })?;
             }
-            let v = rt.voices.get_mut(&p.voice).expect("checked above");
+            // sending first collects ended voices: this one may have just finished
+            let Some(v) = rt.voices.get_mut(&p.voice) else {
+                return Err(ApiError::not_found("voice", p.voice).hint("the voice has just ended; audio.voices lists live voices"));
+            };
             v.volume = p.volume.unwrap_or(v.volume);
             v.pan = p.pan.unwrap_or(v.pan);
             v.pitch = p.pitch.unwrap_or(v.pitch);
@@ -1187,8 +1338,8 @@ fn register_api(app: &mut App) {
             let render_s = sh.render_ns.load(Relaxed) as f64 * 1e-9;
             let audio_s = frames as f64 / rt.rate() as f64;
             let (mut ready, mut loading, mut failed, mut bytes) = (0, 0, 0, 0usize);
-            for s in rt.bank.values() {
-                match s {
+            for e in rt.bank.values() {
+                match &e.slot {
                     Slot::Ready(d) => {
                         ready += 1;
                         bytes += d.bytes();
@@ -1205,13 +1356,14 @@ fn register_api(app: &mut App) {
                 "voices": rt.voices.len(),
                 "pending": rt.pending.len(),
                 "max_voices": MAX_VOICES,
-                "sounds": {"ready": ready, "loading": loading, "failed": failed, "bytes": bytes},
+                "sounds": {"ready": ready, "loading": loading, "failed": failed, "bytes": bytes, "synth_bytes": rt.synth_bytes},
                 "mixer": {
                     "frames_rendered": frames,
                     "seconds_rendered": audio_s,
                     "active_voices": sh.active.load(Relaxed),
                     "peak": f32::from_bits(sh.peak_bits.load(Relaxed)),
                     "clipped": sh.clipped.load(Relaxed),
+                    "events_dropped": sh.events_dropped.load(Relaxed),
                     "callbacks": sh.renders.load(Relaxed),
                     "cpu_load": if audio_s > 0.0 { render_s / audio_s } else { 0.0 },
                 },
@@ -1225,7 +1377,7 @@ fn register_api(app: &mut App) {
         spec("audio", "Sounds in the bank: ready / loading / failed, format, duration, bytes"),
         |app, _: NoParams| {
             let rt = runtime(app)?;
-            Ok(Value::Array(rt.bank.iter().map(|(k, s)| sound_entry(k, s)).collect()))
+            Ok(Value::Array(rt.bank.iter().map(|(k, e)| sound_entry(k, &e.slot)).collect()))
         },
     );
     app.api.add(
@@ -1246,7 +1398,7 @@ fn register_api(app: &mut App) {
             let out: Vec<Value> = p
                 .sounds
                 .iter()
-                .map(|s| match rt.resolve(s, assets.as_deref_mut()) {
+                .map(|s| match rt.load(s, assets.as_deref_mut()) {
                     Ok((k, slot)) => sound_entry(&k, &slot),
                     Err(e) => json!({"sound": s, "state": "failed", "error": e.message, "hint": hint_of(&e)}),
                 })

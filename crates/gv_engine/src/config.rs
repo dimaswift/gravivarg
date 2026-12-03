@@ -322,8 +322,9 @@ impl EngineConfig {
                 "control-name" => control_name = Some(v.trim().to_string()).filter(|n| !n.is_empty()),
                 "width" | "height" => {
                     let px: u32 = num(&key, &v)?;
-                    if !(16..=16384).contains(&px) {
-                        return Err(bad(format!("--{key}={px} is out of range 16..16384")));
+                    let max = gv_gfx::MAX_TARGET_SIZE;
+                    if !(16..=max).contains(&px) {
+                        return Err(bad(format!("--{key}={px} is out of range 16..{max}")));
                     }
                     if key == "width" {
                         cfg.width = px;
@@ -452,6 +453,10 @@ mod tests {
         assert!(parse(&["nogpu"]).unwrap_err().message.contains("unexpected argument"));
         assert!(parse(&["--paused=maybe"]).is_err());
         assert!(parse(&["--width=3"]).is_err());
+        // render-3: larger than the renderer's offscreen limit is refused at startup, not on
+        // the first frame (which used to stop headless rendering and screenshots for good)
+        assert!(parse(&["--width=9000"]).unwrap_err().message.contains("16..8192"));
+        assert!(parse(&["--height=8192"]).is_ok());
         assert!(parse(&["--timescale=-1"]).is_err());
         assert!(parse(&["--log=loud"]).is_err());
         let h = parse(&["--help"]).unwrap_err();

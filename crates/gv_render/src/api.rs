@@ -1,10 +1,13 @@
 //! `render.*` API methods (agents, Lua, tests). See docs/systems/render.md.
 use crate::{
     components::{Camera, Projection, Visual},
-    extract::{active_camera, extract, fit_view},
+    extract::{active_camera, extract, extract_with_camera, fit_view},
     frame::{CameraFrame, RenderFrame},
     material, prim,
-    settings::{DebugDraw, DebugLine, DebugText, DebugToggles, RenderSettings, RendererStatus, ScreenshotQueue, ScreenshotRequest},
+    settings::{
+        DebugDraw, DebugLine, DebugText, DebugToggles, MAX_DEBUG_LINES, MAX_DEBUG_TEXTS, MAX_PENDING_SCREENSHOT_PIXELS,
+        MAX_PENDING_SCREENSHOTS, MAX_SCREENSHOT_SIZE, RenderSettings, RendererStatus, ScreenshotQueue, ScreenshotRequest, screenshot_size,
+    },
 };
 use glam::{Mat4, Vec2, Vec3};
 use gv_core::{ApiError, App, Entity, JsonSchema, Name, spec};
@@ -115,13 +118,17 @@ pub struct DebugParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenshotParams {
-    /// Width in pixels (16..8192). Default: the window size (windowed) or 1280 (headless).
+    /// Width in pixels (16..8192; 16..4096 in the browser). Default: the window size (windowed)
+    /// or 1280 (headless).
     pub width: Option<u32>,
-    /// Height in pixels (16..8192). Default: the window size (windowed) or 720 (headless).
+    /// Height in pixels (16..8192; 16..4096 in the browser). Default: the window size (windowed)
+    /// or 720 (headless).
     pub height: Option<u32>,
     /// Also write the PNG to this file path (native only; must end in .png).
     pub path: Option<String>,
-    /// Include the base64 PNG in the reply (default true; set false with `path` for big shots).
+    /// Include the base64 PNG in the reply (default true). PNGs over 8 MiB are never inlined:
+    /// with a `path` the reply omits `data` (see `data_omitted`), without one the call fails.
+    /// Set false with `path` for big shots.
     #[serde(default = "yes")]
     pub include_data: bool,
 }
@@ -139,10 +146,10 @@ pub struct MaterialsParams {
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 pub struct DrawParams {
-    /// World-space line segments.
+    /// World-space line segments (at most 100000 items per call and 262144 live lines in all).
     #[serde(default)]
     pub lines: Vec<DebugLine>,
-    /// World-anchored text labels.
+    /// World-anchored text labels (at most 4096 live).
     #[serde(default)]
     pub texts: Vec<DebugText>,
     /// Lifetime in seconds of real time (0 = the next rendered frame only).
@@ -194,6 +201,10 @@ pub struct ScreenshotReply {
     /// File written, if `path` was given.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub path: Option<String>,
+    /// Why `data` is missing although include_data was true (the PNG is too big to inline;
+    /// read it from `path`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub data_omitted: Option<String>,
     pub bytes: usize,
     pub tick: u64,
     pub backend: String,
@@ -201,6 +212,15 @@ pub struct ScreenshotReply {
 
 fn bad(msg: impl Into<String>, hint: impl Into<String>) -> ApiError {
     ApiError::invalid(msg).hint(hint)
+}
+
+/// The error `render.screenshot` gives while the GPU context is lost (gv_gfx completes queued
+/// requests with it too).
+pub fn context_lost_error() -> ApiError {
+    ApiError::bad_state("the GPU context is lost (WebGL context loss): nothing can be rendered right now").hint(
+        "the renderer rebuilds itself when the browser restores the context (render.stats renderer.context_lost turns false); \
+         if it stays lost, reload the page",
+    )
 }
 
 fn check_color(name: &str, c: Option<[f32; 3]>) -> Result<(), ApiError> {
@@ -270,7 +290,7 @@ fn camera_method(app: &mut App, p: CameraParams) -> Result<CameraReply, ApiError
         || p.layers.is_some()
         || p.fit;
     let mut created = false;
-    let entity = match p.entity {
+    let mut entity = match p.entity {
         Some(e) => {
             if !app.world.is_alive(e) || !app.world.has::<Camera>(e) {
                 return Err(ApiError::not_found("camera entity", e)
@@ -280,24 +300,17 @@ fn camera_method(app: &mut App, p: CameraParams) -> Result<CameraReply, ApiError
         }
         None => active_camera(app),
     };
-    let entity = match entity {
-        Some(e) => Some(e),
-        None if wants_change => {
-            // Start from what the automatic camera shows now, so partial edits feel natural.
-            let view = current_frame(app).camera;
-            let e = app.world.spawn_named("camera");
-            let cam =
-                Camera { position: view.eye.to_array(), target: view.target.to_array(), projection: view.projection, ..Camera::default() };
-            app.world.insert(e, cam);
-            created = true;
-            Some(e)
-        }
-        None => None,
-    };
-    if let Some(e) = entity
-        && wants_change
-    {
-        let mut c = app.world.get_cloned::<Camera>(e).unwrap_or_default();
+    if wants_change {
+        // Build and validate the whole edit first; the world changes (camera spawned or
+        // replaced) only once it is valid, so a failed call leaves no trace.
+        let mut c = match entity {
+            Some(e) => app.world.get_cloned::<Camera>(e).unwrap_or_default(),
+            None => {
+                // Start from what the automatic camera shows now, so partial edits feel natural.
+                let view = current_frame(app).camera;
+                Camera { position: view.eye.to_array(), target: view.target.to_array(), projection: view.projection, ..Camera::default() }
+            }
+        };
         if let Some(v) = p.projection {
             c.projection = v;
         }
@@ -334,9 +347,8 @@ fn camera_method(app: &mut App, p: CameraParams) -> Result<CameraReply, ApiError
         if let Some(v) = p.layers {
             c.layers = v;
         }
-        app.world.insert(e, c.clone());
         if p.fit {
-            let frame = extract(app);
+            let frame = extract_with_camera(app, &c, entity);
             let Some(b) = frame.bounds else {
                 return Err(ApiError::bad_state("nothing visible to fit")
                     .hint("spawn entities with render.Visual (render.prims lists meshes) first"));
@@ -351,8 +363,16 @@ fn camera_method(app: &mut App, p: CameraParams) -> Result<CameraReply, ApiError
             if let Projection::Ortho { .. } = c.projection {
                 c.projection = Projection::Ortho { height: h };
             }
-            app.world.insert(e, c);
         }
+        let e = match entity {
+            Some(e) => e,
+            None => {
+                created = true;
+                app.world.spawn_named("camera")
+            }
+        };
+        app.world.insert(e, c);
+        entity = Some(e);
     }
     let frame = current_frame(app);
     Ok(CameraReply {
@@ -452,9 +472,9 @@ fn stats_method(app: &mut App) -> Result<Value, ApiError> {
 fn screenshot_method(app: &mut App, p: ScreenshotParams, tok: gv_core::ReplyToken) -> Result<(), ApiError> {
     for (n, v) in [("width", p.width), ("height", p.height)] {
         if let Some(v) = v
-            && !(16..=8192).contains(&v)
+            && !(16..=MAX_SCREENSHOT_SIZE).contains(&v)
         {
-            return Err(bad(format!("{n} {v} out of range 16..8192"), "e.g. {\"width\": 1280, \"height\": 720}"));
+            return Err(bad(format!("{n} {v} out of range 16..{MAX_SCREENSHOT_SIZE}"), "e.g. {\"width\": 1280, \"height\": 720}"));
         }
     }
     if let Some(path) = &p.path {
@@ -469,11 +489,32 @@ fn screenshot_method(app: &mut App, p: ScreenshotParams, tok: gv_core::ReplyToke
     if !p.include_data && p.path.is_none() {
         return Err(bad("include_data=false without a path would return nothing", "pass a path, or keep include_data=true"));
     }
-    let active = app.world.runtime::<RendererStatus>().is_some_and(|s| s.active);
-    if !active {
+    let status = app.world.runtime::<RendererStatus>().map(|s| s.clone()).unwrap_or_default();
+    if !status.active {
         return Err(ApiError::unsupported("no renderer is active (nogpu mode): nothing can be rendered").hint(
             "run the engine with --mode=headless (offscreen, no window) or --mode=windowed; render.stats still reports what would be drawn",
         ));
+    }
+    if status.context_lost {
+        return Err(context_lost_error());
+    }
+    // bounded memory: every queued shot is rendered, read back and encoded at once
+    let pixels = |w: Option<u32>, h: Option<u32>| {
+        let (w, h) = screenshot_size(Some(&status), w, h);
+        w as u64 * h as u64
+    };
+    let queue = app.world.runtime_or_default::<ScreenshotQueue>();
+    let queued: u64 = queue.pending.iter().map(|r| pixels(r.width, r.height)).sum();
+    let (n_queued, this) = (queue.pending.len(), pixels(p.width, p.height));
+    drop(queue);
+    if n_queued >= MAX_PENDING_SCREENSHOTS || queued + this > MAX_PENDING_SCREENSHOT_PIXELS {
+        return Err(ApiError::bad_state(format!(
+            "too many screenshots pending: {n_queued} requests, {:.1} MPix queued + {:.1} MPix asked (limit {MAX_PENDING_SCREENSHOTS} requests, {:.0} MPix)",
+            queued as f64 / 1e6,
+            this as f64 / 1e6,
+            MAX_PENDING_SCREENSHOT_PIXELS as f64 / 1e6
+        ))
+        .hint("wait for the pending render.screenshot replies (one rendered frame), or request smaller sizes"));
     }
     app.world.runtime_or_default::<ScreenshotQueue>().pending.push(ScreenshotRequest {
         token: tok,
@@ -512,17 +553,30 @@ fn draw_method(app: &mut App, p: DrawParams) -> Result<Value, ApiError> {
         }
     }
     let mut dd = app.world.runtime_or_default::<DebugDraw>();
+    let (nl, nt) = (p.lines.len(), p.texts.len());
+    // all or nothing: refuse before clearing or adding anything
+    let (live_l, live_t) = if p.clear { (0, 0) } else { (dd.lines.len(), dd.texts.len()) };
+    if live_l + nl > MAX_DEBUG_LINES || live_t + nt > MAX_DEBUG_TEXTS {
+        return Err(ApiError::bad_state(format!(
+            "too many live debug items: {live_l} lines + {nl} new (max {MAX_DEBUG_LINES}), {live_t} texts + {nt} new (max {MAX_DEBUG_TEXTS})"
+        ))
+        .with("total_lines", json!(live_l))
+        .with("total_texts", json!(live_t))
+        .hint("pass clear:true to replace what is drawn, use shorter 'seconds' (0 = one frame), or draw fewer items"));
+    }
     if p.clear {
         dd.clear();
     }
-    let (nl, nt) = (p.lines.len(), p.texts.len());
     for l in p.lines {
         dd.line(l, p.seconds);
     }
     for t in p.texts {
         dd.text(t, p.seconds);
     }
-    Ok(json!({"lines": nl, "texts": nt, "total_lines": dd.lines.len(), "total_texts": dd.texts.len()}))
+    Ok(json!({
+        "lines": nl, "texts": nt, "total_lines": dd.lines.len(), "total_texts": dd.texts.len(),
+        "max_lines": MAX_DEBUG_LINES, "max_texts": MAX_DEBUG_TEXTS,
+    }))
 }
 
 /// Ray against the triangles of every drawn instance (object space); nearest hit wins.
