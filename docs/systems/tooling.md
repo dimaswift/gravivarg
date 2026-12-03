@@ -126,7 +126,7 @@ cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--p
   The JSON writer is std-only (xtask has no dependencies) with full string escaping (`"`,
   `\`, control characters). Non-UTF-8 file names are an error (asset paths are UTF-8).
 - **`--serve` / `--open`:** a std-only HTTP/1.1 server on **127.0.0.1** (default port 8080; it
-  falls back to a free port if that is taken). It provides:
+  falls back to a free port if that is taken; `--port 0` asks the OS for one). It provides:
   - correct MIME types (`application/wasm` for streaming compile);
   - single `Range` requests (for async asset IO);
   - `HEAD`, and `Cache-Control: no-store`;
@@ -134,17 +134,31 @@ cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--p
 
   It has dev routes under `/__gv/`:
   - `hook.js`: injected into HTML. It forwards console output, uncaught errors and the
-    emscripten boot to the terminal.
-  - `POST /__gv/log`: receives the hook's lines (`kind<TAB>msg`).
+    emscripten boot to the terminal. Lines are queued and sent in batches of at most 48 KB,
+    one request at a time (a log storm costs a few requests, not one per line); past 4 MB
+    queued, new lines are dropped and a `warn` line counts them. Every send handles its
+    own failure, so a stopped server never causes "unhandled rejection" lines in the page. On
+    `pagehide`, the last 20 KB go with `keepalive` (the browser allows 64 KB in flight).
+  - `POST /__gv/log`: receives the hook's lines (`kind<TAB>msg`, one per line).
   - `GET /__gv/bridge`: the gv-mcp bridge address and token from `.gravivarg/bridge.json`, or
     `$GV_STATE_DIR/bridge.json`.
 
-  The dev routes reject callers with a non-loopback `Origin` or `Sec-Fetch-Site: cross-site`
-  (403). Another web page the user has open can therefore neither read the token nor inject
-  lines into the page log that the agent reads.
+  The dev routes answer only the server's own pages: `Sec-Fetch-Site` must be `same-origin` or
+  `none` (when sent), and an `Origin` header must equal `http://<Host>`. Anything else is 403.
+  A page on another loopback port (another dev server, a mod's page) counts as another site, so
+  another web page the user has open can neither read the token nor inject lines into the page
+  log that the agent reads.
+
+  Files under `/packages/` (mod content) are served with
+  `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`, and HTML there gets
+  no hook: an HTML or SVG file in a mod opens as an opaque origin with scripts blocked, so it
+  cannot call the dev routes as this origin. The engine fetches packages as data, which the
+  header does not affect.
 
   With `GV_EXIT_ON_STDIN_EOF=1`, the server exits when its stdin closes. gv-mcp sets this, so
-  dev servers die with it.
+  dev servers die with it. With `GV_SERVE_PORT_FILE=<path>`, it writes the port it bound to that
+  file (whole, through a rename) once it listens; gv-mcp uses this with `--port 0` instead of
+  picking a port in advance.
 - **`--smoke`:** (for screenshots, served-file checks and the parts fixture use
   `node web/smoke.mjs` on the assembled dist, see engine.md) opens the page in headless Chrome (`--headless=new`, a throwaway profile) with
   `?<smoke-args>`. It requires three things: the emscripten runtime boots, `--expect TEXT`
@@ -167,7 +181,11 @@ into program arguments:
 - `?flag` becomes `--flag`;
 - `?arg=<raw>` passes one raw argument and can repeat;
 - `?control=auto` makes the shell fetch `/__gv/bridge` and pass
-  `--control=ws://127.0.0.1:<port>/engine`, with the token in `--control-token`.
+  `--control=ws://127.0.0.1:<port>/engine`, with the token in `--control-token`;
+- `#control-token=<t>` in the URL **fragment** becomes `--control-token=<t>`, and the shell then
+  removes the fragment from the address bar (`history.replaceState`). gv-mcp puts the token
+  there because a fragment is never sent to a server and does not appear in Chrome's console
+  `source:` lines. `gv_platform.js` (the game's page) reads it the same way.
 
 `cargo xtask web --smoke-args "k=v k2 --k3=v3"` builds `?k=v&k2&k3=v3`, following the same rule.
 
@@ -239,8 +257,9 @@ The state goes to a temp dir. The script never writes bytecode into the repo.
 | `GV_ENGINE_BIN` | gv-mcp | Prebuilt engine for native `engine_launch` |
 | `GV_WEB_XTASK_ARGS` | gv-mcp | Extra `cargo xtask web` args for web launches (tests: `--package gv_control --example echo_engine --no-build`) |
 | `GV_EXIT_ON_STDIN_EOF` | dev server | Exit when stdin closes |
+| `GV_SERVE_PORT_FILE` | dev server | Write the bound port to this file (gv-mcp web launches) |
 | `GV_CONTROL_URL`, `GV_CONTROL_TOKEN`, `GV_CONTROL_NAME`, `GV_CONTROL_LOG` | engine (gv_control) | Control URL (or `auto`), token, client name, and the log push level |
-| `GV_CONTROL_PARENT_PID` | engine (gv_control) | Set by gv-mcp. The engine exits when that launcher dies. |
+| `GV_CONTROL_PARENT_PID` | engine (gv_control) | Set by gv-mcp. The engine exits when that launcher dies (node engines get `?parent_pid=` in the control URL instead). |
 
 ## Determinism notes
 
@@ -261,21 +280,27 @@ The xtask commands do not touch simulation code. Determinism is checked by these
 
 ## Tests
 
-`cargo test -p xtask` runs 14 unit tests:
+`cargo test -p xtask` runs 17 unit tests:
 
 - SHA-256 test vectors;
 - workspace member parsing;
 - option parsing;
 - `find_hash`;
 - that the wasm crate list contains only workspace members;
-- the fallback shell and query mapping;
+- the fallback shell and query mapping (including the fragment token);
 - tool version parsing;
 - that the sokol-shdc pin is consistent;
 - that bootstrap installs only sha-verified local copies;
 - the web package copy: `index.json` for a temp package tree (exact text: sorting, hidden
   files, `src/` skipped, non-packages and archives, escaped names) and JSON string escaping;
-- the static server: Range parsing, path traversal and the Host check, and a live server test
-  covering MIME types, 206 and 416, HTML hook injection, and `/__gv/bridge`.
+- the static server: Range parsing, path traversal, the Host check and the same-origin rule for
+  dev routes, and a live server test covering MIME types, 206 and 416, HTML hook injection,
+  `/__gv/bridge`, a cross-port `POST /__gv/log` (403) next to a same-origin one (204);
+- `/packages/` content gets the sandbox CSP (200, 206 and 416) and no hook;
+- the port file is written whole;
+- the hook script's batching and failure handling (structural; the behaviour was checked in
+  headless Chrome: 150 lines in 3 bursts all arrived, no unhandled rejections, and a mod page's
+  script was blocked).
 
 `cargo xtask bootstrap --check`, `test mcp`, and `web --smoke` were run by hand. The download
 path of `bootstrap` was not run: the local-copy path installed the binary.

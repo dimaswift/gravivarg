@@ -26,10 +26,24 @@ addToLibrary({
     });
   },
 
-  // Copy location.search (UTF-8, NUL-terminated) into buf if it fits; returns its byte length.
-  gv_platform_url_query__deps: ['$stringToUTF8', '$lengthBytesUTF8'],
+  // Copy the page query (UTF-8, NUL-terminated) into buf if it fits; returns its byte length.
+  // It is location.search plus `control-token` from the fragment (`#control-token=<t>`, how
+  // gv-mcp passes the bridge token: a fragment is never sent to a server nor shown in Chrome's
+  // console `source:` lines). The token is then removed from the address bar; the result is
+  // cached because Rust calls this twice (length, then copy).
+  gv_platform_url_query__deps: ['$GVPlatform', '$stringToUTF8', '$lengthBytesUTF8'],
   gv_platform_url_query: (buf, cap) => {
-    const q = (typeof location != 'undefined' && location.search) ? location.search : '';
+    if (GVPlatform.query === undefined) {
+      let q = (typeof location != 'undefined' && location.search) ? location.search : '';
+      const hash = (typeof location != 'undefined' && location.hash) ? location.hash.slice(1) : '';
+      const token = hash ? new URLSearchParams(hash).get('control-token') : null;
+      if (token) {
+        q += (q ? '&' : '?') + 'control-token=' + encodeURIComponent(token);
+        try { history.replaceState(history.state, '', location.pathname + location.search); } catch (e) {}
+      }
+      GVPlatform.query = q;
+    }
+    const q = GVPlatform.query;
     const n = lengthBytesUTF8(q);
     if (buf && cap > n) stringToUTF8(q, buf, cap);
     return n;

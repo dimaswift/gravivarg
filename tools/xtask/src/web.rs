@@ -77,6 +77,12 @@ pub fn fallback_shell(name: &str) -> String {
     else if (k === 'control' && v === 'auto') auto = true;
     else args.push(v === '' ? '--' + k : '--' + k + '=' + v);
   }});
+  // gv-mcp passes the bridge token in the fragment (#control-token=…), never sent to a server.
+  var token = new URLSearchParams(location.hash.slice(1)).get('control-token');
+  if (token) {{
+    args.push('--control-token=' + token);
+    try {{ history.replaceState(history.state, '', location.pathname + location.search); }} catch (e) {{}}
+  }}
   window.Module = {{
     arguments: args,
     canvas: document.getElementById('canvas'),
@@ -381,6 +387,7 @@ mod tests {
     fn shell_and_query() {
         let s = fallback_shell("echo_engine");
         assert!(s.contains("s.src = 'echo_engine.js'") && s.contains("/__gv/bridge") && s.contains("'--' + k + '=' + v"));
+        assert!(s.contains("location.hash.slice(1)).get('control-token')"), "gv-mcp's token arrives in the fragment");
         assert_eq!(
             query_from_args("ticks=600 --print-hash control=ws://127.0.0.1:1/engine"),
             "?ticks=600&print-hash&control=ws://127.0.0.1:1/engine"
