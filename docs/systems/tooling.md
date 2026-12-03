@@ -16,13 +16,13 @@ for `run --quiet -p xtask --`. `cargo xtask help` prints the command list.
 | `bootstrap [--check] [--dest P]` | Installs the pinned `tools/bin/sokol-shdc` and checks the toolchain. Every problem is printed with the exact command that fixes it. Exit status 1 if anything is FAIL. `--check` installs nothing. |
 | `check` | The CI gate, in four steps: `fmt --check` per workspace member (never `third_party/`), `clippy --workspace --all-targets -D warnings`, `cargo test --workspace`, and the wasm tests. It prints a timed summary. |
 | `fmt [--check]` | `cargo fmt -p <member>` for every workspace member. It parses the root `Cargo.toml` `members` globs, so vendored crates are never reformatted. |
-| `test [native\|wasm\|e2e\|mcp\|all] [--no-web]` | `native`: `cargo test --workspace`. `wasm`: `cargo test --target wasm32-unknown-emscripten -p …` for the cross-platform crates (the default list is in `tasks.rs`; override with `GV_WASM_CRATES=a,b`), run under node. `e2e`: see below. `mcp`: the scripted agent session. `all`: every suite, with a summary. |
+| `test [native\|wasm\|e2e\|mcp\|all] [--no-web]` | `native`: `cargo test --workspace`. `wasm`: `cargo test --target wasm32-unknown-emscripten -p …` for the cross-platform crates (the default list is in `tasks.rs` and includes `gv_engine`, whose nogpu e2e goldens must match natively and under node; override with `GV_WASM_CRATES=a,b`), run under node. `e2e`: see below. `mcp`: the scripted agent session. `all`: every suite, with a summary. |
 | `web [options]` | Builds `wasm32-unknown-emscripten` and assembles `dist/web`. Can also serve it and smoke-test it. See below. |
 | `serve [--dir D] [--port N]` | Serves an existing directory (default `dist/web`) with the dev server. |
 | `cook [args…]` | `cargo run -p gv_cook -- args…` (the asset cooker). |
 | `golden [--update]` | Runs every test whose name contains `golden`, natively and as wasm. `--update` sets `GV_UPDATE_GOLDEN=1`, so native golden tests rewrite their expected files. Review the diff, then commit it. |
 | `mcp [--install]` | `cargo build -p gv-mcp`. `--install` builds a release binary and copies it to `tools/bin/gv-mcp` for `.mcp.json`. |
-| `ci` | `check`, then `test e2e`, `test mcp` and `web --smoke`. |
+| `ci` | `check`, then `test e2e`, `test mcp` and two web smokes: `?mode=nogpu&ticks=600&print-hash` in headless Chrome must print the native gravivarg hash (packages fetched over HTTP), and the windowed build must load its start scene. |
 
 Exit codes: 0 means success, 1 means a task failed, and 2 means a usage error. A usage error
 prints `run cargo xtask help`. Each command is echoed as `$ cargo …` before it runs.
@@ -58,9 +58,12 @@ prints `run cargo xtask help`. Each command is echoed as `$ cargo …` before it
    App and Hub engine.
 2. **Echo engine parity:** builds `gv_control`'s `echo_engine` example natively and for wasm.
    It runs `--ticks=600 --print-hash` natively and under node, and requires equal hashes.
-3. **gravivarg nogpu replay:** runs `cargo run -p gravivarg -- --mode=nogpu --ticks=600
-   --print-hash` twice and requires equal hashes. If the binary prints no `hash=` line yet, the
-   step is skipped with a warning.
+3. **gravivarg nogpu: native twice == wasm (node):** runs `cargo run -p gravivarg --
+   --mode=nogpu --ticks=600 --print-hash` twice and requires equal hashes. Then it builds the
+   browser artifact (`-p gravivarg --target wasm32-unknown-emscripten --profile web-dev`) and runs
+   `node target/wasm32-unknown-emscripten/web-dev/gravivarg.js` with the same arguments from the
+   repo root (node mounts the working directory with NODEFS and reads `packages/`), and requires
+   the same hash. A missing hash is a failure.
 
 ### test mcp
 
@@ -233,7 +236,9 @@ The state goes to a temp dir. The script never writes bytecode into the repo.
 
 The xtask commands do not touch simulation code. Determinism is checked by these steps:
 
-- `test e2e`: echo native == wasm, and two gravivarg nogpu runs that must match;
+- `test e2e`: echo native == wasm, and the gravivarg nogpu hash: native twice == wasm under node;
+- `ci`: the same gravivarg hash in headless Chrome, with packages over HTTP;
+- `test wasm`: gv_engine's e2e goldens (run, input record/replay, camera-mapped input) under node;
 - `golden`: expected hashes, natively and under node;
 - `test mcp`: replay from a snapshot, and native == wasm through the bridge.
 

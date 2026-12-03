@@ -6,8 +6,10 @@ use crate::{
 use std::{path::PathBuf, process::Command};
 
 /// Crates whose tests also run as wasm under node (wasm parity). Override: GV_WASM_CRATES=a,b.
-/// gv_gfx / gv_platform / gv_engine are excluded: they need a GPU/window or browser APIs.
-pub const WASM_CRATES: &[&str] = &["gv_core", "gv_assets", "gv_persist", "gv_physics", "gv_script", "gv_audio", "gv_render", "gv_control"];
+/// gv_engine runs its nogpu e2e goldens (run, input, camera-mapped input) under node too.
+/// gv_gfx / gv_platform are excluded: they need a GPU/window or browser APIs.
+pub const WASM_CRATES: &[&str] =
+    &["gv_core", "gv_assets", "gv_persist", "gv_physics", "gv_script", "gv_audio", "gv_render", "gv_control", "gv_engine"];
 
 pub fn wasm_crates() -> Vec<String> {
     if let Ok(list) = std::env::var("GV_WASM_CRATES") {
@@ -157,24 +159,34 @@ fn e2e() -> Result<(), Fail> {
             (a, b) => Err(Fail::new(format!("hash mismatch: native {a:?} vs wasm {b:?}"))),
         }
     });
-    s.run("gravivarg nogpu replay", || {
-        let run = || {
-            output_of(util::cargo_cmd().args(["run", "--quiet", "-p", "gravivarg", "--", "--mode=nogpu", "--ticks=600", "--print-hash"]))
-        };
-        let (a, b) = (run()?, run()?);
-        match (find_hash(&a), find_hash(&b)) {
-            (Some(x), Some(y)) if x == y => {
-                eprintln!("gravivarg nogpu 600 ticks: {x} (twice)");
+    s.run("gravivarg nogpu: native twice == wasm (node)", || {
+        let native = gravivarg_native_hash()?;
+        // the browser build's artifact (cargo xtask web), run under node from the repo root:
+        // it mounts the working directory with NODEFS and reads packages/ like the native binary
+        util::run(util::cargo_cmd().args(["build", "-p", "gravivarg", "--target", web::TARGET, "--profile", "web-dev"]))?;
+        let js = target_dir().join(format!("{}/web-dev/gravivarg.js", web::TARGET));
+        let out = output_of(Command::new("node").current_dir(util::root()).arg(js).args(["--mode=nogpu", "--ticks=600", "--print-hash"]))?;
+        match find_hash(&out) {
+            Some(w) if w == native => {
+                eprintln!("gravivarg nogpu 600 ticks: native {native} (twice) == wasm {w}");
                 Ok(())
             }
-            (Some(x), Some(y)) => Err(Fail::new(format!("nondeterministic: {x} vs {y}"))),
-            _ => {
-                eprintln!("warning: SKIPPED: gravivarg printed no hash= line (nogpu --ticks/--print-hash not implemented yet)");
-                Ok(())
-            }
+            w => Err(Fail::new(format!("hash mismatch: native {native} vs wasm (node) {w:?}"))),
         }
     });
     s.finish("e2e")
+}
+
+/// `gravivarg --mode=nogpu --ticks=600 --print-hash`, run twice natively (must agree).
+fn gravivarg_native_hash() -> Result<String, Fail> {
+    let run =
+        || output_of(util::cargo_cmd().args(["run", "--quiet", "-p", "gravivarg", "--", "--mode=nogpu", "--ticks=600", "--print-hash"]));
+    let (a, b) = (run()?, run()?);
+    match (find_hash(&a), find_hash(&b)) {
+        (Some(x), Some(y)) if x == y => Ok(x),
+        (Some(x), Some(y)) => Err(Fail::new(format!("nondeterministic: {x} vs {y}"))),
+        _ => Err(Fail::new(format!("gravivarg printed no hash:\n{a}"))),
+    }
 }
 
 /// Scripted agent session through the real gv-mcp binary (tools/agent/mcp_e2e.py).
@@ -260,7 +272,14 @@ pub fn ci(args: &[String]) -> Result<(), Fail> {
     check_steps(&mut s);
     s.run("engine e2e", e2e);
     s.run("mcp agent e2e", || mcp_e2e(false));
-    s.run("web smoke", || web::run(&["--smoke".to_string()]));
+    // the browser must compute the native hash with packages fetched over HTTP, and the
+    // windowed build must load its start scene
+    s.run("web smoke: browser == native hash", || {
+        let native = gravivarg_native_hash()?;
+        let expect = format!("\"hash\":\"{native}\"");
+        web::run(&["--smoke", "--smoke-args", "mode=nogpu ticks=600 print-hash", "--expect", &expect].map(String::from))
+    });
+    s.run("web smoke: windowed start scene", || web::run(&["--smoke", "--no-build", "--expect", "entities"].map(String::from)));
     s.finish("ci")
 }
 
