@@ -63,6 +63,13 @@ web:    args(), url_args(), parse_query_args(q), url_query(), page_visible(), se
 - **`Resized`** is sent once before the first frame and again on every change.
 - **`VisibilityChanged`** is web-only. It comes from a `visibilitychange` listener installed
   when the window starts.
+- **Web DPR changes:** sokol_app recomputes the canvas backing size and `dpi_scale` only on
+  a window `resize`. A `devicePixelRatio` change alone (window dragged to a monitor with a
+  different scale, zoom that keeps the CSS size) fires none, so `gv_platform.js` dispatches a
+  synthetic `resize` when the ratio changes. It learns of the change from
+  `matchMedia("(resolution: <dpr>dppx)")`, re-armed after every change, and from a 500 ms
+  poll for browsers that never fire that query (headless Chrome's device emulation). The
+  canvas then follows the new ratio, and a `Resized` event follows.
 
 ### Audio device
 
