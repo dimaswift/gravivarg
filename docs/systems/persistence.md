@@ -67,8 +67,8 @@ write is on durable storage).
 
 | backend | used for | notes |
 |---|---|---|
-| `DirStorage` | native default; wasm under node | Writes a temp file of its own in the same directory (`<file>.<pid>.<n>.tmp`, created exclusively), calls `sync_all`, then renames it over the target, so a crash leaves either the old or the new file, never half of one, and two engines sharing a data directory never write into each other's temp file (the last rename wins, whole). `list` skips dotfiles and temp files. |
-| `IdbfsStorage` | browser default | A `DirStorage` on an IDBFS mount (`/gravivarg`). Loads with `FS.syncfs(true)`, during which `ready()` is false. See **Browser durability** below. |
+| `DirStorage` | native default; wasm under node | Writes a temp file of its own in the same directory (`<file>.<pid>.<n>.tmp`, created exclusively), calls `sync_all`, then renames it over the target, so a crash leaves either the old or the new file, never half of one, and two engines sharing a data directory never write into each other's temp file (the last rename wins, whole). `list` skips dotfiles and temp files. A process killed between the create and the rename leaves its temp file behind: the first `ready()` (the first `persist.frame` or save call) removes such leftovers, only names of exactly that pattern that are at least an hour old (another engine's write in progress is never touched), in the root and two directory levels below (not hidden directories or symlinks), looking at no more than 4096 entries, and logs how many it removed. |
+| `IdbfsStorage` | browser default | A `DirStorage` on an IDBFS mount (`/gravivarg`). Loads with `FS.syncfs(true)`, during which `ready()` is false; once loaded it sweeps stale temp files like `DirStorage`. See **Browser durability** below. |
 | `MemoryStorage` | tests, tools | A shared `Rc<RefCell<BTreeMap>>`. Clones see the same files, so a test can "restart" the app and keep its storage. `persistent` is false. |
 
 **Data directory** (`default_data_dir`):
@@ -238,7 +238,9 @@ Reproduce with `cargo test -p gv_persist --release --test perf -- --ignored --no
 
 - `cargo test -p gv_persist` and `cargo wtest -p gv_persist` both run:
   - **unit tests:** format round trip; corruption (truncated, bad magic, bad lengths, hash
-    flip); base64; memory and dir storage semantics, including atomic overwrite and rename.
+    flip); base64; memory and dir storage semantics, including atomic overwrite and rename;
+    the stale temp sweep (old temp files of our pattern removed; fresh ones, other names, saves,
+    hidden and deeper directories kept; once per open) and the temp name pattern.
   - **`tests/persist.rs`:**
     - an exact save/load round trip, comparing hashes and continuing ticks;
     - list, info and delete, including error hints;

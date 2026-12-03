@@ -172,18 +172,77 @@ pub struct DirStorage {
     /// Why this directory is not on a durable disk (wasm under node without a host mount).
     volatile: Option<String>,
     warned: bool,
+    /// Stale temp files were swept (the first `ready()`).
+    swept: bool,
 }
 /// Makes temp file names unique within the process (the pid makes them unique across engines).
 static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A temp file at least this old is a leftover of an interrupted write (a write takes
+/// milliseconds; another engine's write in progress is never this old).
+const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Directory levels below the root the sweep looks into (`saves/` is one).
+const SWEEP_MAX_DEPTH: usize = 2;
+/// Directory entries the sweep looks at, at most (a huge directory costs bounded time).
+const SWEEP_MAX_ENTRIES: usize = 4096;
+
+/// A temp file name of [`DirStorage::write`]: `<file>.<pid>.<counter>.tmp`.
+fn is_write_temp_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".tmp") else { return false };
+    let mut parts = stem.rsplitn(3, '.');
+    let (Some(n), Some(pid), Some(file)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    let number = |s: &str| (1..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    number(n) && number(pid) && !file.is_empty()
+}
+
 impl DirStorage {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        DirStorage { root: root.into(), volatile: None, warned: false }
+        DirStorage { root: root.into(), volatile: None, warned: false, swept: false }
     }
     pub fn root(&self) -> &Path {
         &self.root
     }
     fn path(&self, key: &str) -> PathBuf {
         self.root.join(key)
+    }
+
+    /// Remove the temp files of writes that never finished (the process died between creating
+    /// the temp file and renaming it): only names of our pattern (`<file>.<pid>.<n>.tmp`), only
+    /// when at least [`STALE_TMP_AGE`] old, so a write in progress in another engine sharing the
+    /// directory is never touched. Looks at the root and [`SWEEP_MAX_DEPTH`] levels below it
+    /// (not into hidden directories or through symlinks), at most [`SWEEP_MAX_ENTRIES`]
+    /// entries. Returns how many were removed.
+    fn sweep_stale_temps(&self) -> usize {
+        let now = std::time::SystemTime::now();
+        let (mut removed, mut seen) = (0, 0);
+        let mut dirs = vec![(self.root.clone(), 0)];
+        while let Some((dir, depth)) = dirs.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for ent in rd.flatten() {
+                seen += 1;
+                if seen > SWEEP_MAX_ENTRIES {
+                    return removed;
+                }
+                let Ok(ft) = ent.file_type() else { continue };
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if ft.is_dir() {
+                    if depth < SWEEP_MAX_DEPTH && !name.starts_with('.') {
+                        dirs.push((ent.path(), depth + 1));
+                    }
+                    continue;
+                }
+                if !ft.is_file() || !is_write_temp_name(&name) {
+                    continue;
+                }
+                let stale = ent.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= STALE_TMP_AGE);
+                if stale {
+                    match std::fs::remove_file(ent.path()) {
+                        Ok(()) => removed += 1,
+                        Err(e) => log::debug!(target: "persist", "could not remove stale temp file {}: {e}", ent.path().display()),
+                    }
+                }
+            }
+        }
+        removed
     }
 }
 fn mtime(m: &std::fs::Metadata) -> u64 {
@@ -195,6 +254,17 @@ impl Storage for DirStorage {
     }
     fn location(&self) -> String {
         self.root.display().to_string()
+    }
+    /// Always ready. The first call sweeps stale temp files (see `sweep_stale_temps`).
+    fn ready(&mut self) -> bool {
+        if !self.swept {
+            self.swept = true;
+            let n = self.sweep_stale_temps();
+            if n > 0 {
+                log::info!(target: "persist", "removed {n} stale temp file(s) left by interrupted writes under {}", self.root.display());
+            }
+        }
+        true
     }
     fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
         let p = self.path(key);
@@ -429,6 +499,9 @@ mod idbfs {
                     }
                 }
             }
+            if self.state > 0 {
+                self.dir.ready(); // the first time: sweep stale temp files restored from IndexedDB
+            }
             self.state > 0
         }
         fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
@@ -633,6 +706,65 @@ mod tests {
         let leftovers: Vec<_> = std::fs::read_dir(root.join("saves")).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(leftovers.len(), 1, "no temp files left: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// persist-tmp-sweep: the temp files of writes that never finished (the process killed
+    /// between create and rename) used to pile up forever. The first `ready()` removes the stale
+    /// ones of our name pattern; fresh ones (another engine's write in progress), other names,
+    /// saves, hidden directories and deeper levels are left alone.
+    #[test]
+    fn dir_storage_sweeps_stale_temp_files() {
+        let root = std::env::temp_dir().join(format!("gv_persist_sweep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = std::time::SystemTime::now() - STALE_TMP_AGE - std::time::Duration::from_secs(60);
+        let put = |rel: &str, stale: bool| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            if stale {
+                std::fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
+            }
+        };
+        let gone = ["saves/a.gvsave.123.4.tmp", "settings.json.77.0.tmp", "saves/sub/b.gvsave.1.2.tmp"];
+        let kept = [
+            ("saves/c.gvsave.123.5.tmp", false), // fresh: a write in progress elsewhere
+            ("saves/notes.tmp", true),           // not our pattern
+            ("saves/x.gvsave.12a.3.tmp", true),
+            ("saves/.1.2.tmp", true),
+            ("saves/a.gvsave", true), // a save
+            ("saves/a.gvsave.staging", true),
+            ("saves/sub/deeper/d.1.2.tmp", true), // below SWEEP_MAX_DEPTH
+            (".hidden/e.1.2.tmp", true),
+        ];
+        for g in gone {
+            put(g, true);
+        }
+        for (k, stale) in kept {
+            put(k, stale);
+        }
+        let mut d = DirStorage::new(&root);
+        assert!(d.ready());
+        for g in gone {
+            assert!(!root.join(g).exists(), "{g} should be swept");
+        }
+        for (k, _) in kept {
+            assert!(root.join(k).exists(), "{k} must stay");
+        }
+        // once per open: a stale temp appearing later waits for the next open
+        put("saves/f.gvsave.9.9.tmp", true);
+        assert!(d.ready());
+        assert!(root.join("saves/f.gvsave.9.9.tmp").exists());
+        assert_eq!(DirStorage::new(&root).sweep_stale_temps(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn temp_name_pattern() {
+        assert!(is_write_temp_name("slot1.gvsave.4242.17.tmp"));
+        assert!(is_write_temp_name("a.b.c.1.2.tmp"));
+        for n in ["x.tmp", "1.2.tmp", ".1.2.tmp", "a.1..tmp", "a..1.tmp", "a.1.2.tmpx", "a.-1.2.tmp", "bridge.json.tmp", "a.1.2"] {
+            assert!(!is_write_temp_name(n), "{n}");
+        }
     }
 
     #[test]
