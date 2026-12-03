@@ -143,7 +143,7 @@ pub const PRESETS: &[Preset] = &[
         &["cast_steel", "cast_iron", "iron"],
         "Dark sand-cast iron/steel: mottled, pitted, rough.",
         Pattern::Cast,
-        "#77736e",
+        "#67645f",
         "#3c3936",
         0.62,
         0.85,

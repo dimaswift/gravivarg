@@ -391,7 +391,7 @@ fn golden_state_hash_of_render_components() {
     eprintln!("render golden hash = {h}");
     assert_eq!(h, GOLDEN);
 }
-const GOLDEN: &str = "9b8520cbb69fca69";
+const GOLDEN: &str = "fdbe19c49f1df951";
 
 #[test]
 fn schemas_are_documented() {

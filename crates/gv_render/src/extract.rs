@@ -338,7 +338,7 @@ pub fn extract(app: &mut App) -> RenderFrame {
                     material,
                     model,
                     tint: v.tint,
-                    scale: v.scale,
+                    scale: v.scale.map(nz),
                     seed,
                     depth: 0.0,
                 });

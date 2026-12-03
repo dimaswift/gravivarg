@@ -11,6 +11,8 @@ fn spawn(app: &mut App, name: &str, pos: [f32; 2], rot: f32, v: Visual) -> Entit
     e
 }
 
+const ONE: [f32; 3] = [1.0; 3];
+
 fn vis(mesh: &str, material: &str, scale: [f32; 3], z: f32) -> Visual {
     Visual { mesh: mesh.into(), material: material.into(), scale, z, ..Visual::default() }
 }
@@ -32,33 +34,28 @@ pub fn spawn_showcase(app: &mut App) -> Entity {
         PI / n2,
         vis("builtin:/prim/gear?teeth=12&bore=0.1", "pm/brass?brush=radial", [od2, od2, 1.0], 0.0),
     );
-    spawn(app, "axle", a, 0.0, vis("builtin:/prim/cylinder", "pm/steel_brushed?rough=0.18&strength=0.3", [0.3, 0.3, 0.55], 0.0));
+    spawn(app, "axle", a, 0.0, vis("builtin:/prim/cylinder?r=0.15&h=0.55", "pm/steel_brushed?rough=0.18&strength=0.3", ONE, 0.0));
     // Machine bed (cast iron) and things standing on it.
-    spawn(app, "bed", [0.0, -1.6], 0.0, vis("builtin:/prim/box?bevel=0.05", "pm/steel_cast", [5.6, 0.5, 0.9], -0.15));
-    spawn(app, "block", [-2.25, -1.08], 0.0, vis("builtin:/prim/box?bevel=0.02", "pm/wood", [1.1, 0.55, 0.5], 0.0));
-    spawn(app, "ball", [2.45, -1.05], 0.0, vis("builtin:/prim/sphere", "pm/steel_brushed?rough=0.1&strength=0.15", [0.6, 0.6, 0.6], 0.0));
+    spawn(app, "bed", [0.0, -1.6], 0.0, vis("builtin:/prim/box?w=5.6&h=0.5&d=0.9&bevel=0.04", "pm/steel_cast", ONE, -0.15));
+    spawn(app, "block", [-2.25, -1.08], 0.0, vis("builtin:/prim/box?w=1.1&h=0.55&d=0.5&bevel=0.03", "pm/wood", ONE, 0.0));
+    spawn(app, "ball", [2.45, -1.05], 0.0, vis("builtin:/prim/sphere?r=0.3", "pm/steel_brushed?rough=0.1&strength=0.15", ONE, 0.0));
     // Painted Meccano strip leaning across the scene.
     spawn(
         app,
         "strip",
         [1.05, -0.62],
         0.32,
-        vis("builtin:/prim/plate?w=1&h=0.12&t=0.035&holes=9x1&hole_r=0.03", "pm/steel_painted?wear=0.3", [3.0, 3.0, 1.0], 0.12),
+        vis("builtin:/prim/plate?w=3&h=0.36&t=0.04&holes=9x1&hole_r=0.09", "pm/steel_painted?wear=0.25", ONE, 0.12),
     );
     // Wheel: rubber tyre on an aluminium hub.
     let w = [2.2, 0.85];
-    spawn(app, "tyre", w, 0.0, vis("builtin:/prim/tube?inner=0.36", "pm/rubber", [1.15, 1.15, 0.28], 0.0));
-    spawn(app, "hub", w, 0.0, vis("builtin:/prim/cylinder?bevel=0.04", "pm/aluminium?brush=radial", [0.84, 0.84, 0.22], 0.0));
+    spawn(app, "tyre", w, 0.0, vis("builtin:/prim/tube?r=0.575&inner=0.41&h=0.28", "pm/rubber", ONE, 0.0));
+    spawn(app, "hub", w, 0.0, vis("builtin:/prim/cylinder?r=0.42&h=0.22&bevel=0.03", "pm/aluminium?brush=radial", ONE, 0.0));
     // Copper rod lying along X, an arrow, and an acrylic cover in front.
-    spawn(
-        app,
-        "rod",
-        [0.9, 1.45],
-        0.0,
-        Visual { euler: [0.0, PI / 2.0, 0.0], ..vis("builtin:/prim/cylinder", "pm/copper", [0.12, 0.12, 1.7], 0.1) },
-    );
-    spawn(app, "arrow", [0.35, -1.0], PI / 2.0, vis("builtin:/prim/arrow", "pm/plastic", [0.75, 0.75, 1.5], 0.25));
-    spawn(app, "cover", [0.85, 0.3], 0.0, vis("builtin:/prim/box?bevel=0.01", "pm/acrylic", [1.1, 0.8, 0.04], 0.5));
+    let rod = vis("builtin:/prim/cylinder?r=0.06&h=1.7", "pm/copper", ONE, 0.1);
+    spawn(app, "rod", [0.9, 1.45], 0.0, Visual { euler: [0.0, PI / 2.0, 0.0], ..rod });
+    spawn(app, "arrow", [0.35, -1.0], PI / 2.0, vis("builtin:/prim/arrow?len=0.75&w=0.06&t=0.06", "pm/plastic", ONE, 0.25));
+    spawn(app, "cover", [0.85, 0.3], 0.0, vis("builtin:/prim/box?w=1.1&h=0.8&d=0.04&bevel=0.01", "pm/acrylic", ONE, 0.5));
     let cam = app.world.spawn_named("camera");
     app.world.insert(
         cam,
