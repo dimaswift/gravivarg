@@ -9,9 +9,14 @@ wtest = "test --target wasm32-unknown-emscripten"
 runner = "node"
 # Only flags every wasm artifact needs. Browser-only flags (WebGL2, shell, ENVIRONMENT=web)
 # are added by apps/gravivarg/build.rs; node-test-only flags by crates' build.rs where needed.
+# The shadow stack goes first in linear memory (`--stack-first`; emcc only does that itself at
+# -O0, and rejects `-sSTACK_FIRST`): an overflow then runs below address 0 and traps at once on
+# every host, instead of silently overwriting statics and the allocator above it. 4 MB keeps
+# the recursion depth in the range of native threads (2 MB test threads, 8 MB main).
 rustflags = [
   "-C", "link-arg=-sALLOW_MEMORY_GROWTH=1",
-  "-C", "link-arg=-sSTACK_SIZE=1MB",
+  "-C", "link-arg=-sSTACK_SIZE=4MB",
+  "-C", "link-arg=-Wl,--stack-first",
 ]
 
 [env]

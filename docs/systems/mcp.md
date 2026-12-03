@@ -122,6 +122,10 @@ The source text is `tools.rs::INSTRUCTIONS`, and a unit test keeps it between 8 
   engine exits if gv-mcp dies.
 - `args` that start with `--control` are rejected with BAD_ARGS. `bin` together with
   `mode: web` is also rejected. Node always runs `--mode=nogpu` (a `--mode` in `args` is dropped).
+- `release: true` with `mode: web` builds the `web-size` profile, which aborts on panic: a
+  panic ends the page's engine and its connection instead of returning PANIC 1005 and setting
+  `last_panic` (`engine.mode` reports `panic: "abort"`). Native and node release builds still
+  unwind. Use the default (`web-dev`) for agent sessions that may hit bugs.
 - Node launches build in the background: the tool call waits for the build, then the connection,
   within `timeout_s`. A failed build is LAUNCH_FAILED with the compiler output in `log_tail`.
   `engine_stop` during the build kills cargo and no node process is started.

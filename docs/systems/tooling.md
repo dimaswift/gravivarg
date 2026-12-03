@@ -20,7 +20,7 @@ for `run --quiet -p xtask --`. `cargo xtask help` prints the command list.
 | `web [options]` | Builds `wasm32-unknown-emscripten` and assembles `dist/web`. Can also serve it and smoke-test it. See below. |
 | `serve [--dir D] [--port N]` | Serves an existing directory (default `dist/web`) with the dev server. |
 | `cook [args…]` | `cargo run -p gv_cook -- args…` (the asset cooker). |
-| `golden [--update]` | Runs every test whose name contains `golden`, natively and as wasm. `--update` sets `GV_UPDATE_GOLDEN=1`, so native golden tests rewrite their expected files. Review the diff, then commit it. |
+| `golden [--update]` | Runs every test whose name contains `golden` (gv_engine's are `golden_nogpu_run_hash`, `golden_input_record_and_replay`, `golden_camera_follow_input_record_and_replay`), natively and as wasm. `--update` sets `GV_UPDATE_GOLDEN=1` for the native pass only, so native golden tests with expected files (gv_gfx images, the gv_control hub transcript) rewrite them; the wasm pass only verifies. Hash constants in test sources are never rewritten: change them by hand when the native and the wasm pass fail with the same value, and say so in the commit. Review the diff, then commit it. |
 | `mcp [--install]` | `cargo build -p gv-mcp`. `--install` builds a release binary and copies it to `tools/bin/gv-mcp` for `.mcp.json`. |
 | `ci` | `check`, then `test e2e`, `test mcp` and two web smokes: `?mode=nogpu&ticks=600&print-hash` in headless Chrome must print the native gravivarg hash (packages fetched over HTTP), and the windowed build must load its start scene. |
 
@@ -86,11 +86,13 @@ N s` and `engine e2e: N checks passed in N s` (plus any `SKIP` lines, e.g. no GP
 ```
 cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--port N] [--smoke]
                 [--package P (--bin B | --example E)] [--no-build]
-                [--smoke-args "k=v ..."] [--expect TEXT] [--timeout S] [--dist DIR]
+                [--smoke-args "k=v ..."] [--expect TEXT] [--allow-errors] [--timeout S] [--dist DIR]
 ```
 
 - **Build:** `cargo build -p <package> --target wasm32-unknown-emscripten --profile <profile>`.
-  The defaults are package `gravivarg` and profile `web-dev`. `--release` selects `web-size`.
+  The defaults are package `gravivarg` and profile `web-dev`. `--release` selects `web-size`,
+  which is built with `panic = "abort"`: a panic kills the instance instead of being caught
+  (`last_panic`, PANIC 1005). Use `web-dev` to debug (see [platform.md](platform.md)).
 - **Assemble into `dist/web`** (or `--dist`):
   - the contents of `web/`, except the smoke test (`web/smoke.mjs`, `web/smoke/`);
   - the page shell. `web/index.html` is used for the game. Anything else, and the game when
@@ -149,7 +151,10 @@ cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--p
   `node web/smoke.mjs` on the assembled dist, see engine.md) opens the page in headless Chrome (`--headless=new`, a throwaway profile) with
   `?<smoke-args>`. It requires three things: the emscripten runtime boots, `--expect TEXT`
   appears in the console if given, and nothing goes wrong within a 1.5 s settle time (no
-  uncaught error, abort, or Rust `panicked at`). The timeout is 90 s by default.
+  uncaught error, abort, Rust `panicked at`, or `console.error`, which is how the shells report
+  fatal engine errors: `gvError`, a non-zero `gvExit` code, a failed download). `--allow-errors`
+  accepts `console.error` lines (for runs that test an error path). The timeout is 90 s by
+  default.
 
 Example (measured 2.74 MB wasm, booted in 0.8 s):
 
@@ -166,8 +171,12 @@ into program arguments:
 - `?key=value` becomes `--key=value`;
 - `?flag` becomes `--flag`;
 - `?arg=<raw>` passes one raw argument and can repeat;
-- `?control=auto` makes the shell fetch `/__gv/bridge` and pass
-  `--control=ws://127.0.0.1:<port>/engine`, with the token in `--control-token`.
+- `?control=auto` (or a bare `?control`) makes the shell fetch `/__gv/bridge` and pass
+  `--control=ws://127.0.0.1:<port>/engine`, with the token in `--control-token`. The generated
+  shell drops `control=auto` from the arguments; the game's `web/index.html` adds the resolved
+  arguments through `Module.arguments` before the URL's own (Rust parses the URL), and the
+  engine lets an explicit control URL win over `auto`. Without a bridge (no gv-mcp, or a server
+  without `/__gv/bridge`) the shell logs a warning and the engine starts without control.
 
 `cargo xtask web --smoke-args "k=v k2 --k3=v3"` builds `?k=v&k2&k3=v3`, following the same rule.
 

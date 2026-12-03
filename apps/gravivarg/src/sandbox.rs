@@ -29,7 +29,8 @@ impl Component for Spinner {
 pub struct Player {
     /// Speed, m/s.
     pub speed: f32,
-    /// Arena half-size [x, y] in metres.
+    /// Arena half-size [x, y] in metres (the sign is ignored; a non-finite value means no
+    /// limit on that axis).
     pub bounds: [f32; 2],
 }
 impl Component for Player {
@@ -105,9 +106,13 @@ fn move_player(app: &mut App) {
         let old = t.pos;
         let nx = t.pos[0] + dx * p.speed * dt;
         let ny = t.pos[1] + dy * p.speed * dt;
-        t.pos = [nx.clamp(-p.bounds[0], p.bounds[0]), ny.clamp(-p.bounds[1], p.bounds[1])];
+        // bounds come from scenes and agents: a negative one means the same box, a non-finite
+        // one (NaN, inf) no limit on that axis (f32::clamp panics on min > max or NaN)
+        let b = [p.bounds[0].abs(), p.bounds[1].abs()];
+        let clamp = |v: f32, b: f32| if b.is_finite() { v.clamp(-b, b) } else { v };
+        t.pos = [clamp(nx, b[0]), clamp(ny, b[1])];
         // a bump is the tick the player reaches an edge, not every tick it pushes against it
-        let bumped = (t.pos[0] != nx && old[0].abs() < p.bounds[0]) || (t.pos[1] != ny && old[1].abs() < p.bounds[1]);
+        let bumped = (t.pos[0] != nx && old[0].abs() < b[0]) || (t.pos[1] != ny && old[1].abs() < b[1]);
         drop(t);
         if bumped {
             app.send_event(Signal { entity: e, name: "bump".into(), data: json!({"impulse": p.speed}) });

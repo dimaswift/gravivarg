@@ -88,6 +88,10 @@ inherits = "release"
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
+# Deliberate: unwinding costs +15% wasm (4.91 -> 5.63 MB raw, 1.44 -> 1.57 MB brotli, measured
+# with the game). catch_unwind then catches nothing: a panic aborts the instance (no
+# `last_panic`, no PANIC 1005; the page shell reports `aborted`). `engine.mode.panic` says
+# which build runs. Debug with web-dev. See docs/systems/platform.md.
 panic = "abort"
 strip = true
 debug = false

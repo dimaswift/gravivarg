@@ -66,7 +66,9 @@ Presets (aliases in brackets):
   materials)
 - `steel_cast` [cast_steel, cast_iron, iron]
 - `steel_painted` [painted_steel, painted]
-- `aluminium` [aluminum, alu]
+- `aluminium` [aluminum, alu, aluminium_anodized, aluminum_anodized, anodized_aluminium,
+  anodized_aluminum] (the anodised names are what CAD appearances are called, e.g. SolidCraft's
+  `pm/aluminum_anodized` baked into the perforated beams)
 - `brass`
 - `copper`
 - `rubber`
@@ -358,6 +360,3 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
   - The maximum offscreen size is 8192².
 - **Windowed screenshots** re-render offscreen after the swapchain frame (one extra
   `sg::commit` per request).
-- **Cooked beam meshes name an unknown material.** The perforated beam meshes bake SolidCraft's
-  appearance name `pm/aluminum_anodized`, which is not a preset. They draw with the magenta
-  fallback unless `render.Visual.material` overrides it; the showcase uses `pm/aluminium`.

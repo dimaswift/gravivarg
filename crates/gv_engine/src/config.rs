@@ -77,7 +77,10 @@ pub struct EngineConfig {
     pub scene: Option<String>,
     /// `--mods=false`: don't run packages' `[scripts] main` mod scripts at boot (default true).
     pub mods: bool,
-    /// `--control=<ws url>`, `--control-token=<t>` (env `GV_CONTROL_URL` / `GV_CONTROL_TOKEN`).
+    /// `--control[=<ws url>|auto]`, `--control-token=<t>`, `--control-name=<name>` (env
+    /// `GV_CONTROL_URL` / `GV_CONTROL_TOKEN` / `GV_CONTROL_NAME`). A bare `--control` means
+    /// `auto`; an explicit URL wins over `auto` whatever the order (the web shell resolves
+    /// `?control=auto` into `--control=ws://…` arguments that precede the URL's own).
     pub control: ControlConfig,
     /// Window / offscreen size in pixels (`--width`, `--height`).
     pub width: u32,
@@ -171,7 +174,11 @@ const OPTS: &[Opt] = &[
     },
     Opt { name: "mods", value: Some("true|false"), doc: "run packages' [scripts] main mod scripts at boot (default true)" },
     Opt { name: "packages", value: Some("DIR[,DIR…]"), doc: "package roots (default packages; env GV_PACKAGES)" },
-    Opt { name: "control", value: Some("URL"), doc: "agent bridge websocket, e.g. ws://127.0.0.1:47800/engine (env GV_CONTROL_URL)" },
+    Opt {
+        name: "control",
+        value: Some("URL|auto"),
+        doc: "agent bridge websocket, e.g. ws://127.0.0.1:47800/engine; bare --control = auto (env GV_CONTROL_URL)",
+    },
     Opt { name: "control-token", value: Some("TOKEN"), doc: "agent bridge token (env GV_CONTROL_TOKEN)" },
     Opt { name: "control-name", value: Some("NAME"), doc: "name shown to agents for this engine (env GV_CONTROL_NAME)" },
     Opt { name: "width", value: Some("PX"), doc: "window / offscreen width (default 1280)" },
@@ -267,6 +274,8 @@ impl EngineConfig {
                         i += 1;
                         Some(next.clone())
                     }
+                    // a bare --control dials the bridge that gv-mcp advertises (auto)
+                    _ if key == "control" => Some("auto".to_string()),
                     _ => return Err(bad(format!("--{key} needs a value: --{key}={}", opt.value.unwrap_or("VALUE")))),
                 },
                 // flags accept =true/=false (URL params like ?paused=1)
@@ -279,7 +288,7 @@ impl EngineConfig {
             };
             pairs.push((key, value, "arg"));
         }
-        let mut control_args: Vec<String> = Vec::new();
+        let (mut control_url, mut control_auto, mut control_token, mut control_name) = (None, false, None, None);
         for (key, value, _src) in pairs {
             let v = value.clone().unwrap_or_default();
             let flag_on = value.as_deref() != Some("false");
@@ -301,9 +310,16 @@ impl EngineConfig {
                 "packages" => {
                     cfg.package_roots = v.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
                 }
-                "control" => control_args.push(format!("--control={v}")),
-                "control-token" => control_args.push(format!("--control-token={v}")),
-                "control-name" => control_args.push(format!("--control-name={v}")),
+                "control" => {
+                    let u = v.trim();
+                    if u.is_empty() || u.eq_ignore_ascii_case("auto") {
+                        control_auto = true;
+                    } else {
+                        control_url = Some(u.to_string());
+                    }
+                }
+                "control-token" => control_token = Some(v).filter(|t| !t.is_empty()),
+                "control-name" => control_name = Some(v.trim().to_string()).filter(|n| !n.is_empty()),
                 "width" | "height" => {
                     let px: u32 = num(&key, &v)?;
                     if !(16..=16384).contains(&px) {
@@ -360,9 +376,14 @@ impl EngineConfig {
                 _ => {}
             }
         }
-        // gv_control reads --control/--control-token, then GV_CONTROL_URL / GV_CONTROL_TOKEN
-        cfg.control = ControlConfig::from_env_and_args(&control_args);
-        cfg.control.client_name = default_client_name();
+        // arguments, then GV_CONTROL_URL / GV_CONTROL_TOKEN / GV_CONTROL_NAME; an explicit URL
+        // beats `auto`, so a shell-resolved `--control=ws://…` wins over the page's `?control=auto`
+        let env_var = |k: &str| env(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        cfg.control = ControlConfig {
+            url: control_url.or(control_auto.then(|| "auto".to_string())).or_else(|| env_var("GV_CONTROL_URL")),
+            token: control_token.or_else(|| env_var("GV_CONTROL_TOKEN")),
+            client_name: control_name.or_else(|| env_var("GV_CONTROL_NAME")).unwrap_or_else(default_client_name),
+        };
         cfg.args = args.to_vec();
         Ok(cfg)
     }
@@ -455,5 +476,43 @@ mod tests {
         let c = parse(&["--control=ws://127.0.0.1:1/engine", "--control-token", "abc"]).unwrap();
         assert_eq!(c.control.url.as_deref(), Some("ws://127.0.0.1:1/engine"));
         assert_eq!(c.control.token.as_deref(), Some("abc"));
+        assert_eq!(c.control.client_name, default_client_name());
+        assert_eq!(parse(&[]).unwrap().control.url, None);
+    }
+
+    /// engine_tools-7: --control-name / GV_CONTROL_NAME are kept, not replaced by the default.
+    #[test]
+    fn control_name_from_args_and_env() {
+        let c = parse(&["--mode=nogpu", "--control=ws://127.0.0.1:1/engine", "--control-name=left"]).unwrap();
+        assert_eq!(c.control.client_name, "left");
+        let env = |k: &str| match k {
+            "GV_CONTROL_NAME" => Some("right".to_string()),
+            "GV_CONTROL_URL" => Some("ws://127.0.0.1:2/engine".to_string()),
+            "GV_CONTROL_TOKEN" => Some("t".to_string()),
+            _ => None,
+        };
+        let c = EngineConfig::from_args_and_env(&[], &env).unwrap();
+        assert_eq!(c.control.client_name, "right");
+        assert_eq!(c.control.url.as_deref(), Some("ws://127.0.0.1:2/engine"));
+        assert_eq!(c.control.token.as_deref(), Some("t"));
+        let c = EngineConfig::from_args_and_env(&["--control-name=arg".to_string()], &env).unwrap();
+        assert_eq!(c.control.client_name, "arg", "arguments override the environment");
+    }
+
+    /// engine_tools-18: a bare --control means auto; an explicit URL beats auto in any order.
+    #[test]
+    fn bare_control_is_auto_and_urls_beat_auto() {
+        for args in [&["--control"][..], &["--control", "--paused"], &["--control=auto"], &["--control="]] {
+            let c = parse(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(c.control.is_auto(), "{args:?}: {:?}", c.control.url);
+        }
+        assert!(parse(&["--control", "--paused"]).unwrap().paused);
+        // the web shell's resolved URL (Module.arguments) precedes the page's ?control=auto
+        let c = parse(&["--control=ws://127.0.0.1:5/engine", "--control-token=k", "--control=auto"]).unwrap();
+        assert_eq!(c.control.url.as_deref(), Some("ws://127.0.0.1:5/engine"));
+        assert_eq!(c.control.token.as_deref(), Some("k"));
+        let c = parse(&["--control=auto", "--control=ws://127.0.0.1:6/engine"]).unwrap();
+        assert_eq!(c.control.url.as_deref(), Some("ws://127.0.0.1:6/engine"));
+        assert!(usage().contains("--control=URL|auto"));
     }
 }

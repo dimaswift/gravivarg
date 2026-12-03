@@ -48,6 +48,14 @@ web:    args(), url_args(), parse_query_args(q), url_query(), page_visible(), se
   Rust callback would throw through Rust frames and abort, so it is never done.
 - Every handler call runs inside `catch_unwind`. A panic is logged (target `platform`), sets
   exit code 101 and requests quit instead of unwinding into an `extern "C"` frame.
+- **Release web builds abort on panic.** The `web-size` profile (`cargo xtask web --release`,
+  gv-mcp `engine_launch {mode: "web", release: true}`) sets `panic = "abort"`: unwinding would
+  cost +15% wasm (4.91 → 5.63 MB raw, 1.44 → 1.57 MB brotli). There `catch_unwind` catches
+  nothing, so any panic (in a handler, a system or an API method) kills the wasm instance:
+  no `last_panic`, no PANIC 1005, no exit code 101. The page shell reports
+  `window.gravivarg.status = "aborted"` (exit code 134) and closes its control sockets with code
+  4011. `engine.mode` reports `panic: "abort"` (else `"unwind"`). Debug with `web-dev`, which
+  unwinds through wasm exceptions like native builds.
 
 ### Input mapping
 

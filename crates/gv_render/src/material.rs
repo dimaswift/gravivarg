@@ -165,7 +165,9 @@ pub const PRESETS: &[Preset] = &[
         strength: 0.55,
         ..p(
             "aluminium",
-            &["aluminum", "alu"],
+            // the anodised names are what CAD appearances tend to be called (SolidCraft's
+            // `pm/aluminum_anodized` on the perforated beams)
+            &["aluminum", "alu", "aluminium_anodized", "aluminum_anodized", "anodized_aluminium", "anodized_aluminum"],
             "Light anodised/brushed aluminium, fine streaks.",
             Pattern::Brushed,
             "#d4d7db",
@@ -417,6 +419,8 @@ mod tests {
         }
         assert_eq!(parse("pm/Brushed_Steel").unwrap().preset, "steel_brushed");
         assert_eq!(parse("brass").unwrap().preset, "brass", "bare ids are accepted");
+        // the cooked perforated beams bake this CAD appearance name (engine_tools-9)
+        assert_eq!(parse("pm/aluminum_anodized").unwrap().preset, "aluminium");
         assert!(parse("pm/glass").unwrap().is_transparent());
         assert!(!parse("pm/rubber").unwrap().is_transparent());
     }

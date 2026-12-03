@@ -38,6 +38,10 @@ Extensions (additive):
 - `Hub::pump_until(&mut App, deadline)`: natively, serves requests as they arrive until the
   deadline. It returns early when a new deferred request arrives or `control.quit` was called.
   On web it returns after one pump.
+- `set_message_waker(Option<fn()>)`: web only (a no-op natively). The function is called right
+  after a bridge message is queued, from the WebSocket event, outside any borrow of the link.
+  gv_engine uses it to pump while a hidden tab gets no animation frames (engine.md, "Hidden
+  browser tab").
 - `Hub::quit_requested()`, `Hub::shutdown()` (flushes replies for at most about 0.5 s, then
   closes), `Hub::enabled()`, `Hub::pending_deferred()`, `Hub::instance()`, `Hub::stats()` and
   `Hub::target()` (redacted URL).

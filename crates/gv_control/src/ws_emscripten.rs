@@ -73,6 +73,12 @@ struct State {
 
 thread_local! {
     static ST: RefCell<Option<State>> = const { RefCell::new(None) };
+    static WAKER: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`crate::set_message_waker`].
+pub fn set_message_waker(f: Option<fn()>) {
+    WAKER.with(|w| w.set(f));
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -116,12 +122,20 @@ extern "C" fn on_message(_event_type: i32, e: *const MessageEvent, _: *mut c_voi
         // SAFETY: `data` points to `num_bytes` readable bytes owned by emscripten for this call.
         let bytes = unsafe { std::slice::from_raw_parts(e.data, e.num_bytes.saturating_sub(1) as usize) };
         if let Ok(text) = std::str::from_utf8(bytes) {
-            with(|s| {
+            let queued = with(|s| {
                 if s.sock == sock {
                     let g = s.generation;
                     s.inbox.push_back((g, text.to_owned()));
+                    return true;
                 }
+                false
             });
+            // outside the borrow: the waker pumps the hub, which drains the inbox
+            if queued == Some(true)
+                && let Some(wake) = WAKER.with(|w| w.get())
+            {
+                wake();
+            }
         }
     }
     true
