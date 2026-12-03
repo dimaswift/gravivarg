@@ -90,6 +90,8 @@ pub struct InputState {
     /// Viewport size in pixels [width, height] (window framebuffer, offscreen or
     /// --width/--height size) when this tick's world positions were computed; its aspect ratio
     /// is part of the screen → world mapping.
+    // `default` only helps JSON images: binary snapshots written before this field existed are
+    // refused by layout fingerprint (postcard is positional), not read with a default.
     #[serde(default)]
     pub viewport: [f32; 2],
 }

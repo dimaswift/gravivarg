@@ -90,7 +90,7 @@ fn golden_state_hash_matches_across_platforms() {
     eprintln!("golden hash = {h}");
     assert_eq!(h, GOLDEN, "state hash changed: determinism broken or scene/scripts changed");
 }
-const GOLDEN: &str = "fd4579ff40820582";
+const GOLDEN: &str = "faab401643453a45";
 
 #[test]
 fn transcendental_math_is_libm() {

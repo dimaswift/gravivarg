@@ -563,7 +563,7 @@ fn golden_save_restore_hash_matches_across_platforms() {
     assert_eq!(h, GOLDEN, "state hash changed: determinism broken or the demo changed");
     assert_eq!(run(), h);
 }
-const GOLDEN: &str = "f39d211660c0acfe";
+const GOLDEN: &str = "591164018fd224c0";
 
 /// The browser backend's code path under node: IDBFS is skipped (NODERAWFS host dir), the
 /// readiness protocol, write bookkeeping and flushes still run.
@@ -596,4 +596,60 @@ fn default_storage_under_node_is_the_host_disk() {
     s.write("saves/a.gvsave", b"y").unwrap();
     assert_eq!(std::fs::read(dir.join("saves/a.gvsave")).unwrap(), b"y");
     assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| e.file_name() != ".gv_host_probe"), "probe removed");
+}
+
+/// gap2-12, gap2-15: a save whose component layout changed is refused naming the column (not a
+/// rapier guess) and keeps the current state; unknown resources are kept and reported.
+#[test]
+fn layout_mismatch_and_orphan_resources_are_reported() {
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct Extra {
+        n: u32,
+    }
+    impl gv_core::Resource for Extra {
+        const NAME: &'static str = "modx.Extra";
+    }
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct Heat {
+        a: f32,
+        b: f32,
+    }
+    impl Component for Heat {
+        const NAME: &'static str = "modx.Heat";
+    }
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct HeatV2 {
+        b: f32,
+        a: f32,
+    }
+    impl Component for HeatV2 {
+        const NAME: &'static str = "modx.Heat";
+    }
+    let m = MemoryStorage::new();
+    let mut a = demo_app(Box::new(m.clone()), PersistPlugin::default());
+    a.world.register_resource::<Extra>("extra");
+    a.world.resource_mut::<Extra>().n = 3;
+    a.world.register::<Heat>("heat");
+    let e = a.world.find_by_name("e1")[0];
+    a.world.insert(e, Heat { a: 1.0, b: 2.0 });
+    a.call("save.write", json!({"name": "modded"})).unwrap();
+
+    // Another layout of modx.Heat: refused by name, previous state kept.
+    let mut b = demo_app(Box::new(m.clone()), PersistPlugin::default());
+    b.world.register::<HeatV2>("heat v2");
+    let h = b.state_hash_hex();
+    let err = b.call("save.load", json!({"name": "modded"})).unwrap_err();
+    assert_eq!(err.data["name"], "modx.Heat", "{err} {}", err.data);
+    assert_eq!(err.data["world_restored"], true);
+    assert!(!err.hint_text().unwrap().contains("rapier"), "{err}");
+    assert_eq!(b.state_hash_hex(), h);
+
+    // Without the mod: both its column and its resource are kept and reported.
+    let mut c = demo_app(Box::new(m), PersistPlugin::default());
+    let r = c.call("save.load", json!({"name": "modded"})).unwrap();
+    assert_eq!(r["orphans"], json!(["modx.Heat"]));
+    assert_eq!(r["orphan_resources"], json!(["modx.Extra"]));
+    assert!(r["notes"].is_array());
+    c.world.register_resource::<Extra>("extra");
+    assert_eq!(c.world.resource::<Extra>().n, 3);
 }

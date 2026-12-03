@@ -21,7 +21,7 @@ fn golden_state_hash_matches_across_platforms() {
     eprintln!("golden hash = {h} (signals: {}, signal hash {:016x})", log.count, log.hash);
     assert_eq!(h, GOLDEN, "state hash changed: determinism broken or the demo/physics changed (update GOLDEN only if intended)");
 }
-const GOLDEN: &str = "b70fcba87c49c168";
+const GOLDEN: &str = "b40921e594103860";
 
 /// Two independent runs in one process agree (no hidden global state, HashMap order, time...).
 #[test]
@@ -102,17 +102,25 @@ fn full_json_export_import_roundtrip_is_exact() {
     assert_eq!(app.state_hash(), straight);
 }
 
-/// Compact JSON (physics.World elided as "<opaque>") imports as a default world; physics rebuilds
-/// every body from the components at the next sync and keeps simulating (not bit-exact, but sane).
+/// Compact JSON (physics.World elided as "<opaque>") imported into an engine whose physics world
+/// is a different one imports as a default world (never the importer's own); physics rebuilds
+/// every body from the components at the next sync and keeps simulating (not bit-exact, but
+/// sane), and the import reply says so. Re-importing into the unchanged exporter stays exact.
 #[test]
 fn compact_json_import_rebuilds_from_components() {
-    let mut app = demo_app();
-    run(&mut app, 60);
-    let compact = app.call("snapshot.export", json!({"format": "json"})).unwrap();
+    let mut src = demo_app();
+    run(&mut src, 60);
+    let compact = src.call("snapshot.export", json!({"format": "json"})).unwrap();
     assert_eq!(compact["resources"]["physics.World"], json!("<opaque>"));
-    let top = named(&app, "stack_5");
-    let before = pos(&app, top);
-    app.call("snapshot.import", json!({"format": "json", "data": compact})).unwrap();
+    let h = src.state_hash();
+    src.call("snapshot.import", json!({"format": "json", "data": compact.clone()})).unwrap();
+    assert_eq!(src.state_hash(), h, "same engine, unchanged physics world: exact");
+
+    let top = named(&src, "stack_5");
+    let before = pos(&src, top);
+    let mut app = demo_app();
+    let r = app.call("snapshot.import", json!({"format": "json", "data": compact})).unwrap();
+    assert!(r["notes"].to_string().contains("rebuilt from components"), "{r}");
     run(&mut app, 30);
     let stats = app.call("physics.stats", json!({})).unwrap();
     assert!(stats["bodies"].as_u64().unwrap() > 20, "bodies were not rebuilt: {stats}");

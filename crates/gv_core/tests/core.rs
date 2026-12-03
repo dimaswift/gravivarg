@@ -105,7 +105,7 @@ fn golden_state_hash_matches_across_platforms() {
     eprintln!("golden hash = {h}");
     assert_eq!(h, GOLDEN, "state hash changed: determinism broken or demo changed");
 }
-const GOLDEN: &str = "65ad99aae483cfc8";
+const GOLDEN: &str = "c35665f08d244551";
 
 #[test]
 fn json_export_import_roundtrip_is_exact() {
@@ -619,4 +619,239 @@ fn control_plane_changes_and_restores_are_prefetched_before_ticks() {
     fresh.call("sim.step", json!({"ticks": 1})).unwrap();
     app.call("sim.step", json!({"ticks": 1})).unwrap();
     assert_eq!(fresh.state_hash_hex(), app.state_hash_hex(), "restored into a fresh app and continued");
+}
+
+// ------------------------------------------------------------------------------ snapshot hardening
+
+/// Raw postcard shape of a format-2 snapshot, to craft corrupt/foreign images in tests.
+type RawParts = std::collections::BTreeMap<String, (Option<u64>, Vec<u8>)>;
+type RawSnap = (u32, u64, (Vec<u32>, Vec<bool>, Vec<u32>), RawParts, RawParts);
+
+fn raw(bytes: &[u8]) -> RawSnap {
+    postcard::from_bytes(bytes).expect("format-2 snapshot")
+}
+fn unraw(s: &RawSnap) -> Vec<u8> {
+    postcard::to_stdvec(s).unwrap()
+}
+
+/// Expect a refused import/restore with INVALID_PARAMS naming `part`, and no state change.
+fn assert_refused(app: &mut App, params: Value, part: &str) -> gv_core::ApiError {
+    let h = app.state_hash_hex();
+    let e = app.call("snapshot.import", params).expect_err("corrupt image must be refused");
+    assert_eq!(e.code, codes::INVALID_PARAMS, "{e}");
+    assert_eq!(e.data["part"], part, "{e} {}", e.data);
+    assert!(e.hint_text().is_some(), "{e}");
+    assert_eq!(app.state_hash_hex(), h, "a refused image must not change anything");
+    e
+}
+
+/// core-1, gap2-2: corrupt allocators, ticks, rows and huge entity indices are refused by name
+/// (no aliasing, no panics, no 12 GB sparse arrays), through JSON and postcard alike.
+#[test]
+fn corrupt_snapshots_are_refused_without_changing_state() {
+    let mut app = demo_app();
+    app.step(10);
+    let good = app.call("snapshot.export", json!({"format": "json"})).unwrap();
+    let import = |v: &Value| json!({"format": "json", "data": v});
+
+    let mut j = good.clone();
+    j["alloc"]["alive"].as_array_mut().unwrap().pop();
+    assert_refused(&mut app, import(&j), "alloc");
+    let mut j = good.clone();
+    let live = j["alloc"]["alive"].as_array().unwrap().iter().position(|a| a == true).unwrap();
+    j["alloc"]["free"].as_array_mut().unwrap().push(json!(live));
+    assert_refused(&mut app, import(&j), "alloc");
+    let mut j = good.clone();
+    j["tick"] = json!(1u64 << 60);
+    assert_refused(&mut app, import(&j), "tick");
+    let mut j = good.clone();
+    j["components"]["test.Velocity"].as_array_mut().unwrap().push(json!(["3000000000v0", {"v": [0.0, 0.0]}]));
+    let e = assert_refused(&mut app, import(&j), "column");
+    assert_eq!(e.data["name"], "test.Velocity");
+    let mut j = good.clone();
+    let first = j["components"]["test.Velocity"][0].clone();
+    j["components"]["test.Velocity"].as_array_mut().unwrap().push(first);
+    assert_refused(&mut app, import(&j), "column");
+    let mut j = good.clone();
+    j["extra"] = json!(1);
+    assert_refused(&mut app, import(&j), "envelope");
+
+    // Postcard: a row whose entity index is 3e9 used to resize the sparse array to 12 GB.
+    let bytes = app.snapshot().unwrap();
+    let mut s = raw(&bytes);
+    let col: Vec<(u64, (f32, f32))> = vec![(3_000_000_000, (0.0, 0.0))];
+    s.3.get_mut("test.Velocity").unwrap().1 = postcard::to_stdvec(&col).unwrap();
+    let b64 = |b: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b);
+    let e = assert_refused(&mut app, json!({"format": "postcard", "data": b64(&unraw(&s))}), "column");
+    assert_eq!(e.data["row"], 0);
+    // Leftover bytes after the last row mean another layout wrote the column.
+    let mut s = raw(&bytes);
+    s.3.get_mut("test.Velocity").unwrap().1.push(0);
+    assert_refused(&mut app, json!({"format": "postcard", "data": b64(&unraw(&s))}), "column");
+    // A truncated envelope or a corrupt allocator: refused too, App::restore included.
+    assert!(app.restore(&bytes[..bytes.len() - 3]).is_err());
+    let mut s = raw(&bytes);
+    s.2.2.push(0);
+    assert!(app.restore(&unraw(&s)).is_err());
+    assert_eq!(app.snapshot().unwrap(), bytes);
+}
+
+/// gap2-1: postcard is positional; a column written with another layout of the type (reordered,
+/// removed field) is refused by name instead of being silently misdecoded.
+#[test]
+fn layout_changes_are_refused_by_name() {
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct HeatV1 {
+        temp: f32,
+        limit: f32,
+    }
+    impl Component for HeatV1 {
+        const NAME: &'static str = "mod.Heat";
+    }
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct HeatReordered {
+        limit: f32,
+        temp: f32,
+    }
+    impl Component for HeatReordered {
+        const NAME: &'static str = "mod.Heat";
+    }
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct HeatRemoved {
+        temp: f32,
+    }
+    impl Component for HeatRemoved {
+        const NAME: &'static str = "mod.Heat";
+    }
+    let mut a = demo_app();
+    a.world.register::<HeatV1>("heat");
+    let e = a.world.find_by_name("b1")[0];
+    a.world.insert(e, HeatV1 { temp: 20.0, limit: 90.0 });
+    let bytes = a.snapshot().unwrap();
+
+    let mut b = demo_app();
+    b.world.register::<HeatReordered>("heat");
+    let h = b.state_hash_hex();
+    let err = b.restore(&bytes).expect_err("reordered fields must not misdecode");
+    assert!(err.to_string().contains("mod.Heat") && err.to_string().contains("different layout"), "{err}");
+    assert_eq!(b.state_hash_hex(), h);
+
+    let mut c = demo_app();
+    c.world.register::<HeatRemoved>("heat");
+    assert!(c.restore(&bytes).is_err(), "a removed field must not misdecode");
+
+    // Unchanged layout (doc edits do not matter) loads fine.
+    let mut d = demo_app();
+    d.world.register::<HeatV1>("heat, with a better doc");
+    d.restore(&bytes).unwrap();
+    assert_eq!(d.world.get_cloned::<HeatV1>(e), Some(HeatV1 { temp: 20.0, limit: 90.0 }));
+
+    // An orphan column with another layout is not adopted later: kept and reported instead.
+    let mut f = demo_app();
+    f.restore(&bytes).unwrap();
+    f.world.register::<HeatReordered>("heat");
+    assert_eq!(f.world.orphan_names(), vec!["mod.Heat".to_string()]);
+    assert!(f.world.restore_notes().iter().any(|n| n.contains("mod.Heat")), "{:?}", f.world.restore_notes());
+}
+
+/// core-7, gap2-6: rows a mod left behind for entities despawned while it was not loaded are
+/// dropped (and reported) on adoption, not attached to dead or reused entities.
+#[test]
+fn orphan_rows_of_despawned_entities_do_not_become_ghosts() {
+    let mut with_mod = demo_app();
+    with_mod.world.register::<Fuel>("fuel");
+    let e = with_mod.world.find_by_name("b1")[0];
+    with_mod.world.insert(e, Fuel(7.5));
+    let bytes = with_mod.snapshot().unwrap();
+
+    let mut without = demo_app();
+    without.restore(&bytes).unwrap();
+    without.call("entity.despawn", json!({"entity": e})).unwrap();
+    let reused = without.world.spawn();
+    assert_eq!(reused.index, e.index, "the index is reused with a new generation");
+    let saved = without.snapshot().unwrap();
+
+    let mut later = demo_app();
+    later.world.register::<Fuel>("fuel");
+    let r = later.call("snapshot.import", json!({"format": "postcard", "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &saved)})).unwrap();
+    assert!(r["notes"].to_string().contains("mod.Fuel"), "{r}");
+    assert!(!later.world.has::<Fuel>(reused), "no ghost component on the reused entity");
+    assert_eq!(later.world.store::<Fuel>().len(), 0);
+    later.world.insert(reused, Fuel(1.0)); // used to trip the stale-row debug assertion
+    assert_eq!(later.world.get_cloned::<Fuel>(reused), Some(Fuel(1.0)));
+}
+
+/// core-6, gap2-7, gap2-15: unloaded-mod columns and resources survive JSON export → import, and
+/// JSON-sourced orphans are adopted once the type is registered (binary loads included).
+#[test]
+fn orphans_survive_json_round_trips_and_are_adopted() {
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct ModState {
+        level: u32,
+    }
+    impl gv_core::Resource for ModState {
+        const NAME: &'static str = "mod.State";
+    }
+    let mut with_mod = demo_app();
+    with_mod.world.register::<Fuel>("fuel");
+    with_mod.world.register_resource::<ModState>("mod state");
+    let e = with_mod.world.find_by_name("b2")[0];
+    with_mod.world.insert(e, Fuel(3.25));
+    with_mod.world.resource_mut::<ModState>().level = 9;
+    let bytes = with_mod.snapshot().unwrap();
+
+    // binary orphans → JSON export → JSON import → binary → adopted
+    let mut without = demo_app();
+    without.restore(&bytes).unwrap();
+    let j = without.call("snapshot.export", json!({"format": "json"})).unwrap();
+    assert!(j["orphan_columns"]["mod.Fuel"].is_object(), "{}", j["orphan_columns"]);
+    assert!(j["orphan_resources"]["mod.State"].is_object());
+    let mut other = demo_app();
+    other.call("snapshot.import", json!({"format": "json", "data": j})).unwrap();
+    assert_eq!(other.world.orphan_names(), vec!["mod.Fuel".to_string()]);
+    assert_eq!(other.world.orphan_resource_names(), vec!["mod.State".to_string()]);
+    assert_eq!(other.snapshot().unwrap(), bytes, "orphans written back verbatim");
+
+    // JSON-sourced orphans (exported where the mod was loaded, imported where it is not)...
+    let j = with_mod.call("snapshot.export", json!({"format": "json"})).unwrap();
+    let mut json_orphans = demo_app();
+    json_orphans.call("snapshot.import", json!({"format": "json", "data": j})).unwrap();
+    assert_eq!(json_orphans.world.orphan_names(), vec!["mod.Fuel".to_string()]);
+    let via_bin = json_orphans.snapshot().unwrap();
+    // ...are adopted on a binary load into a build that has the mod.
+    let mut adopt = demo_app();
+    adopt.world.register::<Fuel>("fuel");
+    adopt.world.register_resource::<ModState>("mod state");
+    adopt.restore(&via_bin).unwrap();
+    assert_eq!(adopt.world.get_cloned::<Fuel>(e), Some(Fuel(3.25)));
+    assert_eq!(adopt.world.resource::<ModState>().level, 9);
+    assert!(adopt.world.orphan_names().is_empty() && adopt.world.orphan_resource_names().is_empty());
+    assert_eq!(adopt.state_hash(), with_mod.state_hash());
+}
+
+/// agent_ux-3, gap4-4, gap2-10: a compact image ("<opaque>") imported into an engine whose opaque
+/// value differs resets it (the plugin rebuilds it) and says so, instead of grafting the
+/// importing engine's own state onto the image.
+#[test]
+fn compact_import_does_not_keep_a_foreign_opaque_resource() {
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct Blob {
+        x: u64,
+    }
+    impl gv_core::Resource for Blob {
+        const NAME: &'static str = "test.Blob";
+        const INSPECT: bool = false;
+    }
+    let mut a = demo_app();
+    a.world.register_resource::<Blob>("opaque");
+    a.world.resource_mut::<Blob>().x = 99;
+    let j = a.call("snapshot.export", json!({"format": "json"})).unwrap();
+    assert!(j["opaque"]["test.Blob"].is_string());
+
+    let mut b = demo_app();
+    b.world.register_resource::<Blob>("opaque");
+    b.world.resource_mut::<Blob>().x = 5;
+    let r = b.call("snapshot.import", json!({"format": "json", "data": j})).unwrap();
+    assert_eq!(b.world.resource::<Blob>().x, 0, "reset to Default, not b's own value");
+    assert!(r["notes"].to_string().contains("test.Blob"), "{r}");
 }

@@ -88,6 +88,10 @@ pub struct SchemasParams {
     /// Include resource schemas too.
     #[serde(default)]
     pub resources: bool,
+    /// Also show each component's Rust type name (an implementation detail for engine
+    /// debugging; never use it as an identifier).
+    #[serde(default)]
+    pub debug: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -370,6 +374,14 @@ fn stopped_fields(v: &mut Value, stopped: Option<crate::Stopped>) {
     }
 }
 
+/// Reply of a restore: status with hash, plus `notes` (what the restore had to do beyond a plain
+/// load: dropped rows, orphan data, resources reset and rebuilt...).
+fn restored(app: &App) -> Value {
+    let mut v = status(app, true);
+    v["notes"] = json!(app.world.restore_notes());
+    v
+}
+
 fn status(app: &App, hash: bool) -> Value {
     let mut v = json!({
         "tick": app.world.tick,
@@ -532,7 +544,7 @@ pub(crate) fn register(app: &mut App) {
                     }
                 }
             }
-            let mut out = json!({"components": reg.schemas_json(p.names.as_deref())});
+            let mut out = json!({"components": reg.schemas_json(p.names.as_deref(), p.debug)});
             if p.resources || p.names.is_some() {
                 let mut res = Map::new();
                 for n in reg.resource_names() {
@@ -559,9 +571,10 @@ pub(crate) fn register(app: &mut App) {
             let v = match &p.pointer {
                 Some(ptr) => {
                     let mut cur = app.world.resource_json(&p.name)?;
-                    *cur.pointer_mut(ptr)
-                        .ok_or_else(|| ApiError::from(crate::ReflectError::BadPointer { name: p.name.clone(), pointer: ptr.clone() }))? =
-                        p.value;
+                    match cur.pointer_mut(ptr) {
+                        Some(slot) => *slot = p.value,
+                        None => return Err(crate::ReflectError::bad_pointer(&p.name, ptr, &cur).into()),
+                    }
                     cur
                 }
                 None => p.value,
@@ -728,7 +741,7 @@ pub(crate) fn register(app: &mut App) {
         not_in_stage(app, "snapshot.load")?;
         let bytes = get_slot(app, &p.slot)?;
         app.restore(&bytes)?;
-        Ok(status(app, true))
+        Ok(restored(app))
     });
     api.add("snapshot.list", spec("snapshot", "In-memory snapshot slots"), |app, _: NoParams| {
         let slots: Vec<(String, Vec<u8>)> =
@@ -788,9 +801,21 @@ pub(crate) fn register(app: &mut App) {
                     base64::engine::general_purpose::STANDARD.decode(s).map_err(|e| ApiError::invalid(format!("bad base64: {e}")))?
                 }
                 "json" => {
-                    let mut w = app.world.decode_postcard(&app.snapshot()?)?;
-                    w.restore_json(&p.data)?;
-                    w.to_postcard()?
+                    // Decoded and validated detached from the live world: a refused image changes nothing.
+                    let w = app.world.decode_json(&p.data)?;
+                    return match p.slot {
+                        Some(slot) => {
+                            let bytes = w.to_postcard()?;
+                            let mut info = serde_json::to_value(slot_info(app, &slot, &bytes)).unwrap_or_default();
+                            info["notes"] = json!(w.restore_notes());
+                            app.world.runtime_or_default::<SnapshotSlots>().0.insert(slot, bytes);
+                            Ok(info)
+                        }
+                        None => {
+                            app.restore_decoded(w);
+                            Ok(restored(app))
+                        }
+                    };
                 }
                 f => {
                     return Err(ApiError::invalid(format!("unknown format '{f}'; use json|postcard")));
@@ -798,14 +823,15 @@ pub(crate) fn register(app: &mut App) {
             };
             match p.slot {
                 Some(slot) => {
-                    app.world.decode_postcard(&bytes)?; // validate
-                    let info = slot_info(app, &slot, &bytes);
+                    let w = app.world.decode_postcard(&bytes)?; // validate
+                    let mut info = serde_json::to_value(slot_info(app, &slot, &bytes)).unwrap_or_default();
+                    info["notes"] = json!(w.restore_notes());
                     app.world.runtime_or_default::<SnapshotSlots>().0.insert(slot, bytes);
-                    Ok(serde_json::to_value(info).unwrap())
+                    Ok(info)
                 }
                 None => {
                     app.restore(&bytes)?;
-                    Ok(status(app, true))
+                    Ok(restored(app))
                 }
             }
         },

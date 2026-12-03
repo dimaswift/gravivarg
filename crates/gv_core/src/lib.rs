@@ -37,6 +37,7 @@ pub mod components;
 pub mod diff;
 pub mod entity;
 pub mod events;
+mod layout;
 pub mod log;
 pub mod perf;
 pub mod registry;
@@ -53,7 +54,7 @@ pub use events::{Events, Signal};
 pub use registry::{Component, ComponentInfo, Registry, Resource, ResourceInfo};
 pub use store::{ErasedStore, Store};
 pub use time::{LoadingGate, Prefetcher, Rng, SimControl, Time};
-pub use world::{ReflectError, World};
+pub use world::{ReflectError, SnapshotError, World};
 
 pub use schemars::JsonSchema;
 pub use serde::{Deserialize, Serialize};

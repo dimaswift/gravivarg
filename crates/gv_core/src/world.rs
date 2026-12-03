@@ -7,7 +7,7 @@
 use crate::{
     Allocator, Entity,
     registry::{Component, Registry, Resource},
-    store::{ErasedStore, Store},
+    store::{ErasedStore, SetError, Store},
 };
 use serde_json::Value;
 use std::{
@@ -26,9 +26,80 @@ pub enum ReflectError {
     NoSuchEntity(Entity),
     MissingComponent { entity: Entity, name: String },
     Deserialize { name: String, msg: String },
-    BadPointer { name: String, pointer: String },
+    /// The value deserialized but breaks an invariant of the type (`check_invariants`).
+    Invalid { name: String, msg: String },
+    /// `reason` says which step failed; `valid` lists the pointers that exist at the deepest
+    /// existing prefix.
+    BadPointer { name: String, pointer: String, reason: String, valid: Vec<String> },
     Opaque(String),
+    /// A snapshot or save image that is malformed or does not fit this build (agent/user input).
+    Snapshot(Box<SnapshotError>),
+    /// Encoding failed (an engine bug, not bad input).
     Format(String),
+}
+
+/// Where and why a snapshot image was refused. Nothing was changed.
+#[derive(Debug, Clone)]
+pub struct SnapshotError {
+    /// `envelope`, `tick`, `alloc`, `column` or `resource`.
+    pub part: &'static str,
+    /// Column or resource name.
+    pub name: Option<String>,
+    /// Row inside the column, when known.
+    pub row: Option<usize>,
+    pub entity: Option<Entity>,
+    pub msg: String,
+}
+
+impl ReflectError {
+    pub(crate) fn snapshot(part: &'static str, name: Option<&str>, msg: impl Into<String>) -> Self {
+        Self::Snapshot(Box::new(SnapshotError { part, name: name.map(String::from), row: None, entity: None, msg: msg.into() }))
+    }
+    /// A pointer that does not resolve in `v` (the current value of `name`).
+    pub fn bad_pointer(name: &str, pointer: &str, v: &Value) -> Self {
+        let keys = |prefix: &str, v: &Value| -> Vec<String> {
+            match v {
+                Value::Object(m) => m.keys().take(32).map(|k| format!("{prefix}/{}", k.replace('~', "~0").replace('/', "~1"))).collect(),
+                Value::Array(a) => (0..a.len().min(32)).map(|i| format!("{prefix}/{i}")).collect(),
+                _ => Vec::new(),
+            }
+        };
+        if !pointer.is_empty() && !pointer.starts_with('/') {
+            return Self::BadPointer {
+                name: name.into(),
+                pointer: pointer.into(),
+                reason: "a JSON pointer is \"\" (the whole value) or starts with '/', e.g. \"/pos/0\"".into(),
+                valid: keys("", v),
+            };
+        }
+        let (mut cur, mut prefix) = (v, String::new());
+        let mut reason = String::new();
+        for tok in pointer.split('/').skip(1) {
+            let key = tok.replace("~1", "/").replace("~0", "~");
+            let next = match cur {
+                Value::Object(m) => m.get(&key),
+                Value::Array(a) => key.parse::<usize>().ok().and_then(|i| a.get(i)),
+                _ => None,
+            };
+            match next {
+                Some(n) => {
+                    cur = n;
+                    prefix.push('/');
+                    prefix.push_str(tok);
+                }
+                None => {
+                    let at = if prefix.is_empty() { "the value".to_string() } else { format!("'{prefix}'") };
+                    reason = match cur {
+                        Value::Object(_) => format!("{at} has no field '{key}'"),
+                        Value::Array(a) => format!("{at} is an array of {} elements; '{key}' is not an index below {}", a.len(), a.len()),
+                        other => format!("{at} is {other}, which has no children"),
+                    };
+                    break;
+                }
+            }
+        }
+        Self::BadPointer { name: name.into(), pointer: pointer.into(), reason, valid: keys(&prefix, cur) }
+    }
 }
 
 impl fmt::Display for ReflectError {
@@ -50,32 +121,56 @@ impl fmt::Display for ReflectError {
             Self::Deserialize { name, msg } => {
                 write!(f, "value does not match schema of '{name}': {msg}")
             }
-            Self::BadPointer { name, pointer } => {
-                write!(f, "JSON pointer '{pointer}' does not exist in '{name}'")
+            Self::Invalid { name, msg } => write!(f, "invalid '{name}': {msg}"),
+            Self::BadPointer { name, pointer, reason, .. } => {
+                write!(f, "JSON pointer '{pointer}' does not resolve in '{name}': {reason}")
             }
             Self::Opaque(name) => write!(f, "resource '{name}' is opaque (not JSON-inspectable); use its plugin's API methods"),
+            Self::Snapshot(s) => {
+                write!(f, "snapshot refused, {}", s.part)?;
+                if let Some(n) = &s.name {
+                    write!(f, " '{n}'")?;
+                }
+                if let Some(r) = s.row {
+                    write!(f, " row {r}")?;
+                }
+                if let Some(e) = s.entity {
+                    write!(f, " (entity {e})")?;
+                }
+                write!(f, ": {}", s.msg)
+            }
             Self::Format(m) => write!(f, "snapshot/format error: {m}"),
         }
     }
 }
 impl std::error::Error for ReflectError {}
 
+/// Saved data whose type is not registered (or could not be adopted), kept verbatim.
+#[derive(Clone)]
 pub(crate) enum Orphan {
+    /// From JSON (an image imported while the type was unknown).
     Json(Value),
-    Bin(Vec<u8>),
+    /// postcard bytes and the layout fingerprint they were written with.
+    Bin { bytes: Vec<u8>, schema: Option<u64> },
 }
+
+/// Snapshot key of a JSON-sourced orphan: `<name>#json`.
+pub(crate) const JSON_SUFFIX: &str = "#json";
 
 pub struct World {
     pub(crate) registry: Registry,
     pub(crate) alloc: Allocator,
     pub(crate) stores: Vec<RefCell<Box<dyn ErasedStore>>>,
     pub(crate) resources: Vec<Option<RefCell<Box<dyn Any>>>>,
-    /// Columns found in a save whose component is not registered (e.g. a mod that is not loaded).
-    /// Kept verbatim and written back on save so mod data survives.
+    /// Columns found in a save whose component is not registered (e.g. a mod that is not loaded),
+    /// keyed by snapshot key (`<name>`, or `<name>#json` for JSON-sourced data). Kept verbatim,
+    /// written back on save and adopted when the component is registered.
     pub(crate) orphans: BTreeMap<String, Orphan>,
-    /// Resources found in a save whose type is not registered (mod not loaded): postcard bytes,
-    /// written back verbatim on save and adopted when the resource type is registered.
-    pub(crate) orphan_resources: BTreeMap<String, Vec<u8>>,
+    /// Same for resources.
+    pub(crate) orphan_resources: BTreeMap<String, Orphan>,
+    /// What the last restore had to do beyond a plain load (rows dropped, data kept as orphan,
+    /// resources reset...). Not simulation state: never saved or hashed.
+    pub(crate) notes: Vec<String>,
     /// Non-serialized runtime state (VMs, caches, GPU handles, IO queues). Never hashed or saved.
     /// Keyed by TypeId; never iterated, so HashMap order is irrelevant.
     runtime: HashMap<TypeId, RefCell<Box<dyn Any>>>,
@@ -98,6 +193,7 @@ impl World {
             resources: Vec::new(),
             orphans: BTreeMap::new(),
             orphan_resources: BTreeMap::new(),
+            notes: Vec::new(),
             runtime: HashMap::new(),
             tick: 0,
         }
@@ -129,14 +225,30 @@ impl World {
     pub fn register_resource<R: Resource>(&mut self, doc: &str) -> &mut Self {
         let r = self.registry.register_resource::<R>(doc);
         if r.new {
-            let value: R = match self.orphan_resources.remove(R::NAME) {
-                Some(bytes) => postcard::from_bytes(&bytes).unwrap_or_else(|e| {
-                    log::warn!(target: "core", "saved resource '{}' does not match its schema ({e}); using Default", R::NAME);
-                    R::default()
-                }),
-                None => R::default(),
-            };
-            self.resources.push(Some(RefCell::new(Box::new(value))));
+            let info = self.registry.resources[r.index].clone();
+            let mut value: Option<Box<dyn Any>> = None;
+            for key in [R::NAME.to_string(), format!("{}{JSON_SUFFIX}", R::NAME)] {
+                let Some(o) = self.orphan_resources.remove(&key) else { continue };
+                if value.is_some() {
+                    self.orphan_resources.insert(key, o);
+                    continue;
+                }
+                let decoded = match &o {
+                    Orphan::Bin { bytes, schema } => crate::snapshot::decode_resource_bin(&info, bytes, *schema),
+                    Orphan::Json(v) => crate::snapshot::decode_resource_json(&info, v.clone()),
+                };
+                match decoded {
+                    Ok(v) => value = Some(v),
+                    Err(e) => {
+                        // Never drop saved data: keep it (written back on save) and say so.
+                        let msg = format!("saved resource '{key}' could not be adopted ({e}); it starts from Default and the saved data is kept as orphan data");
+                        log::error!(target: "core", "{msg}");
+                        self.notes.push(msg);
+                        self.orphan_resources.insert(key, o);
+                    }
+                }
+            }
+            self.resources.push(Some(RefCell::new(value.unwrap_or_else(|| Box::new(R::default())))));
         }
         self
     }
@@ -150,28 +262,54 @@ impl World {
         let cell = self.resources[i].as_ref()?;
         cell.try_borrow().ok().map(|b| Ref::map(b, |b| b.downcast_ref::<R>().unwrap()))
     }
-    /// Names of saved resources whose type is not registered (mod not loaded).
+    /// Names of saved resources whose type is not registered (mod not loaded) or whose saved data
+    /// could not be adopted, sorted.
     pub fn orphan_resource_names(&self) -> Vec<String> {
-        self.orphan_resources.keys().cloned().collect()
+        base_names(self.orphan_resources.keys())
     }
-    /// A column saved while its component was unknown becomes live when the type is registered.
+    /// What the last restore (snapshot.load/import, save.load) had to do beyond a plain load:
+    /// rows dropped, data kept as orphan, resources reset to Default, plugin rebuilds. Not
+    /// simulation state.
+    pub fn restore_notes(&self) -> &[String] {
+        &self.notes
+    }
+    /// Add a restore note (for `PostRestore` systems, e.g. a plugin that rebuilds its state).
+    pub fn note_restore(&mut self, msg: impl Into<String>) {
+        self.notes.push(msg.into());
+    }
+    /// A column saved while its component was unknown becomes live when the type is registered
+    /// (binary data first, then a JSON copy), unless the live column already has rows.
     fn adopt_orphan(&mut self, index: usize) {
-        let name = self.registry.components[index].name.to_string();
-        let Some(o) = self.orphans.remove(&name) else {
-            return;
-        };
-        let mut store = self.stores[index].borrow_mut();
-        let res = match &o {
-            Orphan::Json(v) => store.load_column(&mut <dyn erased_serde::Deserializer>::erase(v.clone())),
-            Orphan::Bin(b) => {
-                let mut de = postcard::Deserializer::from_bytes(b);
-                store.load_column(&mut <dyn erased_serde::Deserializer>::erase(&mut de))
+        let info = self.registry.components[index].clone();
+        let name = info.name.to_string();
+        for key in [name.clone(), format!("{name}{JSON_SUFFIX}")] {
+            let Some(o) = self.orphans.remove(&key) else { continue };
+            if !self.stores[index].borrow().is_empty() {
+                self.notes.push(format!("saved column '{key}' is kept as orphan data: '{name}' already has rows"));
+                self.orphans.insert(key, o);
+                continue;
             }
-        };
-        if let Err(e) = res {
-            log::error!(target: "core", "could not adopt saved column '{name}': {e}; data kept as orphan");
-            drop(store);
-            self.orphans.insert(name, o);
+            let res = match &o {
+                Orphan::Bin { bytes, schema } => crate::snapshot::load_column_bin(&info, bytes, *schema, &self.alloc),
+                Orphan::Json(v) => crate::snapshot::load_column_json(&info, v.clone(), &self.alloc),
+            };
+            match res {
+                Ok((store, dropped)) => {
+                    self.stores[index] = RefCell::new(store);
+                    if let Some(first) = dropped.first() {
+                        self.notes.push(format!(
+                            "column '{name}': dropped {} saved row(s) of entities that are not alive (first: {first})",
+                            dropped.len()
+                        ));
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("could not adopt saved column '{key}' ({e}); the data is kept as orphan data");
+                    log::error!(target: "core", "{msg}");
+                    self.notes.push(msg);
+                    self.orphans.insert(key, o);
+                }
+            }
         }
     }
 
@@ -191,6 +329,19 @@ impl World {
             s.borrow_mut().remove(e);
         }
         self.alloc.free(e)
+    }
+    /// Undo the most recent [`World::spawn`] that returned `e` (all-or-nothing spawns that fail
+    /// after allocating): its components are removed and the allocator returns to exactly its
+    /// previous state, so the state hash and later entity ids are as if it never happened. Undo
+    /// several spawns in reverse order.
+    pub fn unspawn(&mut self, e: Entity) -> bool {
+        if !self.alloc.is_alive(e) {
+            return false;
+        }
+        for s in &self.stores {
+            s.borrow_mut().remove(e);
+        }
+        self.alloc.unalloc(e)
     }
     /// Live entities in index order (deterministic).
     pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
@@ -317,6 +468,7 @@ impl World {
         let de = info.de;
         let r = de(&mut <dyn erased_serde::Deserializer>::erase(v))
             .map_err(|e| ReflectError::Deserialize { name: name.into(), msg: e.to_string() })?;
+        (info.check)(r.as_ref()).map_err(|msg| ReflectError::Invalid { name: name.into(), msg })?;
         self.resources[i] = Some(RefCell::new(r));
         Ok(())
     }
@@ -399,7 +551,10 @@ impl World {
     pub fn set_dyn(&mut self, e: Entity, name: &str, d: &mut dyn erased_serde::Deserializer) -> Result<(), ReflectError> {
         self.check_alive(e)?;
         let i = self.idx_by_name(name)?;
-        self.stores[i].borrow_mut().set_dyn(e, d).map_err(|err| ReflectError::Deserialize { name: name.into(), msg: err.to_string() })
+        self.stores[i].borrow_mut().set_dyn(e, d).map_err(|err| match err {
+            SetError::Deserialize(msg) => ReflectError::Deserialize { name: name.into(), msg },
+            SetError::Invalid(msg) => ReflectError::Invalid { name: name.into(), msg },
+        })
     }
     pub fn get_json(&self, e: Entity, name: &str) -> Result<Value, ReflectError> {
         self.with_dyn(e, name, |v| serde_json::to_value(v))?.map_err(|err| ReflectError::Format(err.to_string()))
@@ -410,7 +565,10 @@ impl World {
     /// Set one field: `patch_json(e, "core.Transform2D", "/pos/0", json!(5.0))` (RFC 6901 pointer).
     pub fn patch_json(&mut self, e: Entity, name: &str, pointer: &str, v: Value) -> Result<(), ReflectError> {
         let mut cur = self.get_json(e, name)?;
-        *cur.pointer_mut(pointer).ok_or_else(|| ReflectError::BadPointer { name: name.into(), pointer: pointer.into() })? = v;
+        match cur.pointer_mut(pointer) {
+            Some(slot) => *slot = v,
+            None => return Err(ReflectError::bad_pointer(name, pointer, &cur)),
+        }
         self.set_json(e, name, cur)
     }
     pub fn remove_by_name(&mut self, e: Entity, name: &str) -> Result<bool, ReflectError> {
@@ -450,8 +608,17 @@ impl World {
     pub fn component_counts(&self) -> BTreeMap<String, usize> {
         self.registry.by_name.iter().map(|(n, &i)| (n.to_string(), self.stores[i].borrow().len())).filter(|(_, c)| *c > 0).collect()
     }
-    /// Names of saved columns whose component type is not registered (mod not loaded).
+    /// Names of saved columns whose component type is not registered (mod not loaded) or whose
+    /// saved data could not be adopted, sorted.
     pub fn orphan_names(&self) -> Vec<String> {
-        self.orphans.keys().cloned().collect()
+        base_names(self.orphans.keys())
     }
+}
+
+/// Orphan keys without the `#json` suffix, deduplicated (BTreeMap keys are sorted).
+fn base_names<'a>(keys: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut v: Vec<String> = keys.map(|k| k.strip_suffix(JSON_SUFFIX).unwrap_or(k).to_string()).collect();
+    v.sort();
+    v.dedup();
+    v
 }

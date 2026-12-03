@@ -435,6 +435,11 @@ pub struct LoadReport {
     pub added_packages: Vec<PackageRef>,
     /// Saved component columns whose type is not registered (kept verbatim, re-saved).
     pub orphans: Vec<String>,
+    /// Saved resources whose type is not registered (kept verbatim, re-saved).
+    pub orphan_resources: Vec<String>,
+    /// What the restore had to do beyond a plain load (rows dropped, data kept as orphan,
+    /// resources reset to Default, physics rebuilt from components...).
+    pub notes: Vec<String>,
     pub warnings: Vec<String>,
     pub ms: f64,
 }
@@ -485,22 +490,41 @@ pub fn load_save(app: &mut App, name: &str) -> Result<LoadReport, ApiError> {
         let restored = app.restore(&backup).is_ok();
         persist(app)?.stats.failures += 1;
         let err: ApiError = e.into();
-        return Err(ApiError::invalid(format!("save '{name}' could not be restored: {}", err.message))
+        // Name the part that failed (gv_core's structured snapshot error) instead of guessing.
+        let part = err.data.get("name").and_then(|v| v.as_str()).map(str::to_string);
+        let why = match part.as_deref() {
+            Some("physics.World") => "the physics world was written by an incompatible rapier/format".to_string(),
+            Some(n) => format!("'{n}' does not match this engine build: {}", err.hint_text().unwrap_or("see the message")),
+            None => format!("the snapshot is damaged or from an incompatible engine: {}", err.hint_text().unwrap_or("see the message")),
+        };
+        let mut out = ApiError::invalid(format!("save '{name}' could not be restored: {}", err.message))
             .with("world_restored", json!(restored))
-            .hint("the snapshot does not match this engine build (rapier/format change?); the previous state was kept"));
+            .hint(format!("{why}; the previous state was kept"));
+        for k in ["part", "name", "row", "entity"] {
+            if let Some(v) = err.data.get(k) {
+                out = out.with(k, v.clone());
+            }
+        }
+        return Err(out);
     }
     let orphans = app.world.orphan_names();
+    let orphan_resources = app.world.orphan_resource_names();
     for m in &missing {
-        let cols: Vec<&String> = orphans.iter().filter(|o| o.starts_with(&format!("{}.", m.id))).collect();
+        let prefix = format!("{}.", m.id);
+        let cols: Vec<&String> = orphans.iter().filter(|o| o.starts_with(&prefix)).collect();
+        let res: Vec<&String> = orphan_resources.iter().filter(|o| o.starts_with(&prefix)).collect();
         warnings.push(format!(
-            "package '{}' v{} is not loaded: {} of its component column(s) kept as orphans ({}) and written back by the next save; {}",
+            "package '{}' v{} is not loaded: {} of its component column(s) ({}) and {} resource(s) ({}) kept as orphans and written back by the next save; {}",
             m.id,
             m.version,
             cols.len(),
             cols.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+            res.len(),
+            res.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
             missing_package_fix(app, &m.id)
         ));
     }
+    let notes = app.world.restore_notes().to_vec();
     for (id, was, is) in &mismatches {
         warnings.push(format!("package '{id}' was v{was} when saved and is v{is} now; its data may not match"));
     }
@@ -531,6 +555,8 @@ pub fn load_save(app: &mut App, name: &str) -> Result<LoadReport, ApiError> {
         version_mismatches: mismatches,
         added_packages: added,
         orphans,
+        orphan_resources,
+        notes,
         warnings,
         ms,
     })

@@ -1,6 +1,8 @@
 //! Asset data types shared across crates. **CONTRACT**: gv_render/gv_gfx (meshes), gv_physics
-//! (colliders), gv_script/gv_audio (bytes) depend on these. Extend (new fields with
-//! `#[serde(default)]`, new types); don't rename or remove.
+//! (colliders), gv_script/gv_audio (bytes) depend on these. Don't rename or remove. Extending a
+//! type stored in a postcard format (the cooked formats below, snapshots) is a breaking change:
+//! postcard is positional, so `#[serde(default)]` only helps JSON readers; bump the format's
+//! magic (and re-cook) instead.
 //!
 //! Coordinate convention (docs/ARCHITECTURE.md §5): engine space = glTF space: X right, Y up,
 //! Z toward the camera, metres. Cooked assets are already converted (SolidCraft exports mm, Z-up;

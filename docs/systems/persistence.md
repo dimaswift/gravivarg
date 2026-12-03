@@ -113,7 +113,7 @@ it asynchronously. To keep that window short and observable:
 | method | flags | summary |
 |---|---|---|
 | `save.write {name, label?, thumbnail?}` | mutates | Write a save: header + snapshot (+ a base64 PNG thumbnail, or the last `set_thumbnail`). The reply includes `persistent` and `durable`. Called from a tick (scripts), it is **queued** and written at the end of that tick; the reply has `queued: true`. `autosave*` names are reserved; labels are at most 1024 characters. |
-| `save.load {name}` | mutates, control-only | Restore a save. Returns the tick, the hash, `missing_packages`, `version_mismatches`, `added_packages`, `orphans`, `warnings` and `ms`. |
+| `save.load {name}` | mutates, control-only | Restore a save. Returns the tick, the hash, `missing_packages`, `version_mismatches`, `added_packages`, `orphans`, `orphan_resources`, `notes`, `warnings` and `ms`. |
 | `save.list {}` | read | Saves, newest first (name, kind, label, tick, time, bytes, packages, entities, has_thumbnail), plus the backend, its location, `persistent`, `flushed`, queued saves, the autosave policy and stats. |
 | `save.info {name, thumbnail?}` | read | One save's header. `thumbnail: true` adds the PNG as base64. |
 | `save.delete {name}` | mutates | Delete a slot. `NOT_FOUND` lists the existing saves. |
@@ -145,13 +145,14 @@ Rust API for the engine and tools:
 
 1. Read the file and decode it, verifying its hash. On error nothing changes.
 2. Compare the header's packages with the loaded ones.
-3. Take a backup snapshot, then `App::restore`. If restore fails, for example because of an
-   incompatible snapshot layout, the backup is restored, `data.world_restored` is `true`, and
-   the error says the previous state was kept.
+3. Take a backup snapshot, then `App::restore` (which validates the whole image before touching
+   the world). If restore fails, for example because a component was saved with a different
+   layout, the previous state is kept, `data.world_restored` is `true`, and the error names the
+   failing part (`data.part`, `data.name`, `data.row`, `data.entity`) with a hint for it.
 4. Warn about:
    - an engine version mismatch;
    - each **missing package**, naming its orphaned component columns (for example
-     `test_mod.Marker`) and how to fix it, which depends on its state in `assets.packages`:
+     `test_mod.Marker`) and resources, and how to fix it, which depends on its state in `assets.packages`:
      disabled → `assets.enable_package {"id": ..}` and load again; failed → its error, fix it
      and load again; not in any package root → add its folder with `--packages` /
      `GV_PACKAGES` and relaunch (gv-mcp: `engine_launch` args);
@@ -160,10 +161,12 @@ Rust API for the engine and tools:
    - a state hash after restore that differs from the header.
 5. Reset the autosave timer to the save's tick.
 
-Mod components that are not registered become **orphan columns** in gv_core. They survive the
-load and are written back unchanged by the next save, so loading a save without its mod and then
-saving again does not lose the mod's data. Re-enable the mod and load again to use them.
-Limitation: gv_core drops unknown *resources* on restore (see Known limits).
+Mod components and resources that are not registered become **orphans** in gv_core (`orphans`,
+`orphan_resources` in the report). They survive the load and are written back unchanged by the
+next save, so loading a save without its mod and then saving again does not lose the mod's
+data. Re-enable the mod and load again to use them. The report's `notes` say what the restore
+had to do beyond a plain load (rows of despawned entities dropped from orphan data, a resource
+reset to Default, physics rebuilt from components...).
 
 ## Stages and ordering
 
@@ -214,7 +217,7 @@ Settings are never part of snapshots and never affect the simulation hash.
   change it, so they never change the tick order or the hash.
 - Golden test: `tests/persist.rs::golden_save_restore_hash_matches_across_platforms` runs a
   demo world for 60 ticks, saves, runs 25 more, loads the save, then runs 30 ticks. It gets
-  `f39d211660c0acfe` both natively and under `cargo wtest`, and the same value on a second run.
+  `591164018fd224c0` both natively and under `cargo wtest`, and the same value on a second run.
 
 ## Performance
 
@@ -270,8 +273,6 @@ Reproduce with `cargo test -p gv_persist --release --test perf -- --ignored --no
   `flushed`, reload, and expect the save.
 - **Scripts cannot call `save.load` directly** (it is control-only). The proposed fix is a
   load-request hook in the engine shell; see the integration notes.
-- **Unknown resources are dropped by gv_core on restore**, so a mod's *resources*, unlike its
-  components, are lost when its save is loaded without it.
 - **Durable native saves cost `fsync`**, about 10 to 17 ms on macOS. Autosaves run in Frame, so
   this is one frame hitch per autosave.
 - **No compression or encryption of saves.** The snapshot is postcard, which is already compact.

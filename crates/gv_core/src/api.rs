@@ -77,19 +77,46 @@ impl From<crate::ReflectError> for ApiError {
         use crate::ReflectError as R;
         let code = match &e {
             R::NoSuchEntity(_) | R::MissingComponent { .. } => codes::NOT_FOUND,
-            R::UnknownComponent { .. } | R::UnknownResource { .. } | R::Deserialize { .. } | R::BadPointer { .. } => codes::INVALID_PARAMS,
+            R::UnknownComponent { .. }
+            | R::UnknownResource { .. }
+            | R::Deserialize { .. }
+            | R::Invalid { .. }
+            | R::BadPointer { .. }
+            | R::Snapshot(_) => codes::INVALID_PARAMS,
             R::Opaque(_) => codes::UNSUPPORTED,
             R::Format(_) => codes::INTERNAL,
         };
-        let mut err = ApiError::new(code, e.to_string());
-        match &e {
+        let err = ApiError::new(code, e.to_string());
+        match e {
             R::UnknownComponent { similar, .. } => {
-                err = err.with("similar", json!(similar)).hint("world.schemas lists every component with its JSON schema")
+                err.with("similar", json!(similar)).hint("world.schemas lists every component with its JSON schema")
             }
-            R::Deserialize { name, .. } => err = err.hint(format!("world.schemas {{\"names\":[\"{name}\"]}} shows the expected shape")),
-            _ => {}
+            R::UnknownResource { name, known } => err
+                .with("similar", json!(crate::registry::similar(&name, known.iter().map(String::as_str))))
+                .hint("world.stats lists resources; world.schemas {\"resources\":true} shows their schemas"),
+            R::NoSuchEntity(ent) => err.with("entity", json!(ent)).hint(
+                "entity ids change after scene.load / snapshot.load / save.load and when an entity is despawned; find it again with entity.find {name} or world.query",
+            ),
+            R::MissingComponent { entity, name } => err
+                .with("entity", json!(entity))
+                .hint(format!("entity.get {{\"entity\":\"{entity}\"}} lists its components; entity.set adds '{name}'")),
+            R::Deserialize { name, .. } | R::Invalid { name, .. } => {
+                err.hint(format!("world.schemas {{\"names\":[\"{name}\"]}} shows the expected shape and doc"))
+            }
+            R::BadPointer { name, valid, .. } => err.with("valid", json!(valid)).hint(format!(
+                "pointers are RFC 6901 paths into the current value, e.g. \"/pos/0\"; `valid` lists what exists there (world.schemas {{\"names\":[\"{name}\"]}} shows the shape)"
+            )),
+            R::Snapshot(s) => err
+                .with("part", json!(s.part))
+                .with("name", json!(s.name))
+                .with("row", json!(s.row))
+                .with("entity", json!(s.entity))
+                .hint(match s.part {
+                    "column" | "resource" => "nothing was changed; world.schemas {\"names\":[...]} shows what this build expects. Data written by another build: load it there and re-export it as JSON (snapshot.export {\"format\":\"json\",\"full\":true})",
+                    _ => "nothing was changed; pass an image exactly as snapshot.export (or snapshot.save) produced it",
+                }),
+            _ => err,
         }
-        err
     }
 }
 
@@ -420,7 +447,7 @@ impl App {
             "methods": methods,
         });
         if p.get("types").and_then(Value::as_bool) == Some(true) {
-            out["components"] = self.world.registry().schemas_json(None);
+            out["components"] = self.world.registry().schemas_json(None, false);
         } else {
             out["component_names"] = json!(self.world.registry().names().collect::<Vec<_>>());
             out["resource_names"] = json!(self.world.registry().resource_names().collect::<Vec<_>>());

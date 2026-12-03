@@ -160,8 +160,18 @@ component's `vars` (serialized), never in upvalues, so snapshots stay exact. Hot
 - `App::snapshot()` → postcard bytes of the whole sim state (tick, allocator incl. free list,
   every column by NAME, every resource). `restore` + same inputs ⇒ identical continuation;
   re-snapshot ⇒ identical bytes. Tested natively and under wasm with a golden hash.
-- Columns of unregistered components (a mod that is not loaded) are kept as **orphans** and
-  written back verbatim; registering the component later adopts them.
+- Columns and resources of unregistered types (a mod that is not loaded) are kept as **orphans**
+  and written back verbatim (postcard and JSON images alike); registering the type later adopts
+  them, dropping rows of entities despawned meanwhile.
+- Snapshots are untrusted input: decoding builds a detached world and validates the allocator,
+  the tick (≤ 2^53), every row's entity (alive, unique, in range), each type's
+  `check_invariants`, full consumption of every part and, in format 2, a per-column/resource
+  **layout fingerprint** (canonical schema + field order). A refused image changes nothing and
+  names the failing part (`INVALID_PARAMS`, `data.part/name/row/entity`). postcard is
+  positional: adding, removing, reordering or retyping a field changes the layout, and
+  `#[serde(default)]` does not make old binary data readable; re-export old data as JSON with
+  the build that wrote it. Restores report what they had to do beyond a plain load in `notes`
+  (`World::restore_notes`; plugins add theirs with `World::note_restore`).
 - JSON export/import of the same image for agents (`snapshot.export`), structural diffs
   (`snapshot.diff`), in-memory slots for experiments (`snapshot.save/load`).
 - Save games (gv_persist): header (engine + package versions, tick, hash, thumbnail, label) +

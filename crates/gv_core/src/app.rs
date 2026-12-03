@@ -351,13 +351,22 @@ impl App {
     /// Replace simulation state with a snapshot, then run `PostRestore` systems and the
     /// prefetchers, so the loading gates cover whatever the restored state references before
     /// anything can tick it.
+    /// A refused snapshot changes nothing. [`crate::World::restore_notes`] says what the restore
+    /// had to do beyond a plain load.
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), crate::ReflectError> {
-        self.world.restore_postcard(bytes)?;
+        let w = self.world.decode_postcard(bytes)?;
+        self.restore_decoded(w);
+        Ok(())
+    }
+
+    /// [`App::restore`] for a world already decoded (and validated) by
+    /// [`crate::World::decode_postcard`] or [`crate::World::decode_json`].
+    pub fn restore_decoded(&mut self, w: crate::World) {
+        self.world.adopt_state(w);
         crate::log::set_tick(self.world.tick);
         self.control.accumulator = 0.0;
         self.run_stage(Stage::PostRestore);
         self.prefetch();
-        Ok(())
     }
 
     pub fn state_hash(&self) -> u64 {

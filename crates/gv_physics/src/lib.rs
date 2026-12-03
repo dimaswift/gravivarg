@@ -97,15 +97,31 @@ fn post_restore(app: &mut App) {
         let cache = std::mem::take(&mut rt.asset_cache);
         *rt = PhysicsRuntime { asset_cache: cache, ..Default::default() };
     }
+    // Bodies the next sync creates from components (the whole world after a rebuild or when the
+    // restored physics.World is empty, e.g. reset by a compact JSON import), and how many of them
+    // restart at rest (no physics.Velocity to carry their velocity).
+    let (to_build, at_rest) = {
+        let st = app.world.resource::<PhysicsState>();
+        let rbs = app.world.store::<RigidBody>();
+        let vels = app.world.store::<Velocity>();
+        let new: Vec<_> = rbs.iter().filter(|(e, _)| !st.bodies.contains_key(e)).collect();
+        let at_rest = new.iter().filter(|(e, rb)| rb.kind != BodyKind::Fixed && !vels.contains(*e)).count();
+        (new.len(), at_rest)
+    };
     if let Some(o) = rebuilt {
-        log::warn!(
-            target: "physics",
-            "restored physics.World was written by format {}/rapier {} (this build: {}/{}): it is rebuilt from components at the next sync. Bodies keep their pose; only bodies with a physics.Velocity component keep their velocity (the others restart at rest); contacts, sleeping state and joint warm-start are reset. physics.stats.rebuild shows it",
+        let msg = format!(
+            "restored physics.World was written by format {}/rapier {} (this build: {}/{}): it is rebuilt from components at the next sync ({to_build} bodies). Bodies keep their pose; only bodies with a physics.Velocity component keep their velocity ({at_rest} restart at rest); contacts, sleeping state and joint warm-start are reset. physics.stats.rebuild shows it",
             o.format,
             o.rapier,
             STATE_FORMAT,
             rapier2d::VERSION
         );
+        log::warn!(target: "physics", "{msg}");
+        app.world.note_restore(msg);
+    } else if to_build > 0 && app.world.resource::<PhysicsState>().body_entities().next().is_none() {
+        app.world.note_restore(format!(
+            "physics.World was restored empty: {to_build} bodies are rebuilt from components at the next sync. They keep their pose; {at_rest} without physics.Velocity restart at rest; contacts, sleeping state, joint warm-start and a non-default gravity are reset"
+        ));
     }
 }
 
