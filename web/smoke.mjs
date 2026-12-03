@@ -9,6 +9,8 @@
 //
 // Options: --profile=debug|release|web-dev  --query=?k=v  --expect=REGEX  --timeout=SECONDS
 //          --out=DIR (default target/web-smoke)  --chrome=PATH (or $CHROME)
+//          --allow-errors  (pass even if the page reported errors/exceptions, e.g. to test the
+//                           error overlay; by default any page error fails the smoke test)
 // Needs Node ≥ 22 (global WebSocket) and Google Chrome.
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -26,6 +28,7 @@ const profile = opt.profile || 'debug';
 const query = opt.query || '';
 const expect = new RegExp(opt.expect || 'sandbox \\(windowed, web\\)');
 const timeoutS = +(opt.timeout || 20);
+const allowErrors = 'allow-errors' in opt;
 const out = resolve(opt.out || join(root, 'target/web-smoke'));
 const chrome = opt.chrome || process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const build = join(root, 'target/wasm32-unknown-emscripten', profile);
@@ -76,6 +79,7 @@ let nextId = 1;
 const pending = new Map();
 const lines = [];
 let matched = false;
+let exceptions = 0;
 ws.onmessage = (ev) => {
   const msg = JSON.parse(ev.data);
   if (msg.id && pending.has(msg.id)) {
@@ -89,6 +93,7 @@ ws.onmessage = (ev) => {
   } else if (msg.method === 'Runtime.exceptionThrown') {
     const d = msg.params.exceptionDetails;
     lines.push(`[exception] ${d.exception?.description || d.text}`);
+    exceptions++;
   }
 };
 const send = (method, params = {}, sessionId) => new Promise((res, rej) => {
@@ -113,8 +118,10 @@ try {
   console.log(lines.join('\n'));
   console.log(`page: ${page.result.value}`);
   console.log(`load+match: ${((Date.now() - t0) / 1000).toFixed(2)} s (incl. 0.5 s settle)`);
-  if (matched) { console.log(`SMOKE OK (${url}; screenshot ${join(out, 'web.png')})`); code = 0; }
-  else console.log(`SMOKE FAILED: no console line matched ${expect} within ${timeoutS} s (${url})`);
+  const pageErrors = (JSON.parse(page.result.value || 'null')?.errors || []).length;
+  if (!matched) console.log(`SMOKE FAILED: no console line matched ${expect} within ${timeoutS} s (${url})`);
+  else if ((pageErrors || exceptions) && !allowErrors) console.log(`SMOKE FAILED: the page reported ${pageErrors} error(s), ${exceptions} exception(s) (${url}; pass --allow-errors if expected)`);
+  else { console.log(`SMOKE OK (${url}; screenshot ${join(out, 'web.png')})`); code = 0; }
 } catch (e) {
   console.log(lines.join('\n'));
   console.log(`SMOKE ERROR: ${e.message}`);

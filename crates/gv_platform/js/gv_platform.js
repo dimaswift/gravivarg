@@ -58,6 +58,14 @@ addToLibrary({
     if (Module['gvError']) Module['gvError'](s); else console.error(s);
   },
 
+  // Before sokol_audio shuts down: unhook its ScriptProcessorNode handler. An `audioprocess`
+  // event the browser already queued would otherwise call _saudio_emsc_pull after the sample
+  // buffer is freed (an assertion abort in debug builds).
+  gv_platform_audio_detach: () => {
+    const node = Module._saudio_node;
+    if (node) node.onaudioprocess = null;
+  },
+
   // Engine finished: notify the page from a fresh task (never exit() inside a Rust callback).
   gv_platform_exit: (code) => {
     setTimeout(() => {

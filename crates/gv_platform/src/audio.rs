@@ -150,8 +150,21 @@ impl AudioDevice {
     pub fn stop(self) {}
 }
 
+#[cfg(target_os = "emscripten")]
+unsafe extern "C" {
+    /// js/gv_platform.js: unhook sokol_audio's ScriptProcessorNode handler.
+    fn gv_platform_audio_detach();
+}
+
 impl Drop for AudioDevice {
     fn drop(&mut self) {
+        // Web: an `audioprocess` event already queued by the browser must not reach sokol after
+        // shutdown (it would pull into the freed buffer), so unhook the handler first.
+        #[cfg(target_os = "emscripten")]
+        // SAFETY: plain JS call without arguments.
+        unsafe {
+            gv_platform_audio_detach()
+        };
         saudio::shutdown();
         // SAFETY: shutdown stopped the stream; no callback can use the closure anymore.
         drop(unsafe { Box::from_raw(self.render) });
