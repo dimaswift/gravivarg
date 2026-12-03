@@ -211,3 +211,65 @@ pub struct PartDef {
     #[serde(default)]
     pub source: serde_json::Value,
 }
+
+// ------------------------------------------------------------------------------------------
+// Cooked binary formats. CONTRACT between the cooker (tools/gv_cook) and the loader.
+// Layout: 8-byte magic + postcard payload. Bump the magic's digits on breaking changes.
+
+pub const MESH_MAGIC: &[u8; 8] = b"GVMESH01";
+pub const COLLIDER_MAGIC: &[u8; 8] = b"GVCOL001";
+
+fn encode<T: Serialize>(magic: &[u8; 8], v: &T) -> Vec<u8> {
+    let mut out = magic.to_vec();
+    out.extend(postcard::to_stdvec(v).expect("postcard encode"));
+    out
+}
+fn decode<T: serde::de::DeserializeOwned>(magic: &[u8; 8], what: &str, b: &[u8]) -> Result<T, String> {
+    let body = b.strip_prefix(&magic[..]).ok_or_else(|| {
+        format!(
+            "not a {what} file (bad magic {:?}, expected {:?})",
+            String::from_utf8_lossy(&b[..b.len().min(8)]),
+            String::from_utf8_lossy(magic)
+        )
+    })?;
+    postcard::from_bytes(body).map_err(|e| format!("corrupt {what}: {e}"))
+}
+/// `.gvmesh`
+pub fn encode_mesh(m: &MeshData) -> Vec<u8> {
+    encode(MESH_MAGIC, m)
+}
+pub fn decode_mesh(b: &[u8]) -> Result<MeshData, String> {
+    let m: MeshData = decode(MESH_MAGIC, "gvmesh", b)?;
+    m.validate()?;
+    Ok(m)
+}
+/// `.gvcol`
+pub fn encode_collider(c: &Collider2D) -> Vec<u8> {
+    encode(COLLIDER_MAGIC, c)
+}
+pub fn decode_collider(b: &[u8]) -> Result<Collider2D, String> {
+    decode(COLLIDER_MAGIC, "gvcol", b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn paths() {
+        let p = AssetPath::parse("core:/meshes/gear.glb").unwrap();
+        assert_eq!(p.to_string(), "core:/meshes/gear.glb");
+        assert_eq!(p.extension().as_deref(), Some("glb"));
+        assert!(AssetPath::parse("core:/../x").is_err());
+        assert!(AssetPath::parse("nope").is_err());
+        assert_eq!(AssetPath::parse("/a/b.lua").unwrap().package, "");
+    }
+    #[test]
+    fn cooked_roundtrip() {
+        let v = |x: f32| Vertex { pos: [x, 0.0, 0.0], normal: [0.0, 0.0, 1.0] };
+        let m = MeshData::single(vec![v(0.0), v(1.0), v(2.0)], vec![0, 1, 2], "pm/steel");
+        assert_eq!(decode_mesh(&encode_mesh(&m)).unwrap(), m);
+        let c = Collider2D { convex_parts: vec![vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]], ..Default::default() };
+        assert_eq!(decode_collider(&encode_collider(&c)).unwrap(), c);
+        assert!(decode_mesh(b"GVCOL001xx").is_err());
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "gv_cook"
+description = "Asset cooker (native tool): SolidCraft designs → .gvmesh (units/axes/LODs) + .gvcol (exact 2D convex decomposition) + .part.json; .gvpk packing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gv_assets.workspace = true
+serde.workspace = true
+serde_json.workspace = true

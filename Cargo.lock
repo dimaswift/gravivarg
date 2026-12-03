@@ -510,6 +510,7 @@ version = "0.1.0"
 dependencies = [
  "gv_core",
  "log",
+ "postcard",
  "serde",
  "serde_json",
  "toml",
@@ -535,6 +536,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tungstenite",
+]
+
+[[package]]
+name = "gv_cook"
+version = "0.1.0"
+dependencies = [
+ "gv_assets",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
