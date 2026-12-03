@@ -64,7 +64,7 @@ pub struct ErrorsParams {
     pub limit: usize,
     /// Only errors of this script asset.
     pub src: Option<String>,
-    /// Only errors of this entity.
+    /// Only errors of this entity (including compile/load errors of the script it runs).
     pub entity: Option<Entity>,
     /// Forget all recorded errors after returning them (diagnostics only; world state unchanged).
     #[serde(default)]
@@ -176,6 +176,7 @@ fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiErr
             .hint("one script.eval blocks the engine until it returns: split long work into several calls"));
     }
     let budget = p.budget.unwrap_or(vm.eval_budget);
+    runtime::begin_entry(vm);
     let lua = vm.lua.clone();
     let le = |e: mlua::Error| failure_error("script.eval", &crate::vm::describe(&e), None);
     // Context: an entity's script env + self, or the plain sandbox globals.
@@ -231,6 +232,7 @@ fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiErr
                     kind: fail.kind,
                     src: "eval".into(),
                     entity: p.entity,
+                    entities: Vec::new(),
                     package: None,
                     hook: "eval".into(),
                     message: fail.message.clone(),
@@ -304,7 +306,11 @@ pub(crate) fn register(app: &mut App) {
             }
             let before = app.events::<Signal>().len();
             app.send_event(Signal { entity: p.entity, name: Cow::Owned(p.name), data: p.data });
-            let delivered = with_vm(app, |app, vm| runtime::flush_outside_tick(app, vm, before)).ok_or_else(vm_busy)?;
+            let delivered = with_vm(app, |app, vm| {
+                runtime::begin_entry(vm);
+                runtime::flush_outside_tick(app, vm, before)
+            })
+            .ok_or_else(vm_busy)?;
             Ok(json!({"delivered": delivered, "tick": app.world.tick}))
         },
     );
@@ -338,7 +344,14 @@ pub(crate) fn register(app: &mut App) {
             if let Some(mut a) = app.world.runtime_mut::<gv_assets::Assets>() {
                 files_reread = a.has_sync_io();
                 for src in &srcs {
-                    a.refresh_if_changed(src);
+                    // A file that failed to load (created only after first use) is loaded again.
+                    if a.refresh_if_changed(src) == 0
+                        && files_reread
+                        && let Ok(path) = gv_assets::AssetPath::parse(src)
+                        && matches!(a.state(path.id()), gv_assets::LoadState::Failed(_))
+                    {
+                        let _ = a.reload(path.id());
+                    }
                 }
             }
             let seq_before = app.world.runtime::<ScriptDiag>().map_or(0, |d| d.next_seq);
@@ -383,8 +396,25 @@ pub(crate) fn register(app: &mut App) {
                     row
                 })
                 .collect();
+            // Entities per source, so a script that fails to compile names how many it stops.
+            let mut users: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+            for (_, s) in store.iter() {
+                *users.entry(s.src.as_str()).or_default() += 1;
+            }
             let d = app.world.runtime::<ScriptDiag>();
-            let scripts: Vec<Value> = d.as_ref().map(|d| d.chunks.values().map(|c| json!(c)).collect()).unwrap_or_default();
+            let scripts: Vec<Value> = d
+                .as_ref()
+                .map(|d| {
+                    d.chunks
+                        .values()
+                        .map(|c| {
+                            let mut v = json!(c);
+                            v["entities"] = json!(users.get(c.src.as_str()).copied().unwrap_or(0));
+                            v
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let mod_chunks: Value = d.as_ref().map(|d| json!(d.mod_chunks)).unwrap_or(Value::Null);
             Ok(json!({
                 "total": total,
@@ -407,7 +437,7 @@ pub(crate) fn register(app: &mut App) {
             let keep = |e: &&ScriptError| {
                 p.after.is_none_or(|a| e.seq > a)
                     && p.src.as_ref().is_none_or(|s| &e.src == s)
-                    && p.entity.is_none_or(|x| e.entity == Some(x))
+                    && p.entity.is_none_or(|x| e.entity == Some(x) || e.entities.contains(&x))
             };
             let limit = p.limit.clamp(1, 1000);
             let mut errors: Vec<ScriptError> = match p.after {

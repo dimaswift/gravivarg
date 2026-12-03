@@ -3,7 +3,7 @@
 use crate::{
     bindings::{json_to_lua, map_to_lua, to_json_with},
     component::{Mods, Script, Settings, Vars},
-    diag::{ChunkInfo, ErrorKind, ScriptDiag, ScriptError},
+    diag::{ChunkInfo, ErrorKind, MAX_ATTRIBUTED, ScriptDiag, ScriptError},
     vm::{CallCtx, Chunk, Failure, HookKind, ScriptVm, Slot},
 };
 use gv_assets::{AssetPath, Assets, LoadState, Priority};
@@ -66,6 +66,20 @@ pub(crate) fn package_of(src: &str) -> Result<String, String> {
 }
 
 fn record(app: &App, src: &str, entity: Option<Entity>, package: Option<&str>, hook: &str, f: &Failure) {
+    push_error(app, src, entity, Vec::new(), package, hook, f, f.hint.clone());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_error(
+    app: &App,
+    src: &str,
+    entity: Option<Entity>,
+    entities: Vec<Entity>,
+    package: Option<&str>,
+    hook: &str,
+    f: &Failure,
+    hint: String,
+) {
     let tick = app.world.tick;
     diag(app).push(ScriptError {
         seq: 0,
@@ -73,11 +87,12 @@ fn record(app: &App, src: &str, entity: Option<Entity>, package: Option<&str>, h
         kind: f.kind,
         src: src.to_string(),
         entity,
+        entities,
         package: package.map(String::from),
         hook: hook.to_string(),
         message: f.message.clone(),
         traceback: f.traceback.clone(),
-        hint: f.hint.clone(),
+        hint,
     });
 }
 
@@ -109,12 +124,21 @@ fn fault(app: &mut App, vm: &mut ScriptVm, src: &str, entity: Option<Entity>, pa
         f.hint
     ));
     app.control.paused = true;
-    vm.fault_tick = Some(tick);
+    vm.fault_now = true;
+    if app.running_stage().is_some() {
+        vm.fault_tick = Some(tick);
+    }
 }
 
-/// A fault already paused this tick: run no more Lua in it.
+/// A fault already happened in this entry, or earlier in this tick: run no more Lua now.
 fn faulted(app: &App, vm: &ScriptVm) -> bool {
-    vm.fault_tick == Some(app.world.tick)
+    vm.fault_now || (app.running_stage().is_some() && vm.fault_tick == Some(app.world.tick))
+}
+
+/// A new entry into Lua (script system, script.eval, script.signal) starts: forget the previous
+/// entry's fault (a fault inside a tick still skips the rest of that tick, see [`faulted`]).
+pub(crate) fn begin_entry(vm: &mut ScriptVm) {
+    vm.fault_now = false;
 }
 
 /// Count signals scripts could not queue or receive this tick (fan-out cap); warn once per tick.
@@ -182,9 +206,39 @@ pub(crate) fn compile_entity_src(app: &mut App, vm: &mut ScriptVm, src: &str) ->
     }
 }
 
+/// An entity script source failed to load, compile or keep its top-level locals: remember it
+/// (retried only after a fix), disable every entity running it with the error (so
+/// `script.Script.error` says why it does nothing) and record the error naming those entities.
 fn fail_chunk(app: &mut App, vm: &mut ScriptVm, src: &str, generation: u64, f: Failure) -> ChunkState {
-    record(app, src, None, None, "chunk", &f);
-    let slot = Slot::Failed { generation, src: src.into(), message: state_message(&f.message) };
+    let message = state_message(&f.message);
+    let mut users = Vec::new();
+    for (e, s) in app.world.store_mut::<Script>().iter_mut() {
+        if s.src == src {
+            users.push(e);
+            // Scripts disabled by the user (no error) stay as they are.
+            if s.enabled || s.error.is_some() {
+                s.enabled = false;
+                s.error = Some(message.clone());
+            }
+        }
+    }
+    let hint = match users.len() {
+        0 => f.hint.clone(),
+        n => {
+            let shown: Vec<String> = users.iter().take(4).map(|e| e.to_string()).collect();
+            let more = if n > shown.len() { format!(", +{} more", n - shown.len()) } else { String::new() };
+            format!(
+                "{}. {n} entit{} run{} this script ({}{more}): disabled with this error until the file is fixed and reloaded (script.reload {{src}} re-enables them); script.list {{src}} lists them",
+                f.hint,
+                if n == 1 { "y" } else { "ies" },
+                if n == 1 { "s" } else { "" },
+                shown.join(", ")
+            )
+        }
+    };
+    users.truncate(MAX_ATTRIBUTED);
+    push_error(app, src, None, users, None, "chunk", &f, hint);
+    let slot = Slot::Failed { generation, src: src.into(), message };
     diag(app).chunks.insert(src.to_string(), chunk_info(src, &slot));
     vm.chunks.insert(src.to_string(), slot);
     ChunkState::Failed
@@ -244,6 +298,17 @@ pub(crate) fn compile_mod_src(app: &mut App, vm: &mut ScriptVm, package: &str, s
 /// engine disabled because of errors. Returns the sources that were recompiled successfully.
 pub(crate) fn refresh(app: &mut App, vm: &mut ScriptVm, force: Option<&str>, force_all: bool) -> Vec<String> {
     let mut ok = Vec::new();
+    if force_all {
+        // script.reload {}: every script the engine disabled gets another chance (scripts whose
+        // chunk is not compiled right now compile on their next hook). First, so a source that
+        // still fails below disables its entities again with the new error.
+        for (_, s) in app.world.store_mut::<Script>().iter_mut() {
+            if s.error.is_some() {
+                s.error = None;
+                s.enabled = true;
+            }
+        }
+    }
     // Mods first: recompiling a mod resets its package env (and the package's entity chunks).
     let mods: Vec<(String, String)> = app.world.resource::<Mods>().mods.iter().map(|m| (m.package.clone(), m.src.clone())).collect();
     for (package, src) in mods {
@@ -286,16 +351,6 @@ pub(crate) fn refresh(app: &mut App, vm: &mut ScriptVm, force: Option<&str>, for
     {
         reenable_entities(app, src);
         ok.push(src.to_string());
-    }
-    if force_all {
-        // script.reload {}: every script the engine disabled gets another chance (scripts whose
-        // chunk is not compiled right now compile on their next hook).
-        for (_, s) in app.world.store_mut::<Script>().iter_mut() {
-            if s.error.is_some() {
-                s.error = None;
-                s.enabled = true;
-            }
-        }
     }
     ok
 }
@@ -561,16 +616,6 @@ pub(crate) fn check_upvalues(app: &mut App, vm: &mut ScriptVm, all: bool) {
     }
     for (src, generation, f) in bad {
         fail_chunk(app, vm, &src, generation, f);
-        let message = match vm.chunks.get(&src) {
-            Some(Slot::Failed { message, .. }) => message.clone(),
-            _ => continue,
-        };
-        for (_, s) in app.world.store_mut::<Script>().iter_mut() {
-            if s.src == src && s.enabled {
-                s.enabled = false;
-                s.error = Some(message.clone());
-            }
-        }
     }
     for (pkg, src, generation, f) in bad_mods {
         record(app, &src, None, Some(&pkg), "chunk", &f);
@@ -606,6 +651,7 @@ pub(crate) fn tick_system(app: &mut App) {
         return;
     }
     with_vm(app, |app, vm| {
+        begin_entry(vm);
         if faulted(app, vm) {
             return;
         }
@@ -744,6 +790,7 @@ pub(crate) fn signal_system(app: &mut App) {
         return;
     }
     with_vm(app, |app, vm| {
+        begin_entry(vm);
         if faulted(app, vm) {
             return;
         }

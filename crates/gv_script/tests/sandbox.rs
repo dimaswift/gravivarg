@@ -213,6 +213,28 @@ fn watchdog_stops_work_the_interrupt_budget_does_not_see() {
 }
 
 #[test]
+fn a_fault_between_ticks_does_not_skip_the_next_tick() {
+    // A hook run from the control plane (script.signal) hits the watchdog: that pauses the
+    // simulation, but once resumed the next tick (same world.tick) runs its scripts as usual.
+    let mut app = app_with(ScriptPlugin { hook_timeout_s: 0.2, ..Default::default() });
+    put(&mut app, "test:/slow.lua", "function on_slow(self) local s = '' for i = 1, 3000000 do s = s .. 'x' end end");
+    put(&mut app, "test:/count.lua", "function on_tick(self) self.vars.n = (self.vars.n or 0) + 1 end");
+    let slow = spawn(&mut app, "test:/slow.lua", json!({}));
+    let c = spawn(&mut app, "test:/count.lua", json!({}));
+    app.step(1);
+    assert_eq!(vars(&app, c)["n"], json!(1));
+    app.call("script.signal", json!({"entity": slow, "name": "slow"})).unwrap();
+    assert!(app.last_panic.as_deref().is_some_and(|p| p.contains("timeout")), "{:?}", app.last_panic);
+    assert!(app.control.paused);
+    app.call("sim.resume", json!({})).unwrap();
+    assert_eq!(app.step(1), 1);
+    assert_eq!(vars(&app, c)["n"], json!(2), "the tick after a control-plane fault runs its scripts");
+    // The faulting entity's state is untouched (a fault is not a script error).
+    let s = script(&app, slow);
+    assert!(s.enabled && s.error.is_none(), "{s:?}");
+}
+
+#[test]
 fn shared_subtables_cannot_explode_json_conversion() {
     // 41 tiny tables, but 2^40 paths through them: every Lua → JSON conversion has a size budget.
     let mut app = app();

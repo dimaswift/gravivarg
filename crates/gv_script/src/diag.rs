@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 /// Errors kept for `script.errors`.
 pub const ERROR_RING: usize = 256;
+/// Entities listed in one compile/load error record (`ScriptError::entities`).
+pub const MAX_ATTRIBUTED: usize = 32;
 
 /// What went wrong.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +43,10 @@ pub struct ScriptError {
     pub src: String,
     /// Entity whose script failed (null for mods, eval without entity, compile errors).
     pub entity: Option<Entity>,
+    /// Compile/load errors: the entities running this source, which are disabled with this error
+    /// (first [`MAX_ATTRIBUTED`]; the hint gives the total). `script.errors {entity}` matches them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub entities: Vec<Entity>,
     /// Package of a failing mod script.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,

@@ -225,7 +225,7 @@ fn hint_for(kind: ErrorKind, message: &str) -> String {
         ErrorKind::Budget => "the hook ran past script.Settings.hook_budget interrupts: look for an endless loop at the traceback location; raise the budget with world.set_resource {name:'script.Settings'} (from the control plane) only if the work is legitimate".into(),
         ErrorKind::Memory => "the Lua VM hit its memory limit (ScriptPlugin.memory_limit): a script allocates without bound (tables/strings growing every call). Heap sizes differ per platform, so this pauses the simulation instead of changing script state: fix the script, script.reload {src}, then restore a snapshot or sim.resume".into(),
         ErrorKind::Timeout => "the call ran longer than the wall-clock watchdog (ScriptPlugin.hook_timeout_s / eval_timeout_s), usually O(n) work per loop step such as s = s .. x on a growing string or table.insert(t, 1, x): build strings with table.concat. Timing differs per machine, so this pauses the simulation instead of changing script state: fix the script, script.reload {src}, then restore a snapshot or sim.resume".into(),
-        ErrorKind::Load => "check the asset path ('<package>:/<path>', e.g. 'core:/scripts/spinner.lua') and that the file exists in the package".into(),
+        ErrorKind::Load => "check the asset path ('<package>:/<path>', e.g. 'core:/scripts/spinner.lua') and that the file exists in the package; after creating or fixing the file, script.reload {src} loads it (web: assets.reload {path} first)".into(),
         ErrorKind::Vars => "self.vars must stay JSON-like: string keys (or a pure array), numbers/strings/booleans/tables; no functions, userdata or cycles".into(),
     }
 }
@@ -377,9 +377,12 @@ pub(crate) struct ScriptVm {
     pub eval_timeout_s: f64,
     /// Signals scripts may queue and receive per tick (ScriptPlugin config).
     pub max_signals_per_tick: usize,
-    /// Tick in which a fault (memory, watchdog) paused the simulation: the rest of that tick's
-    /// Lua is skipped.
+    /// Tick in which a fault (memory, watchdog) inside a tick paused the simulation: the rest of
+    /// that tick's Lua is skipped.
     pub fault_tick: Option<u64>,
+    /// A fault happened during the current entry (a script system, script.eval, script.signal):
+    /// no more Lua runs in it. Cleared when the next entry starts.
+    pub fault_now: bool,
     pub float_parity: FloatParity,
     /// Marker metatable of JSON arrays (so `[]` round-trips).
     pub array_mt: Table,
@@ -490,6 +493,7 @@ impl ScriptVm {
             eval_timeout_s: cfg.eval_timeout_s,
             max_signals_per_tick: cfg.max_signals_per_tick,
             fault_tick: None,
+            fault_now: false,
             float_parity,
             array_mt,
             entity_tramp,
@@ -525,6 +529,7 @@ impl ScriptVm {
         self.mod_chunks.clear();
         self.pkg_envs.clear();
         self.fault_tick = None;
+        self.fault_now = false;
     }
 
     /// Run `f(args)` under the budget inside the reusable coroutine, with gv.* bound to `app`.
