@@ -1,0 +1,25 @@
+name: Rust
+
+on: [push, pull_request]
+
+jobs:
+  build:
+    env:
+      CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{matrix.os}}
+    steps:
+      - uses: actions/checkout@main
+      - name: setup-rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: prepare-linux
+        if: runner.os == 'Linux'
+        run: |
+            sudo apt-get update
+            sudo apt-get install libglu1-mesa-dev mesa-common-dev xorg-dev libpulse-dev
+      - name: Run cargo build --all-targets
+        run: cargo build --examples --verbose

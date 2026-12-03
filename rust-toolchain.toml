@@ -1,0 +1,7 @@
+# Pinned toolchain. Every agent and CI run uses exactly this compiler.
+# wasm32-unknown-emscripten is a first-class target (see docs/adr/0006-web-first-class.md).
+[toolchain]
+channel = "1.97.1"
+targets = ["aarch64-apple-darwin", "wasm32-unknown-emscripten"]
+components = ["rustfmt", "clippy", "rust-src"]
+profile = "minimal"

@@ -1,0 +1,12 @@
+[package]
+name = "gravivarg"
+description = "The game executable (native window, headless, and web). Thin: composes gv_engine + game plugins."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gv_core.workspace = true
+gv_engine.workspace = true
+log.workspace = true

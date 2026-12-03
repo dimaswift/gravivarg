@@ -1,0 +1,91 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "tools/xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[workspace.dependencies]
+# --- internal crates (layering: see docs/ARCHITECTURE.md §3) ---
+gv_core = { path = "crates/gv_core" }
+gv_assets = { path = "crates/gv_assets" }
+gv_persist = { path = "crates/gv_persist" }
+gv_audio = { path = "crates/gv_audio" }
+gv_physics = { path = "crates/gv_physics" }
+gv_script = { path = "crates/gv_script" }
+gv_render = { path = "crates/gv_render" }
+gv_gfx = { path = "crates/gv_gfx" }
+gv_control = { path = "crates/gv_control" }
+gv_engine = { path = "crates/gv_engine" }
+gv_platform = { path = "crates/gv_platform" }
+
+# --- vendored (pinned rev, patched build.rs; see third_party/sokol-rust/VENDORED.md) ---
+sokol = { path = "third_party/sokol-rust" }
+
+# --- data / reflection (exact pins where formats matter) ---
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+erased-serde = "0.4.11"
+schemars = "=1.2.3"
+postcard = { version = "=1.2.0", default-features = false, features = ["use-std"] }
+toml = "1.2.3"
+log = { version = "0.4.35", features = ["std"] }
+
+# --- simulation ---
+# enhanced-determinism is REQUIRED: native and wasm must produce bit-identical state (ADR 0004).
+rapier2d = { version = "=0.36.1", features = ["serde-serialize", "enhanced-determinism"] }
+mlua = { version = "=0.12.3", features = ["luau", "serde"] }
+
+# --- rendering / platform ---
+glam = { version = "0.34.3", features = ["serde"] }
+png = "0.18.1"
+objc2 = "0.6.5"
+objc2-metal = "0.3.2"
+
+# --- agent control plane ---
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "macros", "transport-io"] }
+tokio = { version = "1.54", features = ["macros", "rt", "io-std", "net", "sync", "time", "process"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+base64 = "0.23"
+
+# Dev loop measured in docs/systems/build.md: leaf edit ~0.9 s, gv_core edit ~2 s, check ~0.3 s.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+debug = "line-tables-only"
+
+# Shipping native build.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = false
+
+# Browser iteration: ~3 MB wasm with line tables instead of ~46 MB DWARF.
+[profile.web-dev]
+inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.web-dev.package."*"]
+opt-level = 2
+
+# Shipping web build (~1 MB brotli budget for v1).
+[profile.web-size]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

@@ -1,0 +1,16 @@
+[package]
+name = "gv_control"
+description = "Engine side of the agent control plane: dials out over WebSocket to the gv-mcp bridge, runs JSON-RPC requests against the App API between frames, pushes logs/events."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gv_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[target.'cfg(not(target_os = "emscripten"))'.dependencies]
+tungstenite.workspace = true

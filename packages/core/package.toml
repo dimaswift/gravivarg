@@ -1,0 +1,7 @@
+# The base game package. Mods are sibling folders with their own package.toml.
+# Schema: docs/systems/assets.md
+[package]
+id = "core"
+name = "Gravivarg Core"
+version = "0.1.0"
+engine = ">=0.1"

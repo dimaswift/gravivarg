@@ -1,0 +1,21 @@
+[alias]
+# Build orchestration lives in tools/xtask. `cargo xtask help` lists commands.
+xtask = "run --quiet -p xtask --"
+# Run tests of pure-logic crates as wasm under node (same code path as the browser build).
+wtest = "test --target wasm32-unknown-emscripten"
+
+[target.wasm32-unknown-emscripten]
+# `cargo test --target wasm32-unknown-emscripten` runs the emitted .js with node.
+runner = "node"
+# Only flags every wasm artifact needs. Browser-only flags (WebGL2, shell, ENVIRONMENT=web)
+# are added by apps/gravivarg/build.rs; node-test-only flags by crates' build.rs where needed.
+rustflags = [
+  "-C", "link-arg=-sALLOW_MEMORY_GROWTH=1",
+  "-C", "link-arg=-sSTACK_SIZE=1MB",
+]
+
+[env]
+# Rust's emscripten target links with -fwasm-exceptions; C/C++ deps (Lua/Luau setjmp) must match
+# or the link fails with `undefined symbol: emscripten_longjmp`.
+CFLAGS_wasm32_unknown_emscripten = "-fwasm-exceptions"
+CXXFLAGS_wasm32_unknown_emscripten = "-fwasm-exceptions"

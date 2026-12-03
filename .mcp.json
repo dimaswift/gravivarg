@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "gravivarg": {
+      "command": "cargo",
+      "args": ["run", "--quiet", "-p", "gv-mcp", "--"],
+      "env": {}
+    }
+  }
+}

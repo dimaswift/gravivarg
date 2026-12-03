@@ -1,0 +1,20 @@
+[package]
+name = "gv_gfx"
+description = "GPU renderer on sokol_gfx (Metal native, WebGL2 web): meshes, procedural materials, shadows, debug overlay, offscreen render + readback (screenshots, golden tests)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gv_core.workspace = true
+gv_render.workspace = true
+gv_assets.workspace = true
+sokol.workspace = true
+glam.workspace = true
+png.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-metal.workspace = true

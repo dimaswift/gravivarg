@@ -1,0 +1,12 @@
+[package]
+name = "gv_platform"
+description = "OS/browser layer on sokol_app/sokol_audio: window + frame loop, input events, audio device, clipboard, web glue (JS library)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gv_core.workspace = true
+sokol.workspace = true
+log.workspace = true

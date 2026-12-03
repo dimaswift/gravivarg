@@ -1,0 +1,17 @@
+[package]
+name = "gv-mcp"
+description = "MCP server for agents (stdio): launches/attaches engines (native or browser), bridges MCP tools to the engine JSON-RPC API over WebSocket."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rmcp.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+base64.workspace = true

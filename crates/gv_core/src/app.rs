@@ -1,0 +1,270 @@
+//! App = World + ordered systems + API registry. The same App runs windowed, headless, under
+//! node, and inside `cargo test`; drivers (gv_engine / gv_platform) only decide *when* to call
+//! [`App::update`] / [`App::tick`] and when to render.
+//!
+//! ## Frame anatomy (driver-side)
+//! ```text
+//! input → control.pump (agent commands, between ticks) → app.update(real_dt) → render → present
+//!                                                          └ 0..N × tick(): PreTick → Tick → PostTick
+//!                                                          └ Frame stage (variable rate, non-sim)
+//! ```
+//! Systems in `PreTick/Tick/PostTick` are simulation: deterministic, fixed dt, may mutate state.
+//! `Frame` systems must not mutate simulation state (camera smoothing, UI, audio params...).
+use crate::{Rng, SimControl, Time, World, api::Api, perf::Perf, snapshot::hash_hex};
+use std::{cell::Cell, panic::AssertUnwindSafe};
+
+/// Control protocol identifier reported by `rpc.discover` and `engine.hello`.
+pub const PROTOCOL: &str = "gv-control/1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+pub enum Stage {
+    /// Once, on the first update/tick (after all plugins are built).
+    Startup,
+    /// Start of each fixed tick: clear per-tick event queues, apply queued input.
+    PreTick,
+    /// Simulation: scripts, game logic, physics step. Deterministic order (by `order`, then registration).
+    Tick,
+    /// After simulation: write-back, derived state, event dispatch.
+    PostTick,
+    /// Once per `update` call, variable rate. Must not mutate simulation state.
+    Frame,
+    /// After `restore()` replaced the world: rebuild runtime caches from serialized state.
+    PostRestore,
+}
+
+/// A plugin bundles components, resources, systems and API methods. Engine subsystems
+/// (physics, scripting, assets, render extraction) and the game itself are plugins.
+pub trait Plugin {
+    fn name(&self) -> &'static str;
+    fn build(&self, app: &mut App);
+}
+
+type SystemFn = Box<dyn FnMut(&mut App)>;
+
+struct System {
+    name: String,
+    stage: Stage,
+    order: i32,
+    seq: u32,
+    f: SystemFn,
+}
+
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct SystemInfo {
+    pub name: String,
+    pub stage: Stage,
+    pub order: i32,
+}
+
+pub struct App {
+    pub world: World,
+    pub api: Api,
+    pub control: SimControl,
+    pub perf: Perf,
+    systems: Vec<System>,
+    /// Systems added while a stage was running; merged after the stage.
+    pending_systems: Vec<System>,
+    next_seq: u32,
+    plugins: Vec<&'static str>,
+    started: bool,
+    running_stage: Cell<Option<Stage>>,
+    /// Set when a simulation system panicked; the sim is paused and the message kept for agents.
+    pub last_panic: Option<String>,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl App {
+    /// A bare app with core components, resources and API methods registered.
+    pub fn new() -> Self {
+        crate::log::init();
+        let mut app = App {
+            world: World::new(),
+            api: Api::default(),
+            control: SimControl::default(),
+            perf: Perf::default(),
+            systems: Vec::new(),
+            pending_systems: Vec::new(),
+            next_seq: 0,
+            plugins: Vec::new(),
+            started: false,
+            running_stage: Cell::new(None),
+            last_panic: None,
+        };
+        crate::components::register(&mut app.world);
+        app.world
+            .register_resource::<Time>("Fixed simulation step (seconds per tick).")
+            .register_resource::<Rng>("Deterministic PCG32 random state. The only allowed randomness in simulation.");
+        app.add_event::<crate::Signal>();
+        crate::builtin::register(&mut app);
+        app
+    }
+
+    pub fn add_plugin(&mut self, p: impl Plugin) -> &mut Self {
+        let name = p.name();
+        if self.plugins.contains(&name) {
+            log::warn!(target: "core", "plugin '{name}' added twice; ignored");
+            return self;
+        }
+        self.plugins.push(name);
+        p.build(self);
+        self
+    }
+    pub fn plugins(&self) -> &[&'static str] {
+        &self.plugins
+    }
+    pub fn has_plugin(&self, name: &str) -> bool {
+        self.plugins.contains(&name)
+    }
+
+    /// Add a system. Within a stage, systems run by ascending `order`, then registration order.
+    /// Conventional orders in `Tick`: scripts 100, game logic 200, physics 500, post-physics 600.
+    pub fn add_system(&mut self, stage: Stage, name: impl Into<String>, order: i32, f: impl FnMut(&mut App) + 'static) -> &mut Self {
+        let s = System { name: name.into(), stage, order, seq: self.next_seq, f: Box::new(f) };
+        self.next_seq += 1;
+        if self.running_stage.get().is_some() {
+            self.pending_systems.push(s);
+        } else {
+            self.systems.push(s);
+            self.sort_systems();
+        }
+        self
+    }
+    fn sort_systems(&mut self) {
+        self.systems.sort_by_key(|s| (s.stage, s.order, s.seq));
+    }
+    pub fn systems(&self) -> Vec<SystemInfo> {
+        self.systems.iter().map(|s| SystemInfo { name: s.name.clone(), stage: s.stage, order: s.order }).collect()
+    }
+
+    /// Run one stage's systems in order. Panics in simulation stages pause the sim and are
+    /// reported via `last_panic` + the log instead of killing the process (dev builds).
+    pub fn run_stage(&mut self, stage: Stage) {
+        if self.running_stage.get().is_some() {
+            log::error!(target: "core", "run_stage({stage:?}) called re-entrantly from a system; ignored");
+            return;
+        }
+        let mut systems = std::mem::take(&mut self.systems);
+        self.running_stage.set(Some(stage));
+        for s in systems.iter_mut().filter(|s| s.stage == stage) {
+            let t0 = crate::perf::now();
+            let r = std::panic::catch_unwind(AssertUnwindSafe(|| (s.f)(self)));
+            self.perf.record_system(&s.name, crate::perf::now() - t0);
+            if let Err(p) = r {
+                let msg = if let Some(m) = p.downcast_ref::<&str>() {
+                    m.to_string()
+                } else if let Some(m) = p.downcast_ref::<String>() {
+                    m.clone()
+                } else {
+                    "non-string panic".into()
+                };
+                let full = format!("system '{}' ({stage:?}) panicked at tick {}: {msg}", s.name, self.world.tick);
+                log::error!(target: "core", "{full}; simulation paused");
+                self.last_panic = Some(full);
+                self.control.paused = true;
+                break;
+            }
+        }
+        self.running_stage.set(None);
+        systems.append(&mut self.pending_systems);
+        self.systems = systems;
+        self.sort_systems();
+    }
+    /// The stage currently executing, if any (re-entrancy guards for API methods).
+    pub fn running_stage(&self) -> Option<Stage> {
+        self.running_stage.get()
+    }
+
+    /// Run `Startup` once. Called automatically by `tick`/`update`.
+    pub fn startup(&mut self) {
+        if !self.started {
+            self.started = true;
+            self.run_stage(Stage::Startup);
+        }
+    }
+
+    /// Advance exactly one fixed tick (ignores `paused`). This is what `sim.step` uses.
+    pub fn tick(&mut self) {
+        self.startup();
+        let t0 = crate::perf::now();
+        crate::log::set_tick(self.world.tick);
+        self.run_stage(Stage::PreTick);
+        self.run_stage(Stage::Tick);
+        self.run_stage(Stage::PostTick);
+        self.world.tick += 1;
+        crate::log::set_tick(self.world.tick);
+        self.perf.record_tick(crate::perf::now() - t0);
+    }
+
+    /// Advance `n` ticks; stops early if a system panicked. Returns ticks executed.
+    pub fn step(&mut self, n: u64) -> u64 {
+        let mut done = 0;
+        let panics_before = self.last_panic.clone();
+        while done < n {
+            self.tick();
+            done += 1;
+            if self.last_panic != panics_before {
+                break;
+            }
+        }
+        done
+    }
+
+    /// Real-time driver entry: accumulate `real_dt * timescale` and run 0..max fixed ticks,
+    /// then the `Frame` stage. Returns ticks executed.
+    pub fn update(&mut self, real_dt: f64) -> u32 {
+        self.startup();
+        let mut ticks = 0;
+        if !self.control.paused {
+            let dt = self.world.resource::<Time>().dt as f64;
+            self.control.accumulator += real_dt.max(0.0) * self.control.timescale;
+            while self.control.accumulator >= dt && ticks < self.control.max_ticks_per_update && !self.control.paused {
+                self.tick();
+                self.control.accumulator -= dt;
+                ticks += 1;
+            }
+            if ticks == self.control.max_ticks_per_update {
+                // Drop the backlog instead of spiralling; the sim runs slower than real time.
+                self.control.accumulator = self.control.accumulator.min(dt);
+            }
+        }
+        self.run_stage(Stage::Frame);
+        ticks
+    }
+
+    /// Fraction of a tick accumulated but not yet simulated (for render interpolation).
+    pub fn alpha(&self) -> f32 {
+        let dt = self.world.resource::<Time>().dt as f64;
+        (self.control.accumulator / dt).clamp(0.0, 1.0) as f32
+    }
+
+    /// Binary snapshot of all simulation state.
+    pub fn snapshot(&self) -> Result<Vec<u8>, crate::ReflectError> {
+        self.world.to_postcard()
+    }
+
+    /// Replace simulation state with a snapshot, then run `PostRestore` systems.
+    pub fn restore(&mut self, bytes: &[u8]) -> Result<(), crate::ReflectError> {
+        self.world.restore_postcard(bytes)?;
+        crate::log::set_tick(self.world.tick);
+        self.control.accumulator = 0.0;
+        self.run_stage(Stage::PostRestore);
+        Ok(())
+    }
+
+    pub fn state_hash(&self) -> u64 {
+        self.world.state_hash()
+    }
+    pub fn state_hash_hex(&self) -> String {
+        hash_hex(self.state_hash())
+    }
+
+    /// Re-seed the deterministic RNG.
+    pub fn seed(&mut self, seed: u64) {
+        *self.world.resource_mut::<Rng>() = Rng::seeded(seed);
+    }
+}

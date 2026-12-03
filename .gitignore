@@ -1,0 +1,9 @@
+/target
+/dist
+/tools/bin/*
+!/tools/bin/.gitkeep
+/.gravivarg/
+**/*.rs.bk
+.DS_Store
+/tests/out/
+*.profraw

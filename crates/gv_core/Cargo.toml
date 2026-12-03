@@ -1,0 +1,16 @@
+[package]
+name = "gv_core"
+description = "Deterministic ECS, reflection registry, snapshots, App/plugin/schedule model and the engine API registry. No platform, GPU, physics or scripting dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+erased-serde.workspace = true
+schemars.workspace = true
+postcard.workspace = true
+log.workspace = true
+base64.workspace = true
