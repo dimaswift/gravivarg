@@ -82,8 +82,15 @@ The default engine:
   "Live" means connected, or launched by this bridge and still launching or reconnecting.
 - While a launched default is launching or reconnecting and another engine is connected, an
   untargeted call fails with NO_ENGINE (`data.connected` lists the others) instead of going
-  elsewhere. A default that is gone for good (stopped, exited, failed, or an attached engine that
-  disconnected) gives way to the most recently connected engine.
+  elsewhere. A default that is gone for good (stopped, exited, failed, crashed, or an attached
+  engine that disconnected) gives way to the most recently connected engine.
+- A page whose wasm aborts or traps closes its sockets with code **4011** and the abort message
+  (web/index.html). The bridge marks that engine `crashed`, not `disconnected`, because it will
+  not reconnect. `exit` is `aborted (wasm abort or trap): <message>` and a `crashed` event
+  `{code, reason}` is recorded. Calls in flight fail with DISCONNECTED
+  `engine eN crashed: <message>`. Later calls to it (with `engine`, or untargeted when no other
+  engine is connected) fail the same way, with a hint to read `logs` and to `engine_stop` and
+  relaunch. Chrome keeps running until `engine_stop`.
 - When an untargeted `call`, `batch`, `step` or `screenshot` reaches a different engine than the
   previous untargeted one, the result gets a second text block
   `{"note": "calls without engine now go to e2 (before: e1); ..."}`.
@@ -97,8 +104,8 @@ The default engine:
 | `discover` | read-only | `group`, `method`, `types: false`, `engine` | Proxies `rpc.discover`. With no args it lists one line per method plus the groups and component/resource names. `{group}` or `{method}` returns only the full method schemas (the name lists are dropped, ≈1 KB less). An unknown `method` is METHOD_NOT_FOUND and an unknown `group` INVALID_PARAMS, both with `data.similar` (from `rpc.discover` itself). |
 | `call` | not read-only | `method`, `params: {}`, `engine`, `timeout_s: 30` | The method's result, unchanged |
 | `batch` | not read-only | `calls: [{method, params}]`, `atomic: false`, `stop_on_error: true`, `engine`, `timeout_s: 60` | Proxies `rpc.batch` and returns `{tick, failed, rolled_back, results:[...]}`. If any call fails, the tool result is an error that still carries the full result. An atomic batch also undoes sim control, `last_panic` and snapshot slots, and refuses `no_rollback` methods up front. |
-| `step` | not read-only | `ticks: 1` (≤ 100000), `hash: false`, `engine`, `timeout_s: 120` | `sim.step` result: `sim.status` plus `ticks_run`, `wall_ms` and `hash` |
-| `screenshot` | read-only | `width: 320`, `height: 180` (each 16..=4096; the engine's minimum is 16, and bigger files go through `call render.screenshot {width, height, path, include_data:false}`, up to 8192), `engine`, `timeout_s: 30` | An MCP **image** block plus a JSON caption `{tick, width, height, path}`. Images over 1024 px are box-downscaled for the inline copy (off the bridge's thread). The full PNG is saved under `shots/`. The reply's PNG must not be larger than requested (its header is checked before anything is decoded), and a `path` in the reply is never read. On an engine that cannot render, the engine's error gains `data.tool_hint` naming `engine_launch {"mode":"headless"}`. |
+| `step` | not read-only | `ticks: 1` (≤ 100000), `hash: false`, `engine`, `timeout_s: 120` | `sim.step` result: `sim.status` plus `ticks_run`, `wall_ms` and `hash`. All `ticks` run even when content loads in between. The engine ends a batch at a tick that starts a simulation-critical load (`stopped:"loading"`), and refuses to step while one is pending (BAD_STATE with `data.loading`), so that results never depend on IO timing. The tool then calls `engine.wait_ready` and steps the remaining ticks: the same ticks run as in one uninterrupted call. The reply then has `waited_for_loading: [{tick, waited_ms, loading}]`, and `ticks_run` / `wall_ms` cover the whole call. At most 100 waits are made per call; after that the reply says how many ticks are left. An engine without `engine.wait_ready` gets its own partial reply back. `call sim.step` keeps the engine's behaviour (it stops there). |
+| `screenshot` | read-only | `width: 320`, `height: 180` (each 16..=4096; the engine's minimum is 16, and bigger files go through `call render.screenshot {width, height, path, include_data:false}`, up to 8192), `engine`, `timeout_s: 30` | An MCP **image** block plus a JSON caption `{tick, width, height, path}`. Images over 1024 px are box-downscaled for the inline copy (off the bridge's thread). The full PNG is saved under `shots/`. The engine inlines at most 8 MiB of PNG. A native engine therefore writes the PNG to a fresh `shots/.incoming-*.png` that gv-mcp names (`path`, `include_data:false`). gv-mcp asks for that up front when the raw RGBA is over 8 MiB, and otherwise after the engine's BAD_STATE refusal (`data.bytes`). It reads back only that file: it must be a regular file (not a symlink) of bounded size holding a PNG no larger than requested, and it is renamed to its final name. A browser engine cannot write files, so its refusal gets a `tool_hint` to request a smaller size. The reply's PNG must not be larger than requested (its header is checked before anything is decoded), and a `path` in the reply is never read. On an engine that cannot render, the engine's error gains `data.tool_hint` naming `engine_launch {"mode":"headless"}`. |
 | `logs` | read-only | `engine`, `after` (cursor), `level: info`, `target` (prefix), `limit: 100` (≤ 1000), `source: auto\|engine\|bridge\|stderr`, `json: false` | One line per record, `#seq tTick LEVEL target: msg`, followed by `cursor`. `auto` uses the engine's `log.tail` when connected. Otherwise it uses the bridge buffer plus the process stderr tail, which also covers build errors and panics. |
 
 Every params struct uses `deny_unknown_fields`, so a misspelt argument returns a protocol error
@@ -113,7 +120,8 @@ The instructions tell the agent:
 - to `discover` once and then use `call` / `batch`, preferring `batch` (one round trip, at one
   frame boundary);
 - that Lua runs through `call script.eval`, and scripts use the same methods via `gv.call`;
-- that the simulation is deterministic: `step {ticks, hash:true}`;
+- that the simulation is deterministic: `step {ticks, hash:true}`, and that `step` waits for
+  content loads (`waited_for_loading`) where `call sim.step` stops at them;
 - the main inspection methods;
 - to call `snapshot.save` before risky edits;
 - how screenshots are sized and saved;
@@ -131,8 +139,8 @@ The source text is `tools.rs::INSTRUCTIONS`, and a unit test keeps it between 8 
 | `nogpu` | `cargo run -p gravivarg [--release] -- --mode=nogpu --control=<url>` (or `bin`) | yes |
 | `headless` | the same command with `--mode=headless` (offscreen rendering, screenshots) | yes |
 | `windowed` | the same command with `--mode=windowed` | no |
-| `web` | `cargo xtask web --serve --port 0 --profile web-dev\|web-size --dist .gravivarg/web/<id>` (the server writes the port it bound to `web/<id>.port`, `GV_SERVE_PORT_FILE`), then Chrome (`--headless=new` unless `visible`) on `index.html?control=<url>&<args as k=v>#control-token=<t>` | no |
-| `node` | `cargo build -p gravivarg --target wasm32-unknown-emscripten [--release]` (output in the engine log), then `node <target>/wasm32-unknown-emscripten/<debug\|release>/gravivarg.js --mode=nogpu --control=<url>?parent_pid=<gv-mcp pid> --control-token=<t> <args>` in the project root; with `bin`, node runs that `.js` at once | yes |
+| `web` | `cargo xtask web --serve --port 0 --profile web-dev\|web-size --dist .gravivarg/web/<id>` (the server writes the port it bound to `web/<id>.port`, `GV_SERVE_PORT_FILE`), then Chrome (`--headless=new` unless `visible`, in its own process group) on `index.html?control=<url>&<args as k=v>` (no token: the page fetches it once from its dev server) | no |
+| `node` | `cargo build -p gravivarg --target wasm32-unknown-emscripten [--release]` (output in the engine log), then `node <target>/wasm32-unknown-emscripten/<debug\|release>/gravivarg.js --mode=nogpu --control=<url>?parent_pid=<gv-mcp pid> <args>` in the project root, with the token in `GV_CONTROL_TOKEN`; with `bin`, node runs that `.js` at once | yes |
 
 - The control URL is `ws://127.0.0.1:<port>/engine/<id>[/paused]`. The launch id ties the
   connection to the process, and the path segment survives being nested in a page URL.
@@ -143,13 +151,16 @@ The source text is `tools.rs::INSTRUCTIONS`, and a unit test keeps it between 8 
   Anything else (a mod's `packages/…/fix.js`, `/usr/bin/true`) is BAD_ARGS with
   `data.build_dirs`; a missing file is LAUNCH_FAILED (build it first). The check runs before
   anything is created or started; `$GV_ENGINE_BIN` itself goes through it when `bin` is omitted.
-- The token goes in the environment (`GV_CONTROL_TOKEN`), not in argv, for native engines.
-  Node is the exception: emscripten does not expose node's environment to the program, so the
-  token is passed as `--control-token` (visible to local `ps`; valid only for this bridge run).
-  A web page gets it in the URL **fragment** (`#control-token=`): browsers never send a fragment
-  to a server, and Chrome's console lines in the engine log (`source: <url>`) leave it out
-  (checked with Chrome 158). The page (`gv_platform.js`, or the fallback shell) turns it into
-  `--control-token` and removes it from the address bar. It is still in Chrome's argv.
+- The token is in no process's argv (`ps` shows argv to every local user):
+  - native and node engines get it in the environment (`GV_CONTROL_TOKEN`). Under node the
+    engine copies node's `GV_*` variables into its own environment first thing
+    (`gv_platform::web::import_node_env`, platform.md), so gv_control reads it as natively;
+  - a web launch writes `launch-token <t>` to its dev server's stdin. The page (web/index.html,
+    or the fallback shell) sees `?control=ws…` without a `control-token`, fetches
+    `GET /__gv/launch-token` once (200 `{token}`, then 410; 404 when none was set) and passes
+    `--control-token` through `Module.arguments`. Neither Chrome's argv nor the page URL holds
+    it. A reload of that page has no token any more (the bridge refuses it with 401):
+    `engine_stop` and relaunch.
   `GV_CONTROL_URL` is removed from the child's environment.
 - The engine exits when gv-mcp dies: native engines get `GV_CONTROL_PARENT_PID`, node engines
   `?parent_pid=<pid>` in the control URL (no environment under emscripten); either is honoured
@@ -171,8 +182,11 @@ The source text is `tools.rs::INSTRUCTIONS`, and a unit test keeps it between 8 
   - the process exits: LAUNCH_FAILED with the exit status, the log tail and the recent events,
     which shows the compile error when a build fails;
   - the timeout runs out: it returns `ready:false`, and the engine may still connect later.
-- The web server child gets `GV_EXIT_ON_STDIN_EOF=1` and a pipe as stdin, so it exits when
-  gv-mcp exits. The page URL shown to the agent has the token redacted. The server binds any
+- The web server child gets `GV_EXIT_ON_STDIN_EOF=1` and a pipe as stdin (a line protocol:
+  `launch-token <t>`, `browser <pid>`; tooling.md). Chrome is started in its own process group
+  and gv-mcp sends `browser <chrome pid>`. When stdin closes (gv-mcp exited, or was SIGKILLed)
+  the server SIGTERMs that group, SIGKILLs what is left after 2 s, and exits: neither the server
+  nor Chrome (with its renderer and GPU helpers) outlives gv-mcp. The server binds any
   free port itself and gv-mcp waits for `web/<id>.port`: no port is chosen in advance, so no
   other process can take it during a cold build and receive the page (and its token).
 
@@ -187,7 +201,7 @@ that `screenshot` adds `data.tool_hint`. `discover` reports unknown names with t
 |---|---|---|
 | -32010 | NO_ENGINE | No engine is connected. The hint says to `engine_launch` or `engine_attach`. If an engine is still launching, the message says so; if the default engine is launching or reconnecting while others are connected, `data.connected` lists them. |
 | -32011 | UNKNOWN_ENGINE | No engine has that `engine` id. |
-| -32012 | DISCONNECTED | The engine went away before replying. The hint points to `logs`. When the engine sent a message over the link limit, the message says so. |
+| -32012 | DISCONNECTED | The engine went away before replying. The hint points to `logs`. When the engine sent a message over the link limit, the message says so; when its page aborted (close code 4011), the message is `engine eN crashed: <abort message>` and `data.state` is `crashed`. |
 | -32013 | TIMEOUT | No reply within `timeout_s` (`message` shows it to 0.1 s). Nothing cancels the request: it is still queued or running in the engine and will complete, so the hint says **not to resend** a mutating call (it would run twice). `data.request_id` and `data.method` name it, and its reply becomes a `late_reply` event (`{request_id, method, result\|error}`, shortened to 300 chars) in `engine_list.recent_events`. The bridge remembers the last 64 timed-out requests per connection. |
 | -32014 | LAUNCH_FAILED | The process exited or could not be spawned, or `bin` does not exist. The error includes the exit status and the log tail. |
 | -32015 | BAD_ARGS | A tool argument is out of range or not allowed: a timeout, `ticks`, the size, `--control*` in `args`, a `bin` that is not a build output, or `params` that are not an object. |
@@ -255,7 +269,8 @@ with load ≈ 20 on 10 cores; it writes the figures to `target/engine-e2e-metric
 | `screenshot` 320×180, headless, 20 samples | 12–16 ms | 17–24 ms |
 | `screenshot` 1280×720, headless, 5 samples | 290–370 ms | 320–390 ms |
 | `step {ticks:60}`, headless | 3.7–4.2 ms | 6.5–11 ms |
-| `call sim.status` / `step 60`, node (wasm, main loop ~16 ms) | 16–17 ms / 16–18 ms | 20–24 ms / 21–35 ms |
+| `call sim.status`, node (wasm; every control message wakes the engine, `Engine::pump_message`) | 0.8–1.9 ms (before: 16–17 ms, one ~16 ms main-loop frame per call) | 6.6–29 ms (load 115–140) |
+| `step 60`, node: before the wake-up 16–18 ms / 21–35 ms; not re-measured on a quiet machine (under load 115–140: 60–190 ms, native 60–175 ms) | | |
 | `engine_launch` with `bin`: nogpu, headless, node | 0.03–0.09 s, 0.11 s, 0.3–0.4 s | |
 | `save.write` / `save.load` (whole world, disk) | 11–24 ms / 1.9–2.1 ms | |
 | `discover` summary / `{group:"entity"}` | 14.1 KB / 4.7 KB of JSON | |
@@ -268,15 +283,17 @@ the noise, apart from that downscale (best p50 190 ms).
 ## Tests
 
 - `cargo test -p gv-mcp`:
-  - 25 unit tests: authorization rules, launch ids, token randomness, token redaction in tool
-    text, URL encoding, page-query building, the token in the page fragment only, `--control*`
+  - 27 unit tests: authorization rules, launch ids, token randomness, token redaction in tool
+    text, URL encoding, page-query building, the token in no page URL and no node argv, `--control*`
     in any spelling, `bin` must be a build output (symlinks, mod files, node layout), the
     default pause per mode, the node command line (`parent_pid`), PNG extraction and
-    downscaling, garbage replies, a reply `path` is never read, huge PNG headers are refused,
+    downscaling, garbage replies, a reply `path` is never read, a big shot is read only from
+    gv-mcp's own regular file (not a symlink, not oversized), huge PNG headers are refused,
     the screenshot size range, log line formatting, params validation, "did you mean" names for
     `discover`, the instruction length, refused connections leave one counted event without
     their text, the message-limit reason and constant, connections never steal the default,
-    and a timed-out call's late reply;
+    a timed-out call's late reply, and a page closing with 4011 (over a real WebSocket) leaves a
+    `crashed` engine, an event, and clear errors for the call in flight and the next ones;
   - `tests/e2e.rs`, which runs the real binary over stdio with `--port 0` and a temp root. It
     drives an in-process App and Hub engine with a deferred screenshot. It covers:
     - tool schemas, and `bridge.json` mode 0600;
@@ -284,7 +301,11 @@ the noise, apart from that downscale (best p50 190 ms).
     - attach and discover;
     - call, step and snapshot determinism, and structured errors;
     - atomic batch rollback;
-    - screenshot (and the 16 px minimum);
+    - screenshot (and the 16 px minimum), and big screenshots through a file: one the engine
+      refuses inline (retried with a `path`) and one over 8 MiB raw (`path` up front);
+    - `step` through content loads: a load started mid-batch and one pending before the call
+      (a test loading gate with a deferred `engine.wait_ready`) both run all ticks and report
+      `waited_for_loading`, while `call sim.step` stops at the load;
     - a 17 MiB reply through the link, after which it still works;
     - a timed-out call: the hint says not to resend, and its `late_reply` event arrives;
     - logs (engine and bridge);
@@ -312,22 +333,27 @@ the noise, apart from that downscale (best p50 190 ms).
     scene entities: they are discovered, and its own bodies are called `agent_*`. By hand:
     `python3 tools/agent/engine_e2e.py --gv-mcp target/debug/gv-mcp [--engine-bin
     target/debug/gravivarg] [--node-js …/gravivarg.js] [--no-headless] [--no-node]`.
-  - `mcp_e2e.py`, the echo engine session (bridge mechanics), with 18 checks. It uses the
+  - `mcp_e2e.py`, the echo engine session (bridge mechanics), with 19 checks. It uses the
     prebuilt native echo engine and the node wasm build attached by hand (native == wasm hash),
     and covers a killed engine (logs fall back to the bridge buffer and stderr), bad launches
     (`/usr/bin/false` as `bin` is refused; a failing script under `target/` reports its exit
-    code), `engine_launch web` in headless Chrome, latency, and a clean shutdown. `--no-web`
-    skips Chrome.
+    code), `engine_launch web` in headless Chrome (the token in no page URL and no `ps` argv),
+    latency, a clean shutdown, and a second gv-mcp that is SIGKILLed with a node engine and a
+    web launch running: its node engine, dev server and every Chrome process exit within 30 s
+    (they did in 6 s). `--no-web` skips Chrome and that last check.
 
 ## Known limits
 
 - One gv-mcp per state dir. A second instance takes over `bridge.json`, so `--control=auto`
   engines attach to the newest one. Engines launched by the first instance stay with it.
 - If gv-mcp is SIGKILLed, native and node engines it launched exit on their own (the parent-pid
-  check), but a web launch's Chrome and dev server can outlive it. The dev server exits on stdin
-  EOF; Chrome does not (its page keeps retrying the dead bridge).
-- The token is in local argv for node engines (`--control-token`) and for Chrome (the page URL's
-  fragment): readable by other local users through `ps`. It is valid only for this gv-mcp run.
+  check, a few seconds), and a web launch's dev server ends Chrome's process group and exits
+  (stdin EOF). `mcp_e2e.py` checks all of them with a SIGKILL. A Chrome that a user started by
+  hand for `?control=auto` is not gv-mcp's and keeps running.
+- The launch token is handed out once to whatever asks the dev server first. Another local
+  process that polls `/__gv/launch-token` during the launch could take it (the page then fails
+  to connect, visibly); `/__gv/bridge` (for `?control=auto`) serves the bridge token to any local
+  process on request, as before.
 - A timed-out request cannot be cancelled; its late reply is reported, not undone.
 - `screenshot` needs an engine that renders (headless, windowed or web). On a nogpu or node
   engine the engine's error (UNSUPPORTED or METHOD_NOT_FOUND) comes back with a `tool_hint`.

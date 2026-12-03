@@ -84,6 +84,7 @@ mod imp {
     unsafe extern "C" {
         fn gv_platform_init();
         fn gv_platform_url_query(buf: *mut u8, cap: usize) -> usize;
+        fn gv_platform_node_env(buf: *mut u8, cap: usize) -> usize;
         fn gv_platform_page_visible() -> i32;
         fn gv_platform_is_node() -> i32;
         fn gv_platform_mount_host_cwd() -> i32;
@@ -114,6 +115,17 @@ mod imp {
         }
         let mut buf = vec![0u8; n + 1];
         unsafe { gv_platform_url_query(buf.as_mut_ptr(), buf.len()) };
+        buf.truncate(n);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+    pub fn node_env_block() -> String {
+        // SAFETY: first call builds the block and returns its length; second fills len+1 bytes.
+        let n = unsafe { gv_platform_node_env(std::ptr::null_mut(), 0) };
+        if n == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u8; n + 1];
+        unsafe { gv_platform_node_env(buf.as_mut_ptr(), buf.len()) };
         buf.truncate(n);
         String::from_utf8_lossy(&buf).into_owned()
     }
@@ -182,6 +194,9 @@ mod imp {
     pub fn url_query() -> String {
         String::new()
     }
+    pub fn node_env_block() -> String {
+        String::new()
+    }
     pub fn page_visible() -> bool {
         true
     }
@@ -212,6 +227,41 @@ pub fn url_query() -> String {
 /// browsers.
 pub fn is_node() -> bool {
     imp::is_node()
+}
+
+/// The `GV_*` entries of a node environment block (`K=V` separated by NUL bytes, as
+/// `gv_platform.js` builds it from `process.env`). Other names and malformed entries are skipped.
+/// Pure; tested natively.
+pub fn parse_env_block(block: &str) -> Vec<(String, String)> {
+    block
+        .split('\0')
+        .filter_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            let name_ok =
+                k.len() > 3 && k.starts_with("GV_") && k.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
+            name_ok.then(|| (k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+/// Node: make the host's `GV_*` environment variables (node's `process.env`) visible through
+/// `std::env`, as they are natively: `GV_CONTROL_TOKEN`, `GV_CONTROL_URL`, `GV_DATA_DIR`,
+/// `GV_SEED`, `GV_MODE`… Emscripten gives the program its own environment, which does not
+/// include them. A variable the program's environment already has is kept. Returns the names
+/// it set. Natively and in a browser it does nothing.
+///
+/// Call it first in `main`, before anything reads the environment (gravivarg's `main` does).
+pub fn import_node_env() -> Vec<String> {
+    let mut set = Vec::new();
+    for (k, v) in parse_env_block(&imp::node_env_block()) {
+        if std::env::var_os(&k).is_none() {
+            // SAFETY: only reached in wasm builds under node, which run no threads (no pthreads),
+            // so nothing reads the environment concurrently.
+            unsafe { std::env::set_var(&k, &v) };
+            set.push(k);
+        }
+    }
+    set
 }
 /// Node: expose the host working directory at the same path in emscripten's FS and `chdir`
 /// there (NODEFS), so relative paths behave like natively. Native: no-op. Browser: false.
@@ -261,6 +311,40 @@ mod tests {
         assert_eq!(parse_query_args("?--ticks=5&&=x&"), vec!["--ticks=5"]);
         assert_eq!(parse_query_args(""), Vec::<String>::new());
         assert_eq!(parse_query_args("?bad=%zz%4"), vec!["--bad=%zz%4"]);
+    }
+
+    #[test]
+    fn env_blocks_keep_gv_names_only() {
+        let block = "GV_CONTROL_TOKEN=abc\0GV_DATA_DIR=/tmp/a=b\0HOME=/x\0GV_=1\0gv_lower=1\0GV_EMPTY=\0broken";
+        assert_eq!(
+            parse_env_block(block),
+            [("GV_CONTROL_TOKEN".into(), "abc".into()), ("GV_DATA_DIR".into(), "/tmp/a=b".into()), ("GV_EMPTY".into(), String::new())]
+        );
+        assert!(parse_env_block("").is_empty());
+    }
+
+    /// agent-friction 6: under node the engine sees the host's GV_* variables (gv-mcp passes the
+    /// bridge token as GV_CONTROL_TOKEN instead of argv). Natively there is nothing to import.
+    #[test]
+    fn node_env_reaches_std_env() {
+        #[cfg(target_os = "emscripten")]
+        {
+            unsafe extern "C" {
+                fn emscripten_run_script(script: *const std::ffi::c_char);
+            }
+            let js = c"process.env.GV_IMPORT_TEST = 'a=b c'; process.env.GV_IMPORT_KEEP = 'host'; process.env.NOT_GV = '1'";
+            // SAFETY: a NUL-terminated script; node only (this test binary runs under node).
+            unsafe { emscripten_run_script(js.as_ptr()) };
+            // SAFETY: single-threaded wasm test binary.
+            unsafe { std::env::set_var("GV_IMPORT_KEEP", "program") };
+            let set = import_node_env();
+            assert!(set.contains(&"GV_IMPORT_TEST".to_string()) && !set.contains(&"GV_IMPORT_KEEP".to_string()), "{set:?}");
+            assert_eq!(std::env::var("GV_IMPORT_TEST").as_deref(), Ok("a=b c"));
+            assert_eq!(std::env::var("GV_IMPORT_KEEP").as_deref(), Ok("program"), "the program's own value is kept");
+            assert!(std::env::var_os("NOT_GV").is_none());
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        assert!(import_node_env().is_empty());
     }
 
     #[test]

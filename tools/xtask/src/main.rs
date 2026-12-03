@@ -37,6 +37,7 @@ cargo xtask <command> [options]
                                (std HTTP server: MIME types, Range, no-store) or smoke-test it in
                                headless Chrome. Screenshots / cooked-parts check on the assembled
                                dist: node web/smoke.mjs [--scene=web/smoke/parts.scene.json]
+                               [--regress: DPR-only change, save after a reload, no 404s]
   serve [--dir D] [--port N]   serve a directory (default dist/web) like `web --serve --no-build`
   cook [args...]               cargo run -p gv_cook -- args...
   golden [--update]            run golden tests (native + wasm); --update rewrites expected values
@@ -44,7 +45,7 @@ cargo xtask <command> [options]
   mcp [--install]              build gv-mcp; --install copies a release build to tools/bin/gv-mcp
                                (used by .mcp.json when present)
   ci                           check + test e2e + test mcp + web --smoke (nogpu hash in Chrome ==
-                               native, windowed start scene)
+                               native, windowed start scene) + node web/smoke.mjs --regress
 
 Environment: GV_CHROME (Chrome binary), GV_WASM_CRATES (comma list for wasm tests),
 GV_SOKOL_SHDC (a local sokol-shdc to install instead of downloading).";

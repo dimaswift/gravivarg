@@ -446,11 +446,16 @@ def session(m, a, state):
             eid = r["engine"]["id"]
             assert r["engine"]["target"] == "web" and r["status"]["paused"] is True, r
             mode = m.call("call", method="engine.mode", engine=eid)
-            assert mode["platform"] == "web" and "--control-token=<token>" in mode["args"], mode
+            # the token reaches node through GV_CONTROL_TOKEN (gv_platform::web::import_node_env),
+            # never through argv, where `ps` would show it
+            assert mode["platform"] == "web" and not any("control-token" in x for x in mode["args"]), mode
             got = parity_sequence(m, eid)
             assert got["hashes"] == ref["hashes"] and got["tick"] == ref["tick"], f"wasm {got} != native {ref}"
-            METRICS["node_call_sim_status_ms"] = timed(lambda: m.call("call", method="sim.status", engine=eid), 30)
+            METRICS["node_call_sim_status_ms"] = timed(lambda: m.call("call", method="sim.status", engine=eid), 100)
             METRICS["node_step60_ms"] = timed(lambda: m.call("step", ticks=60, engine=eid), 10)
+            # every control message wakes the node engine (Engine::pump_message); before, each
+            # call waited for the next frame of the ~16 ms main loop (p50 ≈ 17 ms)
+            assert METRICS["node_call_sim_status_ms"]["p50"] < 8, METRICS["node_call_sim_status_ms"]
             m.call("engine_stop", engine=eid)
         node()
 

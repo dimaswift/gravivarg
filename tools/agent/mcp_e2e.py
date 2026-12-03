@@ -10,7 +10,9 @@ Covers: engine_launch (nogpu, failing binary, web in headless Chrome), engine_at
 started by hand with --control=auto, and a wasm build under node), discover, call, structured
 errors, batch (atomic rollback), step + replay determinism, native == wasm hashes, deferred
 replies, screenshots, logs (engine ring, cursor, bridge buffer, crash fallback), engine_list,
-engine_stop, crash detection, shutdown, and MCP round-trip latency. Python stdlib only.
+engine_stop, crash detection, shutdown, MCP round-trip latency, the bridge token in no process
+argv, and that a SIGKILLed gv-mcp leaves no node engine, dev server or Chrome behind. Python
+stdlib only.
 """
 import argparse
 import os
@@ -295,11 +297,12 @@ def session(m, a, work, state, extra):
             assert h == h_fresh, f"browser {h} != native {h_fresh}"
             png, cap = m.screenshot(engine=eid, width=64, height=36)
             assert png_size(png) == (64, 36)
-            # The token rides in the page URL's fragment: never in Chrome's console `source:`
-            # lines that land in the (0600) engine log, nor in the dev server's request log.
+            # The token is in no URL and no argv (the page takes it once from its dev server):
+            # not in Chrome's command line, not in the (0600) engine log, not in the server log.
             token = __import__("json").load(open(os.path.join(state, "bridge.json")))["token"]
             e = next(x for x in m.call("engine_list")["engines"] if x["id"] == eid)
-            assert "#control-token=<token>" in e["launched"]["page"], e["launched"]
+            assert "control-token" not in e["launched"]["page"], e["launched"]
+            assert not [p for p, args in ps() if token in args], "the bridge token is in a process argv"
             engine_log = os.path.join(os.path.abspath(a.root), e["launched"]["log"])  # absolute stays absolute
             for path in (engine_log, os.path.join(state, "logs", f"{eid}-web.log")):
                 assert os.path.exists(path), path
@@ -334,6 +337,58 @@ def session(m, a, work, state, extra):
         assert code == 0, code
         assert not os.path.exists(os.path.join(state, "bridge.json")), "discovery file removed on exit"
     shutdown()
+
+    if a.node_engine and not a.no_web:
+        @step("gv-mcp SIGKILLed: its node engine, dev server and Chrome exit too (token in no argv)")
+        def killed():
+            state2 = os.path.join(work, "killed", ".gravivarg")
+            cmd = [os.path.abspath(a.gv_mcp), "--port", "0", "--root", os.path.abspath(a.root), "--state", state2]
+            m2 = GvMcp(cmd, env=dict(os.environ, GV_WEB_XTASK_ARGS="--package gv_control --example echo_engine"),
+                       stderr=subprocess.DEVNULL)
+            try:
+                m2.initialize()
+                node = m2.call("engine_launch", mode="node", bin=os.path.abspath(a.node_engine), timeout_s=60)["engine"]
+                m2.call("engine_launch", mode="web", paused=True, timeout_s=900, timeout=1000)
+                token = __import__("json").load(open(os.path.join(state2, "bridge.json")))["token"]
+                assert not [p for p, args in ps() if token in args], "the bridge token is in a process argv"
+                # the dev server (cargo + xtask: --dist <state>/web/eN) and Chrome with its helpers
+                # (--user-data-dir=<state>/chrome/eN) all name the state dir
+                watched = [p for p, args in ps() if state2 in args and p != m2.proc.pid] + [node["pid"]]
+                assert len(watched) >= 4, watched
+                os.kill(m2.proc.pid, signal.SIGKILL)
+                m2.proc.wait()
+                deadline = time.monotonic() + 30
+                while True:
+                    left = [p for p in watched if alive(p)]
+                    if not left:
+                        break
+                    assert time.monotonic() < deadline, \
+                        f"30 s after gv-mcp was killed: {[x for x in ps() if x[0] in left]}"
+                    time.sleep(0.25)
+            finally:
+                m2.close()
+        killed()
+
+
+def ps():
+    """(pid, command line) of every process."""
+    out = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True, check=True).stdout
+    rows = []
+    for line in out.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        if pid.isdigit():
+            rows.append((int(pid), args))
+    return rows
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 if __name__ == "__main__":

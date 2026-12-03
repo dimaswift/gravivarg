@@ -303,7 +303,7 @@ busy machine (load ≈ 20 on 10 cores), so treat them as upper-ish bounds:
 | `step` 60 ticks, native nogpu (engine wall p50 1.8–2.1 ms) | 2.8–3.2 ms | 6.3–6.4 ms |
 | `screenshot` 320×180, headless | 12–16 ms | 17–24 ms |
 | `screenshot` 1280×720, headless (≈1 MB PNG; gv-mcp downscales >1024 px inline) | 290–370 ms | 320–390 ms |
-| trivial call, wasm under node (paced by its ~16 ms main loop) | 16–17 ms | 20–24 ms |
+| trivial call, wasm under node (each control message wakes the engine; before that it waited for the ~16 ms main loop: p50 16–17 ms) | 0.8–1.9 ms | 6.6–29 ms (load 115–140 on 10 cores) |
 | `engine_launch` with a prebuilt binary: nogpu / headless / node | 0.03–0.1 / 0.1 / 0.3–0.4 s | |
 
 A release gv-mcp made no difference beyond noise (the engine and the machine dominate), except

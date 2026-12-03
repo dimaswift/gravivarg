@@ -127,6 +127,13 @@ There are three drivers:
   tab is shown again, the next frame returns `Step::Exit` with that code and the window closes
   (`finish` runs only once). Hiding the page also releases all keys and buttons
   (`VisibilityChanged`).
+- **Node (windowless web under node):** frames never stop but come on a ~16 ms timer, which
+  was the floor of every agent call (p50 16–17 ms). Every incoming bridge message calls
+  `Engine::pump_message` (no interval, no 0.25 s wait): it pumps the control link at once,
+  between ticks as at the start of a frame, so the simulation sees the same calls in the same
+  order (the node == native hash checks in `engine_e2e.py` still hold), and resolves
+  `engine.wait_ready`. Nothing ticks unless a request asks (`sim.step`); nothing runs before
+  the first frame or inside a stage. A trivial call now takes p50 0.8–1.9 ms (mcp.md).
 
 At exit, `finish(code)` takes the `--screenshot` (PNG through `gv_gfx::render_offscreen`), prints
 the hash, then shuts down the GPU and the audio device.
@@ -217,7 +224,7 @@ them. Scripts read the input the tick sees with `world.resource {name: "input.St
 | `input.set_mouse` | mutates, no_rollback, host | at most one of `screen [0..1]` / `world [m]`, plus `buttons?` and `wheel?` | At least one field is required. `buttons` replaces the set of held buttons as they will be once the already-queued input applies, so `{buttons:["left"]}` then `{buttons:[]}` before one tick is a click (pressed and released that tick, not held); a button held by a timed `input.press` stays held. `world` is converted through the active camera now; behind the camera / far off-screen is an error. BAD_STATE when the input queue is full. |
 | `input.record` | no_rollback, host | `action: start\|stop`, `name?` (default `last`), `include?` | `stop` saves the recording under its name and returns `{saved: {name, start_tick, ticks, frames}, recording}`. `recording` is the full object if `include` is set, else null. Recordings are runtime data: they outlive `restore` but are not part of snapshots. |
 | `input.replay` | mutates, no_rollback, host | `name` or `recording` (inline object), or `stop: true` | Starts at the next tick and returns `end_tick`. Live input is refused while a replay runs. An inline recording must have `ticks` ≤ 32768, increasing frame offsets below `ticks` and `version` ≤ 1. |
-| `engine.mode` | host | – | `{mode, platform, gpu, fast, ticks_target, tick, paused, timescale, loading, loading_gates, hot_reload, window, audio, page_visible, panic, args}`; `loading` = total pending over all gates, `loading_gates` = `{gate: n}` for the gates that hold; `page_visible` = false in a hidden browser tab; `panic` = `"unwind"` (panics are caught: `last_panic`, PANIC 1005) or `"abort"` (release web builds, `web-size` profile: a panic kills the instance) |
+| `engine.mode` | host | – | `{mode, platform, gpu, fast, ticks_target, tick, paused, timescale, loading, loading_gates, hot_reload, window, audio, page_visible, panic, args}`; `loading` = total pending over all gates, `loading_gates` = `{gate: n}` for the gates that hold; `page_visible` = false in a hidden browser tab; `panic` = `"unwind"` (panics are caught: `last_panic`, PANIC 1005) or `"abort"` (release web builds, `web-size` profile: a panic kills the instance); `args` = the command-line (or page query) arguments with the bridge token replaced by `<redacted>` (`--control-token=T`, `--control-token T` in any spelling, `token=` in a `--control` URL), so Lua, logs and agents never see it |
 | `engine.wait_ready` | control-only, deferred | `timeout_s` (default 60, (0, 3600]) | Runs the prefetchers, then replies `{ready: true, tick, paused, entities, waited_ms}` once the content is booted and every loading gate is open (at once if nothing loads); after `timeout_s`, BAD_STATE with `data.loading`. gv-mcp's `engine_launch` calls it, so a launched engine is ready to step. Failed loads (a corrupt collider, a missing script) are not "loading": they show up as errors on what uses them. |
 | `engine.quit` | control-only, no_rollback | `code` (default 0, 0..=125) | The process exits after this frame with `code`. |
 
@@ -331,7 +338,8 @@ instead (`node gravivarg.js --mode=nogpu --ticks=600 --print-hash` from the repo
 `web/smoke.mjs` (Node ≥ 22, Chrome) is the web smoke test:
 
 1. Serves an assembled build (`--dist`, default `dist/web`) over HTTP with `Range` support,
-   and fails if a file under `packages/` was requested but missing.
+   and fails if the page requested a file the dist does not have (404 anywhere but
+   `/favicon.ico`, even with `--allow-errors`).
 2. Launches `--headless=new` Chrome and drives it over the DevTools protocol in real time
    (`--virtual-time-budget` races with async wasm compilation).
 3. Waits for a console line matching `--expect` (default: the scene-loaded log line
@@ -339,6 +347,10 @@ instead (`node gravivarg.js --mode=nogpu --ticks=600 --print-hash` from the repo
 4. Saves a screenshot to `<out>/web.png` (default `target/web-smoke`) and the console to
    `console.txt`.
 5. Fails if the page reported any error or uncaught exception, unless `--allow-errors` is given.
+6. With `--regress` (run by `cargo xtask ci`), drives the engine through a small control bridge
+   on the same server: a devicePixelRatio change alone must reach `engine.mode`
+   `window.dpi_scale`, and a save must still be listed after `save.list` reports it flushed and
+   the page reloads (IndexedDB). See tooling.md.
 
 `--scene=FILE` serves a scene file from disk as `core:/scenes/smoke/<name>` (added to the
 served `index.json` in memory; nothing is written) and loads it instead of the start scene.
@@ -353,6 +365,7 @@ node web/smoke.mjs --scene=web/smoke/parts.scene.json                    # cooke
 node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"32091451b7453ddb"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
+node web/smoke.mjs --regress                                             # DPR change, save after reload
 ```
 
 The expected hash is whatever the native build prints for the same arguments

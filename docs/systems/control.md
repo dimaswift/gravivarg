@@ -41,7 +41,8 @@ Extensions (additive):
 - `set_message_waker(Option<fn()>)`: web only (a no-op natively). The function is called right
   after a bridge message is queued, from the WebSocket event, outside any borrow of the link.
   gv_engine uses it to pump while a hidden tab gets no animation frames (engine.md, "Hidden
-  browser tab").
+  browser tab"), and under node to answer every message at once instead of at the next ~16 ms
+  frame (engine.md, "Node").
 - `Hub::quit_requested()`, `Hub::shutdown()` (flushes replies for at most about 0.5 s, then
   closes), `Hub::enabled()`, `Hub::pending_deferred()`, `Hub::instance()`, `Hub::stats()` and
   `Hub::target()` (redacted URL).
@@ -81,7 +82,10 @@ nogpu, with a deterministic `echo.Spin` component. It runs natively, under node,
   session, and follows gv-mcp across restarts. On web, the page shell resolves `control=auto`
   through the dev server (`/__gv/bridge`) before it starts the module (see tooling.md).
 - `GV_CONTROL_TOKEN` is the preferred way to pass the token: unlike `--control-token`, it does
-  not show in `ps`. gv-mcp uses it for the engines it launches.
+  not show in `ps`. gv-mcp uses it for the engines it launches, native and node (a wasm build
+  under node sees it once the app has called `gv_platform::web::import_node_env`, as
+  apps/gravivarg does first thing; platform.md). A page gets it through `Module.arguments`
+  from its dev server (`/__gv/launch-token`, tooling.md).
 - `GV_CONTROL_PARENT_PID`: gv-mcp sets it to its own pid. When the engine's parent at startup
   has that pid and the parent later changes (for example, gv-mcp was SIGKILLed), the native
   transport stops reconnecting and the hub latches `quit_requested()`. Engines started by hand

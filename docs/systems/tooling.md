@@ -144,6 +144,14 @@ cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--p
   - `POST /__gv/log`: receives the hook's lines (`kind<TAB>msg`, one per line).
   - `GET /__gv/bridge`: the gv-mcp bridge address and token from `.gravivarg/bridge.json`, or
     `$GV_STATE_DIR/bridge.json`.
+  - `GET /__gv/launch-token`: the token gv-mcp handed this server for its web launch (stdin
+    `launch-token <t>`, below), **once**: 200 `{"token":…}`, then 410; 404 when none was set.
+    The page of a gv-mcp launch (`?control=ws…` without a `control-token`) fetches it, so the
+    token is in neither Chrome's argv nor the page URL.
+
+  A request for a file the dist does not have (404, except `/favicon.ico`) is reported like a
+  page event (`[page missing] <path> (404)`): a wrong path or a broken dist shows up in the
+  terminal and in the engine log, and fails `--smoke`.
 
   The dev routes answer only the server's own pages: `Sec-Fetch-Site` must be `same-origin` or
   `none` (when sent), and an `Origin` header must equal `http://<Host>`. Anything else is 403.
@@ -157,8 +165,12 @@ cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--p
   cannot call the dev routes as this origin. The engine fetches packages as data, which the
   header does not affect.
 
-  With `GV_EXIT_ON_STDIN_EOF=1`, the server exits when its stdin closes. gv-mcp sets this, so
-  dev servers die with it. With `GV_SERVE_PORT_FILE=<path>`, it writes the port it bound to that
+  With `GV_EXIT_ON_STDIN_EOF=1`, the server reads control lines from stdin and exits when it
+  closes. gv-mcp sets this, so dev servers die with it. Lines (never echoed: they may hold the
+  token): `launch-token <t>` (`[A-Za-z0-9_-]`, at most 256 characters) arms
+  `/__gv/launch-token`; `browser <pid>` registers a process group (gv-mcp starts Chrome in its
+  own group). On EOF the server SIGTERMs the registered groups, SIGKILLs what is left after
+  2 s, and exits, so a SIGKILLed gv-mcp leaves neither the server nor Chrome behind. With `GV_SERVE_PORT_FILE=<path>`, it writes the port it bound to that
   file (whole, through a rename) once it listens; gv-mcp uses this with `--port 0` instead of
   picking a port in advance.
 - **`--smoke`:** (for screenshots, served-file checks and the parts fixture use
@@ -166,9 +178,20 @@ cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--p
   `?<smoke-args>`. It requires three things: the emscripten runtime boots, `--expect TEXT`
   appears in the console if given, and nothing goes wrong within a 1.5 s settle time (no
   uncaught error, abort, Rust `panicked at`, or `console.error`, which is how the shells report
-  fatal engine errors: `gvError`, a non-zero `gvExit` code, a failed download). `--allow-errors`
-  accepts `console.error` lines (for runs that test an error path). The timeout is 90 s by
-  default.
+  fatal engine errors: `gvError`, a non-zero `gvExit` code, a failed download), and no request
+  404s. `--allow-errors` accepts `console.error` lines (for runs that test an error path), never
+  a 404. The timeout is 90 s by default.
+- **`node web/smoke.mjs --regress`** (on the assembled dist; `cargo xtask ci` runs it after the
+  two `--smoke` runs) loads the windowed start scene with a small control bridge on the smoke
+  server (`?control=ws://…/engine&control-token=<random>`), then checks browser-only behaviour
+  through the engine API: a devicePixelRatio change alone (`Emulation.setDeviceMetricsOverride`
+  with the window size kept) reaches `engine.mode` `window.dpi_scale`; `save.write`, `save.list`
+  until `flushed`, a page reload, and the save is still listed (IndexedDB). Any 404 (except
+  `/favicon.ico`) or page error fails it. Measured: 4.8 s in all, of which the regress steps
+  take 1.2 s (debug web-dev build). Each check was seen to fail on the old behaviour: with
+  gv_platform.js's DPR-to-resize bridge removed (dpi_scale stays 1), with IDBFS unlinked (the
+  storage is not persistent), and with a page that requests a missing `.css` (the previous
+  smoke only counted 404s under `/packages/`).
 
 Example (measured 2.74 MB wasm, booted in 0.8 s):
 
@@ -191,10 +214,12 @@ into program arguments:
   arguments through `Module.arguments` before the URL's own (Rust parses the URL), and the
   engine lets an explicit control URL win over `auto`. Without a bridge (no gv-mcp, or a server
   without `/__gv/bridge`) the shell logs a warning and the engine starts without control;
-- `#control-token=<t>` in the URL **fragment** becomes `--control-token=<t>`, and the shell then
-  removes the fragment from the address bar (`history.replaceState`). gv-mcp puts the token
-  there because a fragment is never sent to a server and does not appear in Chrome's console
-  `source:` lines. `gv_platform.js` (the game's page) reads it the same way.
+- `?control=ws…` without a `control-token` (a gv-mcp web launch) makes the shell fetch
+  `/__gv/launch-token` once and pass `--control-token=<t>`;
+- `#control-token=<t>` in the URL **fragment** (for a URL typed by hand) becomes
+  `--control-token=<t>`, and the shell then removes the fragment from the address bar
+  (`history.replaceState`). A fragment is never sent to a server. `gv_platform.js` (the game's
+  page) reads it the same way. gv-mcp does not use it any more: Chrome's argv would hold it.
 
 `cargo xtask web --smoke-args "k=v k2 --k3=v3"` builds `?k=v&k2&k3=v3`, following the same rule.
 
@@ -265,7 +290,7 @@ The state goes to a temp dir. The script never writes bytecode into the repo.
 | `GV_ROOT`, `GV_BRIDGE_PORT` | gv-mcp | Project root and bridge port |
 | `GV_ENGINE_BIN` | gv-mcp | Prebuilt engine for native `engine_launch` |
 | `GV_WEB_XTASK_ARGS` | gv-mcp | Extra `cargo xtask web` args for web launches (tests: `--package gv_control --example echo_engine --no-build`) |
-| `GV_EXIT_ON_STDIN_EOF` | dev server | Exit when stdin closes |
+| `GV_EXIT_ON_STDIN_EOF` | dev server | Read control lines from stdin (`launch-token`, `browser`); exit, ending the registered browser groups, when it closes |
 | `GV_SERVE_PORT_FILE` | dev server | Write the bound port to this file (gv-mcp web launches) |
 | `GV_CONTROL_URL`, `GV_CONTROL_TOKEN`, `GV_CONTROL_NAME`, `GV_CONTROL_LOG` | engine (gv_control) | Control URL (or `auto`), token, client name, and the log push level |
 | `GV_CONTROL_PARENT_PID` | engine (gv_control) | Set by gv-mcp. The engine exits when that launcher dies (node engines get `?parent_pid=` in the control URL instead). |
@@ -319,14 +344,20 @@ like the ones above.
 
 ## Tests
 
-`cargo test -p xtask` runs 17 unit tests:
+`cargo test -p xtask` runs 22 unit tests:
 
 - SHA-256 test vectors;
 - workspace member parsing;
 - option parsing;
 - `find_hash`;
 - that the wasm crate list contains only workspace members;
-- the fallback shell and query mapping (including the fragment token);
+- the fallback shell and query mapping (the fragment token, the launch-token fetch, the favicon
+  link that keeps `/favicon.ico` from 404ing), and that `web/index.html` fetches the launch
+  token;
+- the stdin control lines (`launch-token`, `browser`), and that registered process groups are
+  ended (a `sleep` in its own group is SIGTERMed);
+- the launch token: refused characters, handed out once (200, 410), 404 when unset;
+- a 404 becomes a `missing` page event and fails the smoke even with `--allow-errors`;
 - tool version parsing;
 - that the sokol-shdc pin is consistent;
 - that bootstrap installs only sha-verified local copies;

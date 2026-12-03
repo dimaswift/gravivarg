@@ -31,6 +31,9 @@ that fixed it.
 | #12 `physics.contacts` lagged the motion by 1-2 ticks. | Not an ordering bug: rapier runs collision detection at the start of its step, so contacts come from the poses before the step (plus speculative contacts). physics.md "Contacts are one step behind the poses" explains it and what to step; `contacts_are_one_step_behind_the_poses` pins it (f030c65). |
 | #13 Physics bodies without `render.Visual` were invisible in screenshots, with nothing saying why. | `render.debug {"physics": true}` draws the `physics.debug_shapes` outlines every frame (gv_engine's `engine.physics_overlay` feeds gv_render's `OverlayLines`), and a `render.screenshot` of a frame that drew nothing carries a `hint` naming it (d6021e5). |
 | #14 Feature unification rebuilt the engine between `cargo build -p gravivarg -p gv-mcp` and `cargo run -p gravivarg`. | The engine declares the features gv-mcp's tree enables (serde `rc`, memchr, syn 2/3): identical unit graphs, and the second command compiles nothing (57c329a, tooling.md "Feature unification"). |
+| #7: `engine.mode.args` echoed `--control-token=<token>`: gv-mcp redacted it, but any other client (a Lua script, a log) saw the secret. | `EngineConfig` keeps `args` with the token replaced by `<redacted>` (`--control-token=T`, `--control-token T` in any spelling, `token=` in a `--control` URL; gv_engine `config::redact_args`). Tests: `config::args_are_kept_without_the_token`, e2e `engine_mode_args_hide_the_control_token` (native and wasm). |
+| #6: node engines could not see environment variables, so gv-mcp passed the token in node's argv; a web launch put it in Chrome's argv (the page URL's fragment). Both were readable through `ps`. | apps/gravivarg calls `gv_platform::web::import_node_env()` first: node's `GV_*` variables reach `std::env`, and gv-mcp passes `GV_CONTROL_TOKEN` in the environment. A web launch hands the token to its dev server on stdin (`launch-token`); the page fetches it once from `/__gv/launch-token`. Tests: `gv_platform` `node_env_reaches_std_env` (wasm), gv-mcp `the_token_is_in_no_page_url`, xtask launch-token tests, and `mcp_e2e.py` checks that no `ps` argv holds the token. |
+| #9: every node call cost a frame (p50 16–17 ms vs ≈0.5 ms natively): the wasm main loop runs on a ~16 ms timer and the hub pumped once per frame. | Under node every incoming control message calls `Engine::pump_message` (gv_engine `idle_pump`, through `gv_control::set_message_waker`): requests are served at once, between ticks as at a frame start. Trivial call p50 0.8–1.9 ms (load 115–140). Test: `engine_e2e.py` asserts the node p50 is under 8 ms (it was 16.8 ms before), and its node == native hashes still match. |
 
 ## Open: engine API (gv_core and plugins)
 
@@ -38,24 +41,17 @@ Items 1–5 are fixed (see the Fixed table).
 
 ## Open: engine runtime (gv_engine, gv_platform, gv_render, gv_physics)
 
-6. **Node engines cannot see environment variables.** Under emscripten `std::env` does not reach
-   `process.env`, so `GV_CONTROL_TOKEN`, `GV_DATA_DIR`, `GV_SEED`… are ignored; gv-mcp has to
-   pass the token in argv (hence the redaction above). (gv_persist now reads `GV_DATA_DIR`
-   from `process.env` itself under node and saves to the host disk; see persistence.md.)
-   Proposal: in gravivarg's web `main`, copy `GV_*` from `process.env` when running under node,
-   as `crates/gv_control/examples/echo_engine.rs` already does for the control variables.
-7. **`engine.mode.args` echoes `--control-token=<token>`.** gv-mcp now redacts it, but any other
-   client (a Lua script, a log) sees the secret. Proposal: redact `--control-token=*` in
-   `EngineCtl.args` at startup (gv_engine).
+6. ~~**Node engines cannot see environment variables.**~~ Fixed (see the table above): node's
+   `GV_*` variables are copied into `std::env` at startup, and no launch puts the token in argv.
+7. ~~**`engine.mode.args` echoes `--control-token=<token>`.**~~ Fixed (see the table above):
+   `EngineConfig` redacts the token in `args` at startup.
 8. ~~**No "content booted" signal.**~~ Fixed: loading gates (`App::add_loading_gate`;
    `"assets"`, `"boot"`) count from `Engine::new`, `sim.step`/`sim.step_until` are refused
    while any gate holds (BAD_STATE, hint `engine.wait_ready`), `engine.mode` shows
    `loading_gates`, the deferred `engine.wait_ready` replies once content is in, and gv-mcp's
    `engine_launch` waits for it (the showcase's async colliders made this real natively too).
-9. **Every node call costs a frame (≈16 ms p50 vs 0.5 ms natively).** The wasm main loop runs on
-   a 16 ms timer and the hub pumps once per frame. Proposal: in nogpu under node, wake the loop
-   from the WebSocket `onmessage` (or run frames with `setImmediate` while requests are queued)
-   so a paused engine answers immediately (≈30× faster trivial calls).
+9. ~~**Every node call costs a frame (≈16 ms p50 vs 0.5 ms natively).**~~ Fixed (see the table
+   above): each control message wakes the node engine.
 
 ## Open: build and tooling (tools/xtask, tools/gv_cook)
 

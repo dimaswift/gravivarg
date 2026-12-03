@@ -8,8 +8,13 @@
 //!   terminal (and `--smoke`) sees what the page does.
 //! - `GET /__gv/bridge` returns the gv-mcp bridge address + token from `.gravivarg/bridge.json`,
 //!   so a page opened with `?control=auto` can connect.
-//! - Both are for this server's own pages only ([`dev_caller_ok`]: Host-checked, and Origin /
-//!   Sec-Fetch-Site must say same-origin, so a page on another local port is refused).
+//! - `GET /__gv/launch-token` answers `{"token"}` **once** with the token gv-mcp wrote to this
+//!   server's stdin for its web launch ([`LaunchToken`]), so the token is in no URL and no argv;
+//!   then 410 Gone (404 when there is none).
+//! - All of them are for this server's own pages only ([`dev_caller_ok`]: Host-checked, and
+//!   Origin / Sec-Fetch-Site must say same-origin, so a page on another local port is refused).
+//! - A request for a file that does not exist is recorded as a `missing` page event (and printed
+//!   with `echo`), so `--smoke` fails on it; `/favicon.ico` is ignored.
 //!
 //! Mod content (`/packages/…`) is served with `Content-Security-Policy: sandbox` and `nosniff`
 //! and without the hook: a mod's HTML or SVG opened at this origin runs no script, so it cannot
@@ -31,6 +36,47 @@ pub struct Config {
     pub dev: bool,
     /// Echo page console lines to stderr.
     pub echo: bool,
+    /// The bridge token for `GET /__gv/launch-token` (set from stdin by `web --serve`).
+    pub launch_token: LaunchToken,
+}
+
+/// The one-shot bridge token of a gv-mcp web launch: gv-mcp writes it to the server's stdin
+/// (`launch-token <t>`), and the launch's page takes it once (`GET /__gv/launch-token`). A
+/// second request (another page, a reload, another local process that came first) gets 410 and
+/// the launch fails to connect, which shows; the token never appears in a URL or argv.
+#[derive(Clone, Default)]
+pub struct LaunchToken(Arc<Mutex<TokenSlot>>);
+
+#[derive(Default)]
+enum TokenSlot {
+    #[default]
+    None,
+    Ready(String),
+    Taken,
+}
+
+impl LaunchToken {
+    /// Store the token (replacing an earlier one). Only `[A-Za-z0-9_-]` is accepted (gv-mcp
+    /// tokens are hex), so the JSON reply needs no escaping.
+    pub fn set(&self, token: &str) -> bool {
+        let ok = !token.is_empty() && token.len() <= 256 && token.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+        if ok && let Ok(mut s) = self.0.lock() {
+            *s = TokenSlot::Ready(token.to_string());
+        }
+        ok
+    }
+    /// The token, once: `Ok(token)`, then `Err(true)` (taken); `Err(false)` if none was set.
+    pub fn take(&self) -> Result<String, bool> {
+        let Ok(mut s) = self.0.lock() else { return Err(false) };
+        match std::mem::replace(&mut *s, TokenSlot::Taken) {
+            TokenSlot::Ready(t) => Ok(t),
+            TokenSlot::Taken => Err(true),
+            TokenSlot::None => {
+                *s = TokenSlot::None;
+                Err(false)
+            }
+        }
+    }
 }
 
 /// What the page reported through the hook (kind = log|info|warn|error|debug|uncaught|boot).
@@ -365,6 +411,14 @@ fn handle(stream: TcpStream, cfg: &Config, log: &PageLog) -> std::io::Result<()>
         return respond(&mut w, "400 Bad Request", "text/plain", &[], b"bad path\n", head);
     };
     let Ok(mut f) = std::fs::File::open(&file) else {
+        // A page asking for a file the build does not have is a bug (a missing asset, a wrong
+        // path in the shell): report it like a console error (`--smoke` fails on it).
+        if path != "/favicon.ico" {
+            if cfg.echo {
+                eprintln!("[page missing] {path} (404)");
+            }
+            log.push(PageEvent { kind: "missing".into(), msg: format!("{path} (404)") });
+        }
         return respond(&mut w, "404 Not Found", "text/plain", &[], format!("not found: {path}\n").as_bytes(), head);
     };
     let len = f.metadata()?.len();
@@ -430,6 +484,25 @@ fn dev_route(w: &mut TcpStream, r: &mut BufReader<TcpStream>, cfg: &Config, log:
                 &[],
                 b"{\"error\":\"no .gravivarg/bridge.json (is gv-mcp running?)\"}",
                 head,
+            ),
+        },
+        ("GET", "/__gv/launch-token") => match cfg.launch_token.take() {
+            Ok(t) => respond(w, "200 OK", "application/json", &[], format!("{{\"token\":\"{t}\"}}").as_bytes(), false),
+            Err(true) => respond(
+                w,
+                "410 Gone",
+                "application/json",
+                &[],
+                b"{\"error\":\"the launch token was already taken (one page per launch: a reload or a second page has none)\"}",
+                false,
+            ),
+            Err(false) => respond(
+                w,
+                "404 Not Found",
+                "application/json",
+                &[],
+                b"{\"error\":\"no launch token (only a gv-mcp web launch has one)\"}",
+                false,
             ),
         },
         ("POST", "/__gv/log") => {
@@ -504,7 +577,9 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("index.html"), "<html><head></head><body>hi</body></html>").unwrap();
         std::fs::write(dir.join("sub/data.bin"), b"0123456789").unwrap();
-        let (port, log) = start(0, Config { dir: dir.clone(), project_root: dir.clone(), dev: true, echo: false }).unwrap();
+        let launch_token = LaunchToken::default();
+        let cfg = Config { dir: dir.clone(), project_root: dir.clone(), dev: true, echo: false, launch_token: launch_token.clone() };
+        let (port, log) = start(0, cfg).unwrap();
         let h = format!("Host: 127.0.0.1:{port}\r\n");
 
         let r = get(port, &format!("GET / HTTP/1.1\r\n{h}\r\n"));
@@ -515,17 +590,33 @@ mod tests {
         assert!(r.contains("Content-Length: 10") && r.ends_with("\r\n\r\n"), "{r}");
         let r = get(port, &format!("GET /sub/data.bin HTTP/1.1\r\n{h}Range: bytes=20-\r\n\r\n"));
         assert!(r.starts_with("HTTP/1.1 416"), "{r}");
-        assert!(get(port, &format!("GET /nope HTTP/1.1\r\n{h}\r\n")).starts_with("HTTP/1.1 404"));
         assert!(get(port, &format!("GET /../x HTTP/1.1\r\n{h}\r\n")).starts_with("HTTP/1.1 400"));
         assert!(get(port, "GET / HTTP/1.1\r\nHost: rebind.example\r\n\r\n").starts_with("HTTP/1.1 403"));
         assert!(get(port, &format!("GET /__gv/bridge HTTP/1.1\r\n{h}\r\n")).starts_with("HTTP/1.1 404"));
+        assert!(log.snapshot().is_empty(), "dev routes and refusals are not missing files");
+        // engine_tools-10: a file the page asked for and the build lacks is reported (favicon
+        // requests are browser noise).
+        assert!(get(port, &format!("GET /favicon.ico HTTP/1.1\r\n{h}\r\n")).starts_with("HTTP/1.1 404"));
+        assert!(get(port, &format!("GET /nope.wasm?v=1 HTTP/1.1\r\n{h}\r\n")).starts_with("HTTP/1.1 404"));
+        let ev = log.snapshot();
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!((ev[0].kind.as_str(), ev[0].msg.as_str()), ("missing", "/nope.wasm (404)"));
         let body = "warn\tline one\\nline two\nboot\truntime initialized";
         let r = get(port, &format!("POST /__gv/log HTTP/1.1\r\n{h}Content-Length: {}\r\n\r\n{body}", body.len()));
         assert!(r.starts_with("HTTP/1.1 204"), "{r}");
         let ev = log.snapshot();
-        assert_eq!(ev.len(), 2);
-        assert_eq!((ev[0].kind.as_str(), ev[0].msg.as_str()), ("warn", "line one\nline two"));
-        assert_eq!(ev[1].kind, "boot");
+        assert_eq!(ev.len(), 3);
+        assert_eq!((ev[1].kind.as_str(), ev[1].msg.as_str()), ("warn", "line one\nline two"));
+        assert_eq!(ev[2].kind, "boot");
+        // The launch token: none yet (404); refused to another origin; then once (410 after).
+        let lt = |extra: &str| get(port, &format!("GET /__gv/launch-token HTTP/1.1\r\n{h}{extra}\r\n"));
+        assert!(lt("").starts_with("HTTP/1.1 404"));
+        assert!(!launch_token.set("bad token\"}") && launch_token.set("0123abcd"));
+        assert!(lt("Origin: http://127.0.0.1:3000\r\nSec-Fetch-Site: same-site\r\n").starts_with("HTTP/1.1 403"));
+        let r = lt(&format!("Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n"));
+        assert!(r.starts_with("HTTP/1.1 200") && r.ends_with("{\"token\":\"0123abcd\"}"), "{r}");
+        assert!(lt("").starts_with("HTTP/1.1 410"), "one page per launch");
+        assert!(get(port, &format!("HEAD /__gv/launch-token HTTP/1.1\r\n{h}\r\n")).starts_with("HTTP/1.1 404"), "only GET takes it");
         // Another web page must not read the token or inject log lines.
         let r = get(port, &format!("POST /__gv/log HTTP/1.1\r\n{h}Origin: https://evil.example\r\nContent-Length: 5\r\n\r\nboot\tx"));
         assert!(r.starts_with("HTTP/1.1 403"), "{r}");
@@ -541,7 +632,7 @@ mod tests {
             ),
         );
         assert!(r.starts_with("HTTP/1.1 403"), "{r}");
-        assert_eq!(log.snapshot().len(), 2);
+        assert_eq!(log.snapshot().len(), 3);
         // The page's own POST (browsers send Origin on every POST) is accepted.
         let r = get(
             port,
@@ -550,7 +641,7 @@ mod tests {
             ),
         );
         assert!(r.starts_with("HTTP/1.1 204"), "{r}");
-        assert_eq!(log.snapshot().len(), 3);
+        assert_eq!(log.snapshot().len(), 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -564,7 +655,8 @@ mod tests {
         let evil = "<html><head></head><body><script>fetch('/__gv/bridge')</script></body></html>";
         std::fs::write(dir.join("packages/evilmod/readme.html"), evil).unwrap();
         std::fs::write(dir.join("packages/evilmod/icon.svg"), "<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>").unwrap();
-        let (port, _log) = start(0, Config { dir: dir.clone(), project_root: dir.clone(), dev: true, echo: false }).unwrap();
+        let cfg = Config { dir: dir.clone(), project_root: dir.clone(), dev: true, echo: false, launch_token: LaunchToken::default() };
+        let (port, _log) = start(0, cfg).unwrap();
         let h = format!("Host: 127.0.0.1:{port}\r\n");
         for path in ["/packages/evilmod/readme.html", "/%70ackages/evilmod/readme.html", "/packages/evilmod/icon.svg"] {
             let r = get(port, &format!("GET {path} HTTP/1.1\r\n{h}\r\n"));
