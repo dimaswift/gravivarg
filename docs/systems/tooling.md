@@ -84,10 +84,35 @@ cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--p
   - the page shell. `web/index.html` is used for the game. Anything else, and the game when
     there is no `web/index.html`, gets a generated shell;
   - `<name>.js` and `<name>.wasm`;
-  - `packages/`;
+  - `packages/` with its **`index.json`** (see below);
   - `build.json` (artifact, profile, shell, byte sizes).
 
-  The sizes are printed.
+  The sizes are printed, with the number of packages, archives and files copied.
+- **Packages for the browser** (`tools/xtask/src/packages.rs`). A browser cannot list
+  directories, so gv_assets mounts a web package root by fetching `<root>/index.json`
+  (`RootListing::from_index_json`). `assemble` copies the package root and writes that index
+  for exactly what it copied, with the rules of `gv_assets::io::build_root_index`:
+  - names starting with `.` are skipped; entries are sorted by name (bytes);
+  - a folder with a `package.toml` is a package, listed recursively with package-relative `/`
+    paths and byte sizes (symlinks inside a package are skipped); `*.gvpk` files at the root are
+    archives; anything else at the root is neither copied nor listed;
+  - each package's top-level **`src/`** folder is **not copied**: it holds the SolidCraft
+    sources of cooked parts (`.sc`, `.cook.toml`, `.build.json`, see cooking.md), which only
+    `gv_cook` reads. The engine loads the cooked `meshes/`, `colliders/` and `parts/`
+    (`part.json` `source.design` is provenance, not a load). The skipped folders are printed.
+    A `src/` deeper in a package (`scripts/src/x.lua`) is ordinary content and is kept.
+
+  ```json
+  {"format": 1, "packages": [
+    {"dir": "core", "files": [
+      {"path": "colliders/crank_arm.gvcol", "size": 2066},
+      {"path": "package.toml", "size": 348}
+    ]}
+  ], "archives": ["x.gvpk"]}
+  ```
+
+  The JSON writer is std-only (xtask has no dependencies) with full string escaping (`"`,
+  `\`, control characters). Non-UTF-8 file names are an error (asset paths are UTF-8).
 - **`--serve` / `--open`:** a std-only HTTP/1.1 server on **127.0.0.1** (default port 8080; it
   falls back to a free port if that is taken). It provides:
   - correct MIME types (`application/wasm` for streaming compile);
@@ -220,7 +245,7 @@ The xtask commands do not touch simulation code. Determinism is checked by these
 
 ## Tests
 
-`cargo test -p xtask` runs 12 unit tests:
+`cargo test -p xtask` runs 14 unit tests:
 
 - SHA-256 test vectors;
 - workspace member parsing;
@@ -231,6 +256,8 @@ The xtask commands do not touch simulation code. Determinism is checked by these
 - tool version parsing;
 - that the sokol-shdc pin is consistent;
 - that bootstrap installs only sha-verified local copies;
+- the web package copy: `index.json` for a temp package tree (exact text: sorting, hidden
+  files, `src/` skipped, non-packages and archives, escaped names) and JSON string escaping;
 - the static server: Range parsing, path traversal and the Host check, and a live server test
   covering MIME types, 206 and 416, HTML hook injection, and `/__gv/bridge`.
 

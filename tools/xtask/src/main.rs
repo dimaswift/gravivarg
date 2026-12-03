@@ -1,6 +1,7 @@
 //! `cargo xtask <command>`: the project's task runner (std only, no dependencies).
 //! `cargo xtask help` lists the commands; docs/systems/tooling.md explains them.
 mod bootstrap;
+mod packages;
 mod serve;
 mod sha256;
 mod tasks;
@@ -29,8 +30,10 @@ cargo xtask <command> [options]
       [--package P (--bin B | --example E)] [--no-build] [--smoke-args \"k=v ...\"] [--expect TEXT]
       [--timeout S] [--dist DIR]
                                build wasm32-unknown-emscripten, assemble dist/web (web/index.html or a
-                               generated shell + .js/.wasm + packages/), optionally serve it (std HTTP
-                               server: MIME types, Range, no-store) or smoke-test it in headless Chrome
+                               generated shell + .js/.wasm + packages/ with the index.json the browser
+                               mounts; packages' src/ CAD sources are left out), optionally serve it
+                               (std HTTP server: MIME types, Range, no-store) or smoke-test it in
+                               headless Chrome
   serve [--dir D] [--port N]   serve a directory (default dist/web) like `web --serve --no-build`
   cook [args...]               cargo run -p gv_cook -- args...
   golden [--update]            run golden tests (native + wasm); --update rewrites expected values
