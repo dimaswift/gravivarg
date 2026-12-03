@@ -173,9 +173,9 @@ transport-only tests.
 | WebSocket round trip (client → engine `pump_until` → client), 400 × `sim.status` (`tests/ws.rs::request_round_trip_latency`) | p50 0.10–0.19 ms, p95 0.19–0.37 ms, p99 ≤ 0.55 ms | p50 0.12 ms, p95 0.26 ms, p99 0.38 ms | n/a |
 | Full MCP round trip (agent → gv-mcp → engine → agent, `tools/call call sim.status`) | p50 0.37–0.43 ms, p95 0.74–1.1 ms | n/a | n/a |
 
-The ws test fails only if the p50 goes above 20 ms (a loose bound for CI machines). The
-ARCHITECTURE §12 figure of "p50 ≈ 3.6 ms" is outdated. With `pump_until`, the engine-side wait
-is about one thread wakeup instead of up to a frame.
+The ws test fails only if the p50 goes above 20 ms (a loose bound for CI machines). With
+`pump_until`, the engine-side wait is about one thread wakeup instead of up to a frame. Round
+trips through the real engine (trivial call, step, screenshots, node) are in ARCHITECTURE §12.
 
 The hub uses no threads on web. Natively it uses one background I/O thread per hub. That thread
 sleeps in `poll` on the socket plus a wake pipe, so outgoing replies leave immediately. The main

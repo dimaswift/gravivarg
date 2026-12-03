@@ -43,6 +43,9 @@ pub enum Mode {
     Windowed,
     /// The wasm build in (headless) Chrome.
     Web,
+    /// The wasm build under node, simulation only (like nogpu): native-vs-wasm determinism checks
+    /// without a browser.
+    Node,
 }
 
 impl Mode {
@@ -52,11 +55,12 @@ impl Mode {
             Mode::Headless => "headless",
             Mode::Windowed => "windowed",
             Mode::Web => "web",
+            Mode::Node => "node",
         }
     }
     /// Agents step headless engines explicitly; interactive ones run in real time.
     pub fn default_paused(self) -> bool {
-        matches!(self, Mode::Nogpu | Mode::Headless)
+        matches!(self, Mode::Nogpu | Mode::Headless | Mode::Node)
     }
 }
 
@@ -98,6 +102,7 @@ pub async fn launch(b: &Arc<Bridge>, r: Request) -> Result<Value, Value> {
     let t0 = tokio::time::Instant::now();
     let started = match r.mode {
         Mode::Web => start_web(b, &id, &r, &url, &log).await,
+        Mode::Node => start_node(b, &id, &r, &url, &log),
         _ => start_native(b, &id, &r, &url, &log),
     };
     if let Err(e) = started {
@@ -163,6 +168,120 @@ fn start_native(b: &Arc<Bridge>, id: &str, r: &Request, url: &str, log: &Path) -
 
 fn cargo() -> PathBuf {
     std::env::var_os("CARGO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cargo"))
+}
+
+/// The wasm target the web and node builds use.
+pub const WASM_TARGET: &str = "wasm32-unknown-emscripten";
+
+/// `<target dir>/wasm32-unknown-emscripten/<debug|release>/gravivarg.js` (`$CARGO_TARGET_DIR`,
+/// relative to the project root, else `<root>/target`).
+fn node_engine_js(root: &Path, release: bool) -> PathBuf {
+    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("target"));
+    root.join(target).join(WASM_TARGET).join(if release { "release" } else { "debug" }).join("gravivarg.js")
+}
+
+/// `node <js> --mode=nogpu --control=<url> --control-token=<t> <args>` in the project root.
+///
+/// Under node the wasm engine mounts the working directory (NODEFS) and reads `packages/` like the
+/// native binary. Emscripten does not expose node's environment to the program, so the token goes
+/// in argv here (unlike native launches): visible to local `ps`, valid only for this bridge.
+fn node_command(r: &Request, js: &Path, url: &str, token: &str) -> (PathBuf, Vec<String>) {
+    let node = std::env::var_os("GV_NODE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("node"));
+    let mut argv =
+        vec![js.display().to_string(), "--mode=nogpu".to_string(), format!("--control={url}"), format!("--control-token={token}")];
+    argv.extend(r.args.iter().filter(|a| !a.starts_with("--mode")).cloned());
+    (node, argv)
+}
+
+fn spawn_node(b: &Arc<Bridge>, id: &str, r: &Request, js: &Path, url: &str, log: &Path) -> Result<(), Value> {
+    let (node, argv) = node_command(r, js, url, &b.token);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .map_err(|e| launch_failed(format!("cannot open {}: {e}", log.display()), "check permissions of .gravivarg/logs"))?;
+    let child = Command::new(&node)
+        .args(&argv)
+        .current_dir(&b.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(file))
+        .env_remove("GV_CONTROL_URL")
+        .env("GV_CONTROL_TOKEN", &b.token)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            launch_failed(format!("cannot start {}: {e}", node.display()), "install node >= 22 (WebSocket) or set GV_NODE=/path/to/node")
+        })?;
+    let shown = format!("{} {}", node.display(), argv.join(" ")).replace(&b.token, "<token>");
+    b.with_launch(id, |l| l.command = shown);
+    b.adopt_child(id, "engine", child);
+    Ok(())
+}
+
+/// Node: run a prebuilt `bin` (.js), or `cargo build --target wasm32-unknown-emscripten -p
+/// gravivarg` first (output in the engine log) and then node, without blocking the tool call:
+/// `wait_ready` reports the build failure, the connection or the timeout like a native launch.
+fn start_node(b: &Arc<Bridge>, id: &str, r: &Request, url: &str, log: &Path) -> Result<(), Value> {
+    std::fs::File::create(log)
+        .map_err(|e| launch_failed(format!("cannot create {}: {e}", log.display()), "check permissions of .gravivarg/logs"))?;
+    if let Some(bin) = &r.bin {
+        let js = b.root.join(bin);
+        if !js.is_file() {
+            return Err(launch_failed(
+                format!("no wasm engine at {}", js.display()),
+                "build it first (cargo build -p gravivarg --target wasm32-unknown-emscripten), fix the path (relative to the project root), or omit bin to build it",
+            ));
+        }
+        return spawn_node(b, id, r, &js, url, log);
+    }
+    let mut argv: Vec<String> = ["build", "-p", "gravivarg", "--target", WASM_TARGET].iter().map(|s| s.to_string()).collect();
+    if r.release {
+        argv.push("--release".into());
+    }
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(log)
+        .map_err(|e| launch_failed(format!("cannot open {}: {e}", log.display()), "check permissions of .gravivarg/logs"))?;
+    let build = Command::new(cargo())
+        .args(&argv)
+        .current_dir(&b.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(file))
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| launch_failed(format!("cannot run cargo build: {e}"), "is cargo on PATH for gv-mcp?"))?;
+    b.with_launch(id, |l| l.command = format!("cargo {}", argv.join(" ")));
+    let built = b.adopt_child(id, "build", build);
+    let (b, id, url, log) = (b.clone(), id.to_string(), url.to_string(), log.to_path_buf());
+    let js = node_engine_js(&b.root, r.release);
+    let req =
+        Request { mode: r.mode, args: r.args.clone(), release: r.release, paused: r.paused, bin: None, visible: false, timeout: r.timeout };
+    tokio::spawn(async move {
+        let ok = built.await.unwrap_or(false);
+        // engine_stop during the build, or a timeout that gave up: do not start node any more
+        if b.engine_state(&id).is_none_or(|(st, _, _)| st != EngineState::Launching) {
+            return;
+        }
+        let r = if !ok {
+            Err(launch_failed(
+                "the wasm build failed",
+                "fix the compile error in log_tail; cargo build -p gravivarg --target wasm32-unknown-emscripten reproduces it",
+            ))
+        } else if !js.is_file() {
+            Err(launch_failed(
+                format!("the wasm build produced no {}", js.display()),
+                "check CARGO_TARGET_DIR; or pass bin with the path of gravivarg.js",
+            ))
+        } else {
+            spawn_node(&b, &id, &req, &js, &url, &log)
+        };
+        if let Err(e) = r {
+            b.set_state(&id, EngineState::Failed, Some(e["message"].as_str().unwrap_or("launch failed").to_string()));
+        }
+    });
+    Ok(())
 }
 
 /// Ask the OS for a free loopback port (tiny race window until the server binds it).
@@ -428,7 +547,26 @@ mod tests {
 
     #[test]
     fn default_pause_policy() {
-        assert!(Mode::Nogpu.default_paused() && Mode::Headless.default_paused());
+        assert!(Mode::Nogpu.default_paused() && Mode::Headless.default_paused() && Mode::Node.default_paused());
         assert!(!Mode::Windowed.default_paused() && !Mode::Web.default_paused());
+    }
+
+    #[test]
+    fn node_command_forces_nogpu() {
+        let r = Request {
+            mode: Mode::Node,
+            args: vec!["--mode=windowed".into(), "--seed=7".into()],
+            release: false,
+            paused: None,
+            bin: None,
+            visible: false,
+            timeout: Duration::from_secs(1),
+        };
+        let (_, argv) = node_command(&r, Path::new("/x/gravivarg.js"), "ws://127.0.0.1:1/engine/e1/paused", "tok");
+        assert_eq!(
+            argv,
+            ["/x/gravivarg.js", "--mode=nogpu", "--control=ws://127.0.0.1:1/engine/e1/paused", "--control-token=tok", "--seed=7"]
+        );
+        assert!(node_engine_js(Path::new("/r"), true).ends_with("wasm32-unknown-emscripten/release/gravivarg.js"));
     }
 }
