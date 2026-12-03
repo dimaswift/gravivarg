@@ -318,7 +318,18 @@ pub fn ci(args: &[String]) -> Result<(), Fail> {
         web::run(&["--smoke", "--smoke-args", "mode=nogpu ticks=600 print-hash", "--expect", &expect].map(String::from))
     });
     s.run("web smoke: windowed start scene", || web::run(&["--smoke", "--no-build", "--expect", ": spawned "].map(String::from)));
+    // browser-only regressions on the dist assembled above: a devicePixelRatio change alone
+    // reaches engine.mode, a save outlives a page reload (IndexedDB), and nothing 404s
+    s.run("web regress: DPR change, save after reload, no 404", web_regress);
     s.finish("ci")
+}
+
+fn web_regress() -> Result<(), Fail> {
+    let chrome =
+        util::find_chrome().ok_or_else(|| Fail::new("Chrome not found; install it or set GV_CHROME (cargo xtask bootstrap --check)"))?;
+    let mut cmd = Command::new("node");
+    cmd.current_dir(util::root()).args(["web/smoke.mjs", "--regress", "--dist=dist/web"]).arg(format!("--chrome={}", chrome.display()));
+    util::run(&mut cmd)
 }
 
 #[cfg(test)]

@@ -313,7 +313,8 @@ instead (`node gravivarg.js --mode=nogpu --ticks=600 --print-hash` from the repo
 `web/smoke.mjs` (Node ≥ 22, Chrome) is the web smoke test:
 
 1. Serves an assembled build (`--dist`, default `dist/web`) over HTTP with `Range` support,
-   and fails if a file under `packages/` was requested but missing.
+   and fails if the page requested a file the dist does not have (404 anywhere but
+   `/favicon.ico`, even with `--allow-errors`).
 2. Launches `--headless=new` Chrome and drives it over the DevTools protocol in real time
    (`--virtual-time-budget` races with async wasm compilation).
 3. Waits for a console line matching `--expect` (default: the scene-loaded log line
@@ -321,6 +322,10 @@ instead (`node gravivarg.js --mode=nogpu --ticks=600 --print-hash` from the repo
 4. Saves a screenshot to `<out>/web.png` (default `target/web-smoke`) and the console to
    `console.txt`.
 5. Fails if the page reported any error or uncaught exception, unless `--allow-errors` is given.
+6. With `--regress` (run by `cargo xtask ci`), drives the engine through a small control bridge
+   on the same server: a devicePixelRatio change alone must reach `engine.mode`
+   `window.dpi_scale`, and a save must still be listed after `save.list` reports it flushed and
+   the page reloads (IndexedDB). See tooling.md.
 
 `--scene=FILE` serves a scene file from disk as `core:/scenes/smoke/<name>` (added to the
 served `index.json` in memory; nothing is written) and loads it instead of the start scene.
@@ -335,6 +340,7 @@ node web/smoke.mjs --scene=web/smoke/parts.scene.json                    # cooke
 node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"a16903a7f99f28d2"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
+node web/smoke.mjs --regress                                             # DPR change, save after reload
 ```
 
 The expected hash is whatever the native build prints for the same arguments

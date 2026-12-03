@@ -181,6 +181,17 @@ cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--p
   fatal engine errors: `gvError`, a non-zero `gvExit` code, a failed download), and no request
   404s. `--allow-errors` accepts `console.error` lines (for runs that test an error path), never
   a 404. The timeout is 90 s by default.
+- **`node web/smoke.mjs --regress`** (on the assembled dist; `cargo xtask ci` runs it after the
+  two `--smoke` runs) loads the windowed start scene with a small control bridge on the smoke
+  server (`?control=ws://…/engine&control-token=<random>`), then checks browser-only behaviour
+  through the engine API: a devicePixelRatio change alone (`Emulation.setDeviceMetricsOverride`
+  with the window size kept) reaches `engine.mode` `window.dpi_scale`; `save.write`, `save.list`
+  until `flushed`, a page reload, and the save is still listed (IndexedDB). Any 404 (except
+  `/favicon.ico`) or page error fails it. Measured: 4.8 s in all, of which the regress steps
+  take 1.2 s (debug web-dev build). Each check was seen to fail on the old behaviour: with
+  gv_platform.js's DPR-to-resize bridge removed (dpi_scale stays 1), with IDBFS unlinked (the
+  storage is not persistent), and with a page that requests a missing `.css` (the previous
+  smoke only counted 404s under `/packages/`).
 
 Example (measured 2.74 MB wasm, booted in 0.8 s):
 
