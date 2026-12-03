@@ -101,6 +101,7 @@ state); `Startup` once; `PostRestore` after a snapshot restore (rebuild runtime 
 Within a stage systems run by `(order, registration)`. Conventional `Tick` orders: input 0,
 scripts 100, game logic 200, physics sync 490 / step 500 / write-back 510, post-physics 600.
 A panicking system pauses the sim and records `last_panic` (agents see it in `sim.status`).
+Release web builds (`web-size`) abort on panic instead (docs/systems/platform.md).
 
 **Plugins** register components, resources, systems, events and API methods in `build`.
 Engine subsystems and the game itself are plugins.

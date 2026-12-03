@@ -90,7 +90,9 @@ cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--p
 ```
 
 - **Build:** `cargo build -p <package> --target wasm32-unknown-emscripten --profile <profile>`.
-  The defaults are package `gravivarg` and profile `web-dev`. `--release` selects `web-size`.
+  The defaults are package `gravivarg` and profile `web-dev`. `--release` selects `web-size`,
+  which is built with `panic = "abort"`: a panic kills the instance instead of being caught
+  (`last_panic`, PANIC 1005). Use `web-dev` to debug (see [platform.md](platform.md)).
 - **Assemble into `dist/web`** (or `--dist`):
   - the contents of `web/`, except the smoke test (`web/smoke.mjs`, `web/smoke/`);
   - the page shell. `web/index.html` is used for the game. Anything else, and the game when
