@@ -163,11 +163,13 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
 - **Loading gate:** no tick runs while `Priority::Critical` assets are pending, so IO timing
   cannot change results.
 - **Sandbox:** `gravivarg --mode=nogpu --ticks=600 --print-hash` gives
-  `{"tick":600,"hash":"03dc39c41f5811cc"}` natively, under node, and in Chrome.
+  `{"tick":600,"hash":"dd49699bb1a7f796"}` natively, under node, and in Chrome (packages
+  fetched over HTTP).
 
 ## Web shell (`web/`)
 
-`web/index.html` is served next to `gravivarg.js` and `gravivarg.wasm`:
+`web/index.html` is served next to `gravivarg.js`, `gravivarg.wasm` and `packages/` (all
+assembled into `dist/web` by `cargo xtask web`, see tooling.md):
 
 - a full-window canvas;
 - a loading overlay with a download progress bar (the wasm is fetched through XHR in
@@ -178,22 +180,43 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
 URL params are parsed in Rust. `window.gravivarg = {status, ready, exitCode, errors, logs}` is
 exposed for tests.
 
+**Packages in the browser.** `build_app` installs `gv_assets::io::web_fetch_backend("")` in
+browsers (before `AssetsPlugin`, so the first mount already uses it): package roots are URLs
+relative to the page, mounted by fetching `<root>/index.json` (written by `cargo xtask web`),
+then `package.toml`s, scenes and meshes over HTTP. The loading gate holds the first tick until
+the mount and the start scene are done, so the browser runs the same ticks as native. Under
+node the host working directory is mounted with NODEFS and the sync `std::fs` backend is used
+instead (`node gravivarg.js --mode=nogpu --ticks=600 --print-hash` from the repo root).
+
 `web/smoke.mjs` (Node ≥ 22, Chrome) is the web smoke test:
 
-1. Serves the page and build itself.
+1. Serves an assembled build (`--dist`, default `dist/web`) over HTTP with `Range` support,
+   and fails if a file under `packages/` was requested but missing.
 2. Launches `--headless=new` Chrome and drives it over the DevTools protocol in real time
    (`--virtual-time-budget` races with async wasm compilation).
-3. Waits for a console line matching `--expect`.
-4. Saves a screenshot to `target/web-smoke/web.png` and the console to `console.txt`.
+3. Waits for a console line matching `--expect` (default: the scene-loaded log line
+   `scene <path>: spawned N entities`).
+4. Saves a screenshot to `<out>/web.png` (default `target/web-smoke`) and the console to
+   `console.txt`.
 5. Fails if the page reported any error or uncaught exception, unless `--allow-errors` is given.
 
+`--scene=FILE` serves a scene file from disk as `core:/scenes/smoke/<name>` (added to the
+served `index.json` in memory; nothing is written) and loads it instead of the start scene.
+`web/smoke/parts.scene.json` shows every cooked core part with a perspective camera: the check
+that cooked meshes load over HTTP and render with WebGL2. `cargo xtask web` does not copy
+`web/smoke.mjs` or `web/smoke/` into `dist`.
+
 ```
-cargo build --target wasm32-unknown-emscripten -p gravivarg
-node web/smoke.mjs                                                       # windowed sandbox banner
-node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"03dc39c41f5811cc"'
+cargo xtask web                                                          # build + dist/web
+node web/smoke.mjs                                                       # windowed: start scene loaded
+node web/smoke.mjs --scene=web/smoke/parts.scene.json                    # cooked parts (screenshot)
+node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"dd49699bb1a7f796"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
 ```
+
+The expected hash is whatever the native build prints for the same arguments
+(`cargo run -p gravivarg -- --mode=nogpu --ticks=600 --print-hash`).
 
 ## Measured
 
@@ -203,8 +226,9 @@ All measurements are on an Apple Silicon Mac with debug builds.
 |---|---|
 | `gravivarg --mode=nogpu --ticks=600 --print-hash` | 0.02 s wall time warm (0.45 s for the first, cold run). Same hash under node. |
 | `gravivarg --exit-after=2` (windowed, Metal) | 125–126 ticks (fixed 60 Hz) in 143–200 frames (the frame count follows the display refresh and vsync); CoreAudio at 48 kHz, 2 channels, 2048-frame buffers; exit 0 |
-| Web, `node web/smoke.mjs` | Sandbox banner about 1.1 s after navigation; nogpu 600-tick hash matches |
-| Build size | `gravivarg.wasm` 8.2 MB and `gravivarg.js` 273 KB (debug) |
+| Web, `node web/smoke.mjs` | Start scene loaded over HTTP 0.8–1.4 s after navigation (6 package requests); nogpu 600-tick hash matches native |
+| Web, `--scene=web/smoke/parts.scene.json` | 7 cooked parts drawn with WebGL2 (13 package requests), same image as Metal |
+| Build size | `gravivarg.wasm` 17.4 MB and `gravivarg.js` 293 KB (`web-dev`); packages 0.43 MB |
 
 ## Tests
 
@@ -231,15 +255,19 @@ Manual checks:
 - `--screenshot` without a GPU exits 3
 - `--scene` without a loader exits 4
 - an unknown option exits 2
-- `node web/smoke.mjs`: windowed banner, nogpu hash, the config-error overlay, and
-  `exit-after=1` ending with `gvExit(0)`
+- `node web/smoke.mjs` (after `cargo xtask web`): windowed start scene, the parts fixture
+  screenshot, nogpu hash equal to native, the config-error overlay, and `exit-after=1` ending
+  with `gvExit(0)`; `cargo xtask web --smoke --smoke-args "mode=nogpu ticks=600 print-hash"
+  --expect <hash>` as well
 
 ## Known limits
 
-- **Loading gate:** fully wired, but not exercised by a test, because the current gv_assets
-  never leaves anything pending; its loads are synchronous.
-- **GPU:** screenshots and headless rendering need a real gv_gfx `render_offscreen` and
-  `headless::setup`. Until then `--screenshot` exits 3 and headless falls back to no GPU.
+- **Loading gate:** natively and under node, loads are synchronous and nothing stays pending;
+  only the browser (HTTP fetches) exercises it. It is covered by the web smoke (nogpu hash in
+  Chrome equal to native), not by a unit test.
+- **Headless screenshots** need Metal (`gv_gfx::headless`); without it headless falls back to
+  no GPU and `--screenshot` exits 3. Meshes load asynchronously and are not gated, so a fast
+  run (`--ticks`) may screenshot before they are drawn; use `--exit-after` for pictures.
   Headless real-time mode calls `render_offscreen` every frame.
 - **Web config errors:** they reach the page through `gvError`, but `gvExit` is not called,
   because the engine never started.

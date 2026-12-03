@@ -80,7 +80,7 @@ cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--p
 - **Build:** `cargo build -p <package> --target wasm32-unknown-emscripten --profile <profile>`.
   The defaults are package `gravivarg` and profile `web-dev`. `--release` selects `web-size`.
 - **Assemble into `dist/web`** (or `--dist`):
-  - the contents of `web/`;
+  - the contents of `web/`, except the smoke test (`web/smoke.mjs`, `web/smoke/`);
   - the page shell. `web/index.html` is used for the game. Anything else, and the game when
     there is no `web/index.html`, gets a generated shell;
   - `<name>.js` and `<name>.wasm`;
@@ -133,7 +133,8 @@ cargo xtask web [--profile web-dev|web-size] [--release] [--serve] [--open] [--p
 
   With `GV_EXIT_ON_STDIN_EOF=1`, the server exits when its stdin closes. gv-mcp sets this, so
   dev servers die with it.
-- **`--smoke`:** opens the page in headless Chrome (`--headless=new`, a throwaway profile) with
+- **`--smoke`:** (for screenshots, served-file checks and the parts fixture use
+  `node web/smoke.mjs` on the assembled dist, see engine.md) opens the page in headless Chrome (`--headless=new`, a throwaway profile) with
   `?<smoke-args>`. It requires three things: the emscripten runtime boots, `--expect TEXT`
   appears in the console if given, and nothing goes wrong within a 1.5 s settle time (no
   uncaught error, abort, or Rust `panicked at`). The timeout is 90 s by default.

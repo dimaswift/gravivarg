@@ -28,6 +28,18 @@ use gv_core::App;
 /// The App with every engine plugin, in dependency order. Games add their plugins after this.
 pub fn build_app(cfg: &EngineConfig) -> App {
     let mut app = App::new();
+    #[cfg(target_os = "emscripten")]
+    if !gv_platform::web::is_node() {
+        // Browser: packages are fetched over HTTP relative to the page (<root>/index.json, then
+        // the files; written by `cargo xtask web`). Installed before AssetsPlugin so the first
+        // mount already uses it. Node keeps the default sync std::fs backend over the NODEFS
+        // mount of the host working directory (same files and results as native).
+        app.world.insert_runtime(gv_assets::Assets::with_backend(
+            cfg.package_roots.clone(),
+            gv_assets::io::web_fetch_backend(""),
+            gv_assets::AssetsConfig::default(),
+        ));
+    }
     app.add_plugin(gv_assets::AssetsPlugin { roots: cfg.package_roots.clone() })
         .add_plugin(gv_persist::PersistPlugin::default())
         .add_plugin(InputPlugin)

@@ -124,7 +124,19 @@ pub fn assemble(art: &Artifact, dist: &Path) -> Result<PathBuf, Fail> {
     let web = root.join("web");
     let own_shell = web.join("index.html").is_file() && name == "gravivarg";
     if web.is_dir() {
-        util::copy_dir(&web, &dist)?;
+        // the page shell and its assets; the smoke test (web/smoke.mjs + web/smoke/ fixtures) is
+        // test tooling and is not shipped
+        for e in std::fs::read_dir(&web)?.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with('.') || n == "smoke" || n == "smoke.mjs" {
+                continue;
+            }
+            if e.file_type()?.is_dir() {
+                util::copy_dir(&e.path(), &dist.join(&n))?;
+            } else {
+                std::fs::copy(e.path(), dist.join(&n))?;
+            }
+        }
     }
     if !own_shell {
         std::fs::write(dist.join("index.html"), fallback_shell(&name))?;
