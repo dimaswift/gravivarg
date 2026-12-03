@@ -1,6 +1,6 @@
 [package]
 name = "gv_render"
-description = "Render model (sokol-free): render components, camera, procedural material definitions, per-frame extraction into a RenderFrame."
+description = "Render model (sokol-free): render components, camera, procedural material definitions, primitive meshes, per-frame extraction into a RenderFrame, render.* API."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,4 +12,5 @@ gv_assets.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+schemars.workspace = true
 log.workspace = true
