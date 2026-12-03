@@ -82,6 +82,11 @@ nogpu, with a deterministic `echo.Spin` component. It runs natively, under node,
   has that pid and the parent later changes (for example, gv-mcp was SIGKILLed), the native
   transport stops reconnecting and the hub latches `quit_requested()`. Engines started by hand
   never have it, so they keep retrying forever.
+- `?parent_pid=<pid>` in the control URL does the same for engines that cannot read their
+  environment: gv-mcp adds it for the wasm build under node. The emscripten transport asks node
+  for `process.ppid` (it becomes 1 once the parent dies) before each reconnect; natively the
+  env var wins over the query. Either is ignored unless that pid is the engine's parent when
+  the hub starts. In a browser there is no parent process, so the query does nothing there.
 
 ## Wire protocol
 
@@ -103,10 +108,21 @@ One JSON-RPC 2.0 message per WebSocket text frame.
   ```json
   {"records":[{seq,tick,level,target,msg,...}],"dropped":N}
   ```
-  The hub sends at most one notification per pump, with up to `push_batch` (256) records. A
-  token bucket limits it to `push_max_per_sec` (500/s), and the excess is counted in `dropped`.
+  The hub sends at most one notification per pump, with up to `push_batch` (256) records and
+  at most `push_max_batch_bytes` (1 MiB) of them; the rest goes with the next pump (a single
+  record always goes). A record's `msg` longer than `push_max_record_bytes` (16 KiB) is cut at
+  a character boundary, ends in `…`, and gets `truncated: <original length in bytes>`;
+  `log.tail` in the engine still has the whole line. A token bucket limits the push to
+  `push_max_per_sec` (500/s), and the excess is counted in `dropped`.
   On each new connection, the last `push_backlog` (200) records are sent again, so a bridge that
   attaches late still sees the startup.
+- **Message size.** Both ends accept WebSocket messages up to `protocol::MAX_MESSAGE_BYTES`
+  (256 MiB; gv-mcp uses the same number, and a test there checks it). The hub never sends a
+  bigger one: a reply over `HubOptions::max_message_bytes` is replaced by an INVALID_PARAMS
+  (-32602) error for the same request id, "the reply to '<method>' would be X MiB, over the
+  256 MiB link limit", with a hint to ask for less and `data.reply_bytes` / `data.max_bytes`.
+  Before this, tungstenite's 16 MiB default made the bridge reset the link on a large reply (a
+  4096² screenshot, a big `world.query`), failing every call in flight.
 - **Generations.** Each connection has a generation number. Requests left in the queue from an
   older connection are ignored (`stale_ignored`). Deferred replies that belong to an older
   connection are dropped, because the bridge has already failed those calls.
@@ -184,13 +200,14 @@ thread blocks only inside `pump_until`, which waits on a channel (`recv_timeout`
 ## Tests
 
 - `cargo test -p gv_control` covers:
-  - 15 hub tests over the in-memory link: hello first, id matching, errors pass through,
+  - 17 hub tests over the in-memory link: hello first, id matching, errors pass through,
     deferred matching, reconnect and stale requests, deferred timeout, log batching and the
     rate limit, backlog resend, `control.*`, paused start and launch id, the disabled hub, arg
-    parsing, the golden session hash and pump costs;
+    parsing, the golden session hash, pump costs, oversized replies (immediate and deferred)
+    becoming errors while the link stays up, and a 17 MiB log line cut with batches bounded;
   - 3 WebSocket tests against a real tungstenite server: dial out, hello and requests;
     reconnects after a drop and after an HTTP 401; latency;
-  - unit tests for URL parsing and the loopback rules.
+  - unit tests for URL parsing (including `?parent_pid`) and the loopback rules.
 - `cargo wtest -p gv_control`: the same hub tests (including golden) as wasm under node.
 - The example runs natively, under node (`node .../echo_engine.js --control=ws://...`) and in
   Chrome (`cargo xtask web --package gv_control --example echo_engine --smoke`).
@@ -201,10 +218,13 @@ thread blocks only inside `pump_until`, which waits on a channel (`recv_timeout`
 - One link per page on web. `--control=auto` needs a filesystem, so web uses the page-shell
   route instead.
 - On emscripten, the hello reports `pid` 42 (emscripten's constant getpid), so `instance` is
-  what tells two browser engines apart.
+  what tells two browser engines apart. For engines it launched, gv-mcp's `engine_list` shows
+  the real process pid (node, Chrome) as `pid` and the hello's value as `engine_pid`.
 - Deferred requests do not survive a reconnect. The bridge fails them, and the engine drops
   their late replies.
-- The orphan check (`GV_CONTROL_PARENT_PID`) is native and Unix only. On Windows the hub keeps
-  retrying until the process is killed.
+- The orphan check (`GV_CONTROL_PARENT_PID`, `?parent_pid`) works natively on Unix and under
+  node. On Windows and in a browser the hub keeps retrying until the process or page is closed.
+  Under node it runs at the next reconnect attempt, so an orphaned node engine exits a few
+  seconds after its launcher (about 6 s measured).
 - `pump_until` returns early for new deferred requests, but not for completed ones. Those wait
   for the next pump, at most one frame.

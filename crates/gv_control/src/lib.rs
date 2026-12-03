@@ -124,6 +124,14 @@ pub struct HubOptions {
     /// Reconnect backoff (doubles from min to max). Default 200 ms .. 2 s.
     pub backoff_min: Duration,
     pub backoff_max: Duration,
+    /// Largest reply sent; a bigger one is replaced by an error reply (the link would drop it).
+    /// Default [`protocol::MAX_MESSAGE_BYTES`].
+    pub max_message_bytes: usize,
+    /// A pushed record's `msg` is cut to this many bytes (`truncated` = original length).
+    /// Default 16 KiB.
+    pub push_max_record_bytes: usize,
+    /// Bytes of records per `log` notification; the rest waits for the next pump. Default 1 MiB.
+    pub push_max_batch_bytes: usize,
 }
 
 impl Default for HubOptions {
@@ -136,6 +144,9 @@ impl Default for HubOptions {
             deferred_timeout: Duration::from_secs(120),
             backoff_min: Duration::from_millis(200),
             backoff_max: Duration::from_secs(2),
+            max_message_bytes: protocol::MAX_MESSAGE_BYTES,
+            push_max_record_bytes: 16 << 10,
+            push_max_batch_bytes: 1 << 20,
         }
     }
 }
@@ -275,7 +286,7 @@ impl Hub {
         let st = self.link.as_ref().map(|l| l.state()).unwrap_or_default();
         if st.orphaned && !self.quit {
             self.quit = true;
-            log::warn!(target: "control", "launcher gone (GV_CONTROL_PARENT_PID); quit requested");
+            log::warn!(target: "control", "launcher gone (GV_CONTROL_PARENT_PID / ?parent_pid); quit requested");
         }
         if st.connected && st.generation != self.generation {
             self.on_connect(app, st.generation);
@@ -426,6 +437,11 @@ impl Hub {
         app.perf.record_span("control.request", secs);
         self.apply_shared(app);
         if let Some(resp) = out.response {
+            let resp = self.fit_reply(
+                resp,
+                || serde_json::from_str::<Value>(raw).ok().and_then(|v| v.get("id").cloned()),
+                || serde_json::from_str::<Value>(raw).ok().and_then(|v| v["method"].as_str().map(str::to_string)).unwrap_or_default(),
+            );
             self.stats.replies += 1;
             self.send(resp);
         }
@@ -449,9 +465,28 @@ impl Hub {
             self.stats.deferred_completed += 1;
             if p.generation == self.generation && self.was_connected {
                 self.stats.replies += 1;
-                self.send(gv_core::api::response_json(p.id, result).to_string());
+                let resp = gv_core::api::response_json(p.id.clone(), result).to_string();
+                let resp = self.fit_reply(resp, || Some(p.id.clone()), || p.method.clone());
+                self.send(resp);
             }
         }
+    }
+
+    /// A reply over `max_message_bytes` would make the bridge reset the link (failing every call
+    /// in flight); send an error reply for that request instead.
+    fn fit_reply(&self, resp: String, id: impl FnOnce() -> Option<Value>, method: impl FnOnce() -> String) -> String {
+        let max = self.opts.max_message_bytes;
+        if resp.len() <= max {
+            return resp;
+        }
+        let method = method();
+        let mib = |n: usize| (n as f64 / 1048576.0 * 10.0).round() / 10.0;
+        log::warn!(target: "control", "reply to '{method}' is {} MiB, over the {} MiB link limit; sent an error instead", mib(resp.len()), mib(max));
+        let err = gv_core::ApiError::invalid(format!("the reply to '{method}' would be {} MiB, over the {} MiB link limit", mib(resp.len()), mib(max)))
+            .hint("ask for less: a smaller limit or include list, fewer entities, or for render.screenshot a smaller size or path + include_data:false")
+            .with("reply_bytes", json!(resp.len()))
+            .with("max_bytes", json!(max));
+        gv_core::api::response_json(id().unwrap_or(Value::Null), Err(err)).to_string()
     }
 
     fn expire_deferred(&mut self) {
@@ -490,7 +525,22 @@ impl Hub {
         self.log_refill_at = now;
         let tail = gv_core::log::tail(Some(self.log_cursor), self.opts.push_batch.max(1), level, None);
         self.log_cursor = tail.cursor;
-        let mut records = tail.records;
+        // Bounded notifications: a huge message is cut, and a batch stops at push_max_batch_bytes
+        // (the rest is sent by the next pump; at least one record always goes).
+        let mut records: Vec<Value> = Vec::with_capacity(tail.records.len());
+        let mut bytes = 0;
+        for r in tail.records {
+            let v = cut_record(r, self.opts.push_max_record_bytes);
+            let n = serde_json::to_string(&v).map_or(0, |s| s.len());
+            if let Some(last) = records.last()
+                && bytes + n > self.opts.push_max_batch_bytes
+            {
+                self.log_cursor = last["seq"].as_u64().unwrap_or(self.log_cursor);
+                break;
+            }
+            bytes += n;
+            records.push(v);
+        }
         let allowed = self.log_tokens.max(0.0) as usize;
         let mut dropped = tail.dropped;
         if records.len() > allowed {
@@ -598,9 +648,35 @@ fn make_link(cfg: &ControlConfig, opts: &HubOptions) -> (Option<Box<dyn Link>>, 
         let full = u.with_token(cfg.token.as_deref());
         let shown = ControlUrl::parse(&full).map(|x| x.redacted()).unwrap_or_default();
         log::info!(target: "control", "control plane: dialing {shown}");
-        let l = ws_emscripten::WsLink::connect(full, shown, opts.backoff_min.as_millis() as i32, opts.backoff_max.as_millis() as i32);
+        let l = ws_emscripten::WsLink::connect(
+            full,
+            shown,
+            opts.backoff_min.as_millis() as i32,
+            opts.backoff_max.as_millis() as i32,
+            u.parent_pid(),
+        );
         (Some(Box::new(l)), Some(u))
     }
+}
+
+/// A log record for the `log` notification, its `msg` cut to `max` bytes (at a char boundary,
+/// `…` appended) with `truncated` = the original length in bytes.
+fn cut_record(mut r: gv_core::log::Record, max: usize) -> Value {
+    let full = r.msg.len();
+    let cut = full > max;
+    if cut {
+        let mut at = max;
+        while !r.msg.is_char_boundary(at) {
+            at -= 1;
+        }
+        r.msg.truncate(at);
+        r.msg.push('…');
+    }
+    let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);
+    if cut {
+        v["truncated"] = json!(full);
+    }
+    v
 }
 
 fn instance_id(client_name: &str) -> String {

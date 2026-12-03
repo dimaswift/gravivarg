@@ -278,6 +278,83 @@ fn log_push_is_rate_limited_and_reports_dropped() {
 }
 
 #[test]
+fn oversized_replies_become_errors_and_the_link_stays_up() {
+    // security-2: a reply over the link limit would make the bridge reset the connection
+    // (failing every call in flight); the hub answers that request with an error instead.
+    let mut a = app();
+    let (mut hub, peer) = hub_with(HubOptions { max_message_bytes: 4096, ..quiet() }, None);
+    connect(&mut hub, &peer, &mut a);
+    peer.request(1, "rpc.discover", json!({"types": true}));
+    peer.request(2, "sim.status", json!({}));
+    peer.request(3, "test.later", json!({"frames": 1, "value": "x".repeat(10_000)}));
+    hub.pump(&mut a);
+    a.update(0.0);
+    hub.pump(&mut a);
+    let raw = peer.take_raw();
+    assert!(raw.iter().all(|m| m.len() <= 4096), "{:?}", raw.iter().map(String::len).collect::<Vec<_>>());
+    let r: Vec<Value> = raw.iter().map(|m| serde_json::from_str::<Value>(m).unwrap()).filter(|m| m.get("id").is_some()).collect();
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(r[0]["id"], 1);
+    assert_eq!(r[0]["error"]["code"], codes::INVALID_PARAMS);
+    assert!(r[0]["error"]["message"].as_str().unwrap().contains("rpc.discover"), "{}", r[0]);
+    assert_eq!(r[0]["error"]["data"]["max_bytes"], 4096);
+    assert!(r[0]["error"]["data"]["hint"].is_string());
+    assert!(r[1]["result"].is_object(), "small replies still go through: {}", r[1]);
+    assert_eq!(r[2]["id"], 3, "deferred replies are checked too");
+    assert!(r[2]["error"]["message"].as_str().unwrap().contains("test.later"), "{}", r[2]);
+}
+
+#[test]
+fn huge_log_records_are_cut_and_batches_bounded() {
+    // security-2: one 17 MiB log line (a mod can log anything) must not produce a message the
+    // bridge refuses; records are cut and batches deferred, none lost.
+    let mut a = app();
+    let opts = HubOptions {
+        push_level: Some(log::Level::Info),
+        push_backlog: 0,
+        push_max_per_sec: 10_000,
+        push_max_batch_bytes: 40 << 10,
+        ..HubOptions::default()
+    };
+    let (mut hub, peer) = hub_with(opts, None);
+    connect(&mut hub, &peer, &mut a);
+    let big = "y".repeat(17 << 20);
+    log::info!(target: "ctltest", "hugeline-0 {big}");
+    for i in 1..5 {
+        log::info!(target: "ctltest", "hugeline-{i} {}", "z".repeat(20_000));
+    }
+    let mut seen = Vec::new();
+    for _ in 0..20 {
+        hub.pump(&mut a);
+        for m in peer.take_raw() {
+            assert!(m.len() < (40 << 10) + (17 << 10) + 4096, "notification of {} bytes", m.len());
+            let v: Value = serde_json::from_str(&m).unwrap();
+            if v["method"] == "log" {
+                seen.extend(
+                    v["params"]["records"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|r| r["msg"].as_str().unwrap_or("").starts_with("hugeline-"))
+                        .cloned(),
+                );
+            }
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        5,
+        "every record arrives: {:?}",
+        seen.iter().map(|r| r["msg"].as_str().unwrap()[..10].to_string()).collect::<Vec<_>>()
+    );
+    let first = &seen[0];
+    assert!(first["msg"].as_str().unwrap().starts_with("hugeline-0 yyy"));
+    assert!(first["msg"].as_str().unwrap().len() <= (16 << 10) + 3);
+    assert_eq!(first["truncated"], "hugeline-0 ".len() + (17 << 20));
+    assert!(seen[1..].iter().all(|r| r["truncated"].as_u64() == Some(20_000 + "hugeline-1 ".len() as u64)));
+}
+
+#[test]
 fn backlog_is_resent_on_connect() {
     let mut a = app();
     log::info!(target: "ctltest", "marker-before-connect");

@@ -101,9 +101,14 @@ impl WsLink {
         let (waker, sleeper) = wake_pair()?;
         let desc = target.describe();
         let sh = shared.clone();
+        let url_parent = match &target {
+            Target::Fixed { url, .. } => url.parent_pid(),
+            Target::Auto => None,
+        };
+        let parent = launcher_pid(url_parent);
         let thread = std::thread::Builder::new()
             .name("gv-control-io".into())
-            .spawn(move || IoThread { target, backoff, shared: sh, in_tx, out_rx, sleeper, generation: 0, parent: launcher_pid() }.run())?;
+            .spawn(move || IoThread { target, backoff, shared: sh, in_tx, out_rx, sleeper, generation: 0, parent }.run())?;
         Ok(WsLink { shared, in_rx, out_tx, waker, thread: Some(thread), target: desc })
     }
 
@@ -307,12 +312,13 @@ impl IoThread {
     }
 }
 
-/// `GV_CONTROL_PARENT_PID` (set by gv-mcp for engines it launches), honoured only when that
-/// process is our actual parent right now: `cargo run` execs the engine on Unix, so the parent
-/// is gv-mcp itself. If it dies we are re-parented, the bridge (and its token) is gone for good,
-/// and the engine should exit instead of retrying forever.
-fn launcher_pid() -> Option<u32> {
-    let want: u32 = std::env::var("GV_CONTROL_PARENT_PID").ok()?.trim().parse().ok()?;
+/// `GV_CONTROL_PARENT_PID` (set by gv-mcp for engines it launches; else the control URL's
+/// `?parent_pid=`), honoured only when that process is our actual parent right now: `cargo run`
+/// execs the engine on Unix, so the parent is gv-mcp itself. If it dies we are re-parented, the
+/// bridge (and its token) is gone for good, and the engine should exit instead of retrying forever.
+fn launcher_pid(from_url: Option<u32>) -> Option<u32> {
+    let env = std::env::var("GV_CONTROL_PARENT_PID").ok().and_then(|v| v.trim().parse().ok());
+    let want: u32 = env.or(from_url)?;
     (current_parent() == Some(want)).then_some(want)
 }
 
@@ -348,7 +354,12 @@ fn connect(full_url: &str) -> Result<WebSocket<TcpStream>, String> {
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
-    let (ws, _resp) = tungstenite::client::client(full_url, stream).map_err(|e| match e {
+    // The same message limit as the bridge (tungstenite's default 16 MiB frames would reset the
+    // link on a big request).
+    let cfg = tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(protocol::MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(protocol::MAX_MESSAGE_BYTES));
+    let (ws, _resp) = tungstenite::client::client_with_config(full_url, stream, Some(cfg)).map_err(|e| match e {
         tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp)) => {
             let body = resp.body().as_deref().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
             format!("bridge rejected the connection: HTTP {} {}", resp.status().as_u16(), body.trim())
