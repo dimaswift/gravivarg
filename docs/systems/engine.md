@@ -32,7 +32,7 @@ EngineConfig::from_env() / from_args(&[String]) / from_args_and_env(args, &env) 
 (`?mode=nogpu&ticks=600&print-hash`), and some have an environment variable:
 
 ```
---mode=windowed|headless|nogpu   --ticks=N   --print-hash   --seed=N   --scene=PATH   --packages=DIR[,DIR…]
+--mode=windowed|headless|nogpu   --ticks=N   --print-hash   --seed=N   --scene=PATH   --packages=DIR[,DIR…]   --mods=true|false
 --control[=URL|auto]  --control-token=TOKEN  --control-name=NAME   --width=PX --height=PX   --screenshot=FILE.png
 --exit-after=SECONDS  --timescale=X  --paused   --audio=device|virtual|off   --title=TEXT  --fullscreen  --msaa=1|2|4|8
 --log=LEVEL|off  --hot-reload=on|off
@@ -52,6 +52,7 @@ env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_HOT_RELOAD, GV_CONTROL_URL, GV_CO
 - A bare `--control` (no value, or followed by another option) means `--control=auto`
   (discover gv-mcp through `.gravivarg/bridge.json`). An explicit URL wins over `auto` whatever
   the order, so the web shell's resolved `--control=ws://…` beats the page's own `?control=auto`.
+- `--mods=false` skips the packages' `[scripts] main` mod scripts at boot (default: run them).
 - `--control-name` / `GV_CONTROL_NAME` is the name agents see (`engine_list`); default
   `gravivarg-native` / `gravivarg-web`.
 

@@ -98,9 +98,10 @@ that fixed it.
     separate commands for that reason. Proposal: find the feature that differs (`cargo tree -e
     features -i <crate>` for both invocations) and enable it in the shared dependency's
     declaration so both invocations resolve the same.
-15. **`cargo xtask cook` with no arguments prints gv_cook's usage and exits 0** instead of
-    cooking (CLAUDE.md now says `cook check` / `cook cook`). Proposal: make `cook` the default
-    subcommand of gv_cook, or have xtask say "did you mean `cargo xtask cook cook`".
+15. ~~**`cargo xtask cook` with no arguments prints gv_cook's usage and exits 0**~~ — fixed:
+    gv_cook defaults to `cook`, so a bare `cargo xtask cook` (or one with only options) cooks
+    and rewrites `packages/`; use `cargo xtask cook check` for a read-only check (CLAUDE.md lists
+    both).
 
 ## Open: docs outside this change
 

@@ -55,7 +55,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 base64 = "0.23"
 
-# Dev loop measured in docs/systems/build.md: leaf edit ~0.9 s, gv_core edit ~2 s, check ~0.3 s.
+# Dev builds: line tables only for workspace crates, dependencies optimised (fast tests and rebuilds).
 [profile.dev]
 debug = "line-tables-only"
 

@@ -115,7 +115,8 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 `JsonSchema` with `deny_unknown_fields`; `rpc.discover` is generated from the code.
 - Names: `<group>.<verb>` (engine, app, sim, world, entity, snapshot, log, perf, physics,
   script, assets, scene, save, settings, render, audio, input, control) plus the built-ins
-  `rpc.discover` and `rpc.batch`: 104 methods in the full engine today.
+  `rpc.discover` and `rpc.batch`: about 120 methods in the full engine (`rpc.discover` is
+  authoritative).
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `deferred` (reply arrives
   frames later, e.g. `render.screenshot`).
 - Errors are structured (`code`, `message`, `data.hint`, `data.similar`, `data.params_schema`):
@@ -338,7 +339,7 @@ under wasm/node; changing it on purpose is called out in the commit message.
 | golden hashes | `cargo xtask golden [--update]` | every test named `*golden*` natively and under wasm. `--update` rewrites file goldens in the native pass only (gv_gfx images, the gv_control hub transcript); hash constants in test sources are edited by hand once native and wasm fail with the same new value |
 | cooked assets | `cargo xtask cook check` | committed meshes/colliders/parts match their designs and cook settings |
 | engine e2e | `cargo xtask test e2e` | gv-mcp bridge e2e, nogpu replay hashes, echo engine parity |
-| web smoke | `cargo xtask web --smoke` | wasm build boots in headless Chrome, renders, hash matches |
+| web smoke | `cargo xtask web --smoke [--smoke-args ".." --expect ..]` | wasm build boots in headless Chrome with no uncaught error, abort, panic or `console.error`, and prints `--expect`; `ci` runs it twice: `mode=nogpu ticks=600 print-hash` against the native hash, and the windowed start scene (`: spawned `). It saves a screenshot but does not compare it |
 | agent e2e | `cargo xtask test mcp` | scripted MCP sessions: the echo engine (bridge mechanics, web launch) and the real engine through gv-mcp (`tools/agent/engine_e2e.py`: discover, inspect, physics, step/step_until, snapshots, Lua, saves, logs, perf, errors, headless screenshot decoded, nogpu == headless == node hashes, latency) |
 | everything | `cargo xtask ci` | check + test e2e + test mcp + web --smoke |
 

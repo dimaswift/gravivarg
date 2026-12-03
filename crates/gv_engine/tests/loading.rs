@@ -128,7 +128,7 @@ fn collider_status(app: &mut App) -> Value {
 }
 
 #[test]
-fn state_after_n_ticks_does_not_depend_on_how_ticks_are_driven() {
+fn golden_state_after_n_ticks_does_not_depend_on_how_ticks_are_driven() {
     let root = package_root("accept", false);
 
     // Fast CLI-style run (`--ticks=N`).

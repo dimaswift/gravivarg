@@ -449,7 +449,9 @@ fn config_from_args() {
 }
 
 /// Golden: a scripted control session through the hub gives the same state hash natively and
-/// under wasm/node, and the same as calling the API directly.
+/// under wasm/node, and the same as calling the API directly. The session covers spawns, a
+/// batch, steps, snapshot.save/load, an INVALID_PARAMS reply, a failing atomic batch (rolled
+/// back), a deferred call completed by a frame, and a final hashed step.
 #[test]
 fn golden_hash_of_a_scripted_session() {
     let mut a = app();
@@ -468,11 +470,35 @@ fn golden_hash_of_a_scripted_session() {
         );
     }
     req("rpc.batch", json!({"calls": [{"method": "sim.step", "params": {"ticks": 60}}, {"method": "sim.seed", "params": {"seed": 11}}]}));
-    req("sim.step", json!({"ticks": 120, "hash": true}));
+    req("sim.step", json!({"ticks": 120}));
+    req("snapshot.save", json!({"slot": "g"})); // id 12
+    req("sim.step", json!({"ticks": 30}));
+    req("sim.step", json!({"ticks": "many"})); // id 14: INVALID_PARAMS, no effect
+    let failing = json!({"atomic": true, "calls": [
+        {"method": "sim.step", "params": {"ticks": 10}},
+        {"method": "entity.get", "params": {"entity": "999v9"}},
+    ]});
+    req("rpc.batch", failing); // id 15: rolled back
+    req("snapshot.load", json!({"slot": "g"})); // back to tick 180
+    req("test.later", json!({"frames": 1, "value": "d"})); // id 17: deferred
+    hub.pump(&mut a);
+    a.update(0.0); // paused: no tick, the Frame system completes the deferred call
+    hub.pump(&mut a);
+    req("sim.step", json!({"ticks": 90, "hash": true})); // id 18
     hub.pump(&mut a);
     let r = replies(&peer);
-    assert!(r.iter().all(|m| m.get("error").is_none()), "{r:?}");
-    let hash = r.last().unwrap()["result"]["hash"].as_str().unwrap().to_string();
+    let by_id = |n: u64| r.iter().find(|m| m["id"] == n).unwrap_or_else(|| panic!("no reply {n}: {r:?}"));
+    for m in &r {
+        if ![14, 15].contains(&m["id"].as_u64().unwrap()) {
+            assert!(m.get("error").is_none(), "{m}");
+        }
+    }
+    assert_eq!(by_id(14)["error"]["code"], codes::INVALID_PARAMS);
+    assert!(by_id(14)["error"]["data"]["hint"].is_string(), "{}", by_id(14));
+    assert_eq!((by_id(15)["result"]["failed"].clone(), by_id(15)["result"]["rolled_back"].clone()), (json!(1), json!(true)));
+    assert_eq!(by_id(17)["result"]["value"], "d");
+    assert_eq!(by_id(18)["result"]["tick"], 270, "{}", by_id(18));
+    let hash = by_id(18)["result"]["hash"].as_str().unwrap().to_string();
 
     // The same calls made directly.
     let mut b = app();
@@ -487,6 +513,10 @@ fn golden_hash_of_a_scripted_session() {
     b.step(60);
     b.seed(11);
     b.step(120);
+    b.call("snapshot.save", json!({"slot": "g"})).unwrap();
+    b.step(30);
+    b.call("snapshot.load", json!({"slot": "g"})).unwrap();
+    b.step(90);
     assert_eq!(b.state_hash_hex(), hash, "hub path and direct calls must agree");
     eprintln!("golden control hash = {hash}");
     // `cargo xtask golden --update` (GV_UPDATE_GOLDEN=1) rewrites the expected value natively.

@@ -172,9 +172,11 @@ The echo_engine example adds `test.echo`, `test.later` (deferred), `test.spam`,
   deferred timeouts and request timing stats. It never feeds the simulation.
 - Requests are served strictly between frames, so for one request sequence the state hash
   depends only on the sequence. `tests/hub.rs::golden_hash_of_a_scripted_session` scripts a
-  session over the in-memory link: hello, spawn, a 200-tick step, snapshot.save, an error, an
-  atomic batch with rollback, snapshot.load, a deferred call and another step. It checks the
-  final hash against `tests/golden/control_session.hash` (`ec09b81672e53cae`). Native and
+  session over the in-memory link: hello, 8 spawns, a batch (60 ticks + reseed), 120 ticks,
+  `snapshot.save`, 30 ticks, an INVALID_PARAMS call (error shape checked), a failing atomic batch
+  (`rolled_back` checked), `snapshot.load`, a deferred call completed by the next frame, and a
+  hashed 90-tick step. The hub path must equal the same calls made directly, and the final hash
+  must equal `tests/golden/control_session.hash` (`f4ca748b35880150`). Native and
   `cargo wtest` (wasm under node) give the same value. To regenerate it, run
   `cargo xtask golden --update` (`GV_UPDATE_GOLDEN=1`, native only).
 - The echo engine gives the same hash natively, under node and in headless Chrome. For example,
