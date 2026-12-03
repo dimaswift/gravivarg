@@ -385,8 +385,12 @@ fn cancellation_and_lru_eviction() {
     a.pin(pinned, true);
     let ids: Vec<_> = (1..6).map(|n| a.request(&format!("/blob{n}.bin"), Priority::Normal).unwrap()).collect();
     a.poll();
-    // 6000 bytes loaded, budget 3500: least recently used unpinned ones go first.
+    // Loaded in this poll = in use: nothing is evicted yet (assets-17).
     let state = |a: &Assets| ids.iter().map(|&i| a.state(i) == LoadState::Ready).collect::<Vec<_>>();
+    assert_eq!(a.bytes_cached(), 6000);
+    assert_eq!(state(&a), [true; 5]);
+    a.poll();
+    // 6000 bytes loaded, budget 3500, none used since: least recently used unpinned ones go first.
     assert_eq!(a.bytes_cached(), 3000);
     assert_eq!(a.state(pinned), LoadState::Ready, "pinned survives");
     assert_eq!(state(&a), [false, false, false, true, true], "blob1..3 (oldest) evicted");

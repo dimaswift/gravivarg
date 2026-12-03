@@ -131,7 +131,10 @@ server.
   and at least one decode always runs.
 - **Memory budget.** Once more than `memory_budget` bytes (256 MiB) of decoded data are cached,
   `poll` evicts the least recently used ready assets that are not pinned and not Critical.
-  `generation(id)` survives eviction.
+  Assets used since the previous poll (requested, read through `data`/`bytes`/`mesh`..., or just
+  loaded) are in use and are not evicted, so a working set larger than the budget does not
+  reload every frame; a one-time warning says to raise the budget instead. `generation(id)`
+  survives eviction.
 - **Cancellation.** `cancel(id)` and `assets.cancel` drop a queued or in-flight load, or drop
   cached data.
 - **Generations.** A counter is bumped every time an asset's data is replaced, by a load,
@@ -141,7 +144,20 @@ server.
   size of each loaded loose file. A changed file is reloaded; the old data stays visible until
   the new data is decoded, then the generation is bumped and the change is logged. A broken
   edit keeps the previous version and reports the error in `assets.info`. `assets.reload {}`
-  rescans the packages too.
+  rescans the packages too. A load that *failed* (corrupt file, decode error) is retried by the
+  sweep and by `assets.reload {}` once its file changes (`force: true` retries every failed load);
+  its hint says so.
+- **Edits without hot reload.** With hot reload off (release native, wasm/node), control-plane
+  reads still see a file edited on disk since it was cached: `scene.load`/`scene.spawn` outside
+  ticks, `assets.request {wait: true}` and `script.reload` call `refresh_if_changed(path)`, which
+  compares the stamp and re-reads synchronously (sync backends; a broken edit keeps the old
+  data, like hot reload). Inside a tick the cached data is used unchanged (determinism).
+  `load_now` and the IO workers take the stamp before reading, so an edit that lands during a
+  read is seen by the next check.
+- **Remounts.** After a remount every cached entry is re-resolved. A load or reload in flight
+  against a provider that is no longer the resolution is cancelled and restarted from the new
+  one (e.g. a mod enabled and disabled again before its override finished loading); one that no
+  longer resolves fails.
 - **In-memory assets.** `insert_bytes`, `insert_mesh`, `insert_collider` and `insert_part` hold
   procedural or test data. These assets are never evicted or reloaded.
 - `write_file("pkg:/path", bytes)` writes atomically (temp file + rename) into a folder package.

@@ -121,6 +121,10 @@ fn file_err(path: &str, what: &str, e: impl std::fmt::Display) -> ApiError {
 /// Critical request (pending). Inside a tick only the cache is used.
 fn fetch(app: &App, path: &str, in_tick: bool) -> Result<Option<Arc<[u8]>>, ApiError> {
     let mut a = assets_mut(app)?;
+    if !in_tick {
+        // Control plane: pick up an edit on disk even with hot reload off (no-op in the browser).
+        a.refresh_if_changed(path);
+    }
     if let Some(b) = a.ready_bytes(path) {
         return Ok(Some(b));
     }

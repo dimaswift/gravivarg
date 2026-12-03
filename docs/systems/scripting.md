@@ -90,7 +90,7 @@ integral numbers are stored as integers; NaN/inf become null; functions/userdata
 | --- | --- | --- |
 | `script.eval {code, entity?, budget?}` | mutates, control_only | Run Luau now: an expression or statements. With `entity`, `self = {entity, src, vars}` and the script's globals are visible; `self.vars` is written back. Returns `{result, output (print lines), tick, wrote_vars, signals_delivered}`. Errors: code 1004 `SCRIPT_ERROR` with `data {kind, message, traceback, output, hint}`; kinds `syntax`, `runtime`, `budget`, `memory`. |
 | `script.signal {entity, name, data}` | mutates, control_only | Queue a signal and deliver it (and the cascade it causes) immediately. |
-| `script.reload {src?}` | mutates, control_only | Recompile from current asset bytes; re-enables scripts the engine disabled. Returns `{reloaded, errors}`. |
+| `script.reload {src?}` | mutates, control_only | Re-read changed script files, recompile from the current asset bytes; re-enables scripts the engine disabled. Returns `{reloaded, errors}`. |
 | `script.list {src?, limit, offset}` | read | Scripted entities (paged), compiled scripts with their hooks/status/generation, mods. |
 | `script.errors {after?, limit, src?, entity?, clear}` | read | Recent errors with `seq` cursor, `kind`, `src`, `entity`/`package`, `hook`, `message` (`<src>:<line>: ...`), trimmed `traceback`, `hint`. |
 | `script.stats {reset}` | read | Per-(src, hook) calls/total/avg/max time, Lua memory and limit, kills, dropped signals, `float_parity` self-check. |
@@ -214,9 +214,12 @@ Example scripts used by the tests: `packages/core/scripts/{spinner,echo,wanderer
 
 ## Limits and known gaps
 
-- `script.reload` recompiles from the bytes gv_assets holds; with the current gv_assets stub
-  (synchronous one-shot reads, no file watching) on-disk edits are picked up only when the asset
-  is replaced (`Assets::insert_bytes` bumps the generation, which hot-reloads automatically).
+- `script.reload` first re-reads script files that changed on disk since they were loaded
+  (`Assets::refresh_if_changed`, sync backends: native and wasm/node), then recompiles. This
+  works with file watching off (release native, every wasm/node engine). Debug native also
+  hot-reloads on its own (gv_assets sweep, every 0.5 s); in the browser, files are only re-read
+  by `assets.reload`. Replacing an asset (`Assets::insert_bytes`) bumps the generation, which
+  hot-reloads automatically.
 - Script environments do not have Luau's `safeenv` flag, so FASTCALL builtins (math, string) go
   through normal calls inside scripts: correct, somewhat slower.
 - Coroutines inside scripts work, but a hook must not yield to the engine.
