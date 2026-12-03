@@ -435,7 +435,16 @@ fn scene_list_and_start_scene() {
     let l = app.call("scene.list", json!({})).unwrap();
     assert_eq!(l["start_scene"], "core:/scenes/sandbox.scene.json");
     let prefabs: Vec<&str> = l["prefabs"].as_array().unwrap().iter().map(|p| p["path"].as_str().unwrap()).collect();
-    assert_eq!(prefabs, ["/prefabs/marker.prefab.json", "/prefabs/pair.prefab.json"]);
+    assert_eq!(prefabs[..2], ["/prefabs/marker.prefab.json", "/prefabs/pair.prefab.json"]);
+    // gv_cook writes one prefab per cooked part (they parse as prefabs; spawning them needs the
+    // physics and render plugins).
+    for part in ["crank_arm", "perforated_beam_11", "spur_gear_z12", "spur_gear_z32"] {
+        let p = format!("/prefabs/parts/{part}.prefab.json");
+        assert!(prefabs.contains(&p.as_str()), "{prefabs:?}");
+        let text = std::fs::read_to_string(repo_packages().join("core").join(&p[1..])).unwrap();
+        let pf: gv_assets::scene::PrefabFile = serde_json::from_str(&text).unwrap();
+        assert!(pf.components.contains_key("physics.MassProps") && !pf.anchors.is_empty(), "{p}");
+    }
     assert_eq!(l["pending_loads"], json!([]));
     let l = app.call("scene.list", json!({"prefix": "core:/scenes/"})).unwrap();
     assert_eq!(l["scenes"][0]["path"], "core:/scenes/sandbox.scene.json");

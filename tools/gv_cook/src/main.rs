@@ -22,14 +22,15 @@ const USAGE: &str = "\
 gv_cook — cook SolidCraft designs into engine assets (docs/systems/cooking.md)
 
 USAGE:
-  gv_cook cook    [--package <id>] [--only <name>] [--force] [--no-cache] [--json] [--root <dir>] [--solidcraft <cli>]
+  gv_cook [cook]  [--package <id>] [--only <name>] [--force] [--no-cache] [--json] [--root <dir>] [--solidcraft <cli>]
   gv_cook check   [--package <id>] [--only <name>] [--json] [--root <dir>]
   gv_cook inspect <file.gvmesh|file.gvcol|file.part.json|file.glb> [--json] [--png <out.png>] [--lod <n>] [--size <px>]
   gv_cook help
 
-cook     cooks packages/<pkg>/src/parts/<name>.cook.toml (+ variants) into meshes/, colliders/,
-         parts/ of the package; skips parts that are up to date unless --force (re-convert from the
-         cached SolidCraft run in .gravivarg/cook-cache) or --no-cache (re-run solidcraft-cli too).
+cook     (default) cooks packages/<pkg>/src/parts/<name>.cook.toml (+ variants) into meshes/,
+         colliders/, parts/ and prefabs/parts/ of the package; skips parts that are up to date
+         unless --force (re-convert from the cached SolidCraft run in .gravivarg/cook-cache) or
+         --no-cache (re-run solidcraft-cli too).
 check    exits 1 if any cooked asset is missing, stale or corrupt (no SolidCraft needed).
 inspect  prints stats (triangles per LOD, aabb, convex parts, area, holes, mass, anchors);
          --png renders it (part: shaded front view + collider outline | convex parts + anchors).
@@ -49,8 +50,13 @@ struct Args {
 
 fn parse(argv: &[String]) -> Result<Args, String> {
     let mut a = Args { cmd: String::new(), positional: vec![], opts: Options::default(), json: false, png: None, lod: 0, size: 512 };
-    let mut it = argv.iter();
-    a.cmd = it.next().cloned().unwrap_or_else(|| "help".into());
+    let mut it = argv.iter().peekable();
+    // No command (or options first): `cook`, so `cargo xtask cook` cooks everything.
+    a.cmd = match it.peek() {
+        None => "cook".into(),
+        Some(s) if s.starts_with('-') && !matches!(s.as_str(), "-h" | "--help") => "cook".into(),
+        Some(_) => it.next().cloned().unwrap_or_default(),
+    };
     while let Some(arg) = it.next() {
         let mut val = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
@@ -94,7 +100,12 @@ fn run_cook(a: &Args) -> ExitCode {
         for o in &outcomes {
             match o.status {
                 "failed" => eprintln!("FAILED  {}\n  error: {}", o.name, o.error.as_deref().unwrap_or("?")),
-                "up_to_date" => outln!("ok      {} (up to date)", o.name),
+                "up_to_date" => {
+                    outln!("ok      {} (up to date)", o.name);
+                    for f in &o.files_written {
+                        outln!("  wrote {f}");
+                    }
+                }
                 _ => {
                     let r = o.report.as_ref();
                     let tris: Vec<String> = r.map(|r| r.mesh.lods.iter().map(|l| l.triangles.to_string()).collect()).unwrap_or_default();

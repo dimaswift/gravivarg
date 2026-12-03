@@ -23,6 +23,7 @@
 //! hole_clearance_mm = 0.0          # enlarge circular holes by this radius
 //! slab_mm = [-3.0, 3.0]            # only depth (engine z) in this range; default: whole part
 //! layer = 1                        # collision layer bits (recorded in part.json source)
+//! mask = 0xFFFFFFFF               # collision filter bits of the part prefab (default: all)
 //! max_part_vertices = 0            # split convex parts above this size (0 = no limit)
 //! arc_tolerance_mm = 0.001         # how far a vertex may be from a circle to count as on it
 //!
@@ -99,6 +100,10 @@ pub struct ColliderCfg {
     pub hole_clearance_mm: f64,
     pub slab_mm: Option<[f64; 2]>,
     pub layer: u32,
+    /// Collision filter bits for the part prefab's `mask` var (default: all layers). Skipped in
+    /// the settings hash when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mask: Option<u32>,
     pub max_part_vertices: usize,
     pub arc_tolerance_mm: f64,
 }
@@ -111,6 +116,7 @@ impl Default for ColliderCfg {
             hole_clearance_mm: 0.0,
             slab_mm: None,
             layer: 1,
+            mask: None,
             max_part_vertices: 0,
             arc_tolerance_mm: 0.001,
         }
@@ -351,6 +357,13 @@ impl PartConfig {
     }
     pub fn part_file(&self) -> PathBuf {
         self.package_dir.join("parts").join(format!("{}.part.json", self.name))
+    }
+    /// Generated scene prefab of the part (`prefabs/parts/<name>.prefab.json`).
+    pub fn prefab_file(&self) -> PathBuf {
+        self.package_dir.join("prefabs").join("parts").join(format!("{}.prefab.json", self.name))
+    }
+    pub fn prefab_asset(&self) -> String {
+        format!("{}:/prefabs/parts/{}.prefab.json", self.package, self.name)
     }
     /// Design path as an asset path (`core:/src/parts/spur_gear.sc`), else the file path.
     pub fn design_asset(&self) -> String {
