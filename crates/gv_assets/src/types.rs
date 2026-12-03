@@ -74,7 +74,7 @@ pub enum LoadState {
 /// Load priority. `Critical` = simulation depends on it (colliders, scripts, scenes): the engine
 /// does not advance ticks while any Critical asset is pending (the *loading gate*), which keeps
 /// the simulation deterministic regardless of IO timing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Priority {
     Low,

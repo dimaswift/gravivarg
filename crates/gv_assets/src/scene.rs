@@ -1,0 +1,860 @@
+//! Scenes (`*.scene.json`) and prefabs (`*.prefab.json`): levels and templates as data.
+//!
+//! ```json
+//! // scenes/sandbox.scene.json
+//! {"format": "gv-scene/1",
+//!  "entities": [
+//!    {"name": "anchor", "components": {"core.Transform2D": {"pos": [0, 0]}}},
+//!    {"name": "arm",    "components": {"core.Transform2D": {"pos": [1, 0]}, "mymod.Link": {"target": "@anchor"}}},
+//!    {"prefab": "/prefabs/marker.prefab.json", "name": "m1", "vars": {"x": 2},
+//!     "components": {"core.Transform2D": {"rot": 0.5}}}      // JSON merge-patch over the prefab root
+//!  ]}
+//! // prefabs/marker.prefab.json — one entity (or "entities": [...] with the root first)
+//! {"vars": {"x": 0, "y": 0, "label": "marker"},             // defaults; null = required
+//!  "name": "{{label}}",
+//!  "components": {"core.Transform2D": {"pos": ["{{x}}", "{{y}}"]}}}
+//! ```
+//! - Every entity spawns with its components by NAME (any registered component works).
+//! - `"@name"` strings anywhere in component values become entity ids (`"12v0"`), resolved in
+//!   two passes (spawn all, then set components): prefab-local names first, then the scene's,
+//!   then a unique `core.Name` in the world. `"@@x"` is the literal string `"@x"`.
+//! - `"{{var}}"` (whole string) is replaced by the var's JSON value (numbers stay numbers);
+//!   inside longer strings it is interpolated as text. Unknown vars are errors.
+//! - Loads are all-or-nothing: a failure despawns what was spawned; `clear` despawns the old
+//!   entities only after the new ones spawned successfully.
+//! - Determinism: entities spawn in file order, components in name order; placement uses
+//!   `libm` sin/cos. Inside a tick (scripts) only already-loaded files are used (prefabs are
+//!   preloaded), so results never depend on IO timing.
+use crate::{
+    AssetPath, Assets,
+    api::{asset_err, assets_mut, parse_path},
+};
+use gv_core::{ApiError, App, Entity, JsonSchema, Name, Transform2D, api::spec, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{collections::BTreeMap, sync::Arc};
+
+/// Scene file (`*.scene.json`).
+#[derive(Deserialize, Serialize, JsonSchema, Clone, Debug, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SceneFile {
+    /// Format marker, `"gv-scene/1"` (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Free-form description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    pub entities: Vec<SceneEntity>,
+}
+
+/// One entity of a scene (or of a multi-entity prefab).
+#[derive(Deserialize, Serialize, JsonSchema, Clone, Debug, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SceneEntity {
+    /// Becomes `core.Name`; the target of `"@name"` references.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Instantiate this prefab here; `components` then merge-patch the prefab's root entity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefab: Option<String>,
+    /// Prefab variables (only with `prefab`).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub vars: Map<String, Value>,
+    /// Component NAME -> value (see `world.schemas`).
+    #[serde(default)]
+    pub components: Map<String, Value>,
+}
+
+/// Prefab file (`*.prefab.json`): a single entity (`name` + `components`) or several
+/// (`entities`, root first), with `{{var}}` placeholders.
+#[derive(Deserialize, Serialize, JsonSchema, Clone, Debug, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PrefabFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// Declared variables with defaults (`null` = required).
+    #[serde(default)]
+    pub vars: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub components: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entities: Vec<SceneEntity>,
+}
+
+/// Where to place a prefab instance: the root's pose; child poses are transformed with it.
+#[derive(Deserialize, Serialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    /// [x, y] in metres.
+    #[serde(default)]
+    pub pos: [f32; 2],
+    /// Radians, counter-clockwise.
+    #[serde(default)]
+    pub rot: f32,
+}
+
+// ------------------------------------------------------------------------------------------ errors
+
+fn file_err(path: &str, what: &str, e: impl std::fmt::Display) -> ApiError {
+    ApiError::invalid(format!("{path}: {what}: {e}"))
+        .hint("fix the file (schema in docs/systems/assets.md, 'Scenes'); assets.info shows its content")
+}
+
+// ------------------------------------------------------------------------------------------ fetching
+
+/// Bytes of a scene/prefab: from the cache, a synchronous read (control plane, native) or a
+/// Critical request (pending). Inside a tick only the cache is used.
+fn fetch(app: &App, path: &str, in_tick: bool) -> Result<Option<Arc<[u8]>>, ApiError> {
+    let mut a = assets_mut(app)?;
+    if let Some(b) = a.ready_bytes(path) {
+        return Ok(Some(b));
+    }
+    if in_tick {
+        return Err(ApiError::bad_state(format!("'{path}' is not loaded; inside a tick only already-loaded files can be used"))
+            .hint("load it before ticking (assets.request {\"path\": ..., \"priority\": \"critical\"}); *.prefab.json files are preloaded automatically"));
+    }
+    if a.load_now(path).is_ok() {
+        return Ok(a.ready_bytes(path));
+    }
+    // Async backend (browser) or a real error: request and let the caller decide.
+    let id = a.request(path, crate::Priority::Critical).map_err(ApiError::invalid)?;
+    if let crate::LoadState::Failed(msg) = a.state(id) {
+        let mut e = ApiError::not_found("file", format!("'{path}'")).with("reason", json!(msg));
+        if let Some(en) = a.entry(id) {
+            e = e.hint(en.hint.clone().unwrap_or_else(|| "scene.list shows available scenes/prefabs".into()));
+            if !en.similar.is_empty() {
+                e = e.with("similar", json!(en.similar));
+            }
+        }
+        return Err(e);
+    }
+    if a.load_now(path).is_ok() {
+        return Ok(a.ready_bytes(path));
+    }
+    Ok(None)
+}
+
+// ------------------------------------------------------------------------------------------ expansion
+
+struct Spec {
+    name: Option<String>,
+    components: Map<String, Value>,
+    scope: usize,
+    label: String,
+}
+
+#[derive(Default)]
+struct Scope {
+    names: BTreeMap<String, Vec<usize>>,
+    parent: Option<usize>,
+}
+
+struct Builder<'a> {
+    app: &'a App,
+    in_tick: bool,
+    specs: Vec<Spec>,
+    scopes: Vec<Scope>,
+    pending: Vec<String>,
+}
+
+impl Builder<'_> {
+    fn new_scope(&mut self, parent: Option<usize>) -> usize {
+        self.scopes.push(Scope { names: BTreeMap::new(), parent });
+        self.scopes.len() - 1
+    }
+    fn push(&mut self, name: Option<String>, components: Map<String, Value>, scope: usize, label: String) -> usize {
+        let i = self.specs.len();
+        if let Some(n) = &name {
+            self.scopes[scope].names.entry(n.clone()).or_default().push(i);
+        }
+        self.specs.push(Spec { name, components, scope, label });
+        i
+    }
+
+    /// Expand a list of scene entities into specs within `scope`.
+    fn entities(&mut self, list: &[SceneEntity], scope: usize, origin: &str, depth: usize) -> Result<(), ApiError> {
+        for (i, ent) in list.iter().enumerate() {
+            let label = format!("{origin} entities[{i}]{}", ent.name.as_ref().map(|n| format!(" '{n}'")).unwrap_or_default());
+            match &ent.prefab {
+                None => {
+                    if !ent.vars.is_empty() {
+                        return Err(
+                            ApiError::invalid(format!("{label}: 'vars' without 'prefab'")).hint("vars only apply to prefab instances")
+                        );
+                    }
+                    self.push(ent.name.clone(), ent.components.clone(), scope, label);
+                }
+                Some(p) => {
+                    self.prefab(p, &ent.vars, ent.name.clone(), &ent.components, scope, &label, depth + 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Expand a prefab instance; returns the index of its root spec.
+    #[allow(clippy::too_many_arguments)]
+    fn prefab(
+        &mut self,
+        path: &str,
+        vars: &Map<String, Value>,
+        name: Option<String>,
+        patch: &Map<String, Value>,
+        parent_scope: usize,
+        label: &str,
+        depth: usize,
+    ) -> Result<Option<usize>, ApiError> {
+        if depth > 8 {
+            return Err(ApiError::invalid(format!("{label}: prefabs nested deeper than 8 levels (recursive prefab?)")));
+        }
+        parse_path(path)?;
+        let Some(bytes) = fetch(self.app, path, self.in_tick)? else {
+            self.pending.push(path.to_string());
+            return Ok(None);
+        };
+        let pf: PrefabFile = serde_json::from_slice(&bytes).map_err(|e| file_err(path, "not a prefab", e))?;
+        if !pf.entities.is_empty() && (!pf.components.is_empty() || pf.name.is_some()) {
+            return Err(ApiError::invalid(format!(
+                "{path}: use either 'name'+'components' (one entity) or 'entities' (several), not both"
+            )));
+        }
+        // vars: declared defaults + provided values
+        let mut values = pf.vars.clone();
+        for (k, v) in vars {
+            if !pf.vars.contains_key(k) {
+                let declared: Vec<&String> = pf.vars.keys().collect();
+                return Err(ApiError::invalid(format!("{label}: prefab {path} has no var '{k}'"))
+                    .with("declared_vars", json!(declared))
+                    .hint("pass only declared vars (the prefab's \"vars\" object)"));
+            }
+            values.insert(k.clone(), v.clone());
+        }
+        if let Some((k, _)) = values.iter().find(|(_, v)| v.is_null()) {
+            return Err(
+                ApiError::invalid(format!("{label}: prefab {path} requires var '{k}'")).hint(format!("pass vars: {{\"{k}\": ...}}"))
+            );
+        }
+        let template: Vec<SceneEntity> = if pf.entities.is_empty() {
+            vec![SceneEntity { name: pf.name.clone(), prefab: None, vars: Map::new(), components: pf.components.clone() }]
+        } else {
+            pf.entities.clone()
+        };
+        let mut expanded = Vec::with_capacity(template.len());
+        for (i, t) in template.into_iter().enumerate() {
+            let subst = |v: &Value| {
+                substitute(v, &values).map_err(|e| {
+                    ApiError::invalid(format!("{path} entities[{i}]: {e}")).hint("declare every {{var}} in the prefab's \"vars\"")
+                })
+            };
+            let name = match &t.name {
+                Some(n) => match subst(&Value::String(n.clone()))? {
+                    Value::String(s) => Some(s),
+                    other => Some(other.to_string()),
+                },
+                None => None,
+            };
+            let mut comps = Map::new();
+            for (k, v) in &t.components {
+                comps.insert(k.clone(), subst(v)?);
+            }
+            let mut tv = Map::new();
+            for (k, v) in &t.vars {
+                tv.insert(k.clone(), subst(v)?);
+            }
+            expanded.push(SceneEntity { name, prefab: t.prefab.clone(), vars: tv, components: comps });
+        }
+        // root overrides
+        if let Some(root) = expanded.first_mut() {
+            if name.is_some() {
+                root.name = name;
+            }
+            for (k, v) in patch {
+                let target = root.components.entry(k.clone()).or_insert(Value::Null);
+                merge_patch(target, v);
+            }
+            root.components.retain(|_, v| !v.is_null());
+        }
+        let scope = self.new_scope(Some(parent_scope));
+        let first = self.specs.len();
+        let origin = format!("{label} -> prefab {path}");
+        // the root is registered in the parent scope too, so the scene can reference it by name
+        let before = self.specs.len();
+        self.entities(&expanded, scope, &origin, depth)?;
+        if self.specs.len() > before
+            && let Some(n) = self.specs[first].name.clone()
+        {
+            self.scopes[parent_scope].names.entry(n).or_default().push(first);
+        }
+        Ok((self.specs.len() > before).then_some(first))
+    }
+}
+
+/// RFC 7386 JSON merge patch.
+pub fn merge_patch(target: &mut Value, patch: &Value) {
+    match patch {
+        Value::Object(p) => {
+            if !target.is_object() {
+                *target = Value::Object(Map::new());
+            }
+            let t = target.as_object_mut().expect("object");
+            for (k, v) in p {
+                if v.is_null() {
+                    t.remove(k);
+                } else {
+                    merge_patch(t.entry(k.clone()).or_insert(Value::Null), v);
+                }
+            }
+        }
+        other => *target = other.clone(),
+    }
+}
+
+/// `{{var}}` substitution (see module docs).
+pub fn substitute(v: &Value, vars: &Map<String, Value>) -> Result<Value, String> {
+    Ok(match v {
+        Value::String(s) => {
+            if let Some(inner) = s.strip_prefix("{{").and_then(|r| r.strip_suffix("}}"))
+                && !inner.contains("{{")
+                && !inner.contains("}}")
+            {
+                let k = inner.trim();
+                return vars.get(k).cloned().ok_or_else(|| unknown_var(k, vars));
+            }
+            if !s.contains("{{") {
+                return Ok(v.clone());
+            }
+            let mut out = String::new();
+            let mut rest = s.as_str();
+            while let Some(start) = rest.find("{{") {
+                out.push_str(&rest[..start]);
+                let after = &rest[start + 2..];
+                let end = after.find("}}").ok_or_else(|| format!("unterminated '{{{{' in \"{s}\""))?;
+                let k = after[..end].trim();
+                match vars.get(k) {
+                    Some(Value::String(x)) => out.push_str(x),
+                    Some(other) => out.push_str(&other.to_string()),
+                    None => return Err(unknown_var(k, vars)),
+                }
+                rest = &after[end + 2..];
+            }
+            out.push_str(rest);
+            Value::String(out)
+        }
+        Value::Array(a) => Value::Array(a.iter().map(|x| substitute(x, vars)).collect::<Result<_, _>>()?),
+        Value::Object(o) => {
+            let mut m = Map::new();
+            for (k, x) in o {
+                m.insert(k.clone(), substitute(x, vars)?);
+            }
+            Value::Object(m)
+        }
+        other => other.clone(),
+    })
+}
+fn unknown_var(k: &str, vars: &Map<String, Value>) -> String {
+    format!("unknown var '{{{{{k}}}}}' (declared: {})", vars.keys().cloned().collect::<Vec<_>>().join(", "))
+}
+
+/// Replace `"@name"` strings (recursively) using `lookup`; `"@@x"` -> `"@x"`.
+fn resolve_refs(v: &mut Value, lookup: &mut dyn FnMut(&str) -> Result<Entity, String>) -> Result<(), String> {
+    match v {
+        Value::String(s) => {
+            if let Some(lit) = s.strip_prefix("@@") {
+                *s = format!("@{lit}");
+            } else if let Some(name) = s.strip_prefix('@') {
+                let e = lookup(name)?;
+                *s = e.to_string();
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                resolve_refs(x, lookup)?;
+            }
+        }
+        Value::Object(o) => {
+            for (_, x) in o.iter_mut() {
+                resolve_refs(x, lookup)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------ instantiate
+
+/// Spawned entities of one instantiation, in spawn order.
+#[derive(Clone, Debug, Serialize)]
+pub struct Spawned {
+    pub entities: Vec<SpawnedEntity>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct SpawnedEntity {
+    pub entity: Entity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// `exclude` (sorted): existing entities invisible to `"@name"` world lookups (they are about
+/// to be cleared).
+fn spawn_specs(
+    app: &mut App,
+    specs: Vec<Spec>,
+    scopes: &[Scope],
+    at: Option<(Placement, usize)>,
+    exclude: &[Entity],
+) -> Result<Spawned, ApiError> {
+    // 1. validate component names before touching the world
+    for s in &specs {
+        for k in s.components.keys() {
+            if app.world.registry().info(k).is_none() {
+                return Err(ApiError::invalid(format!("{}: unknown component '{k}'", s.label))
+                    .with("similar", json!(app.world.registry().similar_components(k)))
+                    .hint("world.schemas lists registered components; mod components exist only while their mod is loaded"));
+            }
+        }
+    }
+    // 2. spawn all (ids known for references)
+    let ents: Vec<Entity> = specs
+        .iter()
+        .map(|s| {
+            let e = app.world.spawn();
+            if let Some(n) = &s.name {
+                app.world.insert(e, Name(n.clone()));
+            }
+            e
+        })
+        .collect();
+    let undo = |app: &mut App, ents: &[Entity]| {
+        for &e in ents.iter().rev() {
+            app.world.despawn(e);
+        }
+    };
+    // 3. resolve refs and set components
+    for (i, s) in specs.iter().enumerate() {
+        for (k, v) in &s.components {
+            let mut v = v.clone();
+            let world = &app.world;
+            let mut lookup = |name: &str| -> Result<Entity, String> {
+                let mut sc = Some(s.scope);
+                while let Some(si) = sc {
+                    if let Some(idx) = scopes[si].names.get(name) {
+                        let mut uniq: Vec<usize> = idx.clone();
+                        uniq.dedup();
+                        return match uniq.as_slice() {
+                            [one] => Ok(ents[*one]),
+                            many => Err(format!("'@{name}' is ambiguous: {} entities have that name here", many.len())),
+                        };
+                    }
+                    sc = scopes[si].parent;
+                }
+                let found: Vec<Entity> =
+                    world.find_by_name(name).into_iter().filter(|e| !ents.contains(e) && exclude.binary_search(e).is_err()).collect();
+                match found.as_slice() {
+                    [one] => Ok(*one),
+                    [] => {
+                        let mut known: Vec<&String> = scopes.iter().flat_map(|s| s.names.keys()).collect();
+                        known.sort();
+                        known.dedup();
+                        Err(format!(
+                            "unresolved reference '@{name}' (names here: {}); use '@@' for a literal '@'",
+                            known.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                        ))
+                    }
+                    many => Err(format!("'@{name}' matches {} entities in the world; give it a unique name", many.len())),
+                }
+            };
+            if let Err(e) = resolve_refs(&mut v, &mut lookup) {
+                undo(app, &ents);
+                return Err(ApiError::invalid(format!("{} component '{k}': {e}", s.label))
+                    .hint("references are \"@<name>\" of an entity in this scene/prefab or a uniquely named world entity"));
+            }
+            if let Err(e) = app.world.set_json(ents[i], k, v) {
+                undo(app, &ents);
+                let mut err: ApiError = e.into();
+                err.message = format!("{}: {}", s.label, err.message);
+                return Err(err);
+            }
+        }
+    }
+    // 4. placement of a prefab instance (root index given)
+    if let Some((pl, root)) = at {
+        let (s, c) = (libm::sinf(pl.rot), libm::cosf(pl.rot));
+        let mut tr = app.world.store_mut::<Transform2D>();
+        for (i, &e) in ents.iter().enumerate().skip(root) {
+            if let Some(t) = tr.get_mut(e) {
+                let [x, y] = t.pos;
+                t.pos = [c * x - s * y + pl.pos[0], s * x + c * y + pl.pos[1]];
+                t.rot += pl.rot;
+            } else if i == root {
+                tr.insert(e, Transform2D { pos: pl.pos, rot: pl.rot });
+            }
+        }
+    }
+    Ok(Spawned { entities: ents.iter().zip(&specs).map(|(&entity, s)| SpawnedEntity { entity, name: s.name.clone() }).collect() })
+}
+
+fn in_tick(app: &App) -> bool {
+    app.running_stage().is_some_and(|s| s != gv_core::Stage::Frame)
+}
+
+/// Outcome of [`load_scene`].
+pub enum SceneLoad {
+    Done {
+        spawned: Spawned,
+        cleared: usize,
+    },
+    /// Files are still loading (async backend); retried every frame by [`pump`](crate::pump).
+    Pending(Vec<String>),
+}
+
+/// Load and instantiate a scene. `clear` despawns every entity first (control plane only).
+pub fn load_scene(app: &mut App, path: &str, clear: bool) -> Result<SceneLoad, ApiError> {
+    parse_path(path)?;
+    let tick = in_tick(app);
+    if clear && tick {
+        return Err(
+            ApiError::bad_state("scene.load {clear: true} cannot run inside a tick").hint("call it from the control plane between ticks")
+        );
+    }
+    let Some(bytes) = fetch(app, path, tick)? else {
+        return Ok(SceneLoad::Pending(vec![path.to_string()]));
+    };
+    let scene: SceneFile = serde_json::from_slice(&bytes).map_err(|e| file_err(path, "not a scene", e))?;
+    let mut b = Builder { app, in_tick: tick, specs: Vec::new(), scopes: Vec::new(), pending: Vec::new() };
+    let root = b.new_scope(None);
+    b.entities(&scene.entities, root, path, 0)?;
+    if !b.pending.is_empty() {
+        return Ok(SceneLoad::Pending(b.pending));
+    }
+    let (specs, scopes) = (b.specs, b.scopes);
+    // clear: spawn the new entities first, then despawn the old ones only on success, so a
+    // failed load leaves the world as it was (no snapshot/restore, which can't run in a stage).
+    let mut old: Vec<Entity> = if clear { app.world.entities().collect() } else { Vec::new() };
+    old.sort();
+    let spawned = spawn_specs(app, specs, &scopes, None, &old)?;
+    for &e in &old {
+        app.world.despawn(e);
+    }
+    log::info!(target: "assets", "scene {path}: spawned {} entities{}", spawned.entities.len(), if clear { format!(" (cleared {})", old.len()) } else { String::new() });
+    Ok(SceneLoad::Done { spawned, cleared: old.len() })
+}
+
+/// Instantiate a prefab. `None` = still loading (async backend, control plane).
+pub fn spawn_prefab(
+    app: &mut App,
+    path: &str,
+    at: Option<Placement>,
+    name: Option<String>,
+    vars: &Map<String, Value>,
+) -> Result<Option<Spawned>, ApiError> {
+    let tick = in_tick(app);
+    let mut b = Builder { app, in_tick: tick, specs: Vec::new(), scopes: Vec::new(), pending: Vec::new() };
+    let top = b.new_scope(None);
+    let root = b.prefab(path, vars, name, &Map::new(), top, "scene.spawn", 1)?;
+    if !b.pending.is_empty() {
+        return Ok(None);
+    }
+    let Some(root) = root else {
+        return Err(ApiError::invalid(format!("prefab {path} has no entities")));
+    };
+    let (specs, scopes) = (b.specs, b.scopes);
+    spawn_specs(app, specs, &scopes, Some((at.unwrap_or_default(), root)), &[]).map(Some)
+}
+
+/// Pending scene loads (async backends), applied by [`apply_pending`].
+#[derive(Default)]
+pub struct PendingScenes(pub Vec<(String, bool)>);
+
+pub(crate) fn pending_count(app: &App) -> usize {
+    app.world.runtime::<PendingScenes>().map_or(0, |p| p.0.len())
+}
+
+/// Retry pending scene loads whose files have arrived (called by [`crate::pump`]).
+pub fn apply_pending(app: &mut App) {
+    let list = match app.world.runtime_mut::<PendingScenes>() {
+        Some(mut p) if !p.0.is_empty() => std::mem::take(&mut p.0),
+        _ => return,
+    };
+    let mut keep = Vec::new();
+    for (path, clear) in list {
+        match load_scene(app, &path, clear) {
+            Ok(SceneLoad::Pending(_)) => keep.push((path, clear)),
+            Ok(SceneLoad::Done { .. }) => {}
+            Err(e) => log::error!(target: "assets", "pending scene load {path} failed: {e}"),
+        }
+    }
+    if let Some(mut p) = app.world.runtime_mut::<PendingScenes>() {
+        keep.append(&mut p.0);
+        p.0 = keep;
+    }
+}
+
+// ------------------------------------------------------------------------------------------ save
+
+fn looks_like_entity(s: &str) -> bool {
+    s.split_once('v').is_some_and(|(a, b)| {
+        !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())
+    })
+}
+
+/// Serialize entities to a [`SceneFile`]. `with`: only entities having all these components;
+/// `exclude`: components to leave out. Entity references become `"@name"`; referenced entities
+/// without a unique name get one (`"<name>_<index>"` or `"entity_<index>"`).
+pub fn capture_scene(app: &App, with: &[String], exclude: &[String]) -> Result<SceneFile, ApiError> {
+    let with_s: Vec<&str> = with.iter().map(String::as_str).collect();
+    for n in with.iter().chain(exclude) {
+        if app.world.registry().info(n).is_none() {
+            return Err(
+                gv_core::ReflectError::UnknownComponent { name: n.clone(), similar: app.world.registry().similar_components(n) }.into()
+            );
+        }
+    }
+    let ents: Vec<Entity> = if with.is_empty() { app.world.entities().collect() } else { app.world.query_names(&with_s, &[])? };
+    let mut comps: Vec<(Entity, Option<String>, Map<String, Value>)> = Vec::new();
+    for &e in &ents {
+        let name = app.world.get::<Name>(e).map(|n| n.0.clone());
+        let mut m = match app.world.entity_json(e, None)? {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        m.remove(<Name as gv_core::Component>::NAME);
+        for x in exclude {
+            m.remove(x);
+        }
+        comps.push((e, name, m));
+    }
+    // which saved entities are referenced?
+    let ids: BTreeMap<String, usize> = comps.iter().enumerate().map(|(i, (e, _, _))| (e.to_string(), i)).collect();
+    let mut referenced = vec![false; comps.len()];
+    fn scan(v: &Value, ids: &BTreeMap<String, usize>, hit: &mut [bool]) {
+        match v {
+            Value::String(s) if looks_like_entity(s) => {
+                if let Some(&i) = ids.get(s) {
+                    hit[i] = true;
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| scan(x, ids, hit)),
+            Value::Object(o) => o.values().for_each(|x| scan(x, ids, hit)),
+            _ => {}
+        }
+    }
+    for (_, _, m) in &comps {
+        for v in m.values() {
+            scan(v, &ids, &mut referenced);
+        }
+    }
+    let mut count: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, n, _) in &comps {
+        if let Some(n) = n {
+            *count.entry(n.clone()).or_default() += 1;
+        }
+    }
+    let mut names: Vec<Option<String>> = comps.iter().map(|(_, n, _)| n.clone()).collect();
+    for i in 0..comps.len() {
+        if referenced[i] && names[i].as_ref().is_none_or(|n| count[n] > 1) {
+            let base = names[i].clone().unwrap_or_else(|| "entity".into());
+            let mut cand = format!("{base}_{}", comps[i].0.index);
+            while count.contains_key(&cand) {
+                cand.push('_');
+            }
+            count.insert(cand.clone(), 1);
+            names[i] = Some(cand);
+        }
+    }
+    fn rewrite(v: &mut Value, ids: &BTreeMap<String, usize>, names: &[Option<String>]) {
+        match v {
+            Value::String(s) => {
+                if s.starts_with('@') {
+                    *s = format!("@{s}");
+                } else if let Some(&i) = ids.get(s.as_str())
+                    && looks_like_entity(s)
+                    && let Some(n) = &names[i]
+                {
+                    *s = format!("@{n}");
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| rewrite(x, ids, names)),
+            Value::Object(o) => o.values_mut().for_each(|x| rewrite(x, ids, names)),
+            _ => {}
+        }
+    }
+    let mut out = SceneFile { format: Some("gv-scene/1".into()), doc: None, entities: Vec::new() };
+    for (i, (e, _, mut m)) in comps.into_iter().enumerate() {
+        for v in m.values_mut() {
+            rewrite(v, &ids, &names);
+        }
+        let dangling = m.values().any(|v| {
+            let mut found = false;
+            fn any_ent(v: &Value, f: &mut bool) {
+                match v {
+                    Value::String(s) if looks_like_entity(s) => *f = true,
+                    Value::Array(a) => a.iter().for_each(|x| any_ent(x, f)),
+                    Value::Object(o) => o.values().for_each(|x| any_ent(x, f)),
+                    _ => {}
+                }
+            }
+            any_ent(v, &mut found);
+            found
+        });
+        if dangling {
+            log::warn!(target: "assets", "scene.save: entity {e} references entities outside the saved set; ids kept verbatim");
+        }
+        out.entities.push(SceneEntity { name: names[i].clone(), prefab: None, vars: Map::new(), components: m });
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------------------------------ API
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoadParams {
+    /// Scene file, e.g. "core:/scenes/sandbox.scene.json" or "/scenes/sandbox.scene.json".
+    pub path: String,
+    /// Despawn every existing entity (resources stay) once the scene spawned successfully;
+    /// control plane only. A failed load leaves the world unchanged.
+    #[serde(default)]
+    pub clear: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaveParams {
+    /// Package-qualified target, e.g. "core:/scenes/my_level.scene.json" (must be a folder package).
+    pub path: String,
+    /// Only entities that have all of these components (default: every entity).
+    #[serde(default)]
+    pub with: Vec<String>,
+    /// Components to leave out of the file.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Return the scene JSON without writing (works everywhere, including the browser).
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnParams {
+    /// Prefab file, e.g. "/prefabs/marker.prefab.json".
+    pub prefab: String,
+    /// Pose of the prefab root; other entities of the prefab are transformed with it.
+    pub at: Option<Placement>,
+    /// Name for the root entity (overrides the prefab's).
+    pub name: Option<String>,
+    /// Values for the prefab's declared {{vars}}.
+    #[serde(default)]
+    pub vars: Map<String, Value>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ListParams {
+    /// Only paths starting with this (e.g. "/scenes/", "test_mod:/").
+    #[serde(default)]
+    pub prefix: String,
+}
+
+fn spawned_json(s: &Spawned) -> Value {
+    let max = 200;
+    json!({
+        "count": s.entities.len(),
+        "entities": s.entities.iter().take(max).collect::<Vec<_>>(),
+        "truncated": s.entities.len() > max,
+    })
+}
+
+pub(crate) fn register(app: &mut App) {
+    app.world.insert_runtime(PendingScenes::default());
+    let api = &mut app.api;
+    api.add(
+        "scene.load",
+        spec("scene", "Instantiate a *.scene.json (\"@name\" refs, prefab instances); clear=true replaces all entities")
+            .mutates()
+            .example(json!({"path": "/scenes/sandbox.scene.json", "clear": true})),
+        |app, p: LoadParams| match load_scene(app, &p.path, p.clear)? {
+            SceneLoad::Done { spawned, cleared } => {
+                let mut v = spawned_json(&spawned);
+                v["path"] = json!(p.path);
+                v["cleared"] = json!(cleared);
+                Ok(v)
+            }
+            SceneLoad::Pending(files) => {
+                app.world.runtime_mut::<PendingScenes>().expect("registered").0.push((p.path.clone(), p.clear));
+                Ok(json!({"path": p.path, "pending": true, "waiting_for": files,
+                    "note": "files are loading (Critical); the scene is instantiated before the next tick"}))
+            }
+        },
+    );
+    api.add(
+        "scene.spawn",
+        spec("scene", "Instantiate a *.prefab.json with {{vars}}, optional root pose and name")
+            .mutates()
+            .example(json!({"prefab": "/prefabs/marker.prefab.json", "at": {"pos": [1.0, 2.0], "rot": 0.0}, "name": "m1", "vars": {"label": "hello"}})),
+        |app, p: SpawnParams| match spawn_prefab(app, &p.prefab, p.at, p.name, &p.vars)? {
+            Some(s) => {
+                let mut v = spawned_json(&s);
+                v["root"] = json!(s.entities.first().map(|e| e.entity));
+                Ok(v)
+            }
+            None => Err(ApiError::bad_state(format!("prefab {} is still loading", p.prefab))
+                .hint("it was requested with priority critical; call scene.spawn again after the next frame")),
+        },
+    );
+    api.add(
+        "scene.save",
+        spec(
+            "scene",
+            "Write entities (all, or `with` components) as a *.scene.json into a package folder (native dev); dry_run returns it",
+        )
+        .mutates()
+        .example(json!({"path": "core:/scenes/my_level.scene.json", "exclude": [], "dry_run": true})),
+        |app, p: SaveParams| {
+            let ap = parse_path(&p.path)?;
+            if !ap.path.ends_with(".scene.json") {
+                return Err(
+                    ApiError::invalid(format!("'{}' must end with .scene.json", p.path)).hint("e.g. core:/scenes/my_level.scene.json")
+                );
+            }
+            let scene = capture_scene(app, &p.with, &p.exclude)?;
+            let text = serde_json::to_string_pretty(&scene).map_err(|e| ApiError::internal(e.to_string()))? + "\n";
+            let count = scene.entities.len();
+            if p.dry_run {
+                return Ok(json!({"path": p.path, "entities": count, "written": false, "scene": scene}));
+            }
+            let loc = assets_mut(app)?.write_file(&p.path, text.as_bytes()).map_err(asset_err)?;
+            Ok(json!({"path": p.path, "entities": count, "written": true, "file": loc, "bytes": text.len()}))
+        },
+    );
+    api.add(
+        "scene.list",
+        spec("scene", "Scenes and prefabs available through the VFS (+ start scene, pending loads)"),
+        |app, p: ListParams| {
+            let a = assets_mut(app)?;
+            let files = a.vfs().list(&p.prefix);
+            let pick = |suffix: &str| -> Vec<Value> {
+                files
+                    .iter()
+                    .filter(|f| f.path.ends_with(suffix))
+                    .map(|f| json!({"path": f.path, "package": f.package, "overrides": f.shadows}))
+                    .collect()
+            };
+            let scenes = pick(".scene.json");
+            let prefabs = pick(".prefab.json");
+            let start = a.start_scene();
+            drop(a);
+            let pending: Vec<String> =
+                app.world.runtime::<PendingScenes>().map(|p| p.0.iter().map(|x| x.0.clone()).collect()).unwrap_or_default();
+            Ok(json!({"scenes": scenes, "prefabs": prefabs, "start_scene": start, "pending_loads": pending}))
+        },
+    );
+}
+
+/// Package-qualified path of a VFS path's provider (`"/x"` -> `"core:/x"`), if it resolves.
+pub fn canonical(assets: &Assets, path: &str) -> Option<String> {
+    let p = AssetPath::parse(path).ok()?;
+    assets.vfs().resolve(&p).ok().map(|r| r.canonical.to_string())
+}

@@ -1,0 +1,12 @@
+{
+  "format": "gv-scene/1",
+  "doc": "Default start scene: an origin marker, markers placed via the marker prefab, and a pair.",
+  "entities": [
+    { "name": "origin", "components": { "core.Transform2D": { "pos": [0.0, 0.0] } } },
+    { "prefab": "/prefabs/marker.prefab.json", "name": "left", "vars": { "x": -4.0, "y": 0.5 } },
+    { "prefab": "/prefabs/marker.prefab.json", "name": "right", "vars": { "x": 4.0, "y": 0.5 } },
+    { "prefab": "/prefabs/marker.prefab.json", "name": "top", "vars": { "y": 3.0 },
+      "components": { "core.Transform2D": { "rot": 0.25 } } },
+    { "prefab": "/prefabs/pair.prefab.json", "vars": { "label": "pair", "gap": 2.0 } }
+  ]
+}

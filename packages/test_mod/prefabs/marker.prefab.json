@@ -1,0 +1,8 @@
+{
+  "doc": "test_mod's marker (implicit override of /prefabs/marker.prefab.json): same vars plus 'tilt' (radians).",
+  "vars": { "x": 0.0, "y": 0.0, "label": "marker", "tilt": 0.1 },
+  "name": "{{label}}",
+  "components": {
+    "core.Transform2D": { "pos": ["{{x}}", "{{y}}"], "rot": "{{tilt}}" }
+  }
+}

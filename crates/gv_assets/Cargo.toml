@@ -1,16 +1,20 @@
 [package]
 name = "gv_assets"
-description = "Packages/mods, virtual file system, async IO + streaming, asset cache, cooked asset formats (meshes, 2D colliders, part manifests)."
+description = "Packages/mods, virtual file system, async IO + streaming, asset cache, cooked asset formats (meshes, 2D colliders, part manifests), GVPK archives, GLB import, scenes and prefabs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+build = "build.rs"
 
 [dependencies]
 gv_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+schemars.workspace = true
 log.workspace = true
 toml.workspace = true
-
 postcard.workspace = true
+# Deterministic sin/cos for prefab placement (`scene.spawn {at.rot}`): platform libm differs
+# between macOS and wasm (ARCHITECTURE §14). Already in the lockfile via rapier/glam.
+libm = "0.2.16"

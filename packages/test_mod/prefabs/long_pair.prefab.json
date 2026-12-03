@@ -1,0 +1,8 @@
+{
+  "doc": "test_mod's pair (explicit override of core:/prefabs/pair.prefab.json): default gap 5 m.",
+  "vars": { "label": "pair", "gap": 5.0 },
+  "entities": [
+    { "name": "{{label}}", "components": { "core.Transform2D": { "pos": [0.0, 0.0] } } },
+    { "prefab": "/prefabs/marker.prefab.json", "vars": { "x": "{{gap}}", "label": "{{label}}_end" } }
+  ]
+}

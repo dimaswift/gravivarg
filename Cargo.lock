@@ -509,8 +509,10 @@ name = "gv_assets"
 version = "0.1.0"
 dependencies = [
  "gv_core",
+ "libm",
  "log",
  "postcard",
+ "schemars",
  "serde",
  "serde_json",
  "toml",
