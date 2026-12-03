@@ -44,6 +44,10 @@ Unknown keys are rejected, with an error that names the key.
 
 **Version requirements** follow Cargo syntax: `*`, `=1.2.3`, `>1`, `>=1.2`, `<2`, `<=1.2.3`,
 `~1.2` and `^1.2`. A bare `1.2` means `^1.2`. A comma means AND, as in `>=1.0, <2`.
+Versions order by semver precedence: a pre-release sorts below its release (`0.2.0-dev <
+0.2.0`, so `>=0.2` and `^0.2` reject it) and `+build` is ignored. Unlike Cargo, a pre-release
+is not restricted to comparators naming its own triple: `>=0.1` and `*` accept `0.2.0-dev`, so a
+`-dev` engine still loads packages written for older engines.
 
 **Resolution** (`package::resolve`) is deterministic. It depends only on the root order and on
 the order in which packages are discovered (sorted by name inside each root). The steps are:
