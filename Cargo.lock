@@ -615,6 +615,7 @@ dependencies = [
  "gv_platform",
  "gv_render",
  "gv_script",
+ "libm",
  "log",
  "png",
  "schemars",

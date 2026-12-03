@@ -1,6 +1,7 @@
 //! `cargo xtask <command>`: the project's task runner (std only, no dependencies).
 //! `cargo xtask help` lists the commands; docs/systems/tooling.md explains them.
 mod bootstrap;
+mod packages;
 mod serve;
 mod sha256;
 mod tasks;
@@ -23,21 +24,26 @@ cargo xtask <command> [options]
   test [native|wasm|e2e|mcp|all]
                                native: cargo test --workspace
                                wasm:   cargo wtest for the cross-platform crates ($GV_WASM_CRATES)
-                               e2e:    gv-mcp bridge e2e + nogpu replay hashes (+ echo engine parity)
+                               e2e:    gv-mcp bridge e2e + echo engine native == wasm + gravivarg
+                                       nogpu hash: native twice == wasm under node
                                mcp:    scripted MCP agent session (tools/agent/mcp_e2e.py)
   web [--profile web-dev|web-size] [--release] [--serve] [--open] [--port N] [--smoke]
       [--package P (--bin B | --example E)] [--no-build] [--smoke-args \"k=v ...\"] [--expect TEXT]
       [--timeout S] [--dist DIR]
                                build wasm32-unknown-emscripten, assemble dist/web (web/index.html or a
-                               generated shell + .js/.wasm + packages/), optionally serve it (std HTTP
-                               server: MIME types, Range, no-store) or smoke-test it in headless Chrome
+                               generated shell + .js/.wasm + packages/ with the index.json the browser
+                               mounts; packages' src/ CAD sources are left out), optionally serve it
+                               (std HTTP server: MIME types, Range, no-store) or smoke-test it in
+                               headless Chrome. Screenshots / cooked-parts check on the assembled
+                               dist: node web/smoke.mjs [--scene=web/smoke/parts.scene.json]
   serve [--dir D] [--port N]   serve a directory (default dist/web) like `web --serve --no-build`
   cook [args...]               cargo run -p gv_cook -- args...
   golden [--update]            run golden tests (native + wasm); --update rewrites expected values
                                (GV_UPDATE_GOLDEN=1)
   mcp [--install]              build gv-mcp; --install copies a release build to tools/bin/gv-mcp
                                (used by .mcp.json when present)
-  ci                           check + test e2e + test mcp + web --smoke
+  ci                           check + test e2e + test mcp + web --smoke (nogpu hash in Chrome ==
+                               native, windowed start scene)
 
 Environment: GV_CHROME (Chrome binary), GV_WASM_CRATES (comma list for wasm tests),
 GV_SOKOL_SHDC (a local sokol-shdc to install instead of downloading).";

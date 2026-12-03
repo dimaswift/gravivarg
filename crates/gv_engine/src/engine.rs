@@ -144,13 +144,8 @@ impl Engine {
         if node && !gv_platform::web::mount_host_cwd() {
             log::warn!(target: "engine", "could not mount the host working directory; packages will be missing");
         }
+        // browser: build_app installs the HTTP fetch backend (packages/index.json)
         let mut app = crate::build_app(&cfg);
-        #[cfg(target_os = "emscripten")]
-        if !node && let Some(mut a) = app.world.runtime_mut::<gv_assets::Assets>() {
-            // Browser: packages are fetched relative to the page (dist/web/packages/…, index.json).
-            // Node keeps the synchronous std::fs backend over the NODEFS mount (same as native).
-            a.set_io_backend(gv_assets::io::web_fetch_backend(""));
-        }
         game(&mut app);
         match cfg.log.as_deref() {
             Some("off") => gv_core::log::set_echo(None),

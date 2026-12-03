@@ -12,12 +12,15 @@
 //!   (fast mode: ≤64 ticks + Frame) → exit checks → render (windowed/headless)
 //! ```
 //! Input is deterministic ([`input`]): platform events and `input.*` calls are queued and folded
-//! into the serialized `input.State` resource at the start of each tick (PreTick -1000).
+//! into the serialized `input.State` resource at the start of each tick (PreTick -1000); the
+//! mouse world position is the z = 0 point under the cursor through the active `render.Camera`
+//! ([`view`]).
 //!
 //! CONTRACT: [`EngineConfig`] (`package_roots`, `seed`, …; `Default`), [`build_app`], [`run`].
 pub mod config;
 pub mod engine;
 pub mod input;
+pub mod view;
 
 pub use config::{AudioMode, ConfigError, EngineConfig, RunMode, usage};
 pub use engine::{Engine, EngineCtl, EnginePlugin, Step, exit, run};
@@ -28,6 +31,18 @@ use gv_core::App;
 /// The App with every engine plugin, in dependency order. Games add their plugins after this.
 pub fn build_app(cfg: &EngineConfig) -> App {
     let mut app = App::new();
+    #[cfg(target_os = "emscripten")]
+    if !gv_platform::web::is_node() {
+        // Browser: packages are fetched over HTTP relative to the page (<root>/index.json, then
+        // the files; written by `cargo xtask web`). Installed before AssetsPlugin so the first
+        // mount already uses it. Node keeps the default sync std::fs backend over the NODEFS
+        // mount of the host working directory (same files and results as native).
+        app.world.insert_runtime(gv_assets::Assets::with_backend(
+            cfg.package_roots.clone(),
+            gv_assets::io::web_fetch_backend(""),
+            gv_assets::AssetsConfig::default(),
+        ));
+    }
     app.add_plugin(gv_assets::AssetsPlugin { roots: cfg.package_roots.clone() })
         .add_plugin(gv_persist::PersistPlugin::default())
         .add_plugin(InputPlugin)

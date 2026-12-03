@@ -1,6 +1,6 @@
 //! `cargo xtask web`: wasm32-unknown-emscripten build → `dist/web` → serve and/or smoke test.
 use crate::{
-    serve,
+    packages, serve,
     util::{self, Args, Fail},
 };
 use std::{
@@ -124,15 +124,29 @@ pub fn assemble(art: &Artifact, dist: &Path) -> Result<PathBuf, Fail> {
     let web = root.join("web");
     let own_shell = web.join("index.html").is_file() && name == "gravivarg";
     if web.is_dir() {
-        util::copy_dir(&web, &dist)?;
+        // the page shell and its assets; the smoke test (web/smoke.mjs + web/smoke/ fixtures) is
+        // test tooling and is not shipped
+        for e in std::fs::read_dir(&web)?.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with('.') || n == "smoke" || n == "smoke.mjs" {
+                continue;
+            }
+            if e.file_type()?.is_dir() {
+                util::copy_dir(&e.path(), &dist.join(&n))?;
+            } else {
+                std::fs::copy(e.path(), dist.join(&n))?;
+            }
+        }
     }
     if !own_shell {
         std::fs::write(dist.join("index.html"), fallback_shell(&name))?;
     }
     let js_bytes = std::fs::copy(&js, dist.join(format!("{name}.js")))?;
     let wasm_bytes = std::fs::copy(&wasm, dist.join(format!("{name}.wasm")))?;
-    let packages = root.join("packages");
-    let pkg_bytes = if packages.is_dir() { util::copy_dir(&packages, &dist.join("packages"))? } else { 0 };
+    // packages/ → dist/web/packages/ + index.json (the browser mounts it by fetching the index)
+    let pkg_root = root.join("packages");
+    let pkgs = if pkg_root.is_dir() { packages::copy_packages(&pkg_root, &dist.join("packages"))? } else { packages::Copied::default() };
+    let pkg_bytes = pkgs.bytes;
     let manifest = format!(
         "{{\n  \"artifact\": \"{name}\",\n  \"package\": \"{}\",\n  \"profile\": \"{}\",\n  \"shell\": \"{}\",\n  \"js_bytes\": {js_bytes},\n  \"wasm_bytes\": {wasm_bytes},\n  \"packages_bytes\": {pkg_bytes},\n  \"built_unix\": {}\n}}\n",
         art.package,
@@ -142,11 +156,15 @@ pub fn assemble(art: &Artifact, dist: &Path) -> Result<PathBuf, Fail> {
     );
     std::fs::write(dist.join("build.json"), manifest)?;
     eprintln!(
-        "{}: {name}.wasm {:.2} MB, {name}.js {:.0} KB, packages {:.2} MB, shell: {}",
+        "{}: {name}.wasm {:.2} MB, {name}.js {:.0} KB, packages {:.2} MB ({} packages, {} archives, {} files{}), shell: {}",
         dist.strip_prefix(&root).unwrap_or(&dist).display(),
         wasm_bytes as f64 / 1e6,
         js_bytes as f64 / 1e3,
         pkg_bytes as f64 / 1e6,
+        pkgs.packages,
+        pkgs.archives,
+        pkgs.files,
+        if pkgs.skipped.is_empty() { String::new() } else { format!("; source-only, not copied: {}", pkgs.skipped.join(", ")) },
         if own_shell { "web/index.html" } else { "generated" }
     );
     Ok(dist)

@@ -1,0 +1,14 @@
+{
+  "format": "gv-scene/1",
+  "doc": "Web smoke fixture (node web/smoke.mjs --scene=web/smoke/parts.scene.json): every cooked core part, drawn with its baked materials under the default light rig, seen by a slightly tilted perspective camera. Parts are in metres (the 32-tooth gear is 68 mm across). Test-only: cargo xtask web leaves web/smoke/ out of dist.",
+  "entities": [
+    { "name": "gear_z32", "components": { "core.Transform2D": { "pos": [-0.09, 0.03], "rot": 0.0 }, "render.Visual": { "mesh": "core:/meshes/spur_gear_z32.gvmesh" } } },
+    { "name": "gear_z20", "components": { "core.Transform2D": { "pos": [-0.038, 0.03], "rot": 0.157 }, "render.Visual": { "mesh": "core:/meshes/spur_gear.gvmesh" } } },
+    { "name": "gear_z12", "components": { "core.Transform2D": { "pos": [-0.006, 0.03], "rot": 0.0 }, "render.Visual": { "mesh": "core:/meshes/spur_gear_z12.gvmesh" } } },
+    { "name": "crank", "components": { "core.Transform2D": { "pos": [0.045, 0.035], "rot": 0.35 }, "render.Visual": { "mesh": "core:/meshes/crank_arm.gvmesh" } } },
+    { "name": "beam_11", "components": { "core.Transform2D": { "pos": [-0.035, -0.05], "rot": 0.0 }, "render.Visual": { "mesh": "core:/meshes/perforated_beam_11.gvmesh" } } },
+    { "name": "beam_7", "components": { "core.Transform2D": { "pos": [0.075, -0.012], "rot": 0.0 }, "render.Visual": { "mesh": "core:/meshes/perforated_beam.gvmesh" } } },
+    { "name": "beam_5", "components": { "core.Transform2D": { "pos": [0.08, -0.05], "rot": 0.0 }, "render.Visual": { "mesh": "core:/meshes/perforated_beam_5.gvmesh" } } },
+    { "name": "camera", "components": { "render.Camera": { "projection": { "perspective": { "fov_y": 0.6 } }, "position": [0.0, -0.08, 0.3], "target": [0.0, -0.005, 0.0], "near": 0.01, "far": 10.0 } } }
+  ]
+}

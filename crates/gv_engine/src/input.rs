@@ -10,9 +10,13 @@
 //!   mouse buttons are `"left" | "right" | "middle"` (as keys: `"mouse_left"`...).
 //! - A press and release before the same tick is kept as a tap: the key appears in `pressed`
 //!   and `released` but not in `keys`.
-//! - Mouse world position = view mapping (`ViewMap`) of the normalized screen position,
-//!   recomputed every tick. Default: orthographic, 10 m tall, centred on the origin; the
-//!   renderer can install the camera's mapping with [`set_view_map`].
+//! - Mouse world position = the point of the z = 0 plane under the cursor, recomputed every
+//!   tick from simulation state only: the active `render.Camera` (projection, follow, zoom; see
+//!   [`crate::view`]), the normalized screen position and the viewport size, which is folded
+//!   into `input.State` at the same tick boundary. Without an active camera: a fixed
+//!   orthographic view, 10 m tall, centred on the origin ([`OrthoView`]). [`set_view_map`]
+//!   installs a custom mapping.
+use crate::view;
 use gv_core::{ApiError, App, Deserialize, JsonSchema, Plugin, Resource, Serialize, Stage, World, json, spec};
 use gv_platform::{InputEvent, Key, MouseButton, TouchPhase};
 use serde_json::Value;
@@ -74,6 +78,11 @@ pub struct InputState {
     pub touches: Vec<TouchState>,
     /// Timed holds from `input.press {ticks}`: key → tick at which it is released.
     pub hold: BTreeMap<String, u64>,
+    /// Viewport size in pixels [width, height] (window framebuffer, offscreen or
+    /// --width/--height size) when this tick's world positions were computed; its aspect ratio
+    /// is part of the screen → world mapping.
+    #[serde(default)]
+    pub viewport: [f32; 2],
 }
 
 impl Resource for InputState {
@@ -138,12 +147,20 @@ impl InputQueue {
     }
 }
 
-/// Screen ↔ world mapping for the mouse (the renderer installs the camera's).
+/// Screen ↔ world mapping for the mouse. `to_world` runs inside `input.apply` and its result
+/// is simulation state: it must be a deterministic function of `world` (no interpolated or
+/// frame-time values, `libm` for transcendental functions) and its arguments.
 pub trait ViewMap {
     /// Normalized screen position (0..1, top-left origin) → world (m).
     fn to_world(&self, world: &World, screen: [f32; 2], viewport: [f32; 2]) -> [f32; 2];
-    /// World (m) → normalized screen position.
-    fn to_screen(&self, world: &World, pos: [f32; 2], viewport: [f32; 2]) -> [f32; 2];
+    /// World (m) → normalized screen position; None if the point cannot be seen (behind a
+    /// perspective camera).
+    fn to_screen(&self, world: &World, pos: [f32; 2], viewport: [f32; 2]) -> Option<[f32; 2]>;
+}
+
+/// Width / height of a viewport in pixels.
+fn aspect(vp: [f32; 2]) -> f32 {
+    vp[0].max(1.0) / vp[1].max(1.0)
 }
 
 /// Orthographic view: `height` metres tall, centred on `center`, aspect from the viewport.
@@ -161,17 +178,42 @@ impl Default for OrthoView {
 
 impl ViewMap for OrthoView {
     fn to_world(&self, _: &World, s: [f32; 2], vp: [f32; 2]) -> [f32; 2] {
-        let aspect = vp[0].max(1.0) / vp[1].max(1.0);
+        let aspect = aspect(vp);
         [self.center[0] + (s[0] - 0.5) * self.height * aspect, self.center[1] + (0.5 - s[1]) * self.height]
     }
-    fn to_screen(&self, _: &World, p: [f32; 2], vp: [f32; 2]) -> [f32; 2] {
-        let aspect = vp[0].max(1.0) / vp[1].max(1.0);
+    fn to_screen(&self, _: &World, p: [f32; 2], vp: [f32; 2]) -> Option<[f32; 2]> {
+        let aspect = aspect(vp);
         let h = self.height.max(1e-6);
-        [(p[0] - self.center[0]) / (h * aspect) + 0.5, 0.5 - (p[1] - self.center[1]) / h]
+        Some([(p[0] - self.center[0]) / (h * aspect) + 0.5, 0.5 - (p[1] - self.center[1]) / h])
     }
 }
 
-/// Runtime: the view mapping and viewport size (pixels) used for mouse world positions.
+/// The default mapping: through the active `render.Camera` exactly as it is rendered
+/// (perspective or ortho, `follow`, `zoom`, viewport aspect) onto the z = 0 plane; `fallback`
+/// when no camera is active. The renderer's automatic framing (no camera) depends on which
+/// meshes have loaded, so it is never used for input.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraView {
+    pub fallback: OrthoView,
+}
+
+impl ViewMap for CameraView {
+    fn to_world(&self, world: &World, s: [f32; 2], vp: [f32; 2]) -> [f32; 2] {
+        match view::active_camera_view(world) {
+            Some((_, v)) => v.screen_to_plane(s, aspect(vp)),
+            None => self.fallback.to_world(world, s, vp),
+        }
+    }
+    fn to_screen(&self, world: &World, p: [f32; 2], vp: [f32; 2]) -> Option<[f32; 2]> {
+        match view::active_camera_view(world) {
+            Some((_, v)) => v.plane_to_screen(p, aspect(vp)),
+            None => self.fallback.to_screen(world, p, vp),
+        }
+    }
+}
+
+/// Runtime: the view mapping and the current viewport size (pixels). `input.apply` copies the
+/// viewport into `input.State.viewport` at each tick and maps positions with it.
 pub struct InputView {
     pub map: Box<dyn ViewMap>,
     pub viewport: [f32; 2],
@@ -179,7 +221,7 @@ pub struct InputView {
 
 impl Default for InputView {
     fn default() -> Self {
-        InputView { map: Box::new(OrthoView::default()), viewport: [1280.0, 720.0] }
+        InputView { map: Box::new(CameraView::default()), viewport: [1280.0, 720.0] }
     }
 }
 
@@ -202,7 +244,7 @@ struct Recorder {
     saved: BTreeMap<String, Recording>,
 }
 
-/// Install a custom screen ↔ world mapping (e.g. the render camera).
+/// Install a custom screen ↔ world mapping (the default is [`CameraView`]).
 pub fn set_view_map(app: &mut App, map: Box<dyn ViewMap>) {
     app.world.runtime_or_default::<InputView>().map = map;
 }
@@ -410,11 +452,13 @@ fn apply_system(app: &mut App) {
     }
     if !replaying {
         apply_events(&mut st, events, tick);
-        // world positions from the view mapping (camera may have moved)
+        // world positions from the view mapping (the camera may have moved): simulation state
+        // only — camera components and transforms as the previous tick left them
         if let Some(view) = app.world.runtime::<InputView>() {
-            st.mouse.pos = view.map.to_world(&app.world, st.mouse.screen, view.viewport);
+            st.viewport = view.viewport;
+            st.mouse.pos = view.map.to_world(&app.world, st.mouse.screen, st.viewport);
             for t in st.touches.iter_mut() {
-                t.pos = view.map.to_world(&app.world, t.screen, view.viewport);
+                t.pos = view.map.to_world(&app.world, t.screen, st.viewport);
             }
         }
     }
@@ -467,7 +511,9 @@ pub struct SetMouseParams {
     /// Normalized window position [x, y] (0..1, origin top-left).
     #[serde(default)]
     pub screen: Option<[f32; 2]>,
-    /// World position [x, y] in metres (converted through the current view).
+    /// World position [x, y] in metres on the z = 0 plane. Converted now to the screen
+    /// position where the active camera shows it; the cursor then stays at that screen spot.
+    /// Errors if the point is behind the camera or far outside the view.
     #[serde(default)]
     pub world: Option<[f32; 2]>,
     /// Buttons to hold from now on ("left" | "right" | "middle"); others are released.
@@ -531,9 +577,11 @@ fn register_api(app: &mut App) {
             let st = app.world.resource::<InputState>().clone();
             let rec = app.world.runtime::<Recorder>();
             let pending = app.world.runtime::<InputQueue>().map_or(0, |q| q.events.len());
+            let camera = view::active_camera_view(&app.world).map(|(e, _)| e);
             Ok(json!({
                 "state": st,
                 "pending": pending,
+                "camera": camera,
                 "recording": rec.as_ref().and_then(|r| r.recording.as_ref().map(|(n, r, _)| json!({"name": n, "ticks": r.ticks}))),
                 "replaying": rec.as_ref().and_then(|r| r.replay.as_ref().map(|(n, r, start, _)| json!({"name": n, "start_tick": start, "ticks": r.ticks}))),
                 "saved": rec.as_ref().map(|r| r.saved.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
@@ -613,7 +661,15 @@ fn register_api(app: &mut App) {
                     .world
                     .runtime::<InputView>()
                     .ok_or_else(|| ApiError::internal("InputView missing").hint("add gv_engine::InputPlugin"))?;
-                screen = Some(view.map.to_screen(&app.world, w, view.viewport));
+                let s = view.map.to_screen(&app.world, w, view.viewport).ok_or_else(|| {
+                    ApiError::invalid(format!("world point {w:?} is behind the active camera"))
+                        .hint("pick a point in front of the camera (input.state shows the camera; render.camera its pose)")
+                })?;
+                if s.iter().any(|x| !(-1.0..=2.0).contains(x)) {
+                    return Err(ApiError::invalid(format!("world point {w:?} is far outside the view (screen {s:?})"))
+                        .hint("screen positions must stay within -1..2; move the camera or pick a closer point"));
+                }
+                screen = Some(s);
             }
             let mut buttons = Vec::new();
             if let Some(bs) = &p.buttons {
@@ -777,7 +833,7 @@ mod tests {
         let v = OrthoView { center: [1.0, -2.0], height: 8.0 };
         let w = World::new();
         let p = v.to_world(&w, [0.25, 0.75], [1600.0, 900.0]);
-        let s = v.to_screen(&w, p, [1600.0, 900.0]);
+        let s = v.to_screen(&w, p, [1600.0, 900.0]).unwrap();
         assert!((s[0] - 0.25).abs() < 1e-6 && (s[1] - 0.75).abs() < 1e-6, "{s:?}");
         assert_eq!(v.to_world(&w, [0.5, 0.5], [10.0, 10.0]), [1.0, -2.0]);
     }
