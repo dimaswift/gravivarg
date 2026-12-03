@@ -10,7 +10,7 @@
 //! immediately, load scenes synchronously from the control plane and poll mtimes (hot reload).
 //! The browser has none of them, so mounting reads `<root>/index.json` asynchronously
 //! (see [`RootListing`]) and scenes load through the loading gate.
-use crate::decode::{AssetData, DecodeKind, decode_guarded};
+use crate::decode::{AssetData, DecodeKind};
 use gv_core::snapshot::fnv1a;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, fmt, path::Path};
@@ -356,7 +356,7 @@ mod pool {
                                 let r = fs_read(&req.location, req.range, req.expect_hash);
                                 let bytes_read = r.as_ref().map_or(0, Vec::len);
                                 let result = r.map(|bytes| match req.decode {
-                                    Some(kind) => IoPayload::Decoded(decode_guarded(kind, bytes)),
+                                    Some(kind) => IoPayload::Decoded(crate::decode::decode_guarded(kind, bytes)),
                                     None => IoPayload::Raw(bytes),
                                 });
                                 if done_tx.send(IoCompletion { id, result, bytes_read, stamp }).is_err() {
@@ -387,7 +387,7 @@ mod pool {
                 let bytes_read = r.as_ref().map_or(0, Vec::len);
                 let stamp = stamp_for(&req);
                 let result = r.map(|b| match req.decode {
-                    Some(k) => IoPayload::Decoded(decode_guarded(k, b)),
+                    Some(k) => IoPayload::Decoded(crate::decode::decode_guarded(k, b)),
                     None => IoPayload::Raw(b),
                 });
                 self.inline_done.push(IoCompletion { id, result, bytes_read, stamp });

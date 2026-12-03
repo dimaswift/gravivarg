@@ -221,7 +221,7 @@ fn add_primitive(j: &Value, bin: &[u8], prim: &Value, world: &Mat, out: &mut Bui
         Some(i) => accessor(j, bin, i)?.indices()?,
         None => (0..pos.len() as u32).collect(),
     };
-    if idx.len() % 3 != 0 {
+    if !idx.len().is_multiple_of(3) {
         return Err(format!("glb: triangle primitive has {} indices (not a multiple of 3)", idx.len()));
     }
     if let Some(bad) = idx.iter().find(|&&i| i as usize >= pos.len()) {
@@ -371,11 +371,11 @@ pub fn decode_glb(b: &[u8]) -> Result<MeshData, String> {
 /// padded to 4 bytes as the spec requires.
 pub fn encode_glb(gltf_json: &Value, bin: &[u8]) -> Vec<u8> {
     let mut js = serde_json::to_vec(gltf_json).expect("json");
-    while js.len() % 4 != 0 {
+    while !js.len().is_multiple_of(4) {
         js.push(b' ');
     }
     let mut bn = bin.to_vec();
-    while bn.len() % 4 != 0 {
+    while !bn.len().is_multiple_of(4) {
         bn.push(0);
     }
     let total = 12 + 8 + js.len() + if bn.is_empty() { 0 } else { 8 + bn.len() };

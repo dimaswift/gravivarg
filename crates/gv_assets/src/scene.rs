@@ -612,7 +612,8 @@ pub fn capture_scene(app: &App, with: &[String], exclude: &[String]) -> Result<S
             );
         }
     }
-    let ents: Vec<Entity> = if with.is_empty() { app.world.entities().collect() } else { app.world.query_names(&with_s, &[])? };
+    let mut ents: Vec<Entity> = if with.is_empty() { app.world.entities().collect() } else { app.world.query_names(&with_s, &[])? };
+    ents.sort(); // index order: saved files are stable and reload with the same relative order
     let mut comps: Vec<(Entity, Option<String>, Map<String, Value>)> = Vec::new();
     for &e in &ents {
         let name = app.world.get::<Name>(e).map(|n| n.0.clone());
