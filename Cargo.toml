@@ -66,6 +66,12 @@ debug = "line-tables-only"
 opt-level = 3
 debug = false
 
+# Screenshots: the PNG encoder (png's Writer and its deflate compressor) is generic code, so
+# it is compiled into gv_gfx at gv_gfx's opt-level, and at 0 it took ~85% of a 1280x720
+# render.screenshot in dev builds (docs/systems/render.md "Measured performance").
+[profile.dev.package.gv_gfx]
+opt-level = 2
+
 [profile.release]
 debug = "line-tables-only"
 

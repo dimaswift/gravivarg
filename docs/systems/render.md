@@ -331,6 +331,21 @@ The first frame takes about 7 ms in release, including pipeline creation, and ab
 debug build, including shader compilation. The cost of PNG encoding is reported separately as
 `screenshot_ms`.
 
+**Screenshots in dev builds.** The PNG encoder (png's `Writer` and its deflate compressor) is
+generic code, so it is compiled into gv_gfx at gv_gfx's opt-level, not with the dependencies'
+opt-level 3. At the dev default (0) it was ~85% of a `render.screenshot`, so the workspace
+`Cargo.toml` builds gv_gfx at opt-level 2 in dev (`[profile.dev.package.gv_gfx]`). Measured with
+`cargo run -p gv_gfx --example shot -- --bench 25` (dev build, showcase, 1280×720, medians, on a
+heavily loaded machine, so only the ratios matter):
+
+| dev build | whole `render.screenshot` | PNG encode (1011 KiB) | render + readback | base64 |
+|---|---|---|---|---|
+| gv_gfx at opt-level 0 (before) | 415-538 ms | 356-464 ms | 34-40 ms | 0.5-0.8 ms |
+| gv_gfx at opt-level 2 | 18-33 ms | 17-29 ms | 1.6-7.5 ms | 0.4-0.5 ms |
+
+PNG encoding (fast compression) is still most of a large screenshot; the readback and the
+base64 step are minor.
+
 ## Tests
 
 - **`cargo test -p gv_render`** (also `cargo wtest -p gv_render`) has 11 unit tests and 25
@@ -391,7 +406,7 @@ debug build, including shader compilation. The cost of PNG encoding is reported 
   - `--debug-flags '<json>'`
   - `--no-shadows`
   - `--msaa N`
-  - `--bench N`
+  - `--bench N` (render + readback, then the `render.screenshot` path: PNG, base64, whole request)
   - `--many N`
 
 ## Known limits

@@ -113,6 +113,40 @@ fn main() {
             s["stats"]["extract_ms"].as_f64().unwrap_or(0.0),
             s["renderer"]["draw_calls"]
         );
+        // the render.screenshot path (render + readback, PNG, base64; the whole request) at
+        // this size: medians of n
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let (mut png_ms, mut b64_ms, mut req_ms) = (Vec::new(), Vec::new(), Vec::new());
+        let mut png_len = 0;
+        for _ in 0..n {
+            let t = std::time::Instant::now();
+            let png = img.to_png().unwrap();
+            png_ms.push(ms(t));
+            png_len = png.len();
+            let t = std::time::Instant::now();
+            use base64::Engine;
+            std::hint::black_box(base64::engine::general_purpose::STANDARD.encode(&png));
+            b64_ms.push(ms(t));
+            app.update(0.0);
+            let req = json!({"jsonrpc": "2.0", "id": 1, "method": "render.screenshot", "params": {"width": width, "height": height}});
+            let t = std::time::Instant::now();
+            app.handle_json(&req.to_string());
+            gfx.fulfil_screenshots(&mut app);
+            let done = app.api.take_completed();
+            req_ms.push(ms(t));
+            assert!(done.len() == 1 && done[0].1.is_ok(), "screenshot failed: {:?}", done.first().map(|d| &d.1));
+        }
+        println!(
+            "{width}x{height} render.screenshot: {:.1} ms in all; PNG encode {:.1} ms ({} KiB), base64 {:.1} ms (n={n})",
+            median(req_ms),
+            median(png_ms),
+            png_len >> 10,
+            median(b64_ms)
+        );
     }
     if let Err(e) = img.save_png(std::path::Path::new(&out)) {
         eprintln!("shot: {e}");
