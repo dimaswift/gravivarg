@@ -12,12 +12,15 @@
 //!   (fast mode: ≤64 ticks + Frame) → exit checks → render (windowed/headless)
 //! ```
 //! Input is deterministic ([`input`]): platform events and `input.*` calls are queued and folded
-//! into the serialized `input.State` resource at the start of each tick (PreTick -1000).
+//! into the serialized `input.State` resource at the start of each tick (PreTick -1000); the
+//! mouse world position is the z = 0 point under the cursor through the active `render.Camera`
+//! ([`view`]).
 //!
 //! CONTRACT: [`EngineConfig`] (`package_roots`, `seed`, …; `Default`), [`build_app`], [`run`].
 pub mod config;
 pub mod engine;
 pub mod input;
+pub mod view;
 
 pub use config::{AudioMode, ConfigError, EngineConfig, RunMode, usage};
 pub use engine::{Engine, EngineCtl, EnginePlugin, Step, exit, run};

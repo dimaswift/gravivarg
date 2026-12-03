@@ -23,3 +23,6 @@ serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
 png.workspace = true
+# Deterministic tan for the mouse → world camera mapping (input.State is simulation state;
+# platform libm differs between native and wasm).
+libm = "0.2.16"

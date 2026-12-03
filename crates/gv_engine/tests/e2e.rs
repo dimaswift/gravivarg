@@ -4,9 +4,12 @@ use gv_core::{App, Component, Deserialize, JsonSchema, Plugin, Serialize, Stage,
 use gv_engine::{Engine, EngineConfig, InputState, RunMode, Step, exit};
 
 /// `--mode=nogpu --ticks=300` with [`TestGame`] and no input.
-const GOLDEN_RUN_HASH: &str = "4b9f833b3d5d9244";
+const GOLDEN_RUN_HASH: &str = "653ae2dec7bd5570";
 /// The scripted input session of `input_injection_record_and_replay`.
-const GOLDEN_INPUT_HASH: &str = "a206c6eebc412f65";
+const GOLDEN_INPUT_HASH: &str = "4df70d4867464429";
+/// The session of `camera_follow_input_record_and_replay` (mouse through a perspective camera
+/// that follows the mover: libm tan, native == wasm).
+const GOLDEN_CAMERA_INPUT_HASH: &str = "a1162e34dbb6eef0";
 
 /// Moves with the arrow keys, follows the mouse while the left button is held, counts jumps.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
@@ -272,4 +275,166 @@ fn missing_scene_loader_is_an_error_exit() {
     if e.app.api.info("scene.load").is_none() {
         assert_eq!(e.run_to_exit(), exit::LOADING);
     }
+}
+
+/// Spawn a `render.Camera` through the API (JSON by NAME, like an agent or a scene would).
+fn spawn_camera(app: &mut App, camera: Value) -> gv_core::Entity {
+    let r = call(app, "entity.spawn", json!({"name": "camera", "components": {"render.Camera": camera}}));
+    serde_json::from_value(r["entity"].clone()).unwrap_or_else(|e| panic!("entity.spawn reply {r}: {e}"))
+}
+
+/// The camera the renderer uses for the current state (alpha 1: no interpolation).
+fn rendered_camera(app: &mut App) -> gv_render::CameraFrame {
+    let paused = app.control.paused;
+    app.control.paused = true;
+    app.run_stage(Stage::Frame);
+    app.control.paused = paused;
+    app.world.runtime::<gv_render::RenderFrame>().expect("render.extract ran").camera
+}
+
+fn mouse(app: &App) -> InputState {
+    app.world.resource::<InputState>().clone()
+}
+
+#[test]
+fn mouse_world_position_is_the_plane_point_under_the_cursor() {
+    let mut e = engine(&[]);
+    let app = &mut e.app;
+    app.startup();
+    // no camera: the fixed 10 m orthographic fallback (centre of the screen = origin)
+    call(app, "input.set_mouse", json!({"screen": [0.5, 0.5]}));
+    app.tick();
+    assert_eq!(mouse(app).mouse.pos, [0.0, 0.0]);
+    assert_eq!(mouse(app).viewport, [1280.0, 720.0], "the viewport is folded into input.State");
+    assert_eq!(call(app, "input.state", json!({}))["camera"], Value::Null);
+
+    let cameras = [
+        json!({"projection": {"perspective": {"fov_y": 0.7}}, "position": [1.0, 2.0, 8.0], "target": [1.0, 2.0, 0.0]}),
+        json!({"projection": {"perspective": {"fov_y": 0.9}}, "position": [-2.0, -6.0, 5.0], "target": [0.5, 0.5, 0.0], "zoom": 1.5}),
+        json!({"projection": {"ortho": {"height": 6.0}}, "position": [3.0, 1.0, 20.0], "target": [3.0, 1.0, 0.0], "zoom": 2.0}),
+        json!({"projection": {"perspective": {"fov_y": 0.6}}, "position": [0.0, -1.0, 12.0], "target": [0.0, 0.0, 0.0], "follow": "@mover"}),
+    ];
+    let mover = app.world.find_by_name("mover")[0];
+    app.world.get_mut::<Transform2D>(mover).unwrap().pos = [2.5, -1.0];
+    for cam in cameras {
+        let cam = match cam["follow"].as_str() {
+            Some(_) => {
+                let mut c = cam.clone();
+                c["follow"] = json!(mover);
+                c
+            }
+            None => cam,
+        };
+        let c = spawn_camera(app, cam.clone());
+        assert_eq!(call(app, "input.state", json!({}))["camera"], json!(c));
+        let frame = rendered_camera(app);
+        for s in [[0.5f32, 0.5f32], [0.25, 0.75], [0.9, 0.1], [0.0, 1.0]] {
+            call(app, "input.set_mouse", json!({"screen": s}));
+            app.tick();
+            let p = mouse(app).mouse.pos;
+            // the renderer draws that plane point exactly under the cursor
+            let (px, _) = frame.project([p[0], p[1], 0.0].into(), 1280.0, 720.0).expect("in front of the camera");
+            let back = [px.x / 1280.0, px.y / 720.0];
+            assert!((back[0] - s[0]).abs() < 1e-4 && (back[1] - s[1]).abs() < 1e-4, "{cam}: screen {s:?} → {p:?} → {back:?}");
+        }
+        // world → screen → world through the same camera
+        let target = [frame.target.x + 0.3, frame.target.y - 0.2];
+        call(app, "input.set_mouse", json!({"world": target}));
+        app.tick();
+        let p = mouse(app).mouse.pos;
+        assert!((p[0] - target[0]).abs() < 1e-3 && (p[1] - target[1]).abs() < 1e-3, "{cam}: set_mouse world {target:?} → {p:?}");
+        call(app, "entity.despawn", json!({"entity": c}));
+    }
+
+    // a point behind a perspective camera cannot be pointed at
+    spawn_camera(app, json!({"projection": {"perspective": {"fov_y": 0.6}}, "position": [0.0, -10.0, 1.0], "target": [0.0, 10.0, 1.0]}));
+    let x = err(app, "input.set_mouse", json!({"world": [0.0, -20.0]}));
+    assert!(x.message.contains("behind"), "{x}");
+    // the highest-priority active camera wins
+    let top = spawn_camera(
+        app,
+        json!({"projection": {"ortho": {"height": 4.0}}, "position": [7.0, 7.0, 10.0], "target": [7.0, 7.0, 0.0], "priority": 5}),
+    );
+    spawn_camera(app, json!({"projection": {"ortho": {"height": 4.0}}, "priority": 9, "active": false}));
+    call(app, "input.set_mouse", json!({"screen": [0.5, 0.5]}));
+    app.tick();
+    assert_eq!(call(app, "input.state", json!({}))["camera"], json!(top));
+    assert_eq!(mouse(app).mouse.pos, [7.0, 7.0]);
+}
+
+/// Camera follows the mover; the mover chases the mouse world position (a feedback loop through
+/// the camera mapping), keys move it, touches are mapped too. Recorded and replayed.
+fn camera_session(app: &mut App) -> (String, Value) {
+    call(app, "input.record", json!({"action": "start", "name": "cam"}));
+    for t in 0..150u64 {
+        match t {
+            3 => {
+                call(app, "input.set_mouse", json!({"screen": [0.8, 0.3], "buttons": ["left"]}));
+            }
+            30 => {
+                call(app, "input.press", json!({"key": "left", "ticks": 40}));
+                gv_engine::input::queue(app, gv_engine::input::PendingInput::Touches(vec![(7, [0.2, 0.6], false)]));
+            }
+            60 => {
+                call(app, "input.set_mouse", json!({"screen": [0.1, 0.9]}));
+                gv_engine::input::set_viewport(app, 900.0, 900.0); // a resize: aspect 1
+            }
+            90 => {
+                // a world point next to the (moving) mover, converted through the camera now
+                let mover = app.world.find_by_name("mover")[0];
+                let p = app.world.get::<Transform2D>(mover).unwrap().pos;
+                call(app, "input.set_mouse", json!({"world": [p[0] - 1.0, p[1] + 0.5]}));
+                gv_engine::input::queue(app, gv_engine::input::PendingInput::Touches(vec![(7, [0.2, 0.6], true)]));
+            }
+            120 => {
+                call(app, "input.set_mouse", json!({"buttons": []}));
+            }
+            _ => {}
+        }
+        app.tick();
+    }
+    let rec = call(app, "input.record", json!({"action": "stop", "include": true}));
+    (app.state_hash_hex(), rec["recording"].clone())
+}
+
+#[test]
+fn camera_follow_input_record_and_replay() {
+    let mut e = engine(&[]);
+    let app = &mut e.app;
+    app.startup();
+    let mover = app.world.find_by_name("mover")[0];
+    spawn_camera(
+        app,
+        json!({"projection": {"perspective": {"fov_y": 0.8}}, "position": [0.0, -3.0, 9.0], "target": [0.0, 0.0, 0.0], "follow": mover, "zoom": 1.25}),
+    );
+    let s0 = app.snapshot().unwrap();
+    let (h1, rec) = camera_session(app);
+    let st = mouse(app);
+    assert_eq!(st.viewport, [900.0, 900.0]);
+    let pos = app.world.get::<Transform2D>(mover).unwrap().pos;
+    assert!(pos[0].abs() > 0.5 && pos.iter().all(|x| x.is_finite()), "the mover chased the mouse: {pos:?}");
+    assert!(rec["frames"].as_array().unwrap().len() > 100, "the followed camera moves: pos changes nearly every tick");
+
+    // same calls from the same snapshot (viewport back to 1280×720 as at the start)
+    app.restore(&s0).unwrap();
+    gv_engine::input::set_viewport(app, 1280.0, 720.0);
+    let (h2, _) = camera_session(app);
+    assert_eq!(h1, h2, "camera-mapped input is not deterministic");
+
+    // named replay, with a different window size: the recorded states win
+    app.restore(&s0).unwrap();
+    gv_engine::input::set_viewport(app, 333.0, 777.0);
+    call(app, "input.replay", json!({"name": "cam"}));
+    app.step(150);
+    assert_eq!(app.state_hash_hex(), h1, "named replay diverged");
+
+    // inline replay in a fresh engine
+    let mut f = engine(&[]);
+    f.app.startup();
+    f.app.restore(&s0).unwrap();
+    call(&mut f.app, "input.replay", json!({"recording": rec}));
+    f.app.step(150);
+    assert_eq!(f.app.state_hash_hex(), h1, "inline replay in a fresh app diverged");
+
+    assert_eq!(h1, GOLDEN_CAMERA_INPUT_HASH, "camera input session hash changed (native vs wasm drift?)");
 }

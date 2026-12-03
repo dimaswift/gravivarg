@@ -88,9 +88,9 @@ the hash, then shuts down the GPU and the audio device.
 
 | Name | Kind | Content |
 |---|---|---|
-| `input.State` | **resource** (serialized, hashed) | `keys` (held, sorted), `pressed` / `released` this tick, `mouse {pos (world m), screen (0..1, top-left), buttons, pressed, released, wheel, inside}`, `text`, `touches [{id, pos, screen}]`, `hold` (key → release tick for timed presses) |
+| `input.State` | **resource** (serialized, hashed) | `keys` (held, sorted), `pressed` / `released` this tick, `mouse {pos (world m), screen (0..1, top-left), buttons, pressed, released, wheel, inside}`, `text`, `touches [{id, pos, screen}]`, `hold` (key → release tick for timed presses), `viewport [w, h]` (pixels, as of this tick) |
 | `InputQueue` | runtime | Pending events in arrival order. Mouse moves coalesce; at most 4096 events are kept. |
-| `InputView` | runtime | `ViewMap` (screen → world) plus the viewport. The default is `OrthoView {center 0,0, height 10 m}`. The renderer installs the camera mapping with `input::set_view_map`. |
+| `InputView` | runtime | `ViewMap` (screen ↔ world) plus the current viewport (window framebuffer, offscreen or `--width`/`--height` size; `Resized` events update it). The default map is `CameraView` (below); `input::set_view_map` installs another. |
 | `Recorder` | runtime | Recordings by name, the active recording and the active replay. |
 
 Platform `InputEvent`s (`queue_platform_event`) and `input.*` calls (`queue`) only append to
@@ -101,9 +101,37 @@ system of the tick:
 2. Otherwise it folds the queued events into `input.State` in order. A press and release before
    the same tick is a **tap**: the key appears in `pressed` and `released` but not in `keys`.
    Timed holds expire.
-3. It recomputes world positions from the screen positions through the view map, because the
-   camera may have moved.
+3. It copies the viewport into `input.State.viewport` and recomputes world positions from the
+   screen positions through the view map, because the camera may have moved.
 4. It appends the resulting state to the active recording, if it changed.
+
+### Mouse → world (`CameraView`, `gv_engine::view`)
+
+`mouse.pos` (and each touch `pos`) is the point of the **z = 0 plane** (the physics plane) under
+the cursor, as the active camera shows it:
+
+- **Camera:** the active `render.Camera` with the highest `priority` (ties: first in storage
+  order), the rule gv_render uses. `follow` shifts `position` and `target` by the followed
+  entity's `core.Transform2D` position; `zoom` divides the ortho `height` or moves a perspective
+  eye toward the target; `fov_y` is clamped to 0.01..3 like the renderer.
+- **Perspective:** the ray from the eye through the cursor, intersected with z = 0. A ray that
+  never meets the plane in front of the eye (cursor above the horizon) is cut at `far` metres
+  and dropped onto the plane. **Ortho:** the parallel projection line through the cursor.
+- **Aspect** = `input.State.viewport` width / height.
+- **No active camera:** a fixed orthographic view, 10 m tall, centred on the origin
+  (`OrthoView`). The renderer's automatic framing (no camera) depends on which meshes have
+  loaded, so input never uses it: scenes that use the mouse should have a camera.
+- **Determinism:** the mapping is simulation code. Its inputs are simulation state only — the
+  camera component and the followed entity's transform as the previous tick left them (never the
+  interpolated pose the renderer draws), the screen position and the viewport, both in
+  `input.State`. The math is plain `f32` in a fixed order (no glam/SIMD, no FMA) with
+  `libm::tanf`, so native and wasm give bit-identical positions; recordings store the computed
+  positions and replays install them verbatim.
+- `input.set_mouse {world}` converts with the inverse mapping (`plane_to_screen`) at call time;
+  a point behind a perspective camera or far outside the view (screen outside -1..2) is an
+  error with a hint. `input.state` reports the camera entity used (`camera`, null without one).
+- The math is checked against gv_render's own projection (`CameraFrame::project`, glam): the
+  rendered point is under the cursor within 1e-4 of the screen.
 
 Simulation code reads only `input.State`, with helpers `held(k)`, `just_pressed(k)` and
 `axis(neg, pos)`.
@@ -116,10 +144,10 @@ keys they are written `"mouse_left"` and so on.
 
 | Method | Flags | Params | Notes |
 |---|---|---|---|
-| `input.state` | | – | `{state, recording, replaying}` |
+| `input.state` | | – | `{state, pending, camera, recording, replaying, saved}`; `camera` = the entity whose view maps the mouse (null: the 10 m ortho fallback) |
 | `input.press` | mutates | `key`, `ticks?` (1..100000) | Applied at the next tick. With `ticks`, the key releases itself after exactly N ticks. |
 | `input.release` | mutates | `key` or `all: true` | |
-| `input.set_mouse` | mutates | at most one of `screen [0..1]` / `world [m]`, plus `buttons?` and `wheel?` | At least one field is required. `buttons` replaces the set of held buttons. |
+| `input.set_mouse` | mutates | at most one of `screen [0..1]` / `world [m]`, plus `buttons?` and `wheel?` | At least one field is required. `buttons` replaces the set of held buttons. `world` is converted through the active camera now; behind the camera / far off-screen is an error. |
 | `input.record` | | `action: start\|stop`, `name?` (default `last`), `include?` | `stop` saves the recording under its name and returns `{saved: {name, start_tick, ticks, frames}, recording}`. `recording` is the full object if `include` is set, else null. Recordings are runtime data: they outlive `restore` but are not part of snapshots. |
 | `input.replay` | mutates | `name` or `recording` (inline object), or `stop: true` | Starts at the next tick and returns `end_tick`. Live input is refused while a replay runs. |
 | `engine.mode` | | – | `{mode, platform, gpu, fast, ticks_target, tick, paused, timescale, loading, window, audio, args}` |
@@ -152,18 +180,23 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
   states verbatim (world positions included).
   - `input_injection_record_and_replay` checks that an API-driven session gives the same hash
     when re-run from a snapshot, when replayed by name, and when replayed inline in a fresh
-    engine.
-  - Golden `GOLDEN_INPUT_HASH = 4a928fd28cafa8ab`.
+    engine. Golden `GOLDEN_INPUT_HASH = 4df70d4867464429`.
+  - `camera_follow_input_record_and_replay` does the same with the mouse mapped through a
+    perspective camera that follows the entity the mouse drives (a feedback loop through the
+    mapping), a touch, a timed key, a viewport change mid-session and `set_mouse {world}`; the
+    named replay runs with a different viewport and still matches. Golden
+    `GOLDEN_CAMERA_INPUT_HASH = a1162e34dbb6eef0`.
 - **Fast mode** ticks with the fixed `dt` only. The batch size and the control pump between
   batches do not change results.
-  - Golden `GOLDEN_RUN_HASH = 0f786b1751d770c2` (nogpu, 300 ticks, seed 42).
-  - Both golden hashes are identical natively and under wasm/node.
+  - Golden `GOLDEN_RUN_HASH = 653ae2dec7bd5570` (nogpu, 300 ticks, seed 42).
+  - All three golden hashes are identical natively and under wasm/node
+    (`cargo wtest -p gv_engine`).
 - **Real-time mode** turns `real_dt` into a whole number of fixed ticks through the accumulator.
   Wall time changes *when* ticks happen, never what a tick computes.
 - **Loading gate:** no tick runs while `Priority::Critical` assets are pending, so IO timing
   cannot change results.
 - **Sandbox:** `gravivarg --mode=nogpu --ticks=600 --print-hash` gives
-  `{"tick":600,"hash":"dd49699bb1a7f796"}` natively, under node, and in Chrome (packages
+  `{"tick":600,"hash":"945e57fe0fd2f312"}` natively, under node, and in Chrome (packages
   fetched over HTTP).
 
 ## Web shell (`web/`)
@@ -210,7 +243,7 @@ that cooked meshes load over HTTP and render with WebGL2. `cargo xtask web` does
 cargo xtask web                                                          # build + dist/web
 node web/smoke.mjs                                                       # windowed: start scene loaded
 node web/smoke.mjs --scene=web/smoke/parts.scene.json                    # cooked parts (screenshot)
-node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"dd49699bb1a7f796"'
+node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"945e57fe0fd2f312"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
 ```
@@ -233,7 +266,7 @@ All measurements are on an Apple Silicon Mac with debug builds.
 ## Tests
 
 ```
-cargo test  -p gv_engine     # 7 unit (config parsing/env/errors, input folding) + 8 e2e (tests/e2e.rs)
+cargo test  -p gv_engine     # 11 unit (config parsing/env/errors, input folding, camera projection) + 10 e2e (tests/e2e.rs)
 cargo wtest -p gv_engine     # same under node; same golden hashes
 ```
 
@@ -241,6 +274,10 @@ The e2e tests cover:
 
 - the nogpu golden run, where the seed must matter;
 - record and replay (named, inline, and in a fresh engine) with its golden hash;
+- the mouse world position through cameras (no camera, straight and tilted perspective with
+  zoom, ortho with zoom, `follow`): the plane point projects back under the cursor through the
+  renderer's camera; `set_mouse {world}` round trip; behind-camera error; camera priority;
+- record and replay through a following perspective camera with its golden hash;
 - a timed press held for exactly N ticks;
 - structured input errors;
 - `engine.quit` and `engine.mode`, including that `engine.quit` is control-only;
@@ -273,9 +310,14 @@ Manual checks:
   because the engine never started.
 - **Input coverage:** clipboard paste, dropped files and gamepads are not part of `input.State`
   yet. Touch covers positions only; there are no gestures.
-- **`input.set_mouse {world}`:** converts the position to a screen position with the view at
+- **`input.set_mouse {world}`:** converts the position to a screen position with the camera at
   call time. At the next tick the world position is recomputed from that screen position with
-  the view current then. So if the camera moves between the call and the tick, the cursor stays
-  at the same screen spot, not the same world spot.
+  the camera as the previous tick left it. So if the camera moves between the call and the
+  tick (a `follow` target moving), the cursor stays at the same screen spot, not the same world
+  spot.
+- **Mouse without a camera:** the 10 m orthographic fallback does not match the renderer's
+  automatic framing; give scenes that use the mouse a `render.Camera`.
+- **Mouse on the z = 0 plane only:** parts drawn at another depth (`render.Visual.z`) appear
+  shifted under a perspective camera; use `render.pick` for exact hits on meshes.
 - **Control link:** gv_control's `Hub` is pumped every frame and forwarded `--control` /
   `--control-token`, but the end-to-end agent session belongs to gv_control and gv-mcp.
