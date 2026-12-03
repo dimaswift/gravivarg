@@ -95,8 +95,17 @@ Shapes (externally tagged):
 Asset shapes are requested with `Priority::Critical`. While the asset loads, the body exists
 without a collider (`collider.status: "pending"`); a failed/missing asset gives
 `collider.status: "error"` with the message (also listed by `physics.stats.collider_errors`) and is
-retried every sync, so inserting the asset later heals it. Decoded `.gvcol` bytes are cached by
-(asset id, generation).
+looked up again every sync, so inserting the asset later (or fixing the file: gv_assets retries a
+failed file once its stamp changes, or on `assets.reload`) heals it. A failed asset is not
+"loading": it never holds the loading gate and is not re-read every frame. Decoded `.gvcol` bytes
+are cached by (asset id, generation).
+
+Package `.gvcol` files are preloaded at mount (gv_assets), and the `"physics"` prefetcher
+(`App::add_prefetch`) requests every asset shape before each gate check (engine frames,
+`engine.wait_ready`, before `sim.step`, after every tick of a batch, after restores). So a body
+spawned by the control plane or restored from a snapshot has its collider from its first tick;
+a body spawned inside a tick with a file nobody preloaded gets it from the next tick, and the
+batch ends at that tick for every driver.
 
 Changing `shape` rebuilds the collider; changing any other field updates it in place. Either way
 the body's mass properties are recomputed.
@@ -179,7 +188,7 @@ rapier steps with, plus the derived tolerances in metres).
 | Tick | 500 | `physics.step` | one step at `core.Time.dt`; contact/sensor signals; perf span `physics.step`, gauges `physics.bodies/colliders/joints/awake` |
 | Tick | 510 | `physics.writeback` | rapier → `core.Transform2D` (+ `physics.Velocity` if present) for non-fixed bodies |
 | PostRestore | 0 | `physics.post_restore` | reset runtime stats; warn if the world was rebuilt |
-| Frame | 0 | `physics.prefetch` | request every asset collider with `Priority::Critical` (no sim state touched) |
+| – | – | `"physics"` prefetcher | not a system: `App::add_prefetch` runs `prefetch_collider_assets` (every asset collider, `Priority::Critical`, no sim state touched) before every gate check |
 
 Scripts and game logic run before 490 (writes they make are applied the same tick); consumers
 of contact signals run after 500 (e.g. the script plugin in PostTick).
@@ -245,8 +254,8 @@ impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity with
   removed since the last step) is serialized, so a snapshot taken between an external write and
   the next tick continues identically.
 - Asset colliders: IO completion must not change the simulation. Assets are requested with
-  `Priority::Critical`; the engine's loading gate must hold ticks while
-  `Assets::sim_pending() > 0` (see Integration).
+  `Priority::Critical`; the loading gate holds ticks while `Assets::sim_pending() > 0`, and
+  batches end at a tick that started a load (see Integration). Failed assets never hold it.
 - Golden test: `tests/determinism.rs` runs a demo (box stack, motorized gear pair meshing through
   12 tapered teeth from asset colliders — one inserted as `Collider2D`, one as cooked `.gvcol`
   bytes —, motorized slider-crank (revolute+prismatic loop), elevator servoed past its prismatic
@@ -351,7 +360,7 @@ per tick, not for thousands. Snapshots are ≈ 1.3 KiB per body.
 
 | command | what |
 |---|---|
-| `cargo test -p gv_physics` | 28 API/behaviour tests (`tests/api.rs`) + 7 determinism tests (`tests/determinism.rs`) |
+| `cargo test -p gv_physics` | 28 API/behaviour tests (`tests/api.rs`) + 7 determinism tests (`tests/determinism.rs`) + 2 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting) |
 | `cargo wtest -p gv_physics` | the same under wasm32/node; the golden hash must match |
 | `cargo test -p gv_physics --test perf --release -- --ignored --nocapture` | perf numbers above |
 | `cargo test -p gravivarg --test showcase` | the start scene as a machine over 1200 ticks (see Showcase); native only |
@@ -373,7 +382,8 @@ rebuilds from components.
 - No z-slab filtering: `Collider2D.z_range` is ignored; use `layer`/`mask` to keep parts on
   different depth planes apart.
 - Asset hot reload: a replaced asset (new generation) does not rebuild existing colliders; change
-  the component (or respawn) to pick it up. Failed/pending assets are retried automatically.
+  the component (or respawn) to pick it up. Pending assets are picked up automatically; failed
+  ones once gv_assets retries them (file changed, `assets.reload`).
 - Queries are brute force (deterministic, always current) — no broad-phase acceleration yet.
 - Queries and read-only methods do not see component edits until the next sync (next tick or a
   mutating `physics.*` call).
@@ -390,8 +400,9 @@ rebuilds from components.
 
 ## Integration (other subsystems)
 
-- gv_engine: call `gv_physics::prefetch_collider_assets(&app.world)` right after loading a scene
-  (before the loading-gate check), and do not tick while `Assets::sim_pending() > 0`.
+- gv_engine: calls `app.prefetch()` (which runs `prefetch_collider_assets`) after loading a
+  scene and every frame before the loading-gate check, and does not tick while
+  `Assets::sim_pending() > 0`.
 - gv_render: draw the physics debug overlay from `physics.debug_shapes` (world-space circles and
   polylines, joint anchor lines), e.g. once per frame while the overlay is on.
 - gv_script: contact/sensor signals arrive at PostTick; scripts may call any `physics.*` method

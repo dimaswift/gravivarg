@@ -120,7 +120,7 @@ pub(crate) fn compile_entity_src(app: &mut App, vm: &mut ScriptVm, src: &str) ->
         Source::Ready(b, g) => (b, g),
         Source::Pending => {
             if diag(app).warned_pending.insert(src.to_string()) {
-                log::warn!(target: "script", "{src}: source still loading during a tick; its scripts wait (preload scripts before ticking: the loading gate keeps this deterministic)");
+                log::warn!(target: "script", "{src}: source not loaded yet (not in a package at mount?); its scripts start once it is: the loading gate ends the current batch at this tick, so every driver gives the same result");
             }
             return ChunkState::Pending;
         }
@@ -582,23 +582,25 @@ pub(crate) fn flush_outside_tick(app: &mut App, vm: &mut ScriptVm, before: usize
     n
 }
 
-/// Frame (and Startup): request every script source with Critical priority so the engine's
-/// loading gate holds ticks until they are ready (IO timing never changes results).
-pub(crate) fn prefetch_system(app: &mut App) {
-    let mut srcs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for (_, s) in app.world.store::<Script>().iter() {
-        if !srcs.contains(&s.src) {
-            srcs.insert(s.src.clone());
-        }
-    }
-    for m in &app.world.resource::<Mods>().mods {
-        srcs.insert(m.src.clone());
-    }
-    if srcs.is_empty() {
+/// The "script" prefetcher ([`App::add_prefetch`]): request every script source (entity
+/// scripts and mods) with Critical priority, so the loading gate holds ticks until they are
+/// ready (IO timing never changes results). Runs before API ticks, after every tick of a batch,
+/// after restores and in engine frames; nothing is re-read once loaded (or failed).
+pub(crate) fn prefetch(app: &App) {
+    let scripts = app.world.store::<Script>();
+    let mods = app.world.resource::<Mods>();
+    if scripts.is_empty() && mods.mods.is_empty() {
         return;
+    }
+    let mut srcs: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (_, s) in scripts.iter() {
+        srcs.insert(&s.src);
+    }
+    for m in &mods.mods {
+        srcs.insert(&m.src);
     }
     let Some(mut assets) = app.world.runtime_mut::<Assets>() else { return };
     for s in srcs {
-        let _ = assets.request(&s, Priority::Critical);
+        let _ = assets.request(s, Priority::Critical);
     }
 }

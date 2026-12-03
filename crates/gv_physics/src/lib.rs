@@ -13,7 +13,7 @@
 //! - Systems: `physics.sync` (Tick 490, ECS → rapier: create/update/remove, teleports, velocity
 //!   writes), `physics.step` (Tick 500, `core.Time.dt`, contact/sensor `core::Signal`s to both
 //!   entities), `physics.writeback` (Tick 510, `core.Transform2D` + `physics.Velocity`),
-//!   `physics.post_restore` (PostRestore), `physics.prefetch` (Frame: requests collider assets).
+//!   `physics.post_restore` (PostRestore); the "physics" prefetcher requests collider assets.
 //! - API (`physics.*`): raycast, query_point, query_aabb, apply_impulse, set_velocity,
 //!   set_gravity, settings, joint_motor, joint, contacts, body, stats, debug_shapes.
 //!
@@ -80,7 +80,8 @@ impl Plugin for PhysicsPlugin {
             app.world.runtime_or_default::<PhysicsRuntime>().last_writeback_ms = ms;
         });
         app.add_system(Stage::PostRestore, "physics.post_restore", 0, post_restore);
-        app.add_system(Stage::Frame, "physics.prefetch", 0, |app| prefetch_collider_assets(&app.world));
+        // Requested before every gate check (API ticks, each tick of a batch, engine frames).
+        app.add_prefetch("physics", |app| prefetch_collider_assets(&app.world));
 
         api::register(app);
         log::debug!(target: "physics", "PhysicsPlugin built (rapier2d {})", rapier2d::VERSION);
@@ -101,16 +102,24 @@ fn post_restore(app: &mut App) {
     }
 }
 
-/// Request every `{"asset": {...}}` collider shape with `Priority::Critical`, so the engine's
-/// loading gate holds ticks until they are ready. Runs in the Frame stage (no simulation state
-/// is touched); drivers may also call it right after spawning a scene, before the gate check.
+/// Request every `{"asset": {...}}` collider shape with `Priority::Critical`, so the loading
+/// gate holds ticks until they are ready (no simulation state is touched). Registered as the
+/// "physics" prefetcher ([`gv_core::App::add_prefetch`]): it runs before API ticks, after every
+/// tick of a batch, after restores and in engine frames. Loaded or failed assets are not re-read.
 pub fn prefetch_collider_assets(world: &gv_core::World) {
-    let Some(mut assets) = world.runtime_mut::<gv_assets::Assets>() else { return };
     let cols = world.store::<Collider>();
+    let mut paths: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for e in cols.entities() {
         if let Some(Collider { shape: Shape::Asset { path }, .. }) = cols.get(*e) {
-            // Errors (bad path) are reported by the sync system with entity context.
-            let _ = assets.request(path, gv_assets::Priority::Critical);
+            paths.insert(path);
         }
+    }
+    if paths.is_empty() {
+        return;
+    }
+    let Some(mut assets) = world.runtime_mut::<gv_assets::Assets>() else { return };
+    for path in paths {
+        // Errors (bad path) are reported by the sync system with entity context.
+        let _ = assets.request(path, gv_assets::Priority::Critical);
     }
 }

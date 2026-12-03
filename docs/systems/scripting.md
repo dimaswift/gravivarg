@@ -94,7 +94,7 @@ integral numbers are stored as integers; NaN/inf become null; functions/userdata
 | `script.list {src?, limit, offset}` | read | Scripted entities (paged), compiled scripts with their hooks/status/generation, mods. |
 | `script.errors {after?, limit, src?, entity?, clear}` | read | Recent errors with `seq` cursor, `kind`, `src`, `entity`/`package`, `hook`, `message` (`<src>:<line>: ...`), trimmed `traceback`, `hint`. |
 | `script.stats {reset}` | read | Per-(src, hook) calls/total/avg/max time, Lua memory and limit, kills, dropped signals, `float_parity` self-check. |
-| `script.load_mod {package, src}` | mutates, control_only | Compile a mod main script now (errors returned immediately); `on_load` runs next tick. |
+| `script.load_mod {package, src}` | mutates, control_only | Compile a mod main script now (errors returned immediately); `on_load` runs next tick. A source still loading (asynchronous IO) is not an error: the mod is registered (`script.Mods`, `loaded: false`), the reply says `pending: true` with no hooks, the loading gate holds ticks until the source arrives, and it compiles and runs `on_load` at the first tick after that (tick 0 at boot). |
 | `script.unload_mod {package}` | mutates, control_only | Drop a mod (its package env goes; package scripts recompile without its globals). |
 
 Script errors and kills are also logged (`log.tail {target: "script"}`).
@@ -103,8 +103,7 @@ Script errors and kills are also logged (`log.tail {target: "script"}`).
 
 | Stage | Order | System |
 | --- | --- | --- |
-| Startup | 0 | `script.prefetch`: request every script source (Priority::Critical) |
-| Frame | -1100 | `script.prefetch` (before `assets.poll` at -1000), so the loading gate holds ticks until sources are ready |
+| – | – | the `"script"` prefetcher (`App::add_prefetch`, not a system): requests every entity script and mod source (Priority::Critical) before every gate check: engine frames (after scene loads were applied), `engine.wait_ready`, before `sim.step`/`sim.step_until`, after every tick of a batch and after restores. A script spawned by a tick is therefore requested right after that tick, and the batch ends there if it is not loaded yet; package scripts are preloaded at mount, so that only happens for files created later. |
 | Tick | 100 | `script.tick`: hot-reload check, mods (`on_load`, `on_tick`), entities (`on_spawn`, `on_tick`) |
 | PostTick | 900 | `script.signals`: deliver this tick's `core.Signal`s (and those sent by handlers, up to `max_signal_rounds` rounds; the rest are dropped with a warning and counted in `script.stats`) |
 | PostRestore | 0 | `script.ensure_resources`: default `script.Settings`/`script.Mods` if a snapshot lacks them |
