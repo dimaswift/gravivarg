@@ -84,11 +84,24 @@ pub struct SimControl {
     /// Loading gates ([`App::add_loading_gate`]): while any reports pending work, API ticks
     /// (`sim.step`, `sim.step_until`) are refused and engine drivers hold real-time ticks.
     pub gates: Vec<LoadingGate>,
+    /// Prefetchers ([`App::add_prefetch`]): request what the current state references before
+    /// the gates are read, so the gates also cover work nobody has asked for yet.
+    pub prefetchers: Vec<Prefetcher>,
 }
 impl Default for SimControl {
     fn default() -> Self {
-        SimControl { paused: false, timescale: 1.0, accumulator: 0.0, max_ticks_per_update: 8, gates: Vec::new() }
+        SimControl { paused: false, timescale: 1.0, accumulator: 0.0, max_ticks_per_update: 8, gates: Vec::new(), prefetchers: Vec::new() }
     }
+}
+
+/// A named function that requests the simulation-critical assets the current state references
+/// (script sources, collider assets, ...) without touching simulation state. Run by
+/// [`App::prefetch`]: before API ticks, after restores, and by engine drivers before their gate
+/// check, so a control-plane mutation followed by `sim.step` is gated like a frame in between.
+#[derive(Clone, Copy, Debug)]
+pub struct Prefetcher {
+    pub name: &'static str,
+    pub run: fn(&crate::App),
 }
 
 /// A named source of simulation-critical work in flight (package mounting, critical asset

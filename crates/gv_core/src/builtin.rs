@@ -343,7 +343,10 @@ fn loading_json(app: &App) -> Value {
 }
 
 /// Refuse API ticks while a loading gate holds the simulation (see `App::add_loading_gate`).
+/// The prefetchers run first, so whatever the control plane just introduced (an entity with a
+/// script or collider asset, a restored world) is requested and gated before any tick.
 fn gate_open(app: &App, method: &str) -> Result<(), ApiError> {
+    app.prefetch();
     let loading = app.loading();
     if loading.is_empty() {
         return Ok(());
@@ -355,6 +358,16 @@ fn gate_open(app: &App, method: &str) -> Result<(), ApiError> {
     ))
     .hint("call engine.wait_ready (replies once loading is done), or retry after the next frame; sim.status shows `loading`")
     .with("loading", loading_json(app)))
+}
+
+/// `stopped` (null, "loading" or "panic") plus, for "loading", a hint on how to continue.
+fn stopped_fields(v: &mut Value, stopped: Option<crate::Stopped>) {
+    v["stopped"] = json!(stopped);
+    if stopped == Some(crate::Stopped::Loading) {
+        v["hint"] = json!(
+            "a tick started a simulation-critical load (see `loading`); the batch stopped there so the result does not depend on IO timing. Call engine.wait_ready, then step again for the remaining ticks"
+        );
+    }
 }
 
 fn status(app: &App, hash: bool) -> Value {
@@ -409,10 +422,13 @@ pub(crate) fn register(app: &mut App) {
     });
     api.add(
         "sim.step",
-        spec("sim", "Run N fixed ticks now (works while paused; refused while content loads). Stops early if a system panics")
-            .mutates()
-            .control_only()
-            .example(json!({"ticks": 60, "hash": true})),
+        spec(
+            "sim",
+            "Run N fixed ticks now (works while paused; refused while content loads). Stops early (`stopped`) on a panic or when a tick starts a critical load",
+        )
+        .mutates()
+        .control_only()
+        .example(json!({"ticks": 60, "hash": true})),
         |app, p: StepParams| {
             not_in_stage(app, "sim.step")?;
             gate_open(app, "sim.step")?;
@@ -420,10 +436,11 @@ pub(crate) fn register(app: &mut App) {
                 return Err(ApiError::invalid("ticks must be <= 100000 per call").hint("call sim.step repeatedly"));
             }
             let t0 = crate::perf::now();
-            let ran = app.step(p.ticks);
+            let (ran, stopped) = app.step_checked(p.ticks);
             let mut v = status(app, p.hash);
             v["ticks_run"] = json!(ran);
             v["wall_ms"] = json!(((crate::perf::now() - t0) * 1e5).round() / 100.0);
+            stopped_fields(&mut v, stopped);
             Ok(v)
         },
     );
@@ -438,15 +455,23 @@ pub(crate) fn register(app: &mut App) {
             gate_open(app, "sim.step_until")?;
             let start = app.world.tick;
             let mut met = eval_condition(app, &p.until)?;
+            let mut stopped = None;
             while !met && app.world.tick - start < p.max_ticks {
-                if app.step(1) == 0 || app.last_panic.is_some() {
+                let (ran, why) = app.step_checked(1);
+                if ran == 0 || app.last_panic.is_some() {
+                    stopped = why.or(Some(crate::Stopped::Panic));
                     break;
                 }
                 met = eval_condition(app, &p.until)?;
+                if !met && why.is_some() {
+                    stopped = why;
+                    break;
+                }
             }
             let mut v = status(app, false);
             v["met"] = json!(met);
             v["ticks_run"] = json!(app.world.tick - start);
+            stopped_fields(&mut v, stopped);
             if met {
                 v["value"] = app.world.get_json(p.until.entity, &p.until.component).ok().and_then(|c| c.pointer(&p.until.pointer).cloned()).unwrap_or(Value::Null);
             }

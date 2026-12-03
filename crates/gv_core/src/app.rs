@@ -16,6 +16,16 @@ use std::{cell::Cell, panic::AssertUnwindSafe};
 /// Control protocol identifier reported by `rpc.discover` and `engine.hello`.
 pub const PROTOCOL: &str = "gv-control/1";
 
+/// Why [`App::step_checked`] stopped before running every requested tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stopped {
+    /// A tick left simulation-critical work pending (a loading gate closed).
+    Loading,
+    /// A system panicked; the sim is paused.
+    Panic,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub enum Stage {
     /// Once, on the first update/tick (after all plugins are built).
@@ -229,7 +239,7 @@ impl App {
         }
     }
 
-    /// Advance exactly one fixed tick (ignores `paused`). This is what `sim.step` uses.
+    /// Advance exactly one fixed tick (ignores `paused` and the loading gates).
     pub fn tick(&mut self) {
         self.startup();
         let t0 = crate::perf::now();
@@ -243,22 +253,52 @@ impl App {
         self.perf.record_tick(crate::perf::now() - t0);
     }
 
-    /// Advance `n` ticks; stops early if a system panicked. Returns ticks executed.
+    /// Advance `n` ticks; stops early if a system panicked or a tick closed an open loading gate.
+    /// Returns ticks executed. See [`App::step_checked`].
     pub fn step(&mut self, n: u64) -> u64 {
+        self.step_checked(n).0
+    }
+
+    /// Advance up to `n` ticks and say why the batch stopped early, if it did:
+    /// - [`Stopped::Panic`]: a system panicked (the sim is paused, `last_panic` is set);
+    /// - [`Stopped::Loading`]: the loading gates were open before a tick and that tick left
+    ///   simulation-critical work pending (e.g. a script spawned an entity whose collider is not
+    ///   loaded). The rest of the batch would run without it, so how many ticks miss it would
+    ///   depend on how the caller batched its ticks; stopping makes every driver (one `sim.step`
+    ///   of N, N steps of 1, real-time frames) run the same ticks.
+    ///
+    /// When the gates already hold before a tick (a test driving the app on purpose while
+    /// content loads), that tick runs regardless; `sim.step` refuses that case up front.
+    pub fn step_checked(&mut self, n: u64) -> (u64, Option<Stopped>) {
         let mut done = 0;
         let panics_before = self.last_panic.clone();
+        if n > 0 {
+            self.prefetch();
+        }
+        let mut open = n > 0 && self.loading_total() == 0;
         while done < n {
             self.tick();
             done += 1;
             if self.last_panic != panics_before {
-                break;
+                return (done, Some(Stopped::Panic));
             }
+            // What this tick introduced (a spawned script or collider asset) is requested now,
+            // at the same tick boundary for every driver.
+            self.prefetch();
+            let pending = self.loading_total();
+            if open && pending > 0 {
+                return (done, Some(Stopped::Loading));
+            }
+            open = pending == 0;
         }
-        done
+        (done, None)
     }
 
     /// Real-time driver entry: accumulate `real_dt * timescale` and run 0..max fixed ticks,
-    /// then the `Frame` stage. Returns ticks executed.
+    /// then the `Frame` stage. Returns ticks executed. No tick runs while a loading gate holds
+    /// (prefetch + check before every tick, so a tick that starts a critical load ends the
+    /// batch); the accumulated time is dropped then, as after a hitch, so frame pacing never
+    /// decides how many ticks run without content.
     pub fn update(&mut self, real_dt: f64) -> u32 {
         self.startup();
         let mut ticks = 0;
@@ -266,6 +306,11 @@ impl App {
             let dt = self.world.resource::<Time>().dt as f64;
             self.control.accumulator += real_dt.max(0.0) * self.control.timescale;
             while self.control.accumulator >= dt && ticks < self.control.max_ticks_per_update && !self.control.paused {
+                self.prefetch();
+                if self.loading_total() > 0 {
+                    self.control.accumulator = 0.0;
+                    break;
+                }
                 self.tick();
                 self.control.accumulator -= dt;
                 ticks += 1;
@@ -291,12 +336,15 @@ impl App {
         self.world.to_postcard()
     }
 
-    /// Replace simulation state with a snapshot, then run `PostRestore` systems.
+    /// Replace simulation state with a snapshot, then run `PostRestore` systems and the
+    /// prefetchers, so the loading gates cover whatever the restored state references before
+    /// anything can tick it.
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), crate::ReflectError> {
         self.world.restore_postcard(bytes)?;
         crate::log::set_tick(self.world.tick);
         self.control.accumulator = 0.0;
         self.run_stage(Stage::PostRestore);
+        self.prefetch();
         Ok(())
     }
 
@@ -309,8 +357,9 @@ impl App {
 
     /// Register a loading gate: `pending(app)` counts simulation-critical work in flight. While
     /// any gate reports `> 0`, `sim.step` / `sim.step_until` refuse to tick (BAD_STATE with a
-    /// hint) and engine drivers hold real-time ticks, so results never depend on IO timing.
-    /// Re-registering a name replaces the previous gate.
+    /// hint), [`App::update`] and engine drivers hold real-time ticks, and a batch
+    /// ([`App::step_checked`]) ends at the tick that closed a gate, so results never depend on
+    /// IO timing or on how ticks were batched. Re-registering a name replaces the previous gate.
     pub fn add_loading_gate(&mut self, name: &'static str, pending: fn(&App) -> usize) {
         self.control.gates.retain(|g| g.name != name);
         self.control.gates.push(crate::LoadingGate { name, pending });
@@ -324,6 +373,23 @@ impl App {
     /// Total pending simulation-critical work over all gates (0 = ticks may run).
     pub fn loading_total(&self) -> usize {
         self.control.gates.iter().map(|g| (g.pending)(self)).sum()
+    }
+
+    /// Register a prefetcher (see [`crate::Prefetcher`]): `run(app)` requests the
+    /// simulation-critical assets the current state references, so the loading gates see them.
+    /// Re-registering a name replaces the previous one.
+    pub fn add_prefetch(&mut self, name: &'static str, run: fn(&App)) {
+        self.control.prefetchers.retain(|p| p.name != name);
+        self.control.prefetchers.push(crate::Prefetcher { name, run });
+    }
+
+    /// Run every prefetcher (registration order). Called before API ticks (`sim.step`,
+    /// `sim.step_until`), after every tick of [`App::step_checked`] / [`App::update`], after
+    /// [`App::restore`] and by engine drivers before their gate check.
+    pub fn prefetch(&self) {
+        for p in self.control.prefetchers.clone() {
+            (p.run)(self);
+        }
     }
 
     /// Re-seed the deterministic RNG.
