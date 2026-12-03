@@ -228,6 +228,23 @@ fn input_api_errors_are_structured() {
     err(app, "input.replay", json!({}));
 }
 
+/// agent-friction 7: `engine.mode.args` is readable by any client (Lua, logs, agents), so the
+/// bridge token never appears there, in any spelling.
+#[test]
+fn engine_mode_args_hide_the_control_token() {
+    let args: Vec<String> =
+        ["--mode=nogpu", "--control-token=s3cret-token", "--Control_Token", "s3cret-token", "--seed=3"].map(String::from).to_vec();
+    let cfg = EngineConfig::from_args_and_env(&args, &|_| None).unwrap();
+    assert_eq!(cfg.control.token.as_deref(), Some("s3cret-token"), "the hub still gets it");
+    let mut app = gv_engine::build_app(&cfg);
+    let m = call(&mut app, "engine.mode", json!({}));
+    let shown = m["args"].to_string();
+    assert!(!shown.contains("s3cret"), "{shown}");
+    assert_eq!(m["args"], json!(["--mode=nogpu", "--control-token=<redacted>", "--Control_Token", "<redacted>", "--seed=3"]));
+    let lua = call(&mut app, "script.eval", json!({"code": "return gv.call('engine.mode', {}).args[2]"}));
+    assert!(!lua.to_string().contains("s3cret"), "{lua}");
+}
+
 #[test]
 fn engine_quit_and_mode() {
     let mut e = engine(&[]);

@@ -21,6 +21,7 @@ that fixed it.
 | `cargo xtask help` described `test mcp` as the echo session only. | Help text names both sessions. |
 | CLAUDE.md listed `cargo xtask web` as "build + local server" (it only builds) and `cargo xtask cook` as the cook command (it prints usage). | CLAUDE.md and ARCHITECTURE §2 use `web --serve`, `cook check` / `cook cook`. |
 | ARCHITECTURE did not describe content boot, the IO backends per platform, the cook commands, node mode or the current test layers. | §1, §2, §11, §13, §15 and §16 updated against the code. |
+| #7: `engine.mode.args` echoed `--control-token=<token>`: gv-mcp redacted it, but any other client (a Lua script, a log) saw the secret. | `EngineConfig` keeps `args` with the token replaced by `<redacted>` (`--control-token=T`, `--control-token T` in any spelling, `token=` in a `--control` URL; gv_engine `config::redact_args`). Tests: `config::args_are_kept_without_the_token`, e2e `engine_mode_args_hide_the_control_token` (native and wasm). |
 
 ## Open: engine API (gv_core and plugins)
 
@@ -55,9 +56,8 @@ that fixed it.
    from `process.env` itself under node and saves to the host disk; see persistence.md.)
    Proposal: in gravivarg's web `main`, copy `GV_*` from `process.env` when running under node,
    as `crates/gv_control/examples/echo_engine.rs` already does for the control variables.
-7. **`engine.mode.args` echoes `--control-token=<token>`.** gv-mcp now redacts it, but any other
-   client (a Lua script, a log) sees the secret. Proposal: redact `--control-token=*` in
-   `EngineCtl.args` at startup (gv_engine).
+7. ~~**`engine.mode.args` echoes `--control-token=<token>`.**~~ Fixed (see the table above):
+   `EngineConfig` redacts the token in `args` at startup.
 8. ~~**No "content booted" signal.**~~ Fixed: loading gates (`App::add_loading_gate`;
    `"assets"`, `"boot"`) count from `Engine::new`, `sim.step`/`sim.step_until` are refused
    while any gate holds (BAD_STATE, hint `engine.wait_ready`), `engine.mode` shows

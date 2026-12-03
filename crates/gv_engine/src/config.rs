@@ -106,7 +106,8 @@ pub struct EngineConfig {
     /// `--hot-reload=on|off` (env `GV_HOT_RELOAD`): watch package files and reload edits. None =
     /// [`EngineConfig::hot_reload`]'s default (interactive native debug runs only).
     pub hot_reload: Option<bool>,
-    /// The arguments this config was parsed from.
+    /// The arguments this config was parsed from, with secrets redacted ([`redact_args`]): they
+    /// are shown to every client (`engine.mode.args`: Lua, logs, agents).
     pub args: Vec<String>,
 }
 
@@ -215,6 +216,69 @@ pub fn usage() -> String {
 
 fn bad(msg: impl Into<String>) -> ConfigError {
     ConfigError { message: msg.into(), help: false }
+}
+
+/// What replaces a secret in [`redact_args`].
+pub const REDACTED: &str = "<redacted>";
+
+/// `args` with the bridge token replaced by [`REDACTED`]: `--control-token=T` and
+/// `--control-token T` in any spelling the parser accepts (`--Control_Token`), and a `token=` in
+/// the query of a `--control` URL (the transport accepts one there). `EngineCtl.args` keeps the
+/// result, so `engine.mode` never shows the token to a Lua script, a log or an agent.
+pub fn redact_args(args: &[String]) -> Vec<String> {
+    let key_of = |a: &str| -> Option<String> {
+        let body = a.trim().strip_prefix("--")?;
+        Some(body.split('=').next().unwrap_or("").replace('_', "-").to_ascii_lowercase())
+    };
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        i += 1;
+        let Some(key) = key_of(a) else {
+            out.push(a.clone());
+            continue;
+        };
+        let (name, value) = match a.split_once('=') {
+            Some((n, v)) => (n.to_string(), Some(v.to_string())),
+            None => (a.clone(), None),
+        };
+        // `--k v`: the value is the next argument unless that is another option
+        let next_value = || args.get(i).filter(|n| !n.starts_with("--")).cloned();
+        match (key.as_str(), value) {
+            ("control-token", Some(_)) => out.push(format!("{name}={REDACTED}")),
+            ("control-token", None) => {
+                out.push(a.clone());
+                if next_value().is_some() {
+                    out.push(REDACTED.to_string());
+                    i += 1;
+                }
+            }
+            ("control", Some(v)) => out.push(format!("{name}={}", redact_url_token(&v))),
+            ("control", None) => {
+                out.push(a.clone());
+                if let Some(v) = next_value() {
+                    out.push(redact_url_token(&v));
+                    i += 1;
+                }
+            }
+            _ => out.push(a.clone()),
+        }
+    }
+    out
+}
+
+/// `ws://h:p/engine?x=1&token=T` → `ws://h:p/engine?x=1&token=<redacted>`.
+fn redact_url_token(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else { return url.to_string() };
+    let q: Vec<String> = query
+        .split('&')
+        .map(|kv| match kv.split_once('=') {
+            Some((k, _)) if k.eq_ignore_ascii_case("token") => format!("{k}={REDACTED}"),
+            _ => kv.to_string(),
+        })
+        .collect();
+    format!("{base}?{}", q.join("&"))
 }
 
 fn num<T: std::str::FromStr>(key: &str, v: &str) -> Result<T, ConfigError> {
@@ -385,7 +449,7 @@ impl EngineConfig {
             token: control_token.or_else(|| env_var("GV_CONTROL_TOKEN")),
             client_name: control_name.or_else(|| env_var("GV_CONTROL_NAME")).unwrap_or_else(default_client_name),
         };
-        cfg.args = args.to_vec();
+        cfg.args = redact_args(args);
         Ok(cfg)
     }
 
@@ -502,6 +566,38 @@ mod tests {
         assert_eq!(c.control.token.as_deref(), Some("t"));
         let c = EngineConfig::from_args_and_env(&["--control-name=arg".to_string()], &env).unwrap();
         assert_eq!(c.control.client_name, "arg", "arguments override the environment");
+    }
+
+    /// agent-friction 7: `engine.mode.args` (EngineCtl.args) never carries the bridge token, in
+    /// any spelling or position, while the control config still gets it.
+    #[test]
+    fn args_are_kept_without_the_token() {
+        let c = parse(&[
+            "--mode=nogpu",
+            "--control=ws://127.0.0.1:1/engine/e1?paused=1&token=s3cret",
+            "--Control_Token=s3cret",
+            "--control-token",
+            "s3cret",
+            "--seed=7",
+        ])
+        .unwrap();
+        assert_eq!(c.control.token.as_deref(), Some("s3cret"));
+        assert!(!c.args.iter().any(|a| a.contains("s3cret")), "{:?}", c.args);
+        assert_eq!(
+            c.args,
+            [
+                "--mode=nogpu",
+                "--control=ws://127.0.0.1:1/engine/e1?paused=1&token=<redacted>",
+                "--Control_Token=<redacted>",
+                "--control-token",
+                "<redacted>",
+                "--seed=7"
+            ]
+        );
+        let c = parse(&["--control", "ws://127.0.0.1:1/engine?token=s3cret", "--control-token", "--paused"]).unwrap_err();
+        assert!(c.message.contains("needs a value"), "{c}");
+        assert_eq!(redact_args(&["--control-token".into()]), ["--control-token"], "nothing to hide");
+        assert_eq!(redact_args(&["--scene=token=x".into(), "plain".into()]), ["--scene=token=x", "plain"]);
     }
 
     /// engine_tools-18: a bare --control means auto; an explicit URL beats auto in any order.
