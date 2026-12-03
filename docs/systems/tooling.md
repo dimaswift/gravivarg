@@ -280,6 +280,36 @@ The xtask commands do not touch simulation code. Determinism is checked by these
 - `golden`: expected hashes, natively and under node;
 - `test mcp`: replay from a snapshot, and native == wasm through the bridge.
 
+## Feature unification
+
+Cargo resolves the features of a shared dependency over the packages being built. `cargo build
+-p gravivarg -p gv-mcp` (and `cargo xtask test mcp`) resolves them over both trees, but `cargo run
+-p gravivarg` (what gv-mcp's `engine_launch` runs) over the engine's tree alone. Every dependency
+that gv-mcp's tree builds with more features (serde `rc`, memchr `std`, syn `full` and friends)
+then gets a different fingerprint, so the two commands rebuilt each other's whole engine (about
+2 minutes each way).
+
+The engine declares those features itself, so both commands resolve the same units:
+
+- `serde` with `rc` in the workspace `Cargo.toml`;
+- `memchr` (default features) and, as build-dependencies, `syn` 2 and 3 with the features the
+  proc-macros under gv-mcp enable, in `apps/gravivarg/Cargo.toml`. They are not used in code.
+
+Measured after a full build: `cargo build -p gravivarg -p gv-mcp` then `cargo build -p gravivarg`
+compiles nothing (0.14 s), and the combined build after that also compiles nothing (0.13 s).
+Before, the second command recompiled serde, syn, memchr and every engine crate (1 min 58 s).
+
+Check it after a dependency bump. Diff the unit graphs of the two invocations (each unit is a
+package, its features and its profile):
+
+```
+RUSTC_BOOTSTRAP=1 cargo build -p gravivarg --unit-graph -Z unstable-options > a.json
+RUSTC_BOOTSTRAP=1 cargo build -p gravivarg -p gv-mcp --unit-graph -Z unstable-options > b.json
+```
+
+A unit of the first that is missing from the second, with the same features, needs a declaration
+like the ones above.
+
 ## Measured performance
 
 - `cargo xtask help` takes 0.45 s, warm. Almost all of that is cargo's own startup.

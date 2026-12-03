@@ -26,7 +26,10 @@ gv_platform = { path = "crates/gv_platform" }
 sokol = { path = "third_party/sokol-rust" }
 
 # --- data / reflection (exact pins where formats matter) ---
-serde = { version = "1.0.229", features = ["derive"] }
+# `rc`: gv-mcp's rmcp enables it; declaring it here keeps `cargo run -p gravivarg` and
+# `cargo build -p gravivarg -p gv-mcp` on one feature set (see "Feature unification" in
+# apps/gravivarg/Cargo.toml).
+serde = { version = "1.0.229", features = ["derive", "rc"] }
 # float_roundtrip: parse floats exactly (the default parser can be off by one ulp), so JSON
 # round-trips of simulation state are bit-exact everywhere (snapshot.import, Lua vars).
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }

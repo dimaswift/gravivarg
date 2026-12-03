@@ -506,9 +506,12 @@ dependencies = [
  "gv_platform",
  "gv_render",
  "log",
+ "memchr",
  "schemars",
  "serde",
  "serde_json",
+ "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
