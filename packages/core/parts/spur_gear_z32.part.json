@@ -94,6 +94,7 @@
     "params": {
       "N": "32"
     },
+    "part_sha256": "088757f5c0e99e80f6d2dcc3221f19dc0a28554bb19795ff6b1abd26db1b80af",
     "quality": "standard",
     "solidcraft": "0.48.1",
     "variant": "spur_gear_z32",

@@ -90,6 +90,7 @@
     "params": {
       "n": "5"
     },
+    "part_sha256": "83f1830d55145f071553b71908c1e940ffc5b993a392984943773180a6778d98",
     "quality": "standard",
     "solidcraft": "0.48.1",
     "variant": "perforated_beam_5",

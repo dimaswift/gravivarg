@@ -5,8 +5,10 @@
 //! - `cli_key` = (design bytes, `[params]`, generated script incl. bodies + quality, SolidCraft
 //!   version) — names the cache entry `.gravivarg/cook-cache/<cli_key>/{model.glb,results.json}`.
 //! - `cook_hash` = (`cli_key`, [`crate::CONVERTER_VERSION`], converter settings from cook.toml).
-//!   A part is up to date when its `part.json` records the current `cook_hash` and the mesh /
-//!   collider files still have the recorded SHA-256.
+//! - `part_sha256` = the part.json itself (canonical JSON without this key): mass, COM,
+//!   inertia, anchors and the rest of `source`, so a hand edit of the generated file is caught.
+//!   A part is up to date when its `part.json` records the current `cook_hash`, matches its
+//!   `part_sha256` and the mesh / collider files still have the recorded SHA-256.
 use crate::cad::{self, CadData, SolidCraft};
 use crate::config::{CookToml, PartConfig};
 use crate::convert::{ConvertReport, ConvertSettings, convert};
@@ -151,6 +153,56 @@ pub fn read_part(path: &Path) -> Option<std::result::Result<PartDef, String>> {
 fn src_str<'a>(p: &'a PartDef, key: &str) -> Option<&'a str> {
     p.source.get(key).and_then(Value::as_str)
 }
+
+/// `source.part_sha256` of a parsed part.json: SHA-256 of its canonical JSON without that key.
+fn part_sha256_of(v: &Value) -> String {
+    let mut v = v.clone();
+    if let Some(src) = v.get_mut("source").and_then(Value::as_object_mut) {
+        src.remove("part_sha256");
+    }
+    json_hash(&v)
+}
+
+/// `p` with `source.part_sha256` recorded, hashed from the text it is written as (so the check
+/// reads back exactly what was hashed).
+pub fn with_part_sha256(p: &PartDef) -> PartDef {
+    let mut p = p.clone();
+    if let Some(src) = p.source.as_object_mut() {
+        src.remove("part_sha256");
+    }
+    let written: Value = serde_json::from_str(&part_json_text(&p)).unwrap_or(Value::Null);
+    let sha = part_sha256_of(&written);
+    if let Some(src) = p.source.as_object_mut() {
+        src.insert("part_sha256".into(), json!(sha));
+    }
+    p
+}
+
+/// Does a part.json's text still match its recorded `source.part_sha256`?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartIntegrity {
+    Ok,
+    /// Written before gv_cook recorded `part_sha256`.
+    Unrecorded,
+    /// Edited after the cook (or not JSON).
+    Edited,
+}
+
+pub fn part_integrity(text: &str) -> PartIntegrity {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return PartIntegrity::Edited };
+    match v.get("source").and_then(|s| s.get("part_sha256")).map(Value::as_str) {
+        None => PartIntegrity::Unrecorded,
+        Some(Some(sha)) if sha == part_sha256_of(&v) => PartIntegrity::Ok,
+        Some(_) => PartIntegrity::Edited,
+    }
+}
+
+/// `why` = how the edit shows ("it does not match its source.part_sha256").
+fn edited_part_message(part: &PartConfig, why: &str) -> String {
+    format!("{} was edited by hand ({why}); tuning (mass, density, material, anchors) belongs in the cook.toml", part.part_file().display())
+}
+const SHA_MISMATCH: &str = "it does not match its source.part_sha256";
+const LEGACY_MISMATCH: &str = "it records no source.part_sha256 and does not match its prefab";
 
 /// Do the cooked files match what `existing` records? Returns the problem, if any.
 pub fn verify_outputs(part: &PartConfig, existing: &PartDef) -> Option<String> {
@@ -384,16 +436,48 @@ fn cook_part(root: &Path, cli: &mut Cli, part: &PartConfig, opts: &Options) -> R
     }
     let key = cli_key(&design_sha, part, &bodies, &sc_version);
     let hash = cook_hash(&key, part);
+    let mut edited = None;
     if !(opts.force || opts.no_cache)
         && let Some(ex) = &existing
         && recorded("cook_hash").as_deref() == Some(hash.as_str())
         && verify_outputs(part, ex).is_none()
     {
-        // The prefab is derived from the part.json: (re)write it if it is missing or old.
-        write_if_changed(&part.prefab_file(), prefab_text(part, ex).as_bytes(), &mut out.files_written)?;
-        return Ok(out);
+        let text = std::fs::read_to_string(part.part_file()).unwrap_or_default();
+        let ex = match part_integrity(&text) {
+            PartIntegrity::Ok => Some(ex.clone()),
+            // cooked before part_sha256 existed: record it (no SolidCraft needed), but only for
+            // a file exactly as gv_cook writes it whose prefab (written by the same cook) agrees
+            PartIntegrity::Unrecorded
+                if part_json_text(ex) == text && std::fs::read_to_string(part.prefab_file()).ok() == Some(prefab_text(part, ex)) =>
+            {
+                let stamped = with_part_sha256(ex);
+                write_if_changed(&part.part_file(), part_json_text(&stamped).as_bytes(), &mut out.files_written)?;
+                Some(stamped)
+            }
+            PartIntegrity::Unrecorded => {
+                edited = Some(LEGACY_MISMATCH);
+                None
+            }
+            PartIntegrity::Edited => {
+                edited = Some(SHA_MISMATCH);
+                None
+            }
+        };
+        if let Some(ex) = ex {
+            // The prefab is derived from the part.json: (re)write it if it is missing or old.
+            write_if_changed(&part.prefab_file(), prefab_text(part, &ex).as_bytes(), &mut out.files_written)?;
+            return Ok(out);
+        }
+        // a hand-edited part.json is re-converted like a corrupted mesh
+        if let Some(why) = edited {
+            out.warnings.push(format!("{}; re-converting", edited_part_message(part, why)));
+        }
     }
-    let sc = cli.get()?;
+    let sc = cli.get().map_err(|e| match edited {
+        Some(why) => CookError::new(format!("{}, and re-converting needs solidcraft-cli: {}", edited_part_message(part, why), e.message))
+            .hint("restore the file (`git checkout` it) and put the change in the cook.toml, or install SolidCraft"),
+        None => e,
+    })?;
     let t0 = Instant::now();
     let (glb, results, ran) = run_cli(root, sc, part, &bodies, &key, opts.no_cache)?;
     out.cli = if ran { "ran" } else { "cached" };
@@ -403,6 +487,7 @@ fn cook_part(root: &Path, cli: &mut Cli, part: &PartConfig, opts: &Options) -> R
     let mut conv = convert(&glb, Some(&cad), &ConvertSettings::from_part(part, &bodies))?;
     let id = RunId { design_sha: &design_sha, bodies: &bodies, solidcraft: &sc_version, cli_key: &key, cook_hash: &hash };
     conv.part.source = source_json(part, &id, &cad, &conv);
+    conv.part = with_part_sha256(&conv.part);
     out.convert_seconds = t1.elapsed().as_secs_f64();
     write_if_changed(&part.mesh_file(), &conv.mesh_bytes, &mut out.files_written)?;
     if let Some(cb) = &conv.collider_bytes {
@@ -411,7 +496,7 @@ fn cook_part(root: &Path, cli: &mut Cli, part: &PartConfig, opts: &Options) -> R
     write_if_changed(&part.part_file(), part_json_text(&conv.part).as_bytes(), &mut out.files_written)?;
     write_if_changed(&part.prefab_file(), prefab_text(part, &conv.part).as_bytes(), &mut out.files_written)?;
     out.status = "cooked";
-    out.warnings = conv.report.warnings.clone();
+    out.warnings.extend(conv.report.warnings.iter().cloned());
     out.report = Some(conv.report);
     Ok(out)
 }
@@ -470,6 +555,17 @@ fn check_part(part: &PartConfig) -> (&'static str, Option<String>) {
         Some(Err(e)) => return ("invalid", Some(format!("{}: {e}", part.part_file().display()))),
         Some(Ok(p)) => p,
     };
+    let integrity = part_integrity(&std::fs::read_to_string(part.part_file()).unwrap_or_default());
+    if integrity == PartIntegrity::Edited {
+        return (
+            "invalid",
+            Some(format!(
+                "{}; restore it (`git checkout`) or run `gv_cook cook --only {} --force` (needs SolidCraft or the cook cache)",
+                edited_part_message(part, SHA_MISMATCH),
+                part.name
+            )),
+        );
+    }
     let design = match std::fs::read(&part.design) {
         Ok(d) => d,
         Err(e) => return ("invalid", Some(format!("design {}: {e}", part.design.display()))),
@@ -507,8 +603,17 @@ fn check_part(part: &PartConfig) -> (&'static str, Option<String>) {
         Ok(t) if t != prefab_text(part, &ex) => (
             "stale",
             Some(format!(
-                "{} does not match the part.json (edited by hand?); run `gv_cook cook --only {}`",
+                "{} does not match the part.json ({} edited by hand?); run `gv_cook cook --only {}`",
                 part.prefab_file().display(),
+                if integrity == PartIntegrity::Ok { "the prefab was" } else { "the prefab or the part.json was" },
+                part.name
+            )),
+        ),
+        Ok(_) if integrity == PartIntegrity::Unrecorded => (
+            "stale",
+            Some(format!(
+                "{} has no source.part_sha256 (cooked by an older gv_cook); run `gv_cook cook --only {}` (no SolidCraft needed)",
+                part.part_file().display(),
                 part.name
             )),
         ),

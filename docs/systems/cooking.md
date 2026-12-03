@@ -36,7 +36,7 @@ cargo run -p gv_cook -- inspect packages/core/colliders/spur_gear.gvcol --json
 | command | what it does |
 |---|---|
 | `[cook] [--package ID] [--only NAME] [--force] [--no-cache] [--json] [--root DIR] [--solidcraft CLI]` | The default command (no command, or options first). Cooks every `packages/<pkg>/src/parts/*.cook.toml`. Skips parts whose `part.json` records the current `cook_hash` and whose outputs still match their recorded SHA-256; their prefab is still (re)written if it is missing or differs (no SolidCraft needed). A failing part does not stop the others. Exit 1 if any part failed. `--json` prints a per-part report: status, timings, mesh/collider/mass reports and warnings. |
-| `check [--package ID] [--only NAME] [--json]` | Recomputes the hashes **without SolidCraft**, using the SolidCraft version recorded in each part.json. Then it verifies the output SHA-256, decodes each file and checks its asset paths. Then it compares the prefab with the one the part.json gives. Status per part is `ok`, `stale` (with the reason: design, params, settings or converter changed, or a prefab that does not match), `missing` (part.json or prefab) or `invalid`. It warns about orphan outputs (meshes, colliders, parts, prefabs) and about a different installed SolidCraft. Exit 1 unless all are ok. |
+| `check [--package ID] [--only NAME] [--json]` | Recomputes the hashes **without SolidCraft**, using the SolidCraft version recorded in each part.json. Then it verifies the output SHA-256, decodes each file and checks its asset paths. Then it compares the prefab with the one the part.json gives. Status per part is `ok`, `stale` (with the reason: design, params, settings or converter changed, a prefab that does not match, or a part.json without `part_sha256`), `missing` (part.json or prefab) or `invalid` (including a hand-edited part.json). It warns about orphan outputs (meshes, colliders, parts, prefabs) and about a different installed SolidCraft. Exit 1 unless all are ok. |
 | `inspect FILE [--json] [--png OUT] [--lod N] [--size PX]` | Prints stats for a `.gvmesh`, `.gvcol`, `.part.json` or `.glb`: triangles per LOD, aabb, submesh materials, convex parts, vertices, outer loops, holes (each with fitted centre and radius), area, z range, mass, COM, inertia and anchors. `--png` renders an image: for a part, a shaded front view with the collider outline (red) next to the convex parts in distinct colours with anchors (blue crosses). A grey cross marks the origin and the black bar is 10 mm. |
 
 `cargo test -p gv_cook` includes `committed_assets_are_up_to_date`, which runs `check` on the
@@ -77,9 +77,17 @@ SolidCraft works in mm with Z up. The engine uses metres, Y up and Z toward the 
 cook.toml overrides), `parameters` (every user parameter's resolved `{value, unit}`),
 `bodies`, `quality`, `solidcraft` (version), `converter`, `gv_cook`, `cli_key`, `cook_hash`,
 `mesh_sha256`, `collider_sha256`, `materials`, `material_params`, `mass_source`,
-`density_kg_m3`, `volume_m3` and `collider_layer`. `material_params` maps each material key
+`density_kg_m3`, `volume_m3`, `collider_layer` and `part_sha256`. `material_params` maps each material key
 the mesh uses to the glTF PBR factors of its SolidCraft appearance: `base_color` (linear RGBA),
 `metallic`, `roughness` and, when present, `emissive`. The renderer can build materials from it.
+
+The part.json is a generated file: **tune in the cook.toml** (`density`, `mass`, `material`,
+`[anchors.points]`), never in the part.json. `part_sha256` is the SHA-256 of the canonical
+part.json without that key, so it covers mass, COM, inertia, anchors and the rest of `source`.
+`check` reports a part.json that no longer matches it as `invalid`, and `cook` re-converts it
+(it needs SolidCraft or the cook cache for that) instead of copying the edited values into the
+prefab. A part.json written before `part_sha256` existed is `stale`; a plain `cook` records the
+hash offline when the file is exactly as gv_cook writes it and its prefab agrees with it.
 
 ### Part prefabs
 
@@ -334,6 +342,9 @@ The generated script does not use `inspect.measure`: it repeats the B-rep integr
 - **`tests/cook_real.rs`**:
   - `committed_assets_are_up_to_date`: `check` on the repo (including the prefabs); no
     SolidCraft needed.
+  - `hand_edited_part_json_is_caught`: an edited mass or anchor in a part.json is `invalid`,
+    an offline `cook` fails instead of writing it into the prefab, and a part.json without
+    `part_sha256` is adopted offline (byte-identical to a fresh cook) unless it was edited;
   - `prefabs_follow_part_json`: a deleted or hand-edited prefab is `missing` / `stale`, and
     `cook` rewrites it without SolidCraft.
   - `cook_real_part_with_solidcraft`: cooks a copy of the crank with the real CLI. It verifies
