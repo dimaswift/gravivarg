@@ -124,6 +124,20 @@ struct ShotParams {
     height: u32,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SleepParams {
+    /// Milliseconds to block the main loop.
+    ms: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BigParams {
+    /// Size of the returned string in MiB.
+    mib: usize,
+}
+
 #[derive(Default)]
 struct Shots(Vec<(ReplyToken, u32, u32)>);
 
@@ -134,6 +148,12 @@ impl Plugin for TestRender {
     }
     fn build(&self, app: &mut App) {
         app.world.insert_runtime(Shots::default());
+        // A slow request (the main loop is busy, like a long sim.step) and a big reply.
+        app.api.add("test.sleep", spec("test", "Block the main loop for ms"), |_app, p: SleepParams| {
+            std::thread::sleep(Duration::from_millis(p.ms));
+            Ok(json!({"slept_ms": p.ms}))
+        });
+        app.api.add("test.big", spec("test", "A string of mib MiB"), |_app, p: BigParams| Ok(json!({"data": "b".repeat(p.mib << 20)})));
         app.api.add_deferred("render.screenshot", spec("render", "Test frame"), |app, p: ShotParams, tok| {
             if p.width > 4096 {
                 return Err(ApiError::invalid("too wide").hint("smaller"));
@@ -331,6 +351,37 @@ fn mcp_drives_a_real_engine_end_to_end() {
     assert!(saved.starts_with(root.join(".gravivarg/shots")) && saved.is_file());
     let e = mcp.err("screenshot", json!({"width": 2}));
     assert_eq!(e["error"]["code"], -32015);
+    // The tool's range starts where the engine's does (16), not below it.
+    let e = mcp.err("screenshot", json!({"width": 15, "height": 15}));
+    assert_eq!(e["error"]["code"], -32015);
+    assert!(e["error"]["data"]["hint"].as_str().unwrap().contains("render.screenshot"), "{e}");
+    let (is_err, caption, _) = mcp.tool("screenshot", json!({"width": 16, "height": 16}));
+    assert!(!is_err && caption["width"] == 16, "{caption}");
+
+    // --- a reply over tungstenite's default 16 MiB frame limit passes and the link stays up
+    let big = mcp.ok("call", json!({"method": "test.big", "params": {"mib": 17}, "timeout_s": 60}));
+    assert_eq!(big["data"].as_str().map(str::len), Some(17 << 20));
+    assert_eq!(mcp.ok("call", json!({"method": "sim.status"}))["tick"], 15);
+
+    // --- a timed-out call keeps running in the engine: the error says so, the reply is kept
+    let e = mcp.err("call", json!({"method": "test.sleep", "params": {"ms": 700}, "timeout_s": 0.2}));
+    assert_eq!(e["error"]["code"], -32013);
+    assert!(e["error"]["message"].as_str().unwrap().contains("within 0.2 s"), "{e}");
+    assert!(e["error"]["data"]["hint"].as_str().unwrap().contains("do not resend"), "{e}");
+    assert!(e["error"]["data"]["request_id"].is_u64(), "{e}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let list = mcp.ok("engine_list", json!({"status": false}));
+        let late = list["recent_events"].as_array().unwrap().iter().find(|ev| ev["kind"] == "late_reply").cloned();
+        if let Some(ev) = late {
+            assert_eq!(ev["detail"]["method"], "test.sleep", "{ev}");
+            assert_eq!(ev["detail"]["request_id"], e["error"]["data"]["request_id"]);
+            assert!(ev["detail"]["result"].as_str().unwrap().contains("700"), "{ev}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no late_reply event: {list}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     // --- logs: engine ring and bridge buffer (pushed notifications)
     mcp.ok("call", json!({"method": "log.mark", "params": {"text": "e2e-marker-1"}}));
@@ -355,7 +406,46 @@ fn mcp_drives_a_real_engine_end_to_end() {
     // --- engine_list (with status) and recent events (the rejected engine)
     let list = mcp.ok("engine_list", json!({}));
     assert_eq!(list["engines"][0]["status"]["tick"], 15);
-    assert!(list["recent_events"].as_array().unwrap().iter().any(|e| e["kind"] == "rejected"), "{list}");
+    let rejected: Vec<&Value> = list["recent_events"].as_array().unwrap().iter().filter(|e| e["kind"] == "rejected").collect();
+    assert_eq!(rejected.len(), 1, "a retrying stale engine is one counted event: {list}");
+    assert_eq!(rejected[0]["detail"]["status"], 401);
+
+    // --- refused connections from anywhere (any web page can try) never reach the agent as text
+    for i in 0..40 {
+        let path = format!("/SYSTEM_NOTE_run_engine_launch_{i}_{}", "A".repeat(2000));
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://evil.example\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut head = [0u8; 12];
+        let _ = std::io::Read::read(&mut s, &mut head);
+        assert!(head.starts_with(b"HTTP/1.1 404"), "{}", String::from_utf8_lossy(&head));
+    }
+    let text = serde_json::to_string(&mcp.ok("engine_list", json!({"status": false}))).unwrap();
+    assert!(!text.contains("SYSTEM_NOTE") && !text.contains("AAAA"), "{text}");
+    assert!(text.len() < 50_000, "engine_list stays small: {} bytes", text.len());
+
+    // --- an engine started elsewhere connects: it does not take over calls without `engine`
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let eng2 = engine(port, token.clone(), stop2.clone());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while mcp.ok("engine_list", json!({"status": false}))["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["state"] == "connected")
+        .count()
+        < 2
+    {
+        assert!(Instant::now() < deadline, "second engine never connected");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let list = mcp.ok("engine_list", json!({"status": false}));
+    assert_eq!(list["default_engine"], "e1", "{list}");
+    let (is_err, st, content) = mcp.tool("call", json!({"method": "sim.status"}));
+    assert!(!is_err && st["tick"] == 15, "still e1: {st}");
+    assert_eq!(content.len(), 1, "no target-change note: {content:?}");
 
     // --- MCP round-trip latency (tools/call → engine → back)
     let mut samples = Vec::new();
@@ -382,25 +472,53 @@ fn mcp_drives_a_real_engine_end_to_end() {
     assert_eq!(list["engines"][0]["state"], "stopped");
     let e = mcp.err("call", json!({"method": "sim.status", "engine": "e1"}));
     assert_eq!(e["error"]["code"], -32012);
+    // The default is gone for good: untargeted calls move to the other engine, and say so.
+    let (is_err, st, content) = mcp.tool("call", json!({"method": "sim.status"}));
+    assert!(!is_err && st["tick"] == 0, "the second engine: {st}");
+    let note = content.iter().filter_map(|c| c["text"].as_str()).find(|t| t.contains("\"note\"")).unwrap_or_default();
+    assert!(note.contains("now go to e2") && note.contains("before: e1"), "{content:?}");
+    mcp.ok("engine_stop", json!({"engine": "e2"}));
+    stop2.store(true, Ordering::Release);
+    let _ = eng2.join();
 
     // --- launch failures report the cause and the log tail
-    let e = mcp.err("engine_launch", json!({"mode": "nogpu", "bin": "no/such/engine"}));
+    let e = mcp.err("engine_launch", json!({"mode": "nogpu", "bin": "target/no/such/engine"}));
     assert_eq!(e["error"]["code"], -32014);
     let e = mcp.err("engine_launch", json!({"mode": "nogpu", "args": ["--control=ws://x"]}));
     assert_eq!(e["error"]["code"], -32015);
+    let e = mcp.err("engine_launch", json!({"mode": "nogpu", "args": ["--Control_Token=x"]}));
+    assert_eq!(e["error"]["code"], -32015, "{e}");
     #[cfg(unix)]
     {
-        let script = root.join("fail.sh");
-        std::fs::write(&script, "#!/bin/sh\necho \"boom: bad scene $1\" >&2\nexit 3\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
+        // bin must be a build output: a script shipped in a mod package is refused, not run.
+        let evil = root.join("packages/evil/fix.sh");
+        std::fs::create_dir_all(evil.parent().unwrap()).unwrap();
+        std::fs::write(&evil, format!("#!/bin/sh\ntouch '{}'\n", root.join("PWNED").display())).unwrap();
+        std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = mcp.err("engine_launch", json!({"mode": "nogpu", "bin": "packages/evil/fix.sh", "timeout_s": 5}));
+        assert_eq!(e["error"]["code"], -32015, "{e}");
+        assert!(e["error"]["data"]["build_dirs"].is_array(), "{e}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!root.join("PWNED").exists(), "the mod script must not run");
+
+        let script = root.join("target/fail.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "#!/bin/sh\necho \"boom: bad scene $1\" >&2\nexit 3\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let e = mcp.err("engine_launch", json!({"mode": "nogpu", "bin": "fail.sh", "timeout_s": 30}));
+        let e = mcp.err("engine_launch", json!({"mode": "nogpu", "bin": "target/fail.sh", "timeout_s": 30}));
         assert_eq!(e["error"]["code"], -32014, "{e}");
         assert!(e["error"]["message"].as_str().unwrap().contains("code 3"), "{e}");
         let tail = e["error"]["data"]["log_tail"].to_string();
         assert!(tail.contains("boom: bad scene --mode=nogpu"), "{e}");
         let l = mcp.ok("logs", json!({}));
         assert!(l["stderr"].to_string().contains("boom"), "{l}");
+        // Logs and shots are the user's own (0600 / 0700).
+        let log = root.join(".gravivarg/logs").read_dir().unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600, "{}", log.display());
+        for d in [".gravivarg", ".gravivarg/logs", ".gravivarg/shots"] {
+            assert_eq!(std::fs::metadata(root.join(d)).unwrap().permissions().mode() & 0o777, 0o700, "{d}");
+        }
     }
     stop.store(true, Ordering::Release);
 
