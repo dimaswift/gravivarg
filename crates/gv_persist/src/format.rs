@@ -20,9 +20,12 @@ use serde::{Deserialize, Serialize};
 pub const SAVE_MAGIC: &[u8; 6] = b"GVSAVE";
 pub const SAVE_FORMAT: u16 = 1;
 pub const PREAMBLE_LEN: usize = 24;
-/// Sanity limits (a corrupt length must not make us allocate gigabytes).
+/// Sanity limits (a corrupt length must not make us allocate gigabytes). The writer enforces
+/// the same limits ([`SaveFile::try_encode`]), so every save it writes can be read back.
 pub const MAX_HEADER_LEN: usize = 1 << 20;
 pub const MAX_THUMBNAIL_LEN: usize = 4 << 20;
+/// Longest save label, in characters (keeps the header far below [`MAX_HEADER_LEN`]).
+pub const MAX_LABEL_LEN: usize = 1024;
 
 /// One package the save was made with.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -126,9 +129,28 @@ pub fn parse_header(b: &[u8]) -> Result<(Preamble, SaveHeader), FormatError> {
 }
 
 impl SaveFile {
-    pub fn encode(&self) -> Vec<u8> {
-        let header = serde_json::to_vec(&self.header).expect("header serializes");
+    /// Encode, refusing anything the reader would reject ([`MAX_HEADER_LEN`],
+    /// [`MAX_THUMBNAIL_LEN`]): a save that is written can always be loaded.
+    pub fn try_encode(&self) -> Result<Vec<u8>, FormatError> {
+        let header = serde_json::to_vec(&self.header).map_err(|e| FormatError(format!("save header does not serialize: {e}")))?;
         let thumb: &[u8] = self.thumbnail.as_deref().unwrap_or(&[]);
+        if header.len() > MAX_HEADER_LEN {
+            return Err(FormatError(format!("save header is {} bytes, the limit is {MAX_HEADER_LEN}", header.len())));
+        }
+        if thumb.len() > MAX_THUMBNAIL_LEN {
+            return Err(FormatError(format!("thumbnail is {} bytes, the limit is {MAX_THUMBNAIL_LEN}", thumb.len())));
+        }
+        Ok(self.encode_unchecked(header, thumb))
+    }
+
+    /// Encode without the size checks (tests that build corrupt files). Prefer
+    /// [`SaveFile::try_encode`].
+    pub fn encode(&self) -> Vec<u8> {
+        let header = serde_json::to_vec(&self.header).unwrap_or_default();
+        self.encode_unchecked(header, self.thumbnail.as_deref().unwrap_or(&[]))
+    }
+
+    fn encode_unchecked(&self, header: Vec<u8>, thumb: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(PREAMBLE_LEN + header.len() + thumb.len() + self.snapshot.len());
         out.extend(SAVE_MAGIC);
         out.extend(SAVE_FORMAT.to_le_bytes());
@@ -264,6 +286,15 @@ mod tests {
         bad[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(SaveFile::decode(&bad).unwrap_err().0.contains("out of range"));
         assert!(SaveFile::decode(b"GVSAVE").unwrap_err().0.contains("too short"));
+        // The writer refuses what the reader would refuse.
+        assert_eq!(s.try_encode().unwrap(), b);
+        let big_label = SaveFile { header: SaveHeader { label: "x".repeat(MAX_HEADER_LEN), ..s.header.clone() }, ..s.clone() };
+        assert!(big_label.try_encode().unwrap_err().0.contains("header"));
+        assert!(SaveFile::decode(&big_label.encode()).is_err(), "unchecked encode is unreadable");
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(MAX_THUMBNAIL_LEN + 1, 0);
+        let big_thumb = SaveFile { thumbnail: Some(png), ..s.clone() };
+        assert!(big_thumb.try_encode().unwrap_err().0.contains("thumbnail"));
         // Unknown header fields are ignored (forward compatible); missing optional ones default.
         let mut hv = serde_json::to_value(&s.header).unwrap();
         hv["future_field"] = serde_json::json!(1);

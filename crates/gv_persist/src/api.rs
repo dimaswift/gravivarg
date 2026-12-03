@@ -1,5 +1,5 @@
 //! `save.*` and `settings.*` API methods.
-use crate::{Persist, SaveRequest, format, mid_tick, persist};
+use crate::{Persist, SaveRequest, format, mid_tick, persist, queue_save};
 use gv_core::{ApiError, App, JsonSchema, api::spec, json};
 use serde::Deserialize;
 use serde_json::Value;
@@ -7,9 +7,10 @@ use serde_json::Value;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteParams {
-    /// Save slot name: 1-64 chars of A-Z a-z 0-9 _ - (replaces an existing save of that name).
+    /// Save slot name: 1-64 chars of A-Z a-z 0-9 _ - (replaces an existing save of that exact
+    /// name; a name differing from an existing save only in letter case is refused).
     pub name: String,
-    /// Free text shown in save.list (e.g. "before the bridge").
+    /// Free text shown in save.list (e.g. "before the bridge"), at most 1024 characters.
     #[serde(default)]
     pub label: String,
     /// Optional PNG thumbnail, base64 (max 4 MiB). Default: the renderer's latest capture, if any.
@@ -73,30 +74,35 @@ pub(crate) fn register(app: &mut App) {
     let api = &mut app.api;
     api.add(
         "save.write",
-        spec("save", "Save the game to a named slot (header + snapshot); inside a tick it is queued until the tick ends")
+        spec("save", "Save the game to a named slot (header + snapshot); inside a tick it is written at the end of that tick")
             .mutates()
             .example(json!({"name": "slot1", "label": "before the bridge"})),
         |app, p: WriteParams| {
             crate::validate_name(&p.name)?;
-            if p.name.starts_with("autosave") {
-                return Err(ApiError::invalid(format!("'{}' is reserved for autosaves", p.name)).hint("pick another name, or use save.autosave {\"now\": true}"));
+            if p.name.to_ascii_lowercase().starts_with("autosave") {
+                return Err(ApiError::invalid(format!("'{}' is reserved for autosaves", p.name))
+                    .hint("pick another name, or use save.autosave {\"now\": true}"));
             }
             let thumbnail = match &p.thumbnail {
                 None => None,
                 Some(b64) => {
-                    let png = format::base64_decode(b64).map_err(|e| ApiError::invalid(format!("thumbnail: {e}")).hint("pass a base64-encoded PNG"))?;
+                    let png = format::base64_decode(b64)
+                        .map_err(|e| ApiError::invalid(format!("thumbnail: {e}")).hint("pass a base64-encoded PNG"))?;
                     if !format::is_png(&png) || png.len() > format::MAX_THUMBNAIL_LEN {
-                        return Err(ApiError::invalid("thumbnail is not a PNG (or larger than 4 MiB)").hint("pass a base64-encoded PNG, e.g. from render.screenshot"));
+                        return Err(ApiError::invalid("thumbnail is not a PNG (or larger than 4 MiB)")
+                            .hint("pass a base64-encoded PNG, e.g. from render.screenshot"));
                     }
                     Some(png)
                 }
             };
             let req = SaveRequest { name: p.name.clone(), label: p.label, thumbnail, autosave: false };
             if mid_tick(app) {
-                let mut ps = persist(app)?;
-                ps.queued.retain(|q| q.name != req.name);
-                ps.queued.push(req);
-                return Ok(json!({"name": p.name, "queued": true, "note": "written by persist.frame after this tick (snapshots are taken between ticks)"}));
+                queue_save(app, req)?;
+                return Ok(json!({
+                    "name": p.name,
+                    "queued": true,
+                    "note": "written at the end of this tick (after PostTick, before the next tick): snapshots are taken between ticks"
+                }));
             }
             let s = crate::write_save(app, req)?;
             Ok(serde_json::to_value(s).unwrap_or(Value::Null))
@@ -112,13 +118,15 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "save.list",
-        spec("save", "Saves (newest first) with header info, plus storage backend and autosave policy"),
+        spec("save", "Saves (newest first) with header info, plus storage backend (persistent? flushed?) and autosave policy"),
         |app, _: NoParams| {
             let saves = crate::list_saves(app)?;
             let p = persist(app)?;
             Ok(json!({
                 "storage": p.storage_name(),
                 "location": p.storage_location(),
+                "persistent": p.storage.persistent(),
+                "flushed": p.storage.flushed(),
                 "saves": saves,
                 "queued": p.queued(),
                 "autosave": autosave_json(&p),
@@ -168,14 +176,9 @@ pub(crate) fn register(app: &mut App) {
             }
             let mut out = json!({});
             if p.now {
-                let req = SaveRequest {
-                    name: "autosave".into(),
-                    label: format!("autosave at tick {}", app.world.tick),
-                    thumbnail: None,
-                    autosave: true,
-                };
+                let req = SaveRequest { name: "autosave".into(), label: String::new(), thumbnail: None, autosave: true };
                 if mid_tick(app) {
-                    persist(app)?.queued.push(req);
+                    queue_save(app, req)?;
                     out["queued"] = json!(true);
                 } else {
                     out["written"] = serde_json::to_value(crate::write_save(app, req)?).unwrap_or(Value::Null);

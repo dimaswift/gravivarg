@@ -7,10 +7,12 @@
 //!   state comes back on failure) and warns about package differences; data of mods that are not
 //!   loaded survives as orphan columns and is written back by the next save.
 //! - Storage ([`storage`]): native directory (`$GV_DATA_DIR`, `.gravivarg/` in dev; atomic
-//!   temp + rename), browser IDBFS (`FS.syncfs`), in-memory (tests).
-//! - Snapshots are only taken between ticks: `save.write` called from a tick system and
-//!   autosaves are executed by the `persist.frame` system (Frame stage). `save.load` is
-//!   control-plane only (restoring mid-tick would tear the tick apart).
+//!   temp + rename; also wasm under node), browser IDBFS (`FS.syncfs` right after each write),
+//!   in-memory (tests).
+//! - Snapshots are only taken between ticks: `save.write` called from a tick system is deferred
+//!   to the end of that tick (`App::defer`, after PostTick); autosaves run in the `persist.frame`
+//!   system (Frame stage). `save.load` is control-plane only (restoring mid-tick would tear the
+//!   tick apart).
 //! - Settings: a JSON object in `settings.json` (non-simulation: volume, quality, key bindings).
 //!
 //! CONTRACT: [`PersistPlugin`] (fields may be added).
@@ -136,7 +138,8 @@ impl Persist {
     pub fn storage_location(&self) -> String {
         self.storage.location()
     }
-    /// Saves requested inside a tick, written by the next `persist.frame`.
+    /// Saves requested inside a tick, written at the end of that tick (or by the next
+    /// `persist.frame` while the browser storage is still loading).
     pub fn queued(&self) -> Vec<String> {
         self.queued.iter().map(|q| q.name.clone()).collect()
     }
@@ -161,7 +164,9 @@ fn storage_err(e: StorageError) -> ApiError {
     ApiError::internal(e.message).hint(e.hint)
 }
 
-/// Save names: 1-64 chars of `[A-Za-z0-9_-]`.
+/// Save names: 1-64 chars of `[A-Za-z0-9_-]`. Names that differ only in letter case are the
+/// same file on macOS and Windows, so a write that would replace another save's case variant is
+/// refused and loads need the exact name (every backend behaves the same).
 pub fn validate_name(name: &str) -> Result<(), ApiError> {
     let ok = !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if ok {
@@ -201,12 +206,86 @@ fn save_names(p: &Persist) -> Vec<String> {
         .collect()
 }
 
+/// An existing save whose name differs from `name` only in letter case.
+fn case_variant(p: &Persist, name: &str) -> Option<String> {
+    save_names(p).into_iter().find(|n| n != name && n.eq_ignore_ascii_case(name))
+}
+
 fn not_found(p: &Persist, name: &str) -> ApiError {
     let names = save_names(p);
+    if let Some(v) = names.iter().find(|n| n.eq_ignore_ascii_case(name)) {
+        return ApiError::not_found("save", format!("'{name}'"))
+            .with("similar", json!([v]))
+            .with("saves", json!(names))
+            .hint(format!("save names are matched exactly, including letter case: use \"{v}\""));
+    }
     ApiError::not_found("save", format!("'{name}'"))
         .with("similar", json!(gv_core::registry::similar(name, names.iter().map(String::as_str))))
         .with("saves", json!(names))
         .hint("save.list shows existing saves")
+}
+
+/// Everything about a request that can be checked before writing: name, label and thumbnail
+/// sizes (the reader's limits), and that it does not replace a save whose name differs only in
+/// case. `save.write` runs it when the request is made, also inside a tick.
+pub(crate) fn check_request(p: &mut Persist, req: &SaveRequest) -> Result<(), ApiError> {
+    validate_name(&req.name)?;
+    let n = req.label.chars().count();
+    if n > format::MAX_LABEL_LEN {
+        return Err(ApiError::invalid(format!("label is {n} characters, the limit is {}", format::MAX_LABEL_LEN))
+            .hint("labels are short captions for save lists; keep longer notes elsewhere (settings.set or a file)"));
+    }
+    if let Some(t) = &req.thumbnail
+        && (!format::is_png(t) || t.len() > format::MAX_THUMBNAIL_LEN)
+    {
+        return Err(ApiError::invalid(format!(
+            "thumbnail is not a PNG of at most {} bytes ({} bytes)",
+            format::MAX_THUMBNAIL_LEN,
+            t.len()
+        ))
+        .hint("pass a smaller PNG (e.g. a downscaled render.screenshot), or none"));
+    }
+    if p.storage.ready()
+        && let Some(v) = case_variant(p, &req.name)
+    {
+        return Err(ApiError::invalid(format!(
+            "save name '{}' differs from the existing save '{v}' only in letter case; on macOS and Windows they are the same file",
+            req.name
+        ))
+        .with("existing", json!(v))
+        .hint(format!("use \"{v}\" to replace that save, or a name that differs by more than letter case")));
+    }
+    Ok(())
+}
+
+/// Queue a save requested inside a tick and write it at the end of that tick ([`App::defer`]:
+/// after PostTick, before the next tick), so it holds exactly the state of that tick.
+pub(crate) fn queue_save(app: &mut App, req: SaveRequest) -> Result<(), ApiError> {
+    {
+        let mut p = persist(app)?;
+        check_request(&mut p, &req)?;
+        p.queued.retain(|q| q.name != req.name);
+        p.queued.push(req);
+    }
+    app.defer(write_queued);
+    Ok(())
+}
+
+/// Write the queued saves (deferred from a tick; also `persist.frame` while storage loads).
+fn write_queued(app: &mut App) {
+    let queued = {
+        let Some(mut p) = app.world.runtime_mut::<Persist>() else { return };
+        if !p.storage.ready() {
+            return; // browser storage still loading: persist.frame writes them once it is ready
+        }
+        std::mem::take(&mut p.queued)
+    };
+    for req in queued {
+        let name = req.name.clone();
+        if let Err(e) = write_save(app, req) {
+            log::error!(target: "persist", "queued save '{name}' failed: {e}");
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------ saving
@@ -224,16 +303,24 @@ pub struct SaveSummary {
     pub entities: u64,
     pub packages: Vec<PackageRef>,
     pub location: String,
+    /// The backend keeps data beyond this process / page (false: memory only).
+    pub persistent: bool,
+    /// The save is on durable storage now. False in the browser until IndexedDB has it (the sync
+    /// starts right away; `save.list` `flushed` turns true when it is done).
+    pub durable: bool,
     pub ms: f64,
 }
 
 /// Write a save now. Must run between ticks (control plane or the Frame stage); inside a tick
-/// use `save.write`, which queues it.
-pub fn write_save(app: &mut App, req: SaveRequest) -> Result<SaveSummary, ApiError> {
+/// use `save.write`, which defers it to the end of the tick.
+pub fn write_save(app: &mut App, mut req: SaveRequest) -> Result<SaveSummary, ApiError> {
     validate_name(&req.name)?;
     if mid_tick(app) {
         return Err(ApiError::bad_state("cannot snapshot inside a tick")
-            .hint("use save.write (it queues the save until the tick is over) or call between ticks"));
+            .hint("use save.write (it writes the save at the end of the tick) or call between ticks"));
+    }
+    if req.autosave && req.label.is_empty() {
+        req.label = format!("autosave at tick {}", app.world.tick);
     }
     let t0 = gv_core::perf::now();
     let snapshot = app.snapshot()?;
@@ -242,6 +329,7 @@ pub fn write_save(app: &mut App, req: SaveRequest) -> Result<SaveSummary, ApiErr
     let tick = app.world.tick;
     let mut p = persist(app)?;
     p.ensure_ready()?;
+    check_request(&mut p, &req)?;
     let thumbnail = req.thumbnail.clone().or_else(|| p.thumbnail.clone());
     let header = SaveHeader {
         engine_version: gv_core::ENGINE_VERSION.to_string(),
@@ -255,16 +343,35 @@ pub fn write_save(app: &mut App, req: SaveRequest) -> Result<SaveSummary, ApiErr
     };
     let snapshot_bytes = snapshot.len() as u64;
     let file = SaveFile { header: header.clone(), thumbnail, snapshot };
-    let bytes = file.encode();
+    // Checked against the reader's limits before anything is touched: a written save loads.
+    let bytes = file.try_encode().map_err(|e| {
+        ApiError::invalid(format!("save '{}' cannot be written: {e}", req.name)).hint("use a shorter label or a smaller thumbnail")
+    })?;
     if req.autosave {
-        // autosave-(k-2) -> autosave-(k-1), ..., autosave -> autosave-1
+        // Write the new autosave to a staging key first; only once it is there rotate
+        // autosave-(k-2) -> autosave-(k-1), ..., autosave -> autosave-1 and move it in. A failed
+        // write leaves the existing slots untouched.
+        let staging = format!("{}.new", key(&req.name));
+        if let Err(e) = p.storage.write(&staging, &bytes) {
+            p.stats.failures += 1;
+            let _ = p.storage.delete(&staging);
+            return Err(storage_err(e));
+        }
         let keep = p.autosave_keep.max(1);
+        let mut moved = Ok(true);
         for i in (1..keep).rev() {
             let from = if i == 1 { req.name.clone() } else { format!("{}-{}", req.name, i - 1) };
-            p.storage.rename(&key(&from), &key(&format!("{}-{i}", req.name))).map_err(storage_err)?;
+            moved = p.storage.rename(&key(&from), &key(&format!("{}-{i}", req.name)));
+            if moved.is_err() {
+                break;
+            }
         }
-    }
-    if let Err(e) = p.storage.write(&key(&req.name), &bytes) {
+        if let Err(e) = moved.and_then(|_| p.storage.rename(&staging, &key(&req.name))) {
+            p.stats.failures += 1;
+            let _ = p.storage.delete(&staging);
+            return Err(storage_err(e));
+        }
+    } else if let Err(e) = p.storage.write(&key(&req.name), &bytes) {
         p.stats.failures += 1;
         return Err(storage_err(e));
     }
@@ -274,6 +381,8 @@ pub fn write_save(app: &mut App, req: SaveRequest) -> Result<SaveSummary, ApiErr
     p.stats.last_save_ms = ms;
     p.stats.last_save_bytes = bytes.len() as u64;
     let location = format!("{}/{}", p.storage.location(), key(&req.name));
+    let persistent = p.storage.persistent();
+    let durable = persistent && p.storage.flushed();
     drop(p);
     log::info!(target: "persist", "saved '{}' (tick {tick}, {} bytes, {ms:.1} ms)", req.name, bytes.len());
     Ok(SaveSummary {
@@ -287,15 +396,25 @@ pub fn write_save(app: &mut App, req: SaveRequest) -> Result<SaveSummary, ApiErr
         entities,
         packages,
         location,
+        persistent,
+        durable,
         ms,
     })
 }
 
 /// Use this PNG as the thumbnail of following saves that don't pass one (a renderer can call it
 /// with a small capture every few seconds).
+/// Images larger than [`format::MAX_THUMBNAIL_LEN`] are dropped with a warning (a save carrying
+/// one could not be loaded).
 pub fn set_thumbnail(app: &App, png: Option<Vec<u8>>) {
     if let Some(mut p) = app.world.runtime_mut::<Persist>() {
-        p.thumbnail = png.filter(|b| format::is_png(b));
+        p.thumbnail = png.filter(|b| {
+            if b.len() > format::MAX_THUMBNAIL_LEN {
+                log::warn!(target: "persist", "thumbnail of {} bytes ignored (limit {}); pass a smaller capture", b.len(), format::MAX_THUMBNAIL_LEN);
+                return false;
+            }
+            format::is_png(b)
+        });
     }
 }
 
@@ -332,6 +451,9 @@ pub fn load_save(app: &mut App, name: &str) -> Result<LoadReport, ApiError> {
     let bytes = {
         let mut p = persist(app)?;
         p.ensure_ready()?;
+        if !save_names(&p).iter().any(|n| n == name) {
+            return Err(not_found(&p, name)); // exact name (a case variant would open on macOS)
+        }
         match p.storage.read(&key(name)).map_err(storage_err)? {
             Some(b) => b,
             None => return Err(not_found(&p, name)),
@@ -371,12 +493,12 @@ pub fn load_save(app: &mut App, name: &str) -> Result<LoadReport, ApiError> {
     for m in &missing {
         let cols: Vec<&String> = orphans.iter().filter(|o| o.starts_with(&format!("{}.", m.id))).collect();
         warnings.push(format!(
-            "package '{}' v{} is not loaded: {} of its component column(s) kept as orphans ({}) and written back by the next save; enable it (assets.enable_package {{\"id\": \"{}\"}}) and load again to use them",
+            "package '{}' v{} is not loaded: {} of its component column(s) kept as orphans ({}) and written back by the next save; {}",
             m.id,
             m.version,
             cols.len(),
             cols.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
-            m.id
+            missing_package_fix(app, &m.id)
         ));
     }
     for (id, was, is) in &mismatches {
@@ -412,6 +534,27 @@ pub fn load_save(app: &mut App, name: &str) -> Result<LoadReport, ApiError> {
         warnings,
         ms,
     })
+}
+
+/// What to do about a package the save needs: depends on whether it is disabled, broken or
+/// not in any package root at all.
+fn missing_package_fix(app: &App, id: &str) -> String {
+    use gv_assets::package::PackageState;
+    let status = app.world.runtime::<gv_assets::Assets>().and_then(|a| {
+        let st = &a.vfs().statuses;
+        st.iter().find(|s| s.id == id && s.state != PackageState::Shadowed).or_else(|| st.iter().find(|s| s.id == id)).cloned()
+    });
+    match status {
+        Some(s) if s.state == PackageState::Failed => format!(
+            "it failed to load ({}{}); fix it (assets.packages shows the error), then save.load again",
+            s.error.unwrap_or_default(),
+            s.hint.map(|h| format!("; {h}")).unwrap_or_default()
+        ),
+        Some(_) => format!("enable it (assets.enable_package {{\"id\": \"{id}\"}}) and load again to use them"),
+        None => format!(
+            "it is not in any package root (assets.packages lists the roots): add the folder that contains '{id}' with --packages=<roots>,<folder> or GV_PACKAGES and relaunch (gv-mcp: engine_launch with args [\"--packages=...\"]), then save.load again"
+        ),
+    }
 }
 
 // ------------------------------------------------------------------------------------ listing
@@ -497,6 +640,9 @@ pub fn delete_save(app: &App, name: &str) -> Result<bool, ApiError> {
     validate_name(name)?;
     let mut p = persist(app)?;
     p.ensure_ready()?;
+    if !save_names(&p).iter().any(|n| n == name) {
+        return Ok(false); // exact name only (a case variant would be deleted on macOS)
+    }
     let existed = p.storage.delete(&key(name)).map_err(storage_err)?;
     if existed {
         log::info!(target: "persist", "deleted save '{name}'");
@@ -588,7 +734,7 @@ pub fn set_setting(app: &App, key: &str, value: Value) -> Result<Value, ApiError
 
 /// `persist.frame` (Frame stage, order 900): storage warnings, queued saves, autosave, flush.
 pub fn frame(app: &mut App) {
-    let (queued, autosave) = {
+    let autosave = {
         let Some(mut p) = app.world.runtime_mut::<Persist>() else { return };
         for w in p.storage.take_warnings() {
             log::warn!(target: "persist", "{w}");
@@ -596,24 +742,15 @@ pub fn frame(app: &mut App) {
         if !p.storage.ready() {
             return;
         }
-        let queued = std::mem::take(&mut p.queued);
         let tick = app.world.tick;
         let every = p.autosave_every_ticks;
         let last = *p.last_autosave_tick.get_or_insert(tick);
-        (queued, every > 0 && tick >= last + every)
+        every > 0 && tick >= last + every
     };
-    for req in queued {
-        let name = req.name.clone();
-        if let Err(e) = write_save(app, req) {
-            log::error!(target: "persist", "queued save '{name}' failed: {e}");
-        }
-    }
+    write_queued(app); // normally empty: tick saves are written at the end of their tick
     if autosave {
         let tick = app.world.tick;
-        match write_save(
-            app,
-            SaveRequest { name: "autosave".into(), label: format!("autosave at tick {tick}"), thumbnail: None, autosave: true },
-        ) {
+        match write_save(app, SaveRequest { name: "autosave".into(), label: String::new(), thumbnail: None, autosave: true }) {
             Ok(_) => {}
             Err(e) => log::error!(target: "persist", "autosave failed: {e}"),
         }
