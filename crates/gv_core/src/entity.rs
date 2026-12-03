@@ -136,6 +136,21 @@ impl Allocator {
     pub fn is_empty(&self) -> bool {
         self.generations.is_empty()
     }
+    /// The id the next [`Allocator::alloc`] returns.
+    pub fn peek(&self) -> Entity {
+        match self.free.last() {
+            Some(&index) => Entity { index, generation: self.generations.get(index as usize).copied().unwrap_or(0) },
+            None => Entity { index: self.generations.len() as u32, generation: 0 },
+        }
+    }
+    /// Dead slots waiting for reuse.
+    pub fn free_count(&self) -> usize {
+        self.free.len()
+    }
+    /// Current generation of a slot (None past [`Allocator::len`]).
+    pub fn generation(&self, index: u32) -> Option<u32> {
+        self.generations.get(index as usize).copied()
+    }
     /// Check the invariants an allocator decoded from a snapshot must hold (it decides every
     /// future entity id, so a corrupt one would alias live entities or panic later).
     pub fn validate(&self) -> Result<(), String> {

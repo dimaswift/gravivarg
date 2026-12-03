@@ -183,7 +183,10 @@ component's `vars` (serialized), never in upvalues, so snapshots stay exact. Hot
   the build that wrote it. Restores report what they had to do beyond a plain load in `notes`
   (`World::restore_notes`; plugins add theirs with `World::note_restore`).
 - JSON export/import of the same image for agents (`snapshot.export`), structural diffs
-  (`snapshot.diff`), in-memory slots for experiments (`snapshot.save/load`).
+  (`snapshot.diff`: `identical` means equal state hashes, both given as `hash_a/hash_b`;
+  besides entities, fields and resources it reports allocator differences, which decide later
+  entity ids, and differing orphan data; every list is capped at `max_changes` with totals and
+  `truncated`), in-memory slots for experiments (`snapshot.save/load`).
 - Save games (gv_persist): header (engine + package versions, tick, hash, thumbnail, label) +
   snapshot; storage = `$GV_DATA_DIR`, else `.gravivarg/` in the working dir for debug builds
   (the app data dir for release), IDBFS in the browser (flushed with `syncfs`).

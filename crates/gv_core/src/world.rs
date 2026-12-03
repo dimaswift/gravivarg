@@ -166,7 +166,7 @@ impl fmt::Display for ReflectError {
 impl std::error::Error for ReflectError {}
 
 /// Saved data whose type is not registered (or could not be adopted), kept verbatim.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Orphan {
     /// From JSON (an image imported while the type was unknown).
     Json(Value),
@@ -642,7 +642,7 @@ impl World {
 }
 
 /// Orphan keys without the `#json` suffix, deduplicated (BTreeMap keys are sorted).
-fn base_names<'a>(keys: impl Iterator<Item = &'a String>) -> Vec<String> {
+pub(crate) fn base_names<'a>(keys: impl Iterator<Item = &'a String>) -> Vec<String> {
     let mut v: Vec<String> = keys.map(|k| k.strip_suffix(JSON_SUFFIX).unwrap_or(k).to_string()).collect();
     v.sort();
     v.dedup();

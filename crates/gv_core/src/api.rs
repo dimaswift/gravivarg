@@ -273,10 +273,10 @@ pub(crate) fn parse_params<P: DeserializeOwned + JsonSchema>(name: &str, params:
     match (field, field_schema) {
         (Some(f), Some(mut fs)) => {
             // Keep the definitions the field refers to, so its schema stands alone.
-            if fs.to_string().contains("\"$ref\"") {
-                if let (Some(defs), Some(o)) = (schema.get("$defs").cloned(), fs.as_object_mut()) {
-                    o.insert("$defs".into(), defs);
-                }
+            if fs.to_string().contains("\"$ref\"")
+                && let (Some(defs), Some(o)) = (schema.get("$defs").cloned(), fs.as_object_mut())
+            {
+                o.insert("$defs".into(), defs);
             }
             Err(err.with("field", json!(f)).with("field_schema", fs).hint(hint))
         }
@@ -506,20 +506,20 @@ impl App {
         let mut groups: Vec<&str> = all().map(|i| i.group).collect();
         groups.sort_unstable();
         groups.dedup();
-        if let Some(m) = &p.method {
-            if !all().any(|i| i.name == m) {
-                return Err(ApiError::new(codes::METHOD_NOT_FOUND, format!("rpc.discover: no method named '{m}'"))
-                    .with("similar", json!(crate::registry::similar(m, all().map(|i| i.name))))
-                    .hint("rpc.discover with no params lists every method (one line each) and the groups"));
-            }
+        if let Some(m) = &p.method
+            && !all().any(|i| i.name == m)
+        {
+            return Err(ApiError::new(codes::METHOD_NOT_FOUND, format!("rpc.discover: no method named '{m}'"))
+                .with("similar", json!(crate::registry::similar(m, all().map(|i| i.name))))
+                .hint("rpc.discover with no params lists every method (one line each) and the groups"));
         }
-        if let Some(g) = &p.group {
-            if !groups.contains(&g.as_str()) {
-                return Err(ApiError::invalid(format!("rpc.discover: no group named '{g}'"))
-                    .with("field", json!("group"))
-                    .with("similar", json!(crate::registry::similar(g, groups.iter().copied())))
-                    .hint("rpc.discover with no params lists the groups"));
-            }
+        if let Some(g) = &p.group
+            && !groups.contains(&g.as_str())
+        {
+            return Err(ApiError::invalid(format!("rpc.discover: no group named '{g}'"))
+                .with("field", json!("group"))
+                .with("similar", json!(crate::registry::similar(g, groups.iter().copied())))
+                .hint("rpc.discover with no params lists the groups"));
         }
         let methods: Vec<Value> = if p.method.is_some() || p.group.is_some() {
             all()

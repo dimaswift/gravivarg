@@ -147,12 +147,14 @@ pub struct QueryParams {
     /// Component values to include per entity (["*"] = all). Default: none (ids + names only).
     #[serde(default)]
     pub include: Vec<String>,
+    /// Max entities returned (default 100, at most 10000). Integers are u64 on every platform.
     #[serde(default = "default_limit")]
-    pub limit: usize,
+    pub limit: u64,
+    /// Skip this many matches first (paging; `total` says how many there are).
     #[serde(default)]
-    pub offset: usize,
+    pub offset: u64,
 }
-fn default_limit() -> usize {
+fn default_limit() -> u64 {
     100
 }
 
@@ -230,13 +232,15 @@ pub struct DiffParams {
     /// Numbers closer than this are equal (default 0 = exact).
     #[serde(default)]
     pub eps: f64,
+    /// Most field changes reported, and most entities per spawned/despawned/added/removed list
+    /// (default 200, 1..=10000); `truncated` says when something was left out.
     #[serde(default = "default_max_changes")]
-    pub max_changes: usize,
+    pub max_changes: u64,
 }
 fn current() -> String {
     "current".into()
 }
-fn default_max_changes() -> usize {
+fn default_max_changes() -> u64 {
     200
 }
 
@@ -271,15 +275,16 @@ pub struct ImportParams {
 pub struct TailParams {
     /// Only records with seq > after (use the returned cursor). Omit for the latest `limit`.
     pub after: Option<u64>,
+    /// Max records (default 50, 1..=1000).
     #[serde(default = "default_tail")]
-    pub limit: usize,
+    pub limit: u64,
     /// Minimum level: error|warn|info|debug|trace (default info).
     #[serde(default = "info")]
     pub level: String,
     /// Target prefix filter, e.g. "physics" or "script".
     pub target: Option<String>,
 }
-fn default_tail() -> usize {
+fn default_tail() -> u64 {
     50
 }
 fn info() -> String {
@@ -571,11 +576,11 @@ pub(crate) fn register(app: &mut App) {
         spec("sim", "Set timescale / dt / max_ticks_per_update").mutates().control_only().example(json!({"timescale": 0.25})),
         |app, p: SimSetParams| {
             // Validate everything first: a refused call changes nothing.
-            if let Some(t) = p.timescale {
-                if !(0.0..=16.0).contains(&t) {
-                    return Err(ApiError::invalid(format!("timescale must be within 0..=16, got {t}"))
-                        .hint("1 = real time, 0.25 = quarter speed; sim.pause stops real-time ticking"));
-                }
+            if let Some(t) = p.timescale
+                && !(0.0..=16.0).contains(&t)
+            {
+                return Err(ApiError::invalid(format!("timescale must be within 0..=16, got {t}"))
+                    .hint("1 = real time, 0.25 = quarter speed; sim.pause stops real-time ticking"));
             }
             if let Some(dt) = p.dt {
                 crate::time::check_dt(dt).map_err(|m| ApiError::invalid(m).hint("sim.status shows the current dt"))?;
@@ -688,8 +693,8 @@ pub(crate) fn register(app: &mut App) {
             }
             let rows: Vec<Value> = ents
                 .into_iter()
-                .skip(p.offset)
-                .take(p.limit.min(10_000))
+                .skip(usize::try_from(p.offset).unwrap_or(usize::MAX))
+                .take(p.limit.min(10_000) as usize)
                 .map(|e| {
                     let mut row = json!({"entity": e});
                     if let Some(name) = app.world.get::<crate::Name>(e) {
@@ -854,7 +859,7 @@ pub(crate) fn register(app: &mut App) {
                 wa.as_ref().unwrap_or(&app.world),
                 wb.as_ref().unwrap_or(&app.world),
                 p.eps,
-                p.max_changes.clamp(1, 10_000),
+                p.max_changes.clamp(1, 10_000) as usize,
             )?;
             Ok(d)
         },
@@ -931,7 +936,7 @@ pub(crate) fn register(app: &mut App) {
         spec("log", "Recent log records (cursor-based; pass the returned cursor as `after`)").example(json!({"after": 0, "level": "warn"})),
         |_app, p: TailParams| {
             let lvl = crate::log::parse_level(&p.level).ok_or_else(|| ApiError::invalid("level must be error|warn|info|debug|trace"))?;
-            Ok(crate::log::tail(p.after, p.limit.clamp(1, 1000), lvl, p.target.as_deref()))
+            Ok(crate::log::tail(p.after, p.limit.clamp(1, 1000) as usize, lvl, p.target.as_deref()))
         },
     );
     api.add("log.mark", spec("log", "Write a marker line into the log (target 'agent')"), |app, p: MarkParams| {

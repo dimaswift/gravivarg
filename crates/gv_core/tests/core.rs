@@ -1176,3 +1176,64 @@ fn not_found_entity_errors_suggest_the_live_id() {
     let e = app.call("entity.get", json!({"entity": "99999v0"})).unwrap_err();
     assert!(e.data.get("similar").is_none(), "{e:?}");
 }
+
+/// core-15: snapshot.diff is `identical` only when the hashes are; it reports allocator and
+/// orphan differences that the JSON image does not show.
+#[test]
+fn snapshot_diff_sees_the_allocator_and_orphans() {
+    let mut app = demo_app();
+    app.call("snapshot.save", json!({"slot": "a"})).unwrap();
+    let e = app.call("entity.spawn", json!({"name": "tmp"})).unwrap()["entity"].clone();
+    app.call("entity.despawn", json!({"entity": e})).unwrap();
+    app.call("snapshot.save", json!({"slot": "b"})).unwrap();
+    let d = app.call("snapshot.diff", json!({"a": "a", "b": "b"})).unwrap();
+    assert_eq!((d["identical"].clone(), d["change_count"].clone(), d["spawned_count"].clone()), (json!(false), json!(0), json!(0)), "{d}");
+    assert_ne!(d["hash_a"], d["hash_b"]);
+    assert_eq!(d["allocator"]["next_spawn_a"], e, "{d}");
+    assert_ne!(d["allocator"]["next_spawn_b"], e, "{d}");
+    let same = app.call("snapshot.diff", json!({"a": "b", "b": "current"})).unwrap();
+    assert_eq!((same["identical"].clone(), same.get("allocator")), (json!(true), None), "{same}");
+
+    // Orphan data (a component this build does not have) that differs.
+    let mut with_mod = demo_app();
+    with_mod.world.register::<Fuel>("fuel");
+    let b1 = with_mod.world.find_by_name("b1")[0];
+    with_mod.world.insert(b1, Fuel(1.0));
+    let one = with_mod.snapshot().unwrap();
+    with_mod.world.insert(b1, Fuel(2.0));
+    let two = with_mod.snapshot().unwrap();
+    let mut without = demo_app();
+    without.restore(&one).unwrap();
+    without.call("snapshot.save", json!({"slot": "one"})).unwrap();
+    without.restore(&two).unwrap();
+    let d = without.call("snapshot.diff", json!({"a": "one", "b": "current"})).unwrap();
+    assert_eq!((d["identical"].clone(), d["orphan_columns"].clone()), (json!(false), json!(["mod.Fuel"])), "{d}");
+}
+
+/// agent_ux-13: entity lists are bounded by max_changes, with totals and `truncated`.
+#[test]
+fn snapshot_diff_bounds_entity_lists() {
+    let mut app = demo_app();
+    app.call("snapshot.save", json!({"slot": "pre"})).unwrap();
+    for i in 0..30 {
+        app.call("entity.spawn", json!({"name": format!("n{i}")})).unwrap();
+    }
+    let d = app.call("snapshot.diff", json!({"a": "pre", "b": "current", "max_changes": 5})).unwrap();
+    assert_eq!((d["spawned"].as_array().unwrap().len(), d["spawned_count"].clone()), (5, json!(30)), "{d}");
+    assert_eq!(d["truncated"], true);
+    let back = app.call("snapshot.diff", json!({"a": "current", "b": "pre", "max_changes": 5})).unwrap();
+    assert_eq!((back["despawned"].as_array().unwrap().len(), back["despawned_count"].clone()), (5, json!(30)), "{back}");
+}
+
+/// gap3-11: integer params are u64 everywhere, so a huge limit/offset behaves the same natively
+/// and in wasm (usize is 32-bit there).
+#[test]
+fn huge_integer_params_work_on_every_platform() {
+    let mut app = demo_app();
+    let r = app.call("world.query", json!({"limit": 4294967296u64})).unwrap();
+    assert_eq!(r["entities"].as_array().unwrap().len(), 10);
+    let r = app.call("world.query", json!({"offset": 4294967296u64})).unwrap();
+    assert_eq!((r["entities"].as_array().unwrap().len(), r["offset"].clone()), (0, json!(4294967296u64)));
+    app.call("log.tail", json!({"limit": 9999999999u64})).unwrap();
+    app.call("snapshot.diff", json!({"max_changes": 9999999999u64})).unwrap();
+}

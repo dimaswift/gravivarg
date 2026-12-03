@@ -183,6 +183,9 @@ fn read_rows<V: DeserializeOwned>(d: &mut dyn erased_serde::Deserializer) -> Res
     })
 }
 
+/// Rows that passed [`check_rows`], and the dead entities whose rows were dropped.
+type CheckedRows<V> = (Vec<(Entity, V)>, Vec<Entity>);
+
 /// Check decoded rows against the snapshot's allocator before anything touches a sparse array:
 /// an index outside the allocator or a second row for one entity is an error; rows of entities
 /// that are not alive (left in an orphan column while their mod was not loaded, then despawned)
@@ -191,7 +194,7 @@ fn check_rows<V>(
     rows: Vec<(Entity, V)>,
     alloc: &Allocator,
     check: impl Fn(&V) -> Result<(), String>,
-) -> Result<(Vec<(Entity, V)>, Vec<Entity>), ColumnError> {
+) -> Result<CheckedRows<V>, ColumnError> {
     let mut seen = if rows.is_empty() { Vec::new() } else { vec![false; alloc.len()] };
     let mut keep = Vec::with_capacity(rows.len());
     let mut dropped = Vec::new();
