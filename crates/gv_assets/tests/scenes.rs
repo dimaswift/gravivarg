@@ -410,16 +410,22 @@ fn plain_roots(name: &str) -> Vec<std::path::PathBuf> {
 
 #[test]
 fn prefabs_spawn_inside_ticks_scenes_do_not() {
-    let mut app = app_with(plain_roots("in_tick"));
+    let roots = plain_roots("in_tick");
+    let extra = roots[1].join("extra");
+    let mut app = app_with(roots);
+    settle(&mut app);
+    // Created after mounting: not preloaded, so a tick cannot read it (no IO inside ticks).
+    write(&extra, "scenes/late.scene.json", PLAIN_SCENE);
     let results: Rc<RefCell<Vec<Result<Value, gv_core::ApiError>>>> = Rc::default();
     let out = results.clone();
     app.add_system(Stage::Tick, "test.spawner", 100, move |app| {
         if app.world.tick == 2 {
             out.borrow_mut()
                 .push(app.call("scene.spawn", json!({"prefab": "/prefabs/marker.prefab.json", "vars": {"label": "from_tick"}})));
-            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/plain.scene.json"})));
+            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/late.scene.json"})));
             out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/plain.scene.json", "clear": true})));
             out.borrow_mut().push(app.call("assets.enable_package", json!({"id": "test_mod"})));
+            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/plain.scene.json"})));
         }
     });
     app.step(4);
@@ -430,16 +436,17 @@ fn prefabs_spawn_inside_ticks_scenes_do_not() {
     assert!(e.data["hint"].as_str().unwrap().contains("critical"));
     assert_eq!(r[2].as_ref().unwrap_err().code, codes::BAD_STATE);
     assert_eq!(r[3].as_ref().unwrap_err().code, codes::BAD_STATE);
+    assert!(r[4].is_ok(), "package scenes are preloaded too: {:?}", r[4]);
     drop(r);
     find(&app, "from_tick");
 
     // Once requested (loaded) outside the tick, a scene can be instantiated from inside one.
-    app.call("assets.request", json!({"path": "/scenes/plain.scene.json", "priority": "critical", "wait": true})).unwrap();
+    app.call("assets.request", json!({"path": "/scenes/late.scene.json", "priority": "critical", "wait": true})).unwrap();
     results.borrow_mut().clear();
     let out = results.clone();
     app.add_system(Stage::Tick, "test.loader", 100, move |app| {
         if app.world.tick == 5 {
-            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/plain.scene.json"})));
+            out.borrow_mut().push(app.call("scene.load", json!({"path": "/scenes/late.scene.json"})));
         }
     });
     app.step(2);

@@ -121,8 +121,15 @@ server.
 
 - **Lifecycle.** An asset moves through `request` → `Queued` → `Loading` → `Ready` or
   `Failed(msg)`. `request` returns the `AssetId` immediately. Requesting the same path again
-  raises its priority, or retries it if it failed. `load_now(path)` loads synchronously; it is
-  for the control plane, tools and tests, and does not work with the web backend.
+  raises its priority. A **failed** entry stays failed: requesting it again (prefetchers do,
+  every frame and after every tick) neither re-reads the file nor logs again, so a corrupt or
+  missing file costs one read and one warning. It is retried by `reload(id)` / `assets.reload
+  {path}`, an explicit `assets.request` call, the hot-reload sweep or `assets.reload {}` once
+  its file's stamp changed, a remount that changes what the path resolves to, or an insert.
+  A new stack path (`"/x"`) whose provider's package-qualified entry (`"core:/x"`) is already
+  ready or failed takes over that outcome without reading the file again. `load_now(path)`
+  loads synchronously (and leaves no entry behind when it fails); it is for the control plane,
+  tools and tests, and does not work with the web backend.
 - **Priorities.** `Low < Normal < High < Critical`. The queue is ordered by priority, then by
   request order. `max_in_flight` defaults to 8 natively and 6 on the web. **Critical** assets
   are pinned and never evicted.
@@ -137,11 +144,17 @@ server.
 - **Generations.** A counter is bumped every time an asset's data is replaced, by a load,
   reload or insert. Consumers such as GPU uploads compare it to decide whether to re-upload.
 - **Hot reload.** This is native only. It runs on sync backends with `hot_reload` on (the
-  default in debug builds). Every `hot_reload_interval_s` (0.5 s), `poll` compares the mtime and
-  size of each loaded loose file. A changed file is reloaded; the old data stays visible until
-  the new data is decoded, then the generation is bumped and the change is logged. A broken
-  edit keeps the previous version and reports the error in `assets.info`. `assets.reload {}`
-  rescans the packages too.
+  `AssetsConfig` default is on in debug builds; gv_engine sets it from `--hot-reload`, which
+  is off unless a person runs the game interactively, see engine.md). Every
+  `hot_reload_interval_s` (0.5 s), `poll` compares the mtime and size of each loaded (or
+  failed) loose file. A changed Critical file (every simulation file) is re-read right there,
+  inside `poll`, i.e. between ticks; other files reload through the IO queue, with the old data
+  visible until the new data is decoded. Then the generation is bumped and the change is
+  logged. A broken edit keeps the previous version and reports the error in `assets.info`.
+  `assets.reload {}` rescans the packages too, and `assets.reload {path}` reloads Critical files
+  synchronously on sync backends. **Determinism:** the watcher sees an edit at a wall-clock
+  moment, so the tick it lands on depends on timing; that is why the engine keeps it off for
+  hashed, scripted and agent runs. Explicit reloads land exactly between the calls.
 - **In-memory assets.** `insert_bytes`, `insert_mesh`, `insert_collider` and `insert_part` hold
   procedural or test data. These assets are never evicted or reloaded.
 - `write_file("pkg:/path", bytes)` writes atomically (temp file + rename) into a folder package.
@@ -152,9 +165,23 @@ server.
 Simulation must never depend on IO timing, so the engine does not tick while
 `gv_assets::sim_pending(&app) > 0`. That count includes:
 
-- every Critical asset that is still queued, loading or reloading;
+- every Critical asset that is still queued, loading or reloading (a **failed** one is not
+  pending: it never holds the gate, see Lifecycle);
 - packages that are still mounting;
 - pending scene loads.
+
+**Mount-time preload** (`AssetsConfig::preload`, default on). After every mount, remount and
+`assets.enable_package`, every simulation file of the loaded packages (`PRELOAD_SUFFIXES`:
+`*.lua`, `*.gvcol`, `*.part.json`, `*.scene.json`, `*.prefab.json`) becomes a pinned Critical
+entry. Sync backends (native thread pool, node) read and decode them right there, recording
+failures (a corrupt collider is `Failed` from the start); the browser requests them, and the
+gate holds the first tick until they arrived or failed. Entries of these kinds are Critical
+whoever creates them (also a stack path loaded with `load_now`), so their reloads are gated
+too. On a remount, sync backends re-read every simulation file whose resolution changed (an
+override from the newly enabled package) at once. The result: a tick that first uses a package
+file finds it in memory on every platform, however much this process used before (a restored
+snapshot in a fresh process sees the same content as the original run). `packages/core`: 29
+files (71.7 KB on disk, 65 KiB decoded) in 1.5 ms (release) / 8.7 ms (debug) at boot.
 
 The engine's frame loop:
 
@@ -165,13 +192,16 @@ if gv_assets::sim_pending(&app) == 0 { app.update(dt) } else { /* render the loa
 
 The plugin registers this count as the `"assets"` loading gate (`App::add_loading_gate`), so
 `sim.step` / `sim.step_until` refuse to tick while it is non-zero (BAD_STATE, hint:
-`engine.wait_ready`), and gv_engine's frame loop holds ticks on it. The `assets.poll` Frame
-system calls `pump` too, so apps that always run `update` still make progress. If a tick still
-runs while the gate is closed (`App::step` / `App::update` called directly), the
+`engine.wait_ready`), batches (`App::step_checked`, `App::update`, the engine's fast loop) end
+at a tick that makes it non-zero, and gv_engine's frame loop holds ticks on it. The
+`assets.poll` Frame system calls `pump` too, so apps that always run `update` still make
+progress. If a tick still runs while the gate is closed (`App::tick` called directly), the
 `assets.gate_check` PreTick system warns once.
 
-Prefabs are preloaded right after mounting, as Critical and synchronously on sync backends, so
-`scene.spawn` from a script inside a tick behaves the same on every platform.
+Restores (`App::restore`: snapshot.load/import, save.load, rpc.batch rollback) drop pending
+scene loads (`assets.drop_pending_scenes`, PostRestore, logged): they belonged to the replaced
+state, and applying them later would spawn on top of (or with `clear`, wipe) the restored
+world.
 
 ## Decoders
 
@@ -275,11 +305,17 @@ mismatch.
   after the new ones have spawned and the resources were set; resources the scene does not name
   are kept. Entity generations may advance on failure.
 - **Determinism.** Entities spawn in file order and components are set in name order.
-  - Inside a tick, only files that are already loaded can be used. Prefabs are preloaded, so
-    `scene.spawn` works from scripts.
-  - `scene.load` of a file that is not loaded is refused inside a tick, with a hint.
-  - From the control plane on the web backend, `scene.load` returns `{"pending": true}`. The
-    file is requested as Critical, and the load is applied by `pump` before the gate opens.
+  - Inside a tick, only files that are already loaded can be used. Package scenes and prefabs
+    are preloaded, so `scene.spawn` and `scene.load` (without `clear`) work from scripts.
+  - `scene.load` of a file that is not loaded (created after mounting) is refused inside a
+    tick, with a hint.
+  - From the control plane, a sync backend reads the file at once; a read that fails is an
+    error (NOT_FOUND with `reason`, `hint`, `similar`), never "pending".
+  - On the web backend (or while packages mount), `scene.load` returns `{"pending": true}`.
+    The file is requested as Critical, and the load is applied by `pump` before the gate
+    opens. If the read or the scene fails then, the load is dropped, logged, and listed in
+    `scene.list` `failed_loads` (`SceneErrors`, the 16 most recent plus a total); gv_engine
+    exits 4 when that was the start scene, or in a run that ends by itself with no agent.
 - **`scene.save`** writes entities in index order, optionally filtered by `with` and `exclude`:
   - entity ids among the saved entities become `"@name"`;
   - a referenced entity without a unique name gets a generated name such as `entity_<index>`;
@@ -300,15 +336,15 @@ mismatch.
 | `assets.packages {}` | read | packages (state, load order, errors + hints), overrides, warnings, start scene, main scripts |
 | `assets.list {prefix?, state?, source?, limit?, offset?}` | read | files through the VFS (`source:"files"`) or cache entries (`"cache"`), with state and generation |
 | `assets.info {path}` | read | resolution, providers, cache entry, decoded summary (mesh stats, text preview, ...) |
-| `assets.request {path, priority?, wait?}` | mutates | start loading; `wait` loads synchronously where possible |
+| `assets.request {path, priority?, wait?}` | mutates | start loading; `wait` loads synchronously where possible; retries a failed load |
 | `assets.cancel {path}` | mutates | drop a pending load or cached data |
-| `assets.reload {path?, force?}` | mutates | reload one asset, or rescan packages and reload changed files |
+| `assets.reload {path?, force?}` | mutates | reload one asset, or rescan packages and reload changed files (failed ones too); simulation files reload synchronously on sync backends |
 | `assets.stats {}` | read | counters: states, bytes cached vs budget, in flight, decode ms, evictions, hot reloads |
 | `assets.enable_package {id, enabled?}` | mutates, control-only | enable or disable a package and remount (refused inside a stage) |
 | `scene.load {path, clear?}` | mutates | instantiate a scene (entities, prefab instances, resource patches) |
 | `scene.save {path, with?, exclude?, resources?, dry_run?}` | mutates | write entities (and chosen resources) as a scene into a package folder |
 | `scene.spawn {prefab, at?, name?, vars?}` | mutates | instantiate a prefab; returns `root` and every entity |
-| `scene.list {prefix?}` | read | scenes, prefabs (with overrides), start scene, pending loads |
+| `scene.list {prefix?}` | read | scenes, prefabs (with overrides), start scene, pending loads, recently failed loads (`failed_loads`: path, error, hint) |
 
 All parameter structs use `deny_unknown_fields`. Every error carries `data.hint`, and
 `data.similar` where it helps.
@@ -316,7 +352,7 @@ All parameter structs use `deny_unknown_fields`. Every error carries `data.hint`
 ## Components, resources, systems
 
 - Components and resources: none of its own. Scenes use registered components and resources by
-  name, for example `core.Transform2D`, `core.Name` and `physics.Settings`. `Assets`, `PendingScenes` and `GateWarned` are
+  name, for example `core.Transform2D`, `core.Name` and `physics.Settings`. `Assets`, `PendingScenes`, `SceneErrors` and `GateWarned` are
   runtime resources and are never snapshotted.
 - Systems:
   - `assets.poll` (Frame, order -1000) calls `pump`: IO completions, decodes, queue, hot reload,
@@ -324,6 +360,7 @@ All parameter structs use `deny_unknown_fields`. Every error carries `data.hint`
     `assets.queued`, `assets.bytes_cached`, `assets.decode_ms`).
   - `assets.gate_check` (PreTick, order `i32::MIN`) warns once if ticks run while the gate is
     closed.
+  - `assets.drop_pending_scenes` (PostRestore, order 0) drops pending scene loads.
 
 ## Determinism
 
@@ -331,6 +368,9 @@ All parameter structs use `deny_unknown_fields`. Every error carries `data.hint`
 - Resolution order depends only on the roots and on names.
 - IO completion order never reaches the simulation: Critical assets gate ticks, and inside ticks
   scenes and prefabs use only cached files.
+- Cache warmth never reaches it either: package simulation files are all in memory from the
+  mount on, whatever this process loaded before, and failed ones stay failed until their file
+  changes or someone asks (no re-reads whose outcome depends on timing).
 - Prefab placement uses `libm`. GLB math is plain f64. JSON numbers are parsed by serde_json,
   without float formatting round trips.
 - Golden test: `tests/scenes.rs::golden_scene_state_hash_matches_across_platforms`. A scene with
@@ -393,6 +433,13 @@ Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --noc
   - **`tests/web.rs`** (wasm only): the fetch backend through `gv_io.js`, covering async
     mounting through `index.json`, GVPK range reads, the gate, pending scene loads and a
     deleted-file error.
+  - **`tests/gate.rs`**: mount-time preload (Critical, pinned, ready; stack paths share it);
+    corrupt and missing Critical files (failed at once, gate open, one read and one warning
+    however often requested, retried on an explicit request and when the file changes); a
+    scene whose read fails (an error on sync backends; on an asynchronous backend the pending
+    load fails, leaves the gate and is listed in `failed_loads`); a restore dropping a pending
+    `scene.load {clear: true}`; `enable_package` swapping overridden simulation files before
+    the next tick.
 
 ## Known limits
 
@@ -401,6 +448,9 @@ Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --noc
   (gv_cook); the runtime decoder produces a single LOD.
 - **The browser cannot hot reload.** `assets.reload` re-fetches the data; there is no file
   watching.
+- **Files created after mounting are not preloaded.** Their first use inside a tick requests
+  them and ends the batch (same tick for every driver), but a process that mounts with the
+  file present has it from the start. `assets.reload {}` remounts and preloads them.
 - **Browser mounting needs `index.json`.** It is generated by a tool (`build_root_index`); wiring
   this into `cargo xtask web` is an integration item.
 - **Range requests require server support.** A server that ignores `Range` still works, because
