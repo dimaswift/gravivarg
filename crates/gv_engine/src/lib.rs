@@ -43,8 +43,13 @@ pub fn build_app(cfg: &EngineConfig) -> App {
             gv_assets::AssetsConfig::default(),
         ));
     }
-    app.add_plugin(gv_assets::AssetsPlugin { roots: cfg.package_roots.clone() })
-        .add_plugin(gv_persist::PersistPlugin::default())
+    app.add_plugin(gv_assets::AssetsPlugin { roots: cfg.package_roots.clone() });
+    if let Some(mut a) = app.world.runtime_mut::<gv_assets::Assets>() {
+        let mut c = a.config().clone();
+        c.hot_reload = cfg.hot_reload();
+        a.configure(c);
+    }
+    app.add_plugin(gv_persist::PersistPlugin::default())
         .add_plugin(InputPlugin)
         .add_plugin(gv_physics::PhysicsPlugin::default())
         .add_plugin(gv_script::ScriptPlugin::default())

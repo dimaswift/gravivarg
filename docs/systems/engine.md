@@ -35,13 +35,20 @@ EngineConfig::from_env() / from_args(&[String]) / from_args_and_env(args, &env) 
 --mode=windowed|headless|nogpu   --ticks=N   --print-hash   --seed=N   --scene=PATH   --packages=DIR[,DIR…]
 --control=URL  --control-token=TOKEN   --width=PX --height=PX   --screenshot=FILE.png   --exit-after=SECONDS
 --timescale=X  --paused   --audio=device|virtual|off   --title=TEXT  --fullscreen  --msaa=1|2|4|8   --log=LEVEL|off
-env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_CONTROL_URL, GV_CONTROL_TOKEN (explicit args win)
+--hot-reload=on|off
+env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_HOT_RELOAD, GV_CONTROL_URL, GV_CONTROL_TOKEN (explicit args win)
 ```
 
 - Options can be written `--k=v` or `--k v`, and flags also accept `=false`.
 - An unknown option is an error with a "did you mean" suggestion and exits with code 2.
 - `--paused --ticks=N` in a fast mode without `--control` would never finish, so it is refused
   with code 2.
+- `--hot-reload` (gv_assets hot reload: package files are watched and edits reloaded between
+  ticks). Default: on only for a person playing a native debug build, i.e. not fast
+  (`--ticks`), not `--paused`, no `--control` and no `--exit-after`. An edit lands at whatever
+  tick the file watcher happens to see it, so hashed, scripted and agent-driven runs keep it off
+  unless asked; agents reload explicitly with `assets.reload` (applied between ticks, before the
+  next step). `engine.mode` reports `hot_reload`.
 
 **Exit codes** (`gv_engine::exit`):
 
@@ -50,8 +57,8 @@ env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_CONTROL_URL, GV_CONTROL_TOKEN (ex
 | 0 | OK |
 | 2 | configuration error |
 | 3 | screenshot failed |
-| 4 | loading failed: `--scene` without `scene.load`, a scene error, or critical assets pending for more than 60 s in fast mode |
-| 101 | panic: the simulation was paused by a panic in fast mode and no agent is connected to resume it |
+| 4 | loading failed: `--scene` without `scene.load`; the start scene failed (read or content error, also when its load was pending); another pending scene load failed in a run that ends by itself (`--ticks` fast, `--exit-after`) with no agent connected; or critical assets pending for more than 60 s in fast mode |
+| 101 | panic: a run that ends by itself (`--ticks` fast or `--exit-after`) was paused by a panic: at once when no agent is connected to resume it, else when it reaches its end with the panic unresolved (`sim.resume` clears it) |
 | other | the code passed to `engine.quit {code}` |
 
 `--print-hash` prints exactly `{"tick":N,"hash":"<16 hex>"}` on stdout at exit.
@@ -63,13 +70,22 @@ env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_CONTROL_URL, GV_CONTROL_TOKEN (ex
 ```
 control.pump        gv_control::Hub::pump; while paused it keeps serving queued requests for up to 4 ms
 quit check          engine.quit / window close
-startup             app.startup() (first frame only), then --scene via scene.load {"path": …}
+startup             app.startup() (first frame only), then, once packages are mounted, content
+                    boot: mod main scripts (script.load_mod), --scene / [scenes] start via
+                    scene.load (skipped when a restore came first: the restored state stands)
+scene errors        a pending scene load that failed (gv_assets SceneErrors): the start scene →
+                    exit 4; another one → exit 4 in a run that ends by itself with no agent
+prefetch            app.prefetch(): request the scripts and collider assets the current state
+                    references (spawned by the control plane, restored, just loaded)
 loading gate        app.loading_total() > 0 (every gate: "assets" mount/critical loads/scenes,
                     "boot" content not applied yet, game gates) → no ticks; Frame stage only;
-                    accumulator reset; engine.wait_ready waiters answered or timed out
-update              real time: app.update(real_dt) → 0..N fixed ticks + Frame
-                    fast: up to 64 ticks (stops at the target, a pause, or a new critical load) + Frame
-exit checks         quit, --ticks reached, --exit-after, panic with no agent
+                    accumulator reset; engine.wait_ready waiters answered or timed out; after
+                    60 s: fast mode exits 4, real time warns once and keeps waiting
+update              real time: app.update(real_dt) → 0..N fixed ticks + Frame (gate re-checked
+                    before every tick)
+                    fast: app.step_checked(≤64) (stops at the target, a panic, or a tick that
+                    starts a critical load) + Frame
+exit checks         quit, panic (runs that end by themselves), --ticks reached, --exit-after
 render              windowed: gfx.render_to_swapchain; headless real time: render_offscreen
                     (both happen in the driver, after frame())
 ```
@@ -152,8 +168,8 @@ keys they are written `"mouse_left"` and so on.
 | `input.set_mouse` | mutates | at most one of `screen [0..1]` / `world [m]`, plus `buttons?` and `wheel?` | At least one field is required. `buttons` replaces the set of held buttons. `world` is converted through the active camera now; behind the camera / far off-screen is an error. |
 | `input.record` | | `action: start\|stop`, `name?` (default `last`), `include?` | `stop` saves the recording under its name and returns `{saved: {name, start_tick, ticks, frames}, recording}`. `recording` is the full object if `include` is set, else null. Recordings are runtime data: they outlive `restore` but are not part of snapshots. |
 | `input.replay` | mutates | `name` or `recording` (inline object), or `stop: true` | Starts at the next tick and returns `end_tick`. Live input is refused while a replay runs. |
-| `engine.mode` | | – | `{mode, platform, gpu, fast, ticks_target, tick, paused, timescale, loading, loading_gates, window, audio, args}`; `loading` = total pending over all gates, `loading_gates` = `{gate: n}` for the gates that hold |
-| `engine.wait_ready` | control-only, deferred | `timeout_s` (default 60, (0, 3600]) | Replies `{ready: true, tick, paused, entities, waited_ms}` once the content is booted and every loading gate is open (at once if nothing loads); after `timeout_s`, BAD_STATE with `data.loading`. gv-mcp's `engine_launch` calls it, so a launched engine is ready to step. |
+| `engine.mode` | | – | `{mode, platform, gpu, fast, ticks_target, tick, paused, timescale, loading, loading_gates, hot_reload, window, audio, args}`; `loading` = total pending over all gates, `loading_gates` = `{gate: n}` for the gates that hold |
+| `engine.wait_ready` | control-only, deferred | `timeout_s` (default 60, (0, 3600]) | Runs the prefetchers, then replies `{ready: true, tick, paused, entities, waited_ms}` once the content is booted and every loading gate is open (at once if nothing loads); after `timeout_s`, BAD_STATE with `data.loading`. gv-mcp's `engine_launch` calls it, so a launched engine is ready to step. Failed loads (a corrupt collider, a missing script) are not "loading": they show up as errors on what uses them. |
 | `engine.quit` | control-only | `code` (default 0) | The process exits after this frame with `code`. |
 
 Every params struct uses `deny_unknown_fields`. Every error carries a `hint`, and unknown keys
@@ -197,13 +213,36 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
 - **Real-time mode** turns `real_dt` into a whole number of fixed ticks through the accumulator.
   Wall time changes *when* ticks happen, never what a tick computes.
 - **Loading gate:** no tick runs while any loading gate (`App::add_loading_gate`) reports
-  pending work, so IO timing cannot change results. This covers API ticks too: `sim.step` and
-  `sim.step_until` are refused with BAD_STATE (`data.loading`, hint: `engine.wait_ready`) while
-  content loads, because the native thread pool and the browser finish loads at
-  timing-dependent moments. Gates: `"assets"` (gv_assets: mounting, Critical assets, pending
-  scene loads), `"boot"` (gv_engine: package content not applied yet; only while an `Engine`
-  drives the app), plus any a game registers. `App::step` itself is not gated (tests drive it
-  directly).
+  pending work, so IO timing cannot change results. Gates: `"assets"` (gv_assets: mounting,
+  Critical assets, pending scene loads), `"boot"` (gv_engine: package content not applied yet;
+  only while an `Engine` drives the app), plus any a game registers.
+  - Everything a tick may read is in memory before the first tick: gv_assets preloads every
+    simulation file of the mounted packages (scripts, colliders, parts, scenes, prefabs) at
+    mount, so whether this process used a file before never matters (assets.md "Loading gate").
+  - Prefetchers (`App::add_prefetch`: "script", "physics") request what the state references.
+    They run before the gate is read: in `Engine::frame`, in `engine.wait_ready`, before
+    `sim.step` / `sim.step_until`, after every tick of a batch and after every restore. So
+    `[entity.spawn, sim.step]` in one `rpc.batch`, or `[save.load, sim.step]`, wait for the
+    new entity's script or collider like separate calls do.
+  - The gate is re-checked after every tick, not once per call or frame: `sim.step {N}`,
+    `sim.step_until`, the fast loop and `App::update` all end their batch at the tick that
+    started a critical load (`sim.step` replies `ticks_run < N`, `"stopped": "loading"` and a
+    hint: call `engine.wait_ready`, then step the rest). One `sim.step {N}`, N steps of 1, and
+    real-time frames of any length therefore run the same ticks with the same content.
+  - API ticks are refused with BAD_STATE (`data.loading`, hint `engine.wait_ready`) while a
+    gate holds. `App::tick` itself is ungated (tests drive it directly); `App::step` only
+    stops when a tick closes a gate that was open.
+  - Failed loads are resolved, not pending: a corrupt or missing file is an error where it is
+    used (collider status `error`, script error) and never holds the gate.
+  - Restores (snapshot.load/import, save.load, an `rpc.batch` rollback) drop pending scene
+    loads and run the prefetchers; a restore before content boot keeps the restored state (no
+    start scene, no mod boot).
+  - `tests/loading.rs` is the acceptance test: a package whose spawner script spawns, mid-run,
+    an entity with a script nothing used before and a body with an asset collider gives the
+    same hash after N ticks for `--ticks`, one `sim.step {N}`, N × `sim.step {1}`, real-time
+    frames of 1/2/4/5 ticks, snapshots restored into fresh engines (before and after content
+    boot), and asynchronous IO; plus the `[scripts] main` mod's `on_load` at tick 0 and a
+    corrupt collider that opens the gate with collider status `error`. Natively and under node.
 - **Sandbox:** `gravivarg --mode=nogpu --ticks=600 --print-hash` gives
   `{"tick":600,"hash":"a16903a7f99f28d2"}` natively, under node, and in Chrome (packages
   fetched over HTTP). 1200 ticks and the showcase's physical checks: physics.md "Showcase".
@@ -275,7 +314,7 @@ All measurements are on an Apple Silicon Mac with debug builds.
 ## Tests
 
 ```
-cargo test  -p gv_engine     # 11 unit (config parsing/env/errors, input folding, camera projection) + 10 e2e (tests/e2e.rs)
+cargo test  -p gv_engine     # 11 unit (config parsing/env/errors, input folding, camera projection) + 11 e2e (tests/e2e.rs) + 5 loading (tests/loading.rs)
 cargo wtest -p gv_engine     # same under node; same golden hashes
 ```
 
@@ -294,6 +333,11 @@ The e2e tests cover:
 - exit 101 after a panic in fast mode;
 - exit 4 when `--scene` has no loader.
 
+`tests/loading.rs` covers content loading (see Determinism): the driver-independence
+acceptance test, a corrupt collider, exit 101 for a panic on the last tick and in a real-time
+`--exit-after` run, exit 4 for a failed start scene and a failed pending scene with
+asynchronous IO, the same state through asynchronous IO, and the `--hot-reload` defaults.
+
 Manual checks:
 
 - `cargo run -p gravivarg -- --exit-after=2`
@@ -308,11 +352,15 @@ Manual checks:
 
 ## Known limits
 
-- **Loading gate:** under node loads are synchronous; natively the thread pool loads
-  asynchronously (the showcase's colliders stay pending for a few frames) and the browser
-  fetches over HTTP. `loading_gate_and_wait_ready` (e2e) covers the gate and `engine.wait_ready`;
-  the web smoke (nogpu hash in Chrome equal to native) and the MCP real-engine session cover the
-  real loads.
+- **Loading gate:** package files are preloaded at mount (synchronously natively and under
+  node, behind the gate in the browser). A file created after mounting is not preloaded: its
+  first use inside a tick requests it and ends the batch there, the same tick for every driver;
+  but a fresh process that mounts with the file already present has it from the start, so a
+  restore across that boundary can differ. `assets.reload {}` remounts and preloads new files.
+  `tests/loading.rs` simulates the browser with an asynchronous backend; the web smoke (nogpu
+  hash in Chrome equal to native) and the MCP real-engine session cover the real fetches.
+- **Gate timeout:** a load that never completes (a fetch that never answers) holds a real-time
+  run forever; it warns once after 60 s. Fast runs exit 4.
 - **Headless screenshots** need Metal (`gv_gfx::headless`); without it headless falls back to
   no GPU and `--screenshot` exits 3. Meshes load asynchronously and are not gated, so a fast
   run (`--ticks`) may screenshot before they are drawn; use `--exit-after` for pictures.

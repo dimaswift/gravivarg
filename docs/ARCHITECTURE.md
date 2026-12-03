@@ -197,26 +197,50 @@ the same binary: windowed in a browser, nogpu under node (wasm tests, hash check
 ```
 frame:  control.pump (agent requests run here, between ticks)
         content boot, once, as soon as the packages are mounted (see below)
+        app.prefetch() (request the scripts/colliders the state references)
         loading gate (no ticks while Priority::Critical assets or scene loads are pending)
-        app.update(real_dt)  → 0..N fixed ticks (PreTick, Tick, PostTick) → Frame stage
+        app.update(real_dt)  → 0..N fixed ticks (PreTick, Tick, PostTick), the gate re-checked
+                               before each → Frame stage
         gfx.render (windowed/headless) → audio params
 ```
 **Content boot** (gv_engine `boot_content`): packages → mods → start scene → loading gate.
 1. Packages: the assets plugin mounts every package under the package roots (`--packages=a,b`,
    env `GV_PACKAGES`, default `packages/`) in dependency/load order; packages with
    `enabled = false` (e.g. `test_mod`) stay off until `assets.enable_package`.
+   Every simulation file of the mounted packages (`*.lua`, `*.gvcol`, `*.part.json`,
+   `*.scene.json`, `*.prefab.json`) is preloaded at mount as a pinned Critical asset
+   (synchronously natively and under node, behind the gate in the browser), so a tick never
+   meets a package file this process happens not to have loaded (§13).
 2. Mods: each enabled package's `[scripts] main` runs through `script.load_mod` in load order
    (`--mods=false` skips them; a failing mod script is logged and reported in `script.errors`,
-   it does not stop the engine).
+   it does not stop the engine). A source still loading registers the mod as pending; its
+   `on_load` runs at the first tick (tick 0).
 3. Start scene: `--scene=<asset path>`, else the topmost package's `[scenes] start`
    (`core:/scenes/sandbox.scene.json` today); `--scene=none` starts empty. It is requested
-   through `scene.load`, and collider assets are prefetched.
+   through `scene.load`, then the prefetchers run. A start scene that fails, even after its
+   load went pending, exits 4. A restore that came before content boot (an agent's
+   `save.load`) wins: no start scene, no mod boot.
 4. Loading gate: no tick runs until all of that is ready — not in the frame loop and not via
    `sim.step` (refused with a hint while loading). `engine.mode.loading_gates` shows what is
    pending, `engine.wait_ready` replies once it is done (gv-mcp's `engine_launch` waits for it);
-   fast modes give up after 60 s with exit code 4. IO timing therefore never changes the
-   simulation. Gates are pluggable (`App::add_loading_gate`): gv_assets registers `"assets"`,
-   gv_engine `"boot"`.
+   fast modes give up after 60 s with exit code 4, real-time runs warn once. Gates are
+   pluggable (`App::add_loading_gate`): gv_assets registers `"assets"`, gv_engine `"boot"`.
+
+**Ticks never depend on IO timing or batching.**
+- Prefetchers (`App::add_prefetch`; gv_script `"script"`, gv_physics `"physics"`) request
+  what the state references before every gate check: engine frames, `engine.wait_ready`,
+  before `sim.step`/`sim.step_until`, after every tick of a batch and after every restore. So a
+  control-plane spawn or restore followed by a step (one `rpc.batch` or not) waits for its
+  content.
+- The gate is re-checked after every tick: `sim.step {N}` (replies `"stopped": "loading"`,
+  `ticks_run < N`), `sim.step_until`, the fast loop and `App::update` (which drops the
+  accumulated time) all end their batch at a tick that started a critical load. One step of N,
+  N steps of 1 and real-time frames of any length therefore run the same ticks with the same
+  content (gv_engine `tests/loading.rs`, native and node).
+- Failed loads (corrupt or missing files) resolve as errors where they are used; they never
+  hold the gate and are not re-read until their file changes or someone asks.
+- Hot reload is off unless a person runs the game interactively (`--hot-reload=on|off`); file
+  edits would otherwise land at wall-clock-dependent ticks. Reloads apply between ticks.
 
 Input is deterministic: platform events go into a pending buffer; at the start of each tick the
 engine copies them into the serialized `input.*` resource, so recorded inputs replay exactly.
@@ -267,8 +291,14 @@ the 1280×720 downscale (best p50 190 ms). `engine_launch` without `bin` goes th
   `index.json` per root, so mounting is async; node = synchronous `std::fs` reads over the host
   working directory mounted with NODEFS (`gv_platform::web::mount_host_cwd`), like native.
 - **Loading gate**: simulation-critical assets (`Priority::Critical`: colliders, scripts,
-  scenes) must be ready before the tick that uses them; the engine doesn't tick while they load,
-  so IO timing can never change simulation results.
+  scenes, prefabs, parts) must be ready before the tick that uses them; the engine doesn't tick
+  while they load, so IO timing can never change simulation results. Every such file of the
+  mounted packages is **preloaded at mount** (and on remount / `assets.enable_package`), so
+  cache warmth never does either: a snapshot restored in a fresh process sees the same content
+  as the original run. A **failed** Critical asset is resolved (an error where it is used), not
+  pending: it never holds the gate, is read once and logged once, and is retried only when its
+  file changes, on `assets.reload` or an explicit `assets.request`. Restores drop pending scene
+  loads. Details: docs/systems/assets.md "Loading gate".
 - Scenes (`*.scene.json`): entities as `{name, components: {NAME: value}}`, with `"@name"`
   references to other entities; `scene.load/save/spawn` — agents author levels as data.
 - **SolidCraft pipeline** (tools/gv_cook, docs/systems/cooking.md): `cargo xtask cook cook`
@@ -287,7 +317,11 @@ the 1280×720 downscale (best p50 190 ms). `engine_launch` without `bin` goes th
 2. No wall clock, frame time, threads or platform libm in simulation; fixed `dt` only.
 3. Randomness only from the serialized `core.Rng`.
 4. All simulation state lives in components/resources (not Lua upvalues, not Rust statics).
-5. IO completion order never affects simulation (loading gate).
+5. IO completion order, cache warmth and tick batching never affect simulation: package
+   simulation files are preloaded at mount, prefetchers request what the state references,
+   and the loading gate is checked before every tick (a batch ends at a tick that starts a
+   critical load). Failed loads are errors, never "pending". Hot reload stays off in
+   deterministic runs.
 6. Events are tick-local.
 
 Every subsystem has a **golden state hash** test that must produce the same value natively and
