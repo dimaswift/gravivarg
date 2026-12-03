@@ -21,31 +21,15 @@ that fixed it.
 | `cargo xtask help` described `test mcp` as the echo session only. | Help text names both sessions. |
 | CLAUDE.md listed `cargo xtask web` as "build + local server" (it only builds) and `cargo xtask cook` as the cook command (it prints usage). | CLAUDE.md and ARCHITECTURE §2 use `web --serve`, `cook check` / `cook cook`. |
 | ARCHITECTURE did not describe content boot, the IO backends per platform, the cook commands, node mode or the current test layers. | §1, §2, §11, §13, §15 and §16 updated against the code. |
+| (1) `sim.step_until` accepted conditions it could never meet: an unknown `op` or a missing entity ran all `max_ticks` and returned `met:false`. | `op` is an enum (typos are INVALID_PARAMS listing the values); component, pointer, numeric value and a live entity are checked up front; `max_ticks` ≤ 100000; an unmet result has `last_value` (gv_core 8463297). |
+| (2) NOT_FOUND errors carried no hint. | Entity NOT_FOUND has `data.entity`, a hint (ids change after loads; `entity.find` / `world.query`) and `data.similar` with the live id of the same index (gv_core d34dcba, 0d02879). |
+| (3) The discover summary showed only `mutates`. | Summary entries add `control_only`, `deferred` and the new `no_rollback` when set; unknown names and keys in `rpc.discover` itself are errors with `similar` (gv_core 0d02879). |
+| (4) `world.schemas` returned `rust_type` next to each NAME. | Only with `world.schemas {debug:true}` (gv_core d34dcba). |
+| (5) INVALID_PARAMS replies included the whole params schema even when one field was wrong. | `data.field` names the field and `data.field_schema` is only its schema (with the `$defs` it uses); an unknown field keeps the full `params_schema` and gets `similar` (gv_core 0d02879). |
 
 ## Open: engine API (gv_core and plugins)
 
-1. **`sim.step_until` accepts conditions it can never meet.** An unknown `op` (`"below"`) or an
-   entity that does not exist runs all `max_ticks` and returns `met:false` with no error, so the
-   agent waits 10 s of sim time and learns nothing. Proposal: make `op` a schemars enum (the
-   schema then lists `lt|le|gt|ge|eq|ne|exists|missing`, and serde rejects a typo with
-   INVALID_PARAMS naming the valid values); check up front that the entity exists (NOT_FOUND);
-   when the result is unmet, add `data.last_value` (the pointer's value at the last tick) so
-   the agent can see why.
-2. **NOT_FOUND errors carry no hint.** `entity.get {entity:"999v1"}` → `{code:1001, message:
-   "entity 999v1 does not exist (despawned or never spawned)"}` with no `data`. CLAUDE.md promises
-   hints on every error. Proposal: hint "ids change after scene.load/snapshot.load; find entities
-   with entity.find {name} or world.query", and `data.similar` with live ids of the same index.
-3. **The discover summary only shows `mutates`.** `control_only` (not callable from Lua) and
-   `deferred` (reply arrives frames later, cannot be batched) are only visible in per-group
-   schemas, so an agent finds out by failing. Proposal: add `"control_only":true` /
-   `"deferred":true` to summary entries when set (a few bytes each).
-4. **`world.schemas` returns `rust_type`** (`"gv_audio::Emitter"`) next to each NAME. It invites
-   agents and tools to key on Rust paths, which CLAUDE.md rule 2 forbids persisting. Proposal:
-   drop it from the API (keep it in debug logs), or move it under a `debug` flag.
-5. **INVALID_PARAMS replies include the whole params schema** (≈1.5 KB with `$defs` for
-   `sim.step_until`) even when one field is wrong, and the agent usually has it from `discover`
-   already. Proposal: add the serde error path as `data.field` and only that field's schema;
-   keep the full schema one call away (`rpc.discover {method}`, already named in the hint).
+Items 1–5 are fixed (see the Fixed table).
 
 ## Open: engine runtime (gv_engine, gv_platform, gv_render, gv_physics)
 
