@@ -30,16 +30,40 @@ fn one() -> u64 {
     1
 }
 
+/// Comparison of a `sim.step_until` condition.
+#[derive(Deserialize, Serialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Op {
+    /// field < value (numbers)
+    Lt,
+    /// field <= value (numbers)
+    Le,
+    /// field > value (numbers)
+    Gt,
+    /// field >= value (numbers)
+    Ge,
+    /// field == value (numbers compare numerically, anything else as JSON)
+    Eq,
+    /// field != value
+    Ne,
+    /// the entity has the component (and the pointer resolves)
+    Exists,
+    /// the entity, the component or the pointed field is gone
+    Missing,
+}
+
 #[derive(Deserialize, JsonSchema, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Condition {
+    /// Entity to watch; must exist when the call starts (except for op "missing").
     pub entity: Entity,
+    /// Component name, e.g. "core.Transform2D".
     pub component: String,
     /// JSON pointer inside the component, e.g. "/pos/1". Empty = whole value.
     #[serde(default)]
     pub pointer: String,
-    /// One of: lt, le, gt, ge, eq, ne, exists, missing.
-    pub op: String,
+    pub op: Op,
+    /// Value to compare with (a number for lt/le/gt/ge; ignored by exists/missing).
     #[serde(default)]
     pub value: Value,
 }
@@ -48,7 +72,7 @@ pub struct Condition {
 #[serde(deny_unknown_fields)]
 pub struct StepUntilParams {
     pub until: Condition,
-    /// Give up after this many ticks (default 600 = 10 s at 60 Hz).
+    /// Give up after this many ticks (default 600 = 10 s at 60 Hz, max 100000).
     #[serde(default = "default_max_ticks")]
     pub max_ticks: u64,
 }
@@ -308,37 +332,63 @@ fn not_in_stage(app: &App, what: &str) -> Result<(), ApiError> {
     }
 }
 
-/// Evaluate a step_until condition.
-pub fn eval_condition(app: &App, c: &Condition) -> Result<bool, ApiError> {
+/// Refuse a condition that can never be met before running any tick: unknown component,
+/// malformed pointer, non-numeric value for an ordering op, or an entity that does not exist
+/// (unless the op is `missing`).
+pub fn check_condition(app: &App, c: &Condition) -> Result<(), ApiError> {
+    if app.world.registry().info(&c.component).is_none() {
+        return Err(crate::ReflectError::UnknownComponent { name: c.component.clone(), similar: app.world.registry().similar_components(&c.component) }.into());
+    }
+    if !c.pointer.is_empty() && !c.pointer.starts_with('/') {
+        return Err(ApiError::invalid(format!("pointer '{}' must be empty (whole value) or start with '/'", c.pointer))
+            .with("field", json!("until.pointer"))
+            .hint("JSON pointer into the component, e.g. \"/pos/1\"; entity.get shows the value"));
+    }
+    if matches!(c.op, Op::Lt | Op::Le | Op::Gt | Op::Ge) && !c.value.is_number() {
+        return Err(ApiError::invalid(format!("op {:?} compares numbers; value is {}", c.op, c.value))
+            .with("field", json!("until.value"))
+            .hint("give a number, or use eq/ne to compare other JSON values"));
+    }
+    if c.op != Op::Missing && !app.world.is_alive(c.entity) {
+        return Err(crate::ReflectError::NoSuchEntity(c.entity).into());
+    }
+    Ok(())
+}
+
+/// The watched field's current value (`None`: entity, component or pointer missing).
+fn condition_field(app: &App, c: &Condition) -> Result<Option<Value>, ApiError> {
     let v = match app.world.get_json(c.entity, &c.component) {
-        Ok(v) => Some(v),
-        Err(crate::ReflectError::MissingComponent { .. }) | Err(crate::ReflectError::NoSuchEntity(_)) => None,
+        Ok(v) => v,
+        Err(crate::ReflectError::MissingComponent { .. }) | Err(crate::ReflectError::NoSuchEntity(_)) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let field = v.as_ref().and_then(|v| if c.pointer.is_empty() { Some(v) } else { v.pointer(&c.pointer) });
-    match c.op.as_str() {
-        "exists" => return Ok(field.is_some()),
-        "missing" => return Ok(field.is_none()),
+    Ok(if c.pointer.is_empty() { Some(v) } else { v.pointer(&c.pointer).cloned() })
+}
+
+/// Evaluate a step_until condition.
+pub fn eval_condition(app: &App, c: &Condition) -> Result<bool, ApiError> {
+    let field = condition_field(app, c)?;
+    match c.op {
+        Op::Exists => return Ok(field.is_some()),
+        Op::Missing => return Ok(field.is_none()),
         _ => {}
     }
     let Some(field) = field else { return Ok(false) };
-    if let ("eq" | "ne", false) = (c.op.as_str(), field.is_number() && c.value.is_number()) {
-        let eq = field == &c.value;
-        return Ok(if c.op == "eq" { eq } else { !eq });
+    if matches!(c.op, Op::Eq | Op::Ne) && !(field.is_number() && c.value.is_number()) {
+        let eq = field == c.value;
+        return Ok(if c.op == Op::Eq { eq } else { !eq });
     }
     let (Some(x), Some(y)) = (field.as_f64(), c.value.as_f64()) else {
-        return Err(ApiError::invalid(format!("condition op '{}' needs numbers; field is {field}", c.op)));
+        return Err(ApiError::invalid(format!("condition op {:?} needs numbers; the field is {field}", c.op))
+            .hint("point at a numeric field (entity.get shows the value) or use eq/ne"));
     };
-    Ok(match c.op.as_str() {
-        "lt" => x < y,
-        "le" => x <= y,
-        "gt" => x > y,
-        "ge" => x >= y,
-        "eq" => x == y,
-        "ne" => x != y,
-        other => {
-            return Err(ApiError::invalid(format!("unknown op '{other}'; use lt|le|gt|ge|eq|ne|exists|missing")));
-        }
+    Ok(match c.op {
+        Op::Lt => x < y,
+        Op::Le => x <= y,
+        Op::Gt => x > y,
+        Op::Ge => x >= y,
+        Op::Eq => x == y,
+        Op::Ne | Op::Exists | Op::Missing => x != y,
     })
 }
 
@@ -367,10 +417,18 @@ fn gate_open(app: &App, method: &str) -> Result<(), ApiError> {
 /// `stopped` (null, "loading" or "panic") plus, for "loading", a hint on how to continue.
 fn stopped_fields(v: &mut Value, stopped: Option<crate::Stopped>) {
     v["stopped"] = json!(stopped);
-    if stopped == Some(crate::Stopped::Loading) {
-        v["hint"] = json!(
-            "a tick started a simulation-critical load (see `loading`); the batch stopped there so the result does not depend on IO timing. Call engine.wait_ready, then step again for the remaining ticks"
-        );
+    match stopped {
+        Some(crate::Stopped::Loading) => {
+            v["hint"] = json!(
+                "a tick started a simulation-critical load (see `loading`); the batch stopped there so the result does not depend on IO timing. Call engine.wait_ready, then step again for the remaining ticks"
+            )
+        }
+        Some(crate::Stopped::Panic) => {
+            v["hint"] = json!(
+                "a system panicked during this call (see last_panic and log.tail); the sim is paused. Fix the cause, then sim.resume, or go back with snapshot.load"
+            )
+        }
+        None => {}
     }
 }
 
@@ -464,13 +522,22 @@ pub(crate) fn register(app: &mut App) {
             .example(json!({"until": {"entity": "3v0", "component": "core.Transform2D", "pointer": "/pos/1", "op": "lt", "value": 0.5}, "max_ticks": 600})),
         |app, p: StepUntilParams| {
             not_in_stage(app, "sim.step_until")?;
+            if p.max_ticks > 100_000 {
+                return Err(ApiError::invalid(format!("max_ticks must be <= 100000 per call, got {}", p.max_ticks))
+                    .with("field", json!("max_ticks"))
+                    .hint("the engine cannot answer anything else while it steps; call sim.step_until again to continue"));
+            }
             gate_open(app, "sim.step_until")?;
-            let start = app.world.tick;
+            check_condition(app, &p.until)?;
             let mut met = eval_condition(app, &p.until)?;
             let mut stopped = None;
-            while !met && app.world.tick - start < p.max_ticks {
+            let mut ran_total = 0;
+            while !met && ran_total < p.max_ticks {
+                // step_checked reports only a panic raised by this tick: a stale last_panic
+                // (e.g. after recovering with snapshot.load) does not stop the run.
                 let (ran, why) = app.step_checked(1);
-                if ran == 0 || app.last_panic.is_some() {
+                ran_total += ran;
+                if ran == 0 || why == Some(crate::Stopped::Panic) {
                     stopped = why.or(Some(crate::Stopped::Panic));
                     break;
                 }
@@ -482,10 +549,14 @@ pub(crate) fn register(app: &mut App) {
             }
             let mut v = status(app, false);
             v["met"] = json!(met);
-            v["ticks_run"] = json!(app.world.tick - start);
+            v["ticks_run"] = json!(ran_total);
             stopped_fields(&mut v, stopped);
+            let field = condition_field(app, &p.until)?.unwrap_or(Value::Null);
             if met {
-                v["value"] = app.world.get_json(p.until.entity, &p.until.component).ok().and_then(|c| c.pointer(&p.until.pointer).cloned()).unwrap_or(Value::Null);
+                v["value"] = field;
+            } else {
+                // Why it was not met: the watched value at the last tick.
+                v["last_value"] = field;
             }
             Ok(v)
         },

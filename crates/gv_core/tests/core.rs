@@ -888,3 +888,60 @@ fn resource_writes_cannot_break_time_or_rng() {
     let _ = stuck.below(7); // terminates (bounded rejection loop)
     assert!(app.alpha().is_finite());
 }
+
+/// core-5, X-friction-1: sim.step_until is bounded and refuses conditions it can never meet up
+/// front (typo'd op, dead entity, unknown component, non-numeric bound) instead of running every
+/// tick; an unmet run reports the last value it saw.
+#[test]
+fn step_until_refuses_impossible_conditions_and_is_bounded() {
+    let mut app = demo_app();
+    let e = app.world.find_by_name("b0")[0];
+    let until = |op: &str, value: Value| json!({"entity": e, "component": "core.Transform2D", "pointer": "/pos/0", "op": op, "value": value});
+    let call = |app: &mut App, p: Value| app.call("sim.step_until", p);
+
+    let r = call(&mut app, json!({"until": until("ge", json!(0.5)), "max_ticks": 1u64 << 40}));
+    assert_eq!(err_code(r), codes::INVALID_PARAMS);
+    let r = call(&mut app, json!({"until": until("below", json!(0.5))}));
+    assert_eq!(err_code(r), codes::INVALID_PARAMS, "a typo'd op is a params error");
+    let r = call(&mut app, json!({"until": until("lt", json!("x"))}));
+    assert_eq!(err_code(r), codes::INVALID_PARAMS);
+    let mut dead = until("ge", json!(0.5));
+    dead["entity"] = json!("999v1");
+    let e404 = call(&mut app, json!({"until": dead})).unwrap_err();
+    assert_eq!(e404.code, codes::NOT_FOUND);
+    assert!(e404.hint_text().unwrap().contains("entity.find"), "{e404}");
+    let mut typo = until("ge", json!(0.5));
+    typo["component"] = json!("core.Transfrom2D");
+    assert_eq!(err_code(call(&mut app, json!({"until": typo}))), codes::INVALID_PARAMS);
+    assert_eq!(app.world.tick, 0, "nothing ran");
+
+    let r = call(&mut app, json!({"until": until("lt", json!(-100.0)), "max_ticks": 5})).unwrap();
+    assert_eq!(r["met"], false);
+    assert_eq!(r["ticks_run"], 5);
+    assert!(r["last_value"].is_number(), "{r}");
+}
+
+/// core-11: a stale last_panic (e.g. after recovering with snapshot.load) does not stop
+/// sim.step_until after one tick; a new panic still does, with a hint.
+#[test]
+fn step_until_ignores_a_stale_panic_but_stops_on_a_new_one() {
+    let mut app = demo_app();
+    app.add_system(Stage::Tick, "test.bomb", 0, |app| {
+        if app.world.tick == 2 || app.world.tick == 40 {
+            panic!("boom");
+        }
+    });
+    app.call("snapshot.save", json!({"slot": "s"})).unwrap();
+    app.call("sim.step", json!({"ticks": 5})).unwrap();
+    assert!(app.last_panic.is_some());
+    app.call("snapshot.load", json!({"slot": "s"})).unwrap();
+    app.world.tick = 3; // past the first bomb; last_panic is still set
+    let e = app.world.find_by_name("b0")[0];
+    let r = app
+        .call("sim.step_until", json!({"until": {"entity": e, "component": "core.Transform2D", "pointer": "/pos/0", "op": "ge", "value": 1.5}, "max_ticks": 1000}))
+        .unwrap();
+    assert!(r["ticks_run"].as_u64().unwrap() > 1, "{r}");
+    assert_eq!(r["met"], false, "the new panic at tick 40 stops it: {r}");
+    assert_eq!(r["stopped"], "panic");
+    assert!(r["hint"].is_string());
+}
