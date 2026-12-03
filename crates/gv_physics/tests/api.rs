@@ -939,3 +939,24 @@ fn api_methods_are_registered_with_schemas() {
     let e = app.world.resource_json("physics.World").expect_err("physics.World is opaque");
     assert!(e.to_string().contains("opaque"));
 }
+
+// ------------------------------------------------------------------------------------ robustness
+
+/// Every `sim.step {...}` that a physics hint or error suggests is a call sim.step accepts.
+#[test]
+fn suggested_step_calls_are_valid() {
+    let mut app = app();
+    let g = ground(&mut app);
+    let b = crate_at(&mut app, "box", 0.0, 0.5);
+    let j = spawn(&mut app, "weld", json!({"physics.Joint": {"a": g, "b": b, "kind": {"fixed": {}}}}));
+    let e = fails(&mut app, "physics.body", json!({"entity": b}), codes::BAD_STATE);
+    let joint = app.call("physics.joint", json!({"joint": j})).unwrap();
+    for text in [e.data["hint"].as_str().unwrap(), joint["error"].as_str().unwrap()] {
+        let at = text.find("sim.step {").unwrap_or_else(|| panic!("no sim.step suggestion in {text:?}"));
+        let rest = &text[at + "sim.step ".len()..];
+        let params: Value = serde_json::from_str(&rest[..=rest.find('}').unwrap()]).unwrap();
+        app.call("sim.step", params.clone()).unwrap_or_else(|err| panic!("suggested sim.step {params} is rejected: {err}"));
+    }
+    assert_eq!(body(&mut app, b)["collider"]["status"], json!("ready"));
+    assert!(app.call("physics.joint", json!({"joint": j})).unwrap()["error"].is_null());
+}

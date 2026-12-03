@@ -49,7 +49,7 @@ fn require_alive(world: &World, e: Entity) -> Result<(), ApiError> {
 fn no_body(world: &World, e: Entity) -> ApiError {
     if world.has::<RigidBody>(e) || world.has::<Collider>(e) {
         ApiError::bad_state(format!("entity {e} has physics components but its body is not created yet"))
-            .hint("bodies are created by physics.sync at Tick 490: run sim.step {\"frames\": 1} first")
+            .hint("bodies are created by physics.sync at Tick 490: run sim.step {\"ticks\": 1} first (MCP: the step tool)")
     } else {
         ApiError::bad_state(format!("entity {e} has no physics body")).hint(format!(
             "add physics.RigidBody and/or physics.Collider, e.g. entity.set {{\"entity\": \"{e}\", \"components\": {{\"physics.RigidBody\": {{}}, \"physics.Collider\": {{\"shape\": {{\"circle\": {{\"radius\": 0.5}}}}}}}}}}"
@@ -664,7 +664,7 @@ fn joint_info(world: &World, j: Entity, spec: &Joint) -> serde_json::Value {
     };
     let error = match entry {
         Some(e) => e.error.clone(),
-        None => Some("not created yet: joints are created by physics.sync at Tick 490 (sim.step {\"frames\": 1})".to_string()),
+        None => Some("not created yet: joints are created by physics.sync at Tick 490 (sim.step {\"ticks\": 1})".to_string()),
     };
     json!({
         "joint": j,

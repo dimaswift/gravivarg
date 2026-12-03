@@ -29,7 +29,7 @@ Anchors, offsets and polygon points are in the entity's local frame (origin =
 {"method": "entity.spawn", "params": {"name": "axle", "components": {
   "physics.Joint": {"a": "0v0", "b": "2v0", "kind": {"revolute": {"anchor_a": [0, 3.5],
                     "motor": {"target_vel": 3, "max_force": 500}}}}}}}
-{"method": "sim.step", "params": {"frames": 60}}
+{"method": "sim.step", "params": {"ticks": 60}}
 {"method": "physics.raycast", "params": {"origin": [0, 10], "dir": [0, -1]}}
 ```
 

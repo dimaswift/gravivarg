@@ -2,7 +2,7 @@
 //!
 //! - Agents (MCP → gv-mcp bridge → gv_control hub → [`App::handle_json`])
 //! - Lua (`gv.call("entity.spawn", {...})`)
-//! - Rust tests (`app.call("sim.step", json!({"frames": 60}))`)
+//! - Rust tests (`app.call("sim.step", json!({"ticks": 60}))`)
 //!
 //! Methods are typed: params are a serde struct deriving `JsonSchema` (use
 //! `#[serde(deny_unknown_fields)]` so typos are rejected), results are any `Serialize`.
