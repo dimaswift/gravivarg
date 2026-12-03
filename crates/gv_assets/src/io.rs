@@ -523,6 +523,26 @@ pub fn default_backend() -> Box<dyn IoBackend> {
 #[cfg(target_os = "emscripten")]
 pub use web::web_fetch_backend;
 
+/// URL the fetch backend requests for `location` (a file-system style path such as
+/// `"packages/game/data/a#b.txt"`): every byte outside the URL-unreserved set and `/` is
+/// percent-encoded, so `#`, `?`, `%` and spaces in file names reach the server as part of the
+/// path instead of starting a fragment or query (or being decoded into another name). A
+/// location that already is a URL (`"https://..."`) is used verbatim; `base` is prefixed as is.
+pub fn web_url(base: &str, location: &str) -> String {
+    if location.contains("://") {
+        return location.to_string();
+    }
+    let mut enc = String::with_capacity(location.len());
+    for &b in location.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            enc.push(b as char);
+        } else {
+            enc.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if base.is_empty() { enc } else { format!("{}/{}", base.trim_end_matches('/'), enc.trim_start_matches('/')) }
+}
+
 /// Browser async IO via `js/gv_io.js` (fetch + HTTP Range + AbortController). Opt-in: only
 /// binaries that call [`web_fetch_backend`] import the JS functions, so they must link
 /// `--js-library=<repo>/crates/gv_assets/js/gv_io.js`. Under node the JS library reads through
@@ -585,12 +605,15 @@ mod web {
             "web_fetch"
         }
         fn submit(&mut self, id: IoId, req: IoRequest) {
-            let url = if self.base.is_empty() || req.location.contains("://") {
-                req.location.clone()
-            } else {
-                format!("{}/{}", self.base.trim_end_matches('/'), req.location.trim_start_matches('/'))
-            };
+            let url = web_url(&self.base, &req.location);
             let (off, len) = match req.range {
+                // An empty range (an empty archive entry) needs no request at all; HTTP cannot
+                // express it ("bytes=O-(O-1)" is invalid and answered with 416).
+                Some((_, 0)) => {
+                    self.pending.insert(id, req);
+                    DONE.with(|d| d.borrow_mut().push(Done { id, status: 0, bytes: Vec::new() }));
+                    return;
+                }
                 Some((o, l)) => (o as f64, l as f64),
                 None => (0.0, -1.0),
             };
@@ -628,5 +651,21 @@ mod web {
         fn default_max_in_flight(&self) -> usize {
             6
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// assets-16 / security-12: file names with URL-special characters are encoded into the path.
+    #[test]
+    fn web_urls_percent_encode_file_names() {
+        assert_eq!(web_url("", "packages/game/data/a.txt"), "packages/game/data/a.txt");
+        assert_eq!(web_url("", "packages/game/a#b?c%d e.txt"), "packages/game/a%23b%3Fc%25d%20e.txt");
+        assert_eq!(web_url("", "p/caf\u{e9}.txt"), "p/caf%C3%A9.txt");
+        assert_eq!(web_url("https://cdn.example/x/", "/packages/a b.txt"), "https://cdn.example/x/packages/a%20b.txt");
+        assert_eq!(web_url("base", "https://other/a b"), "https://other/a b", "absolute URLs are used verbatim");
+        assert_eq!(web_url("", "/abs/index.json"), "/abs/index.json");
     }
 }

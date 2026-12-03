@@ -13,6 +13,8 @@
 // throw through Rust frames.
 // Node (tests): locations without a URL scheme are read synchronously through emscripten's FS
 // (MEMFS / NODERAWFS), so `cargo wtest` exercises this file without a web server.
+// URLs arrive percent-encoded (gv_assets::io::web_url): '#', '?', '%' and spaces in file names
+// are part of the path. The node branch decodes them back into the file name.
 addToLibrary({
   $GVIO: { aborts: {} },
 
@@ -29,10 +31,11 @@ addToLibrary({
       }
       _gv_io_done(id, status, n);
     };
+    if (ranged && len <= 0) { deliver(0, null); return; }   // empty range: nothing to fetch
     if (isNode && url.indexOf('://') < 0) {
       let data;
       try {
-        data = FS.readFile(url);           // Uint8Array
+        data = FS.readFile(decodeURIComponent(url));   // Uint8Array
       } catch (e) {
         deliver(-3, null);
         return;

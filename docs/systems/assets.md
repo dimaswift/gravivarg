@@ -97,7 +97,7 @@ All reads go through `io::IoBackend`. A request is submitted, and its completion
 |---|---|---|
 | `ThreadPoolBackend` (`"threads"`) | native default | `clamp(cores-1, 1, 4)` workers read the file **and decode it** off the main thread, then return results over a channel. |
 | `SyncBackend` (`"sync"`) | wasm default, tests | Reads inside `poll` on the main thread. Works with MEMFS, NODERAWFS and preloaded files. |
-| `web_fetch_backend(base_url)` (`"web_fetch"`) | browser, opt in | `fetch()` with `Range` requests and `AbortController` through `js/gv_io.js`. Completions are queued by JS and drained by `poll`. Decoding runs in `poll` under the decode budget. |
+| `web_fetch_backend(base_url)` (`"web_fetch"`) | browser, opt in | `fetch()` with `Range` requests and `AbortController` through `js/gv_io.js`. Completions are queued by JS and drained by `poll`. Decoding runs in `poll` under the decode budget. Locations are percent-encoded (`io::web_url`), so `#`, `?`, `%` and spaces in file names stay part of the path; an empty range (an empty archive entry) completes without a request. |
 
 **Browser build.** Enable the fetch backend in the browser build like this:
 
