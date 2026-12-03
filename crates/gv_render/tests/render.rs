@@ -578,7 +578,10 @@ fn failed_meshes_carry_a_hint() {
     };
     for f in ["core:/nope.gvmesh", "core:/junk.gvmesh"] {
         let h = hint(f);
-        assert!(h.contains(&format!(r#"assets.reload {{"path": "{f}"}}"#)) && h.contains(&format!(r#"assets.info {{"path": "{f}"}}"#)), "{h}");
+        assert!(
+            h.contains(&format!(r#"assets.reload {{"path": "{f}"}}"#)) && h.contains(&format!(r#"assets.info {{"path": "{f}"}}"#)),
+            "{h}"
+        );
     }
     assert!(hint("builtin:/prim/blob").contains("render.prims"));
     let e = app.call("render.project", json!({"entities": [x]})).unwrap_err();

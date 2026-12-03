@@ -155,7 +155,10 @@ fn physics_debug_toggle_draws_collider_outlines() {
         json!({"core.Transform2D": {"pos": [0.0, 2.0]}, "physics.RigidBody": {"kind": "dynamic"},
             "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
     );
-    spawn(&mut e, json!({"core.Transform2D": {"pos": [0.0, -0.5]}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [5.0, 0.5]}}}}));
+    spawn(
+        &mut e,
+        json!({"core.Transform2D": {"pos": [0.0, -0.5]}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [5.0, 0.5]}}}}),
+    );
     e.app.call("sim.step", json!({"ticks": 1})).unwrap(); // the bodies exist in physics from the first tick
     assert!(lines(&mut e).is_empty(), "off by default");
 

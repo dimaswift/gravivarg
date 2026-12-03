@@ -142,7 +142,10 @@ fn decoders_read_test_files() {
     assert!(e.message.contains("failed to load") && e.data["error"].is_string(), "{e}");
     // gap-hints: the hint names the exact calls for this file
     let hint = e.data["hint"].as_str().unwrap();
-    assert!(hint.contains(r#"assets.reload {"path": "test:/bad.wav"}"#) && hint.contains(r#"assets.info {"path": "test:/bad.wav"}"#), "{hint}");
+    assert!(
+        hint.contains(r#"assets.reload {"path": "test:/bad.wav"}"#) && hint.contains(r#"assets.info {"path": "test:/bad.wav"}"#),
+        "{hint}"
+    );
     assert!(l[2]["hint"].as_str().unwrap().contains(r#"assets.reload {"path": "test:/bad.wav"}"#), "{l}");
     let sounds = call(&mut app, "audio.sounds", json!({}));
     let bad = sounds.as_array().unwrap().iter().find(|s| s["sound"] == "test:/bad.wav").unwrap();

@@ -579,9 +579,9 @@ impl AudioRuntime {
         let params =
             VoiceParams { volume: opts.volume, pan: opts.pan, pitch: opts.pitch, looping: opts.looping.unwrap_or(false), bus: opts.bus };
         match slot {
-            Slot::Failed(e) => Err(ApiError::bad_state(format!("sound '{key}' failed to load: {e}"))
-                .with("error", json!(e))
-                .hint(failed_sound_hint(&key))),
+            Slot::Failed(e) => {
+                Err(ApiError::bad_state(format!("sound '{key}' failed to load: {e}")).with("error", json!(e)).hint(failed_sound_hint(&key)))
+            }
             Slot::Ready(data) => {
                 let looping = opts.looping.unwrap_or(data.loop_hint);
                 let duration_s = Some(data.duration_s());

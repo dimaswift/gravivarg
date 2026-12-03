@@ -233,7 +233,12 @@ impl DirStorage {
                 if !ft.is_file() || !is_write_temp_name(&name) {
                     continue;
                 }
-                let stale = ent.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= STALE_TMP_AGE);
+                let stale = ent
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age >= STALE_TMP_AGE);
                 if stale {
                     match std::fs::remove_file(ent.path()) {
                         Ok(()) => removed += 1,
