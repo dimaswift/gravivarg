@@ -90,14 +90,21 @@ impl Plugin for PhysicsPlugin {
 /// After a restore: reset timing stats (runtime only) and report a rebuilt world. The restored
 /// `physics.World` already holds everything the simulation needs.
 fn post_restore(app: &mut App) {
-    let rebuilt = app.world.resource::<PhysicsState>().rebuilt;
+    let rebuilt = app.world.resource::<PhysicsState>().rebuilt.clone();
     {
         let mut rt = app.world.runtime_or_default::<PhysicsRuntime>();
         let cache = std::mem::take(&mut rt.asset_cache);
         *rt = PhysicsRuntime { asset_cache: cache, ..Default::default() };
     }
-    if rebuilt {
-        log::warn!(target: "physics", "physics.World was rebuilt from components after restore (bodies keep pose/velocity; contacts and joint warm-start reset)");
+    if let Some(o) = rebuilt {
+        log::warn!(
+            target: "physics",
+            "restored physics.World was written by format {}/rapier {} (this build: {}/{}): it is rebuilt from components at the next sync. Bodies keep their pose; only bodies with a physics.Velocity component keep their velocity (the others restart at rest); contacts, sleeping state and joint warm-start are reset. physics.stats.rebuild shows it",
+            o.format,
+            o.rapier,
+            STATE_FORMAT,
+            rapier2d::VERSION
+        );
     }
 }
 
