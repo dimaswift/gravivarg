@@ -256,6 +256,79 @@ impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity with
   ticks; the state hash (components + rapier world + folded signal log) is `b70fcba87c49c168`
   natively and under wasm/node.
 
+## Showcase
+
+The start scene `core:/scenes/sandbox.scene.json` is a working machine made of cooked SolidCraft
+part prefabs (`core:/prefabs/parts/*`, see cooking.md) and joints. Screenshots are in
+[render.md](render.md#the-start-scene-mechanical-showcase). Lengths below are in mm, with world
+y up.
+
+- **Settings.** `"resources": {"physics.Settings": {"length_unit": 0.05,
+  "num_solver_iterations": 8}}`. The parts are a few centimetres across. With the default
+  `length_unit` 1, the contact tolerances are larger than the 4 mm teeth (see the table above).
+- **Frame.** `frame` is a fixed body at the origin with no collider. Every joint to it puts its
+  `anchor_a` at the axle's world position.
+- **Gear train:**
+  - `motor` is a revolute joint from the frame to the brass `spur_gear_z12` pinion at (−84, 120).
+    Its motor is force-model, `target_vel` 6 rad/s, `max_force` 0.2, `damping` 0.05.
+  - `crank_gear_axle` is a free revolute joint from the frame to the `spur_gear_z32` at (−40, 120).
+  - The centre distance is 44 mm = m·(12+32)/2 with m = 2.
+  - The gears touch only through their involute asset colliders, on layer 2 with mask 2. The
+    pinion starts rotated by π/12 (half a tooth pitch), so one of its teeth sits in a tooth gap
+    of the z32.
+- **Slider-crank:**
+  - A `crank_arm` is welded (`fixed` joint) to the z32 at its axle. The crank radius is 40 mm.
+  - A `perforated_beam_11` con-rod (100 mm between its end holes) is pinned to the crank by
+    `crank_pin` and to the slider by `wrist_pin`.
+  - The `perforated_beam_5` slider runs on the prismatic `slider_rail` (axis x, y = 120). Its
+    limits are ±50 mm around x = 60, so they never engage over the 80 mm stroke (x 20..100).
+  - The linkage parts are on layer 4 with mask 0: they collide with nothing, and the joints
+    carry them.
+- **Script.** `core:/scripts/motor_reverser.lua` sits on the `motor` joint entity. It reverses
+  the motor through `gv.call("physics.joint_motor", …)` every 240 ticks. It also signals `hum`
+  every 60 ticks and `reverse` on each reversal, which the joint's `audio.Emitter` plays.
+- **Loose parts.** A z20 `spur_gear`, a z12 and three perforated beams are dropped from
+  6–20 cm onto the `bench`, a fixed cuboid with friction 0.8 between two stops. They are on
+  layer 1, separate from the machine, with damping overrides so they settle.
+
+**Verified by `cargo test -p gravivarg --test showcase`.** This native test drives a paused
+nogpu engine with the repo packages and the sandbox plugin through `sim.step`. It reads state
+with `physics.body`, `physics.joint`, `physics.stats` and `entity.get`. It checks:
+
+- the scene's settings are applied (`length_unit` 0.05, 8 iterations), with no collider or
+  joint errors;
+- on every tick of 1200:
+  - joint anchors stay < 1 mm apart, and the axles drift < 0.5 mm;
+  - no part moves faster than 1 m/s (no explosion);
+  - the slider stays on its rail (|y − 120| < 0.5) and inside its stroke ± 2;
+- in each 4 s motor phase, from 30 ticks after a reversal until 10 ticks before the next:
+  - the pinion averages the commanded ±6 rad/s within 10 %;
+  - −Δgear/Δpinion = 12/32 within 1 % (no tooth skipping);
+  - the gear counter-rotates;
+- the slider covers the full stroke (both ends within 2 mm) and turns around ≥ 8 times;
+- the script reversed the motor 5 times;
+- the loose parts rest on the bench between the stops (no tunnelling);
+- two runs, and a snapshot restored mid-run, give identical hashes.
+
+A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) shows:
+
+- **Phase averages:** the pinion at ±6 rad/s and the gear at ∓2.25 rad/s (6 × 12/32).
+- **Instantaneous scatter:** tooth impacts spread single samples to 4.6–6.9 rad/s for the
+  pinion and 1.3–2.7 rad/s for the gear.
+- **Joint anchors:** 0.08–0.15 mm apart.
+- **Axle drift:** below 0.08 mm, peaking at the reversals.
+- **Slider:** between x 20.2 and 100 mm.
+
+**Game hashes.** These are nogpu runs of the start scene with the sandbox plugin and no input:
+
+| command | `--ticks=600` | `--ticks=1200` |
+|---|---|---|
+| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `dcacc780f238268a` | `c866354a6d63e514` |
+| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `dcacc780f238268a` | `c866354a6d63e514` |
+
+They change whenever the scene, the cooked parts, the scripts or the simulation change. They
+are recorded here, not asserted by a test; the engine e2e goldens use no packages.
+
 ## Performance
 
 `tests/perf.rs` (ignored; run with `-- --ignored --nocapture`): 500 dynamic bodies (boxes,
@@ -281,6 +354,7 @@ per tick, not for thousands. Snapshots are ≈ 1.3 KiB per body.
 | `cargo test -p gv_physics` | 28 API/behaviour tests (`tests/api.rs`) + 7 determinism tests (`tests/determinism.rs`) |
 | `cargo wtest -p gv_physics` | the same under wasm32/node; the golden hash must match |
 | `cargo test -p gv_physics --test perf --release -- --ignored --nocapture` | perf numbers above |
+| `cargo test -p gravivarg --test showcase` | the start scene as a machine over 1200 ticks (see Showcase); native only |
 
 Covered: documented defaults of minimal JSON, component validation, rest/sleep, teleport via
 `entity.patch` on `core.Transform2D`, non-finite transforms, Velocity read/write, MassProps
