@@ -81,6 +81,19 @@ pub struct DebugToggles {
     pub lights: bool,
     /// The camera's look-at target and the shadow-map bounds.
     pub camera: bool,
+    /// Physics collider outlines and joints (`physics.debug_shapes`), redrawn every frame from
+    /// the current physics state. gv_render does not know physics: the engine (gv_engine) fills
+    /// [`OverlayLines`] while this is on.
+    #[serde(default)]
+    pub physics: bool,
+}
+
+/// Debug lines another plugin supplies for the next extraction only (replaced, not added to,
+/// each frame): gv_engine puts the `physics.debug_shapes` outlines here while
+/// [`DebugToggles::physics`] is on. At most [`MAX_DEBUG_LINES`] are drawn.
+#[derive(Default, Debug)]
+pub struct OverlayLines {
+    pub lines: Vec<DebugLine>,
 }
 
 /// What the GPU side reports back (written by gv_gfx; read by `render.stats`/`render.screenshot`).

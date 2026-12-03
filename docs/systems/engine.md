@@ -55,6 +55,9 @@ env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_HOT_RELOAD, GV_CONTROL_URL, GV_CO
 - `--mods=false` skips the packages' `[scripts] main` mod scripts at boot (default: run them).
 - `--control-name` / `GV_CONTROL_NAME` is the name agents see (`engine_list`); default
   `gravivarg-native` / `gravivarg-web`.
+- `--log` (or `GV_LOG`) sets the stderr echo level before anything else in `Engine::new`, so
+  `--log=off` also silences the package mount and preload lines logged while the app is built.
+  `log.tail` keeps every record either way.
 
 **Exit codes** (`gv_engine::exit`):
 
@@ -93,8 +96,15 @@ update              real time: app.update(real_dt) → 0..N fixed ticks + Frame 
                     starts a critical load) + Frame
 exit checks         quit, panic (runs that end by themselves), --ticks reached, --exit-after
 render              windowed: gfx.render_to_swapchain; headless real time: render_offscreen
-                    (both happen in the driver, after frame())
+                    (both happen in the driver, after frame()); paused headless renders on
+                    demand only (see below)
 ```
+
+Headless real time renders offscreen every frame while the simulation runs. While paused it
+renders only when the tick changed (`sim.step`) or the control link handled requests since the
+last render; otherwise it only completes queued screenshots, which always draw the current
+state. An idle paused 3 s headless run (`--mode=headless --paused --exit-after=3`, dev build,
+the sandbox scene) went from about 1.5-2.2 s user + 0.25 s system CPU to 0.33 s + 0.08 s.
 
 There are three drivers:
 
@@ -111,8 +121,12 @@ There are three drivers:
   by every incoming bridge message (`gv_control::set_message_waker`) once no frame came for
   0.25 s. Requests are answered and deferred ones expire as usual; nothing ticks on its own
   (an agent's `sim.step` still steps); queued `render.screenshot`s render offscreen;
-  `engine.wait_ready` resolves or times out. `engine.quit` / `engine_stop` take effect when
-  frames resume. Hiding the page also releases all keys and buttons (`VisibilityChanged`).
+  `engine.wait_ready` resolves or times out. `engine.quit`, `control.quit` and gv-mcp's
+  `engine_stop` served there end the run at once: the reply goes out, `finish` runs (GPU and
+  audio shut down, the link closes), the interval stops and the page gets `gvExit(code)`. If the
+  tab is shown again, the next frame returns `Step::Exit` with that code and the window closes
+  (`finish` runs only once). Hiding the page also releases all keys and buttons
+  (`VisibilityChanged`).
 
 At exit, `finish(code)` takes the `--screenshot` (PNG through `gv_gfx::render_offscreen`), prints
 the hash, then shuts down the GPU and the audio device.
@@ -216,7 +230,8 @@ or buttons add `similar` suggestions. Recording is capped at 32 768 ticks, about
 |---|---|---|
 | PreTick | -1000 | `input.apply` |
 | PostRestore | 0 | `input.restore` (rewinds an active recording, re-seeks an active replay) |
-| Frame | – | No system of its own. The engine calls `run_stage(Frame)` during loading and in fast batches. |
+| PostRestore | 0 | `engine.restore_before_boot` |
+| Frame | -10 | `engine.physics_overlay`: while `render.debug {"physics": true}` is on, asks `physics.debug_shapes` (read-only) and puts the outlines in gv_render's `OverlayLines` before `render.extract` (0); empties it when off (`debug_overlay.rs`). The engine calls `run_stage(Frame)` during loading and in fast batches too. |
 
 The sandbox adds these:
 
@@ -358,7 +373,7 @@ All measurements are on an Apple Silicon Mac with debug builds.
 ## Tests
 
 ```
-cargo test  -p gv_engine     # unit (config, input folding/queue/advance, camera projection) + e2e (tests/e2e.rs, tests/input_regressions.rs) + loading (tests/loading.rs)
+cargo test  -p gv_engine     # unit (config, input folding/queue/advance, camera projection) + e2e (tests/e2e.rs, tests/input_regressions.rs) + loading (tests/loading.rs) + driver (tests/driver.rs)
 cargo wtest -p gv_engine     # same under node; same golden hashes
 ```
 
@@ -386,6 +401,12 @@ The e2e tests cover:
   read;
 - under wasm only: the shadow stack is linked below static data and is 4 MB
   (`wasm_stack_sits_below_static_data`, see ARCHITECTURE.md §16).
+
+`tests/driver.rs` covers the driver: `--log=off` silences the mount and preload lines (a child
+process; native only), a quit served by `pump_idle` finishes the run at once and `finish` runs
+once, a paused headless engine renders only after a step or a request, still answers
+screenshots, and renders every frame once resumed (macOS GPU), and `render.debug {"physics":
+true}` draws the collider outlines, which follow the simulation and go away with the toggle.
 
 `tests/loading.rs` covers content loading (see Determinism): the driver-independence
 acceptance test, a corrupt collider, exit 101 for a panic on the last tick and in a real-time
@@ -418,7 +439,8 @@ Manual checks:
 - **Headless screenshots** need Metal (`gv_gfx::headless`); without it headless falls back to
   no GPU and `--screenshot` exits 3. Meshes load asynchronously and are not gated, so a fast
   run (`--ticks`) may screenshot before they are drawn; use `--exit-after` for pictures.
-  Headless real-time mode calls `render_offscreen` every frame.
+  Headless real-time mode calls `render_offscreen` every frame while running (on demand while
+  paused).
 - **Web config errors:** they reach the page through `gvError`, but `gvExit` is not called,
   because the engine never started.
 - **Input coverage:** clipboard paste, dropped files and gamepads are not part of `input.State`

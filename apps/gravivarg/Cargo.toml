@@ -17,3 +17,17 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
+# Feature unification (docs/agent-friction.md #14): `cargo build -p gravivarg -p gv-mcp` resolves
+# the features of shared dependencies over both trees, `cargo run -p gravivarg` (what gv-mcp's
+# engine_launch runs) over this one alone. Each difference rebuilt the whole engine (serde, syn
+# and memchr sit under everything). These declarations enable here what gv-mcp's tree enables, so
+# both invocations resolve the same and reuse each other's artifacts; they are not used in code.
+# Re-check after dependency bumps (docs/systems/tooling.md "Feature unification"):
+#   memchr default: futures-util (rmcp)               serde rc: rmcp (workspace Cargo.toml)
+#   syn 2 extra-traits, visit-mut: tracing-attributes (proc-macro, rmcp)
+#   syn 3 extra-traits, full: darling_core, rmcp-macros, futures-macro (proc-macros)
+memchr = "2.8.3"
+
+[build-dependencies]
+syn2 = { package = "syn", version = "2.0.119", features = ["extra-traits", "full", "visit-mut"] }
+syn3 = { package = "syn", version = "3.0.10", features = ["extra-traits", "full"] }

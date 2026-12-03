@@ -18,6 +18,7 @@
 //!
 //! CONTRACT: [`EngineConfig`] (`package_roots`, `seed`, …; `Default`), [`build_app`], [`run`].
 pub mod config;
+mod debug_overlay;
 pub mod engine;
 pub mod input;
 pub mod view;

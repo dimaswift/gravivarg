@@ -579,10 +579,9 @@ impl AudioRuntime {
         let params =
             VoiceParams { volume: opts.volume, pan: opts.pan, pitch: opts.pitch, looping: opts.looping.unwrap_or(false), bus: opts.bus };
         match slot {
-            Slot::Failed(e) => Err(ApiError::bad_state(format!("sound '{key}' failed to load: {e}")).with("error", json!(e)).hint(
-                "check the asset path and format (WAV/OGG/QOA); after fixing the file, assets.reload {path} (or audio.load) \
-                 picks it up; audio.sounds shows the state",
-            )),
+            Slot::Failed(e) => {
+                Err(ApiError::bad_state(format!("sound '{key}' failed to load: {e}")).with("error", json!(e)).hint(failed_sound_hint(&key)))
+            }
             Slot::Ready(data) => {
                 let looping = opts.looping.unwrap_or(data.loop_hint);
                 let duration_s = Some(data.duration_s());
@@ -701,7 +700,7 @@ impl AudioRuntime {
                 let Some(Slot::Loading(id)) = self.bank.get(&key).map(|e| e.slot.clone()) else { continue };
                 let slot = self.check_asset(&key, id, assets);
                 if let Slot::Failed(e) = &slot {
-                    self.warn(format!("sound '{key}' failed to load: {e}"));
+                    self.warn(format!("sound '{key}' failed to load: {e} ({})", failed_sound_hint(&key)));
                 }
                 if let Some(e) = self.bank.get_mut(&key) {
                     e.slot = slot;
@@ -798,6 +797,22 @@ fn hint_of(e: &ApiError) -> String {
 }
 
 const SOUND_HINT: &str = "a sound is 'synth:<kind>?k=v' (audio.synths lists kinds and params) or an asset path '<package>:/<path>.wav|.ogg|.qoa'; audio.sounds lists loaded sounds";
+
+/// What to do about a sound that failed to load or decode (`play` errors, `audio.sounds`,
+/// warnings): asset sounds name the exact `assets.info` / `assets.reload` calls.
+fn failed_sound_hint(key: &str) -> String {
+    if key.starts_with("synth:") {
+        return "audio.synths lists the procedural sounds and their parameters".into();
+    }
+    if !(key.contains(":/") || key.starts_with('/')) {
+        return SOUND_HINT.into();
+    }
+    let p = serde_json::to_string(key).unwrap_or_default();
+    format!(
+        "check the file (WAV/OGG/QOA): assets.info {{\"path\": {p}}} shows how the path resolves and why it failed; after \
+         fixing or adding it, assets.reload {{\"path\": {p}}} (or audio.load) loads it again; audio.sounds shows the state"
+    )
+}
 
 // ------------------------------------------------------------------- engine-facing functions
 
@@ -1152,7 +1167,7 @@ fn sound_entry(key: &str, slot: &Slot) -> Value {
             json!({"sound": key, "state": "ready", "channels": d.channels, "sample_rate": d.rate, "duration_s": d.duration_s(), "bytes": d.bytes(), "loop": d.loop_hint})
         }
         Slot::Loading(_) => json!({"sound": key, "state": "loading"}),
-        Slot::Failed(e) => json!({"sound": key, "state": "failed", "error": e}),
+        Slot::Failed(e) => json!({"sound": key, "state": "failed", "error": e, "hint": failed_sound_hint(key)}),
     }
 }
 

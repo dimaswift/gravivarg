@@ -391,6 +391,8 @@ impl Gfx {
             bytes: png.len(),
             tick: app.world.tick,
             backend: self.backend().to_string(),
+            // the frame just drawn (render_image extracted it): nothing in it says why
+            hint: app.world.runtime::<RenderFrame>().and_then(|f| gv_render::api::empty_picture_hint(&f)),
         };
         if let Some(p) = &req.path {
             let path = std::path::PathBuf::from(p);

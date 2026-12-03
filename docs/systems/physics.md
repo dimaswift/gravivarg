@@ -64,7 +64,11 @@ An entity with only `physics.Collider` gets an implicit fixed body (`physics.bod
 yourself (entity.set/patch, Lua) sets the body's velocity at the next sync. Also the initial
 velocity when the body is created. Not added implicitly (`physics.body` always reports velocity).
 A fixed body does not move: its Velocity is set to zero when it is created fixed or becomes fixed
-(`kind: "fixed"`, or physics.RigidBody removed).
+(`kind: "fixed"`, or physics.RigidBody removed), and a non-zero Velocity written to a body that is
+already fixed is reset to zero at the next sync with a warning in the log (`log.tail
+{"target": "physics"}`), so the component never shows a velocity the body does not have. To move
+it, make it `dynamic` or `kinematic_velocity` (both edits before the same tick work: the sync
+applies the kind before the velocity).
 
 ### `physics.Collider` — minimal `{"shape": {"circle": {"radius": 0.5}}}`
 
@@ -246,6 +250,28 @@ impulse of the step (N·s), `removed` = the pair ended because a collider was re
 `point`/`normal` are null for sensors and when no contact point exists. Order is canonical:
 pairs sorted by (smaller entity, larger entity), rapier's order within a pair, the smaller entity's
 copy first.
+
+### Contacts are one step behind the poses
+
+`physics.contacts` and the contact/sensor signals come from rapier's narrow phase, and rapier
+runs collision detection at the **start** of its step, before the solver and the position
+integration (`PhysicsPipeline::step`: user changes → broad + narrow phase → solve → integrate →
+move colliders). So after tick N, `core.Transform2D` holds the poses at the end of tick N, while
+the contact pairs (and the signals of tick N) were computed from the poses at the start of tick N,
+the end of tick N − 1. A pair therefore first shows up in the step after the one that brought the
+shapes together, and stays listed until a step starts with them apart: a body teleported away
+between ticks is still in `physics.contacts` until the next tick. Rapier also keeps *speculative*
+contacts, pairs closer than the prediction distance (`length_unit` × 0.02) or about to close within
+the step at their current speed, so a fast body's pair can appear one step *before* its pose
+touches (the solver then stops it at the surface).
+
+This is rapier's step order, not an ordering problem of the gv systems (sync 490 → step 500 →
+write-back 510 run in one tick, and queries between ticks never sync). Rerunning the narrow phase
+after the integration would cost a second collision pass per tick and change the stored contacts
+(and so the state hash), so it is not done. For agents: after `sim.step_until` sees a pose
+condition (a falling body at `/pos/1 < y`), step once more before `physics.contacts`, or more when
+the threshold lies above the resting height (the shapes are not touching yet). Tested by
+`contacts_are_one_step_behind_the_poses` (tests/api.rs).
 
 ## API (`physics.*`)
 

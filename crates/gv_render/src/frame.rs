@@ -274,6 +274,29 @@ pub struct MissingMesh {
     pub mesh: String,
     /// "loading" or the error text.
     pub state: String,
+    /// What to do about a failed mesh (`assets.info` / `assets.reload {path}` for files,
+    /// `render.prims` for primitives). None while loading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl MissingMesh {
+    /// A visual whose mesh failed: the error plus what to do about it.
+    pub fn failed(entity: Entity, mesh: &str, error: String) -> Self {
+        MissingMesh { entity, mesh: mesh.to_string(), state: error, hint: Some(failed_mesh_hint(mesh)) }
+    }
+}
+
+/// The hint of a mesh that failed to load, decode or generate.
+pub fn failed_mesh_hint(mesh: &str) -> String {
+    if mesh.starts_with(crate::prim::PREFIX) {
+        return "render.prims lists the primitives and their parameters".into();
+    }
+    let p = serde_json::to_string(mesh).unwrap_or_default();
+    format!(
+        "assets.info {{\"path\": {p}}} shows how the path resolves and why it failed; after fixing or adding the file, \
+         assets.reload {{\"path\": {p}}} loads it again (drawn from the next frame)"
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -311,8 +334,10 @@ pub struct MeshCacheStats {
     /// Parametric primitives generated and currently held in `Assets`.
     pub generated: usize,
     pub generated_bytes: usize,
-    /// Cooked meshes decoded from bytes.
+    /// Cooked meshes decoded from bytes (one per asset: the current generation).
     pub decoded: usize,
+    /// Their vertex and index bytes (bounded by `MeshResolver::decoded_budget`).
+    pub decoded_bytes: usize,
 }
 
 /// Everything gv_gfx needs for one frame. Stored as a runtime resource by extraction.

@@ -71,7 +71,10 @@ the state hash.
 - `audio.load` also retries a sound that failed. It requests the asset again, so a missing
   file that now exists is picked up.
 - Playing a sound that failed to load is a `bad_state` error carrying the load `error`. It is
-  not `not_found`.
+  not `not_found`. Its hint, the `hint` of the failed entry in `audio.sounds` / `audio.load` and
+  the frame warning name what to do: for a file, `assets.info {"path": ...}` (how the path
+  resolves, why it failed) and `assets.reload {"path": ...}` or `audio.load` (load it again after
+  fixing or adding it); for a synth key, `audio.synths`.
 
 | Synth kind | Parameters (default) | Character |
 |---|---|---|

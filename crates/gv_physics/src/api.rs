@@ -1126,7 +1126,11 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "physics.contacts",
-        spec("physics", "Current touching pairs and sensor overlaps (all, or of one entity)").example(json!({"entity": "3v0"})),
+        spec(
+            "physics",
+            "Touching pairs and sensor overlaps (all, or of one entity) as the last step found them: from the poses at its start, one step behind core.Transform2D",
+        )
+        .example(json!({"entity": "3v0"})),
         contacts,
     );
     api.add(

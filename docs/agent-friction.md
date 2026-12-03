@@ -23,9 +23,14 @@ that fixed it.
 | ARCHITECTURE did not describe content boot, the IO backends per platform, the cook commands, node mode or the current test layers. | §1, §2, §11, §13, §15 and §16 updated against the code. |
 | (1) `sim.step_until` accepted conditions it could never meet: an unknown `op` or a missing entity ran all `max_ticks` and returned `met:false`. | `op` is an enum (typos are INVALID_PARAMS listing the values); component, pointer, numeric value and a live entity are checked up front; `max_ticks` ≤ 100000; an unmet result has `last_value` (gv_core 8463297). |
 | (2) NOT_FOUND errors carried no hint. | Entity NOT_FOUND has `data.entity`, a hint (ids change after loads; `entity.find` / `world.query`) and `data.similar` with the live id of the same index (gv_core d34dcba, 0d02879). |
-| (3) The discover summary showed only `mutates`. | Summary entries add `control_only`, `deferred` and the new `no_rollback` when set; unknown names and keys in `rpc.discover` itself are errors with `similar` (gv_core 0d02879). |
+| (3) The discover summary showed only `mutates`. | Summary entries add `control_only`, `host`, `deferred` and `no_rollback` when set; unknown names and keys in `rpc.discover` itself are errors with `similar` (gv_core 0d02879). |
 | (4) `world.schemas` returned `rust_type` next to each NAME. | Only with `world.schemas {debug:true}` (gv_core d34dcba). |
 | (5) INVALID_PARAMS replies included the whole params schema even when one field was wrong. | `data.field` names the field and `data.field_schema` is only its schema (with the `$defs` it uses); an unknown field keeps the full `params_schema` and gets `similar` (gv_core 0d02879). |
+| #10 A paused headless engine rendered continuously (≈60% of a core while idle). | While paused, headless real time renders only after the tick or the control request count changed; screenshots still render the current state. An idle paused 3 s run: 1.5-2.2 s user CPU → 0.33 s (f3f36e4, engine.md). |
+| #11 Large screenshots were slow in the dev build (1280×720: 110-270 ms). | Profiled: the PNG encoder is generic code compiled into gv_gfx at opt-level 0 (~85% of the request), not a pixel loop. `[profile.dev.package.gv_gfx] opt-level = 2`: the whole request 415-538 ms → 18-33 ms on a loaded machine (1f399d0, render.md "Screenshots in dev builds"). The MCP `screenshot` tool is still slow at that size: see #18. |
+| #12 `physics.contacts` lagged the motion by 1-2 ticks. | Not an ordering bug: rapier runs collision detection at the start of its step, so contacts come from the poses before the step (plus speculative contacts). physics.md "Contacts are one step behind the poses" explains it and what to step; `contacts_are_one_step_behind_the_poses` pins it (f030c65). |
+| #13 Physics bodies without `render.Visual` were invisible in screenshots, with nothing saying why. | `render.debug {"physics": true}` draws the `physics.debug_shapes` outlines every frame (gv_engine's `engine.physics_overlay` feeds gv_render's `OverlayLines`), and a `render.screenshot` of a frame that drew nothing carries a `hint` naming it (d6021e5). |
+| #14 Feature unification rebuilt the engine between `cargo build -p gravivarg -p gv-mcp` and `cargo run -p gravivarg`. | The engine declares the features gv-mcp's tree enables (serde `rc`, memchr, syn 2/3): identical unit graphs, and the second command compiles nothing (57c329a, tooling.md "Feature unification"). |
 
 ## Open: engine API (gv_core and plugins)
 
@@ -51,41 +56,19 @@ Items 1–5 are fixed (see the Fixed table).
    a 16 ms timer and the hub pumps once per frame. Proposal: in nogpu under node, wake the loop
    from the WebSocket `onmessage` (or run frames with `setImmediate` while requests are queued)
    so a paused engine answers immediately (≈30× faster trivial calls).
-10. **A paused headless engine renders continuously.** Headless real-time mode calls
-    `render_offscreen` every frame even when paused and nothing changed: after `perf.reset` and
-    3 s of idling, `perf.stats` showed 1146 `render.draw` spans totalling 1.9 s (≈380 frames/s,
-    ≈60% of a core for an idle engine).
-    Proposal: render on demand in headless (screenshot requests, or when the tick or a visual
-    changed).
-11. **Large screenshots are slow in the dev build.** `render.screenshot` at 1280×720 takes
-    110–270 ms in the engine (written to a file, so no base64), 320×180 about 12 ms: roughly
-    0.1–0.3 µs per pixel. The PNG encoder already uses `Compression::Fast` and is a dependency
-    (opt-level 3), so the cost is likely a per-pixel loop in workspace code (readback, flip,
-    convert), which is opt-level 0 in `dev`. Proposal: profile the path and optimise that loop,
-    or set `[profile.dev.package.gv_gfx] opt-level = 2`.
-12. **`physics.contacts` lags the motion.** Right after `sim.step_until` sees a falling body reach
-    the ground (`/pos/1 < y`), `physics.contacts` is still empty; the pair appears 1–2 ticks
-    later. The e2e steps 5 extra ticks. Proposal: document it in physics.md, and/or accept a
-    contact condition in `sim.step_until` (`{contact:[a, b]}`).
-13. **Physics bodies without `render.Visual` are invisible in screenshots**, so an agent that
-    spawns a body and takes a screenshot sees nothing and cannot tell why. `physics.debug_shapes`
-    returns the outlines as data and `render.draw` can draw lines, but `render.debug` has no
-    physics toggle, so seeing colliders takes a script. Proposal: `render.debug {physics:true}`
-    wired in gv_engine (render and physics are siblings) that feeds `physics.debug_shapes` into
-    the debug lines every frame, and a mention in the `screenshot` hint.
 
 ## Open: build and tooling (tools/xtask, tools/gv_cook)
 
-14. **Feature unification rebuilds the engine.** `cargo build -p gravivarg -p gv-mcp` resolves
-    features differently from `cargo run -p gravivarg` alone, so the next `engine_launch` (which
-    uses `cargo run -p gravivarg`) recompiles for ~18 s. `cargo xtask test mcp` builds them in
-    separate commands for that reason. Proposal: find the feature that differs (`cargo tree -e
-    features -i <crate>` for both invocations) and enable it in the shared dependency's
-    declaration so both invocations resolve the same.
 15. ~~**`cargo xtask cook` with no arguments prints gv_cook's usage and exits 0**~~ — fixed:
     gv_cook defaults to `cook`, so a bare `cargo xtask cook` (or one with only options) cooks
     and rewrites `packages/`; use `cargo xtask cook check` for a read-only check (CLAUDE.md lists
     both).
+18. **The MCP `screenshot` tool is slow at 1280×720 in dev builds** (`cargo xtask test mcp`:
+    p50 234 ms on a machine at load ~70), although the engine's `render.screenshot` now takes
+    18-33 ms there (#11). gv-mcp decodes the PNG, box-filters it to fit `MAX_INLINE` (1024) and
+    encodes it again, all in gv-mcp, which is opt-level 0 in `dev` (the png encoder is generic,
+    so it is compiled there too). Proposal (gv-mcp): `[profile.dev.package.gv-mcp] opt-level = 2`
+    like gv_gfx, or ask the engine for the inline size directly instead of downscaling.
 
 ## Open: docs outside this change
 

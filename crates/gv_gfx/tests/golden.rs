@@ -2,8 +2,9 @@
 //! `render.screenshot` flow and the mesh cache.
 //!
 //! Golden images live in `tests/golden/*.png` (320x240). A mismatch writes
-//! `target/golden-out/<name>.actual.png` and `<name>.diff.png`; `GV_UPDATE_GOLDEN=1` rewrites
-//! the goldens (look at them before committing!).
+//! `target/golden-out/<name>.actual.png` and `<name>.diff.png`; a missing golden fails (the
+//! render goes to `<name>.actual.png`); `GV_UPDATE_GOLDEN=1` rewrites or creates the goldens
+//! (look at them before committing!).
 #![cfg(target_os = "macos")]
 
 use gv_core::{App, Transform2D, json};
@@ -53,29 +54,71 @@ fn root() -> PathBuf {
 }
 
 fn check_golden(name: &str, img: &Image) {
-    let golden = root().join("tests/golden").join(format!("{name}.png"));
-    let out = root().join("../../target/golden-out");
-    if std::env::var("GV_UPDATE_GOLDEN").is_ok_and(|v| v == "1") || !golden.exists() {
-        img.save_png(&golden).unwrap();
-        eprintln!("golden {name}: wrote {}", golden.display());
-        return;
+    let update = std::env::var("GV_UPDATE_GOLDEN").is_ok_and(|v| v == "1");
+    if let Err(e) = compare_golden(&root().join("tests/golden"), &root().join("../../target/golden-out"), name, img, update) {
+        panic!("{e}");
     }
-    let expected = Image::load_png(&golden).unwrap();
-    let d = img.compare(&expected, TOLERANCE).unwrap();
+}
+
+/// Compare `img` with `<dir>/<name>.png`. A missing golden is a failure unless `update`
+/// (`GV_UPDATE_GOLDEN=1`) is set: a deleted or renamed file must not turn the test into a
+/// silent pass that writes whatever the GPU produced today. The actual image goes to `out`.
+fn compare_golden(dir: &std::path::Path, out: &std::path::Path, name: &str, img: &Image, update: bool) -> Result<(), String> {
+    let golden = dir.join(format!("{name}.png"));
+    let actual = out.join(format!("{name}.actual.png"));
+    if update {
+        img.save_png(&golden)?;
+        eprintln!("golden {name}: wrote {}", golden.display());
+        return Ok(());
+    }
+    if !golden.exists() {
+        img.save_png(&actual)?;
+        return Err(format!(
+            "golden {name} is missing: {} does not exist (this render was saved to {}). Create it with \
+             `GV_UPDATE_GOLDEN=1 cargo test -p gv_gfx --test golden golden_{name}` (or `cargo xtask golden --update`), \
+             look at it, then commit it",
+            golden.display(),
+            actual.display()
+        ));
+    }
+    let expected = Image::load_png(&golden)?;
+    let d = img.compare(&expected, TOLERANCE)?;
     eprintln!("golden {name}: {d:?}");
     if d.mismatch_ratio() > MAX_MISMATCH {
-        let actual = out.join(format!("{name}.actual.png"));
         let diff = out.join(format!("{name}.diff.png"));
-        img.save_png(&actual).unwrap();
-        img.diff_image(&expected, TOLERANCE).save_png(&diff).unwrap();
-        panic!(
+        img.save_png(&actual)?;
+        img.diff_image(&expected, TOLERANCE).save_png(&diff)?;
+        return Err(format!(
             "golden {name} differs: {:.2}% pixels > {TOLERANCE} (max delta {}); see {} and {} (GV_UPDATE_GOLDEN=1 to accept)",
             d.mismatch_ratio() * 100.0,
             d.max_delta,
             actual.display(),
             diff.display()
-        );
+        ));
     }
+    Ok(())
+}
+
+/// gfx-golden-missing: a missing golden PNG used to be written on the spot and the test passed.
+/// It fails now (and writes nothing next to the goldens) unless GV_UPDATE_GOLDEN=1 asks for it.
+#[test]
+fn missing_golden_image_fails_unless_updating() {
+    let tmp = root().join("../../target/golden-out/missing-golden-test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (dir, out) = (tmp.join("golden"), tmp.join("out"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = Image::new(4, 3, [10, 20, 30, 255]);
+    let e = compare_golden(&dir, &out, "nothing_here", &img, false).expect_err("a missing golden must fail");
+    assert!(e.contains("missing") && e.contains("GV_UPDATE_GOLDEN=1"), "{e}");
+    assert!(!dir.join("nothing_here.png").exists(), "no golden is written without GV_UPDATE_GOLDEN=1");
+    assert!(out.join("nothing_here.actual.png").exists(), "the render is kept for a look");
+    // updating writes it; afterwards it compares (and passes against itself)
+    compare_golden(&dir, &out, "nothing_here", &img, true).unwrap();
+    assert!(dir.join("nothing_here.png").exists());
+    compare_golden(&dir, &out, "nothing_here", &img, false).unwrap();
+    let other = Image::new(4, 3, [200, 20, 30, 255]);
+    assert!(compare_golden(&dir, &out, "nothing_here", &other, false).unwrap_err().contains("differs"));
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Every primitive in a different material (incl. the magenta fallback), ortho, shadows.
@@ -207,6 +250,34 @@ fn screenshot_requests_are_completed_after_render() {
         let done = app.api.take_completed();
         let e = done[0].1.as_ref().unwrap_err();
         assert!(e.data["hint"].is_string(), "{e:?}");
+    });
+}
+
+/// screenshot-empty-hint: a screenshot of a world without render.Visual entities (physics-only
+/// bodies) came back as a blank picture with nothing saying why. Its reply carries a hint that
+/// names render.debug {"physics": true}; a picture with something drawn has none.
+#[test]
+fn empty_screenshots_carry_a_hint() {
+    with_gfx(|gfx| {
+        let mut app = app();
+        gfx.attach(&mut app);
+        let mut shot = |app: &mut App| {
+            app.handle_json(r#"{"jsonrpc":"2.0","id":1,"method":"render.screenshot","params":{"width":32,"height":32}}"#);
+            app.update(0.0);
+            gfx.fulfil_screenshots(app);
+            let mut done = app.api.take_completed();
+            assert_eq!(done.len(), 1);
+            done.remove(0).1.unwrap()
+        };
+        let r = shot(&mut app);
+        let hint = r["hint"].as_str().unwrap_or_else(|| panic!("no hint: {r}"));
+        assert!(hint.contains("no entity has a render.Visual") && hint.contains(r#"render.debug {"physics": true}"#), "{hint}");
+        app.call("render.debug", json!({"physics": true})).unwrap();
+        let r = shot(&mut app);
+        assert!(r["hint"].as_str().unwrap().contains("outlines (render.debug physics) are on"), "{r}");
+        gv_render::demo::spawn_showcase(&mut app);
+        let r = shot(&mut app);
+        assert!(r.get("hint").is_none(), "something was drawn: {r}");
     });
 }
 

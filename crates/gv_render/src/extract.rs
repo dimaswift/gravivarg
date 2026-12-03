@@ -10,7 +10,7 @@ use crate::{
     frame::*,
     material::{MaterialId, MaterialTable},
     prim,
-    settings::{DebugDraw, DebugLine, DebugText, DebugToggles, RenderSettings},
+    settings::{DebugDraw, DebugLine, DebugText, DebugToggles, MAX_DEBUG_LINES, OverlayLines, RenderSettings},
 };
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
 use gv_assets::{AssetId, AssetPath, Assets, LoadState, MeshData, Priority};
@@ -78,12 +78,21 @@ pub const MESH_CACHE_EVICT_FRAMES: u64 = 600;
 /// Bytes of generated `builtin:/prim/...?k=v` meshes kept before the least recently used ones
 /// (not drawn this frame) are dropped.
 pub const PRIM_CACHE_BUDGET: usize = 64 << 20;
+/// Bytes of cooked meshes decoded from `.gvmesh` bytes kept before the least recently used ones
+/// (not drawn this frame) are dropped (decoded again when drawn).
+pub const DECODED_CACHE_BUDGET: usize = 128 << 20;
 /// Distinct material keys (valid + invalid) interned before the table is rebuilt from scratch.
 pub const MAX_MATERIAL_KEYS: usize = 4096;
 const SWEEP_EVERY: u64 = 60;
 
-/// A decoded cooked mesh (or why it is not one) and the extraction clock of its last use.
-type Decoded = (Result<Arc<MeshData>, String>, u64);
+/// A decoded cooked mesh (or why it is not one) of one asset generation.
+struct Decoded {
+    generation: u64,
+    mesh: Result<Arc<MeshData>, String>,
+    /// Extraction clock of the last use.
+    used: u64,
+    bytes: usize,
+}
 
 struct PathEntry {
     id: Result<AssetId, String>,
@@ -96,17 +105,21 @@ struct PathEntry {
 }
 
 /// Maps mesh paths to ids, generates parametric primitives and decodes cooked `.gvmesh` bytes
-/// (cached per generation). Everything it caches is bounded: entries unused for
-/// [`MeshResolver::evict_after`] extractions are dropped, and generated primitives beyond
-/// [`MeshResolver::budget`] bytes are dropped least recently used first (they are removed from
-/// `Assets` too and regenerated when a visual uses them again).
+/// (cached for the asset's current generation only: a hot reload replaces the decoded mesh at
+/// once). Everything it caches is bounded: entries unused for [`MeshResolver::evict_after`]
+/// extractions are dropped, and generated primitives beyond [`MeshResolver::budget`] bytes and
+/// decoded meshes beyond [`MeshResolver::decoded_budget`] bytes are dropped least recently used
+/// first (generated ones leave `Assets` too; both come back when a visual uses them again).
 pub struct MeshResolver {
     clock: u64,
     ids: HashMap<String, PathEntry>,
-    decoded: HashMap<(AssetId, u64), Decoded>,
+    decoded: HashMap<AssetId, Decoded>,
     generated_bytes: usize,
+    decoded_bytes: usize,
     /// Byte budget for generated primitives (default [`PRIM_CACHE_BUDGET`]).
     pub budget: usize,
+    /// Byte budget for decoded cooked meshes (default [`DECODED_CACHE_BUDGET`]).
+    pub decoded_budget: usize,
     /// Extractions without use after which an entry is dropped (default [`MESH_CACHE_EVICT_FRAMES`]).
     pub evict_after: u64,
 }
@@ -118,7 +131,9 @@ impl Default for MeshResolver {
             ids: HashMap::new(),
             decoded: HashMap::new(),
             generated_bytes: 0,
+            decoded_bytes: 0,
             budget: PRIM_CACHE_BUDGET,
+            decoded_budget: DECODED_CACHE_BUDGET,
             evict_after: MESH_CACHE_EVICT_FRAMES,
         }
     }
@@ -158,6 +173,7 @@ impl MeshResolver {
             generated: self.ids.values().filter(|e| e.generated > 0).count(),
             generated_bytes: self.generated_bytes,
             decoded: self.decoded.len(),
+            decoded_bytes: self.decoded_bytes,
         }
     }
 
@@ -220,16 +236,26 @@ impl MeshResolver {
                     return MeshLookup::Ready(id, assets.generation(id), m);
                 }
                 let generation = assets.generation(id);
-                let clock = self.clock;
-                let (r, used) = self.decoded.entry((id, generation)).or_insert_with(|| {
-                    let r = match assets.bytes(id) {
-                        Some(b) => gv_assets::decode_mesh(&b).map(Arc::new),
-                        None => Err("asset is ready but holds neither a mesh nor bytes".into()),
-                    };
-                    (r, clock)
-                });
-                *used = clock;
-                match r {
+                // one generation per asset: a reloaded file replaces the old decoded mesh now
+                if self.decoded.get(&id).is_some_and(|d| d.generation != generation)
+                    && let Some(old) = self.decoded.remove(&id)
+                {
+                    self.decoded_bytes -= old.bytes;
+                }
+                let d = match self.decoded.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        let mesh = match assets.bytes(id) {
+                            Some(b) => gv_assets::decode_mesh(&b).map(Arc::new),
+                            None => Err("asset is ready but holds neither a mesh nor bytes".into()),
+                        };
+                        let bytes = mesh.as_deref().map_or(0, mesh_bytes);
+                        self.decoded_bytes += bytes;
+                        v.insert(Decoded { generation, mesh, used: self.clock, bytes })
+                    }
+                };
+                d.used = self.clock;
+                match &d.mesh {
                     Ok(m) => MeshLookup::Ready(id, generation, m.clone()),
                     Err(e) => MeshLookup::Failed(format!("not a mesh: {e}")),
                 }
@@ -238,11 +264,11 @@ impl MeshResolver {
     }
 
     /// End of an extraction: drop entries unused for `evict_after` extractions (checked every
-    /// 60) and, past the byte budget, generated primitives not drawn this frame (least recently
-    /// used first). Dropped primitives leave `Assets` too.
+    /// 60) and, past the byte budgets, generated primitives and decoded meshes not drawn this
+    /// frame (least recently used first). Dropped primitives leave `Assets` too.
     pub fn end_frame(&mut self, assets: &mut Assets) {
         let now = self.clock;
-        let over = self.generated_bytes > self.budget;
+        let over = self.generated_bytes > self.budget || self.decoded_bytes > self.decoded_budget;
         if !over && !now.is_multiple_of(SWEEP_EVERY) {
             return;
         }
@@ -262,7 +288,25 @@ impl MeshResolver {
                 self.forget(&k, assets);
             }
         }
-        self.decoded.retain(|_, (_, used)| now.saturating_sub(*used) < ttl);
+        let mut freed = 0;
+        self.decoded.retain(|_, d| {
+            let keep = now.saturating_sub(d.used) < ttl;
+            freed += if keep { 0 } else { d.bytes };
+            keep
+        });
+        self.decoded_bytes -= freed;
+        if self.decoded_bytes > self.decoded_budget {
+            let mut lru: Vec<(u64, AssetId)> = self.decoded.iter().filter(|(_, d)| d.used < now).map(|(id, d)| (d.used, *id)).collect();
+            lru.sort();
+            for (_, id) in lru {
+                if self.decoded_bytes <= self.decoded_budget {
+                    break;
+                }
+                if let Some(d) = self.decoded.remove(&id) {
+                    self.decoded_bytes -= d.bytes;
+                }
+            }
+        }
     }
 
     fn forget(&mut self, path: &str, assets: &mut Assets) {
@@ -472,6 +516,7 @@ fn build_frame(
                         entity: e,
                         mesh: v.mesh.clone(),
                         state: "no Assets runtime (add AssetsPlugin)".into(),
+                        hint: Some("add gv_assets::AssetsPlugin before RenderPlugin (gv_engine does)".into()),
                     });
                 }
                 continue;
@@ -481,13 +526,13 @@ fn build_frame(
                 MeshLookup::Pending => {
                     frame.stats.pending_meshes += 1;
                     if frame.stats.missing.len() < 8 {
-                        frame.stats.missing.push(MissingMesh { entity: e, mesh: v.mesh.clone(), state: "loading".into() });
+                        frame.stats.missing.push(MissingMesh { entity: e, mesh: v.mesh.clone(), state: "loading".into(), hint: None });
                     }
                     continue;
                 }
                 MeshLookup::Failed(err) => {
                     if frame.stats.missing.len() < 8 {
-                        frame.stats.missing.push(MissingMesh { entity: e, mesh: v.mesh.clone(), state: err });
+                        frame.stats.missing.push(MissingMesh::failed(e, &v.mesh, err));
                     }
                     continue;
                 }
@@ -710,6 +755,9 @@ fn debug_geometry(app: &mut App, frame: &mut RenderFrame, boxes: &[(Entity, Aabb
         if let Some(b) = frame.bounds {
             box_lines(&mut frame.lines, &b, [1.0, 0.3, 1.0, 0.5]);
         }
+    }
+    if let Some(o) = app.world.runtime::<OverlayLines>() {
+        frame.lines.extend(o.lines.iter().take(MAX_DEBUG_LINES).cloned());
     }
     if let Some(dd) = app.world.runtime::<DebugDraw>() {
         frame.lines.extend(dd.lines.iter().map(|(l, _)| l.clone()));

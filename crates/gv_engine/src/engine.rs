@@ -123,6 +123,8 @@ impl Plugin for EnginePlugin {
             hot_reload: app.world.runtime::<gv_assets::Assets>().is_some_and(|a| a.config().hot_reload),
         });
         app.add_loading_gate("boot", boot_gate);
+        // render.debug {"physics": true}: the physics outlines, handed to the renderer each frame
+        app.add_system(Stage::Frame, "engine.physics_overlay", crate::debug_overlay::ORDER, crate::debug_overlay::physics_overlay);
         app.add_system(Stage::PostRestore, "engine.restore_before_boot", 0, |app| {
             if let Some(mut c) = app.world.runtime_mut::<EngineCtl>()
                 && !c.booted
@@ -228,6 +230,11 @@ pub struct Engine {
     frames: u64,
     /// `perf::now()` at the start of the last frame (None before the first).
     last_frame: Option<f64>,
+    /// The exit code once [`Engine::finish`] ran (it runs once; later calls return this).
+    finished: Option<i32>,
+    /// Headless real time: (tick, control requests handled) at the last per-frame render. A
+    /// paused engine renders again only when one of them changed.
+    rendered_at: Option<(u64, u64)>,
 }
 
 fn packages_mounted(app: &App) -> bool {
@@ -237,6 +244,14 @@ fn packages_mounted(app: &App) -> bool {
 impl Engine {
     /// Build the app (engine plugins + `game`), apply the config, start the control hub.
     pub fn new(cfg: EngineConfig, game: impl FnOnce(&mut App)) -> Engine {
+        // `--log` first: building the app mounts the packages and preloads simulation files,
+        // which log at info. `init` reads GV_LOG once, so it runs before `--log` overrides it.
+        gv_core::log::init();
+        match cfg.log.as_deref() {
+            Some("off") => gv_core::log::set_echo(None),
+            Some(l) => gv_core::log::set_echo(gv_core::log::parse_level(l)),
+            None => {}
+        }
         // wasm under node: see the host working dir (packages/) before the assets plugin mounts.
         let node = gv_platform::web::is_node();
         if node && !gv_platform::web::mount_host_cwd() {
@@ -248,11 +263,6 @@ impl Engine {
             c.booted = false; // this driver boots package content once the packages are mounted
         }
         game(&mut app);
-        match cfg.log.as_deref() {
-            Some("off") => gv_core::log::set_echo(None),
-            Some(l) => gv_core::log::set_echo(gv_core::log::parse_level(l)),
-            None => {}
-        }
         app.control.paused = cfg.paused;
         app.control.timescale = cfg.timescale;
         input::set_viewport(&mut app, cfg.width as f32, cfg.height as f32);
@@ -274,6 +284,8 @@ impl Engine {
             scene_errors_seen: 0,
             frames: 0,
             last_frame: None,
+            finished: None,
+            rendered_at: None,
         }
     }
 
@@ -397,13 +409,23 @@ impl Engine {
     /// Serve the control link while no frames come (web: a hidden tab gets no animation
     /// frames). Requests are answered and deferred ones complete or expire as usual, but
     /// nothing ticks on its own (an agent's `sim.step` still steps). Queued `render.screenshot`
-    /// requests render offscreen. Does nothing while frames arrive or inside a stage.
-    pub fn pump_idle(&mut self) {
+    /// requests render offscreen. Does nothing while frames arrive, inside a stage, or after
+    /// [`Engine::finish`].
+    ///
+    /// A quit served here (`engine.quit`, `control.quit`, gv-mcp's `engine_stop`) ends the run
+    /// at once: the reply goes out, [`Engine::finish`] runs, and the final exit code is
+    /// returned for the driver to report (the next [`Engine::frame`], if frames resume,
+    /// returns `Step::Exit` with it). None otherwise.
+    pub fn pump_idle(&mut self) -> Option<i32> {
         let now = gv_core::perf::now();
-        if self.last_frame.is_some_and(|t| now - t < IDLE_PUMP_AFTER_S) || self.app.running_stage().is_some() {
-            return;
+        if self.finished.is_some() || self.last_frame.is_some_and(|t| now - t < IDLE_PUMP_AFTER_S) || self.app.running_stage().is_some() {
+            return None;
         }
         self.pump();
+        if let Some(code) = self.quit_requested() {
+            log::info!(target: "engine", "quit requested while no frames come (hidden tab); finishing now");
+            return Some(self.finish(code));
+        }
         self.resolve_ready_waiters(self.app.loading_total(), now);
         let shots = self.app.world.runtime::<gv_render::ScreenshotQueue>().is_some_and(|q| !q.pending.is_empty());
         if shots && let Some(g) = self.gfx.as_mut() {
@@ -411,6 +433,13 @@ impl Engine {
             g.fulfil_screenshots(&mut self.app);
             self.hub.pump(&mut self.app); // send the replies now
         }
+        None
+    }
+
+    /// The exit code once the run has finished ([`Engine::finish`] ran), e.g. from
+    /// [`Engine::pump_idle`].
+    pub fn finished(&self) -> Option<i32> {
+        self.finished
     }
 
     fn quit_requested(&mut self) -> Option<i32> {
@@ -504,6 +533,9 @@ impl Engine {
 
     /// One frame: control → (startup, scene) → loading gate → update (or a fast batch) → exits.
     pub fn frame(&mut self, real_dt: f64) -> Step {
+        if let Some(code) = self.finished {
+            return Step::Exit(code); // finished between frames (a quit served by pump_idle)
+        }
         let now = gv_core::perf::now();
         let started = *self.started.get_or_insert(now);
         self.frames += 1;
@@ -592,6 +624,11 @@ impl Engine {
 
     /// Headless with a GPU: render offscreen (per frame in real-time mode). Queued
     /// `render.screenshot` requests are completed every frame either way.
+    ///
+    /// While paused, a frame renders only when the tick changed (`sim.step`) or the control
+    /// link handled requests since the last render (camera, settings, edits, restores): nobody
+    /// looks at the offscreen target, and an idle paused engine would otherwise draw the same
+    /// picture 60 times a second. Screenshots always render the current state.
     pub fn render_headless(&mut self) {
         let Some(g) = self.gfx.as_mut() else { return };
         if !self.render_each_frame {
@@ -599,6 +636,12 @@ impl Engine {
             g.fulfil_screenshots(&mut self.app);
             return;
         }
+        let now = (self.app.world.tick, self.hub.stats().requests);
+        if self.app.control.paused && self.rendered_at == Some(now) {
+            g.fulfil_screenshots(&mut self.app);
+            return;
+        }
+        self.rendered_at = Some(now);
         if let Err(e) = g.render_offscreen(&mut self.app, self.cfg.width, self.cfg.height)
             && !g.context_lost()
         {
@@ -642,7 +685,12 @@ impl Engine {
     }
 
     /// Exit work: `--screenshot`, `--print-hash`, GPU/audio shutdown. Returns the final code.
+    /// Runs once: later calls (the window cleanup after a quit served by [`Engine::pump_idle`])
+    /// return the first final code and do nothing.
     pub fn finish(&mut self, mut code: i32) -> i32 {
+        if let Some(done) = self.finished {
+            return done;
+        }
         if let Some(path) = self.cfg.screenshot.clone() {
             match self.screenshot(&path) {
                 Ok(()) => log::info!(target: "engine", "screenshot saved to {}", path.display()),
@@ -673,6 +721,7 @@ impl Engine {
         }
         log::info!(target: "engine", "exit {code} at tick {} after {} frames", self.app.world.tick, self.frames);
         self.hub.shutdown();
+        self.finished = Some(code);
         code
     }
 
@@ -809,8 +858,10 @@ fn run_windowless(engine: Engine) -> i32 {
         loop {
             if let Step::Exit(code) = engine.frame(dt) {
                 idle_pump::uninstall();
-                let code = engine.finish(code);
-                gv_platform::web::notify_exit(code);
+                if engine.finished().is_none() {
+                    let code = engine.finish(code);
+                    gv_platform::web::notify_exit(code);
+                } // else the idle pump finished it (and told the page) while the tab was hidden
                 return false;
             }
             engine.render_headless();
@@ -875,8 +926,17 @@ mod idle_pump {
         let Some(rc) = ENGINE.with(|e| e.borrow().upgrade()) else { return };
         // busy: called from inside a frame (cannot happen from a JS task, but be safe)
         let Ok(mut engine) = rc.try_borrow_mut() else { return };
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.pump_idle())).is_err() {
+        let quit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.pump_idle())).unwrap_or_else(|_| {
             log::error!(target: "engine", "idle control pump panicked");
+            None
+        });
+        drop(engine);
+        if let Some(code) = quit {
+            // finished while hidden: tell the page now. When frames resume, the driver sees
+            // `Step::Exit` (the window closes; its cleanup's `finish` is a no-op).
+            gv_platform::set_exit_code(code);
+            uninstall();
+            gv_platform::web::notify_exit(code);
         }
     }
 }

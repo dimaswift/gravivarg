@@ -113,6 +113,9 @@ pub struct DebugParams {
     pub lights: Option<bool>,
     /// Camera target and scene bounds.
     pub camera: Option<bool>,
+    /// Physics collider outlines and joints (physics.debug_shapes), every frame. Needs the
+    /// engine (gv_engine), which supplies them.
+    pub physics: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -208,6 +211,36 @@ pub struct ScreenshotReply {
     pub bytes: usize,
     pub tick: u64,
     pub backend: String,
+    /// Why the picture may look empty (nothing was drawn) and what to do; see
+    /// [`empty_picture_hint`].
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub hint: Option<String>,
+}
+
+/// The `hint` of a screenshot of a frame that drew no visual: entities without `render.Visual`
+/// (physics-only ones) are invisible, so point at the physics outlines and the stats. None when
+/// something was drawn.
+pub fn empty_picture_hint(frame: &crate::RenderFrame) -> Option<String> {
+    let s = &frame.stats;
+    if s.drawn > 0 {
+        return None;
+    }
+    let why = if s.visuals == 0 {
+        "no entity has a render.Visual".to_string()
+    } else {
+        format!(
+            "none of the {} render.Visual entities was drawn ({} hidden or on layers the camera does not show, {} with a mesh that is missing or still loading: render.stats lists them)",
+            s.visuals,
+            s.hidden,
+            s.visuals - s.hidden
+        )
+    };
+    let physics = if frame.debug.physics {
+        "the physics outlines (render.debug physics) are on"
+    } else {
+        "render.debug {\"physics\": true} draws the physics colliders and joints as outlines (entities without render.Visual are otherwise invisible)"
+    };
+    Some(format!("nothing was drawn: {why}; {physics}"))
 }
 
 fn bad(msg: impl Into<String>, hint: impl Into<String>) -> ApiError {
@@ -437,12 +470,12 @@ fn settings_method(app: &mut App, p: SettingsParams) -> Result<RenderSettings, A
 fn debug_method(app: &mut App, p: DebugParams) -> Result<DebugToggles, ApiError> {
     let mut d = app.world.runtime_or_default::<DebugToggles>();
     if let Some(a) = p.all {
-        *d = DebugToggles { stats: a, aabbs: a, names: a, origins: a, lights: a, camera: a };
+        *d = DebugToggles { stats: a, aabbs: a, names: a, origins: a, lights: a, camera: a, physics: a };
     }
     macro_rules! set {
         ($($f:ident),*) => { $( if let Some(v) = p.$f { d.$f = v; } )* };
     }
-    set!(stats, aabbs, names, origins, lights, camera);
+    set!(stats, aabbs, names, origins, lights, camera, physics);
     Ok(d.clone())
 }
 
@@ -663,6 +696,12 @@ fn project_method(app: &mut App, p: ProjectParams) -> Result<Value, ApiError> {
     let mut out: Vec<Value> = p.points.iter().map(|q| proj(Vec3::from(*q))).collect();
     for e in &p.entities {
         let Some(inst) = frame.instances.iter().find(|i| i.entity == *e) else {
+            if let Some(m) = frame.stats.missing.iter().find(|m| m.entity == *e && m.hint.is_some()) {
+                return Err(ApiError::not_found("drawn entity", e)
+                    .with("mesh", json!(m.mesh))
+                    .with("error", json!(m.state))
+                    .hint(format!("its mesh failed: {}", m.hint.as_deref().unwrap_or_default())));
+            }
             return Err(ApiError::not_found("drawn entity", e)
                 .hint("only entities with a visible render.Visual whose mesh is loaded can be projected"));
         };
@@ -691,7 +730,7 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "render.debug",
-        spec("render", "Toggle debug overlays: stats text, aabbs, names, origins, lights, camera")
+        spec("render", "Toggle debug overlays: stats text, aabbs, names, origins, lights, camera, physics (collider outlines)")
             .mutates()
             .example(json!({"aabbs": true, "names": true})),
         debug_method,
