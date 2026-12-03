@@ -48,7 +48,8 @@ pub struct Condition {
 #[serde(deny_unknown_fields)]
 pub struct StepUntilParams {
     pub until: Condition,
-    /// Give up after this many ticks (default 600 = 10 s at 60 Hz).
+    /// Give up after this many ticks (default 600 = 10 s at 60 Hz; at most 100000 per call, like
+    /// sim.step: call it again to keep waiting).
     #[serde(default = "default_max_ticks")]
     pub max_ticks: u64,
 }
@@ -455,6 +456,10 @@ pub(crate) fn register(app: &mut App) {
         |app, p: StepUntilParams| {
             not_in_stage(app, "sim.step_until")?;
             gate_open(app, "sim.step_until")?;
+            if p.max_ticks > 100_000 {
+                return Err(ApiError::invalid("max_ticks must be <= 100000 per call")
+                    .hint("call sim.step_until repeatedly (each call answers with met/ticks_run); one request blocks the engine until it returns"));
+            }
             let start = app.world.tick;
             let mut met = eval_condition(app, &p.until)?;
             let mut stopped = None;

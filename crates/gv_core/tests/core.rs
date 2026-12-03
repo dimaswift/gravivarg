@@ -192,6 +192,25 @@ fn step_until_condition() {
 }
 
 #[test]
+fn step_until_max_ticks_is_capped_like_step() {
+    // One request blocks the single-threaded engine: a never-met condition with a huge max_ticks
+    // must be refused up front, not run for an hour.
+    let mut app = demo_app();
+    let e = app.world.find_by_name("b0")[0];
+    let t0 = app.world.tick;
+    let until = json!({"entity": e, "component": "core.Transform2D", "pointer": "/pos/0", "op": "lt", "value": -1e9});
+    let err = app.call("sim.step_until", json!({"until": until, "max_ticks": 10_000_000})).unwrap_err();
+    assert_eq!(err.code, codes::INVALID_PARAMS, "{err:?}");
+    assert!(err.message.contains("100000"), "{}", err.message);
+    assert!(err.data["hint"].as_str().unwrap_or("").contains("repeatedly"), "{err:?}");
+    assert_eq!(app.world.tick, t0, "nothing ran");
+    // The cap itself is accepted (a condition already met returns at once).
+    let met_now = json!({"entity": e, "component": "core.Transform2D", "pointer": "/pos/0", "op": "gt", "value": -1e9});
+    let r = app.call("sim.step_until", json!({"until": met_now, "max_ticks": 100_000})).unwrap();
+    assert_eq!(r["met"], true, "{r}");
+}
+
+#[test]
 fn host_methods_are_flagged_and_not_scriptable() {
     let mut app = demo_app();
     for m in [
