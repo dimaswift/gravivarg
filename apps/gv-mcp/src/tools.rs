@@ -1,0 +1,637 @@
+//! The MCP tool surface (rmcp). A deliberately small set: engine lifecycle (`engine_*`),
+//! `discover`, the generic `call`/`batch`, `step`, `screenshot` and `logs`. Everything else is an
+//! engine method reached through `call`/`batch`, so new engine features need no MCP changes.
+//!
+//! Results are compact JSON text (no duplicate structuredContent: it would double the tokens).
+//! Engine errors become tool errors (`isError`) that carry the engine's structured error
+//! `{code, message, data: {hint, ...}}` unchanged under `"error"`.
+use crate::{
+    bridge::Bridge,
+    launch::{self, Mode},
+    shots,
+    util::{self, codes, err, with},
+};
+use base64::Engine as _;
+use rmcp::{
+    ErrorData as McpError, ServerHandler,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::*,
+    tool, tool_handler, tool_router,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+
+pub const INSTRUCTIONS: &str = "\
+gv-mcp drives gravivarg engines (native or browser) through their JSON-RPC control API.
+Start: engine_launch {mode:\"nogpu\"} (simulation only, starts paused) | \"headless\" (offscreen rendering, \
+starts paused) | \"windowed\" | \"web\" (wasm in headless Chrome). An engine started by hand with \
+--control=auto shows up via engine_attach.
+Then discover once (no args: one line per method; {group} or {method}: params schemas) and use call / batch.
+Prefer batch for several reads/writes: one round trip at one frame boundary; atomic:true rolls back on failure.
+The simulation is fixed-step and deterministic: advance paused engines with step {ticks, hash:true}; equal \
+hashes mean identical state.
+Inspect: world.stats, world.query {with, include, limit}, entity.get, perf.stats, sim.status.
+Edit safely: snapshot.save {slot} before risky changes, snapshot.load {slot} to undo.
+screenshot returns a small PNG (default 320x180) and saves the full image under .gravivarg/shots/.
+logs returns engine log lines; pass the returned cursor as after to get only new ones. After a crash it \
+falls back to the bridge buffer and the process stderr (build errors too).
+Errors are JSON {code, message, data:{hint, ...}}: follow the hint, check params with discover {method}, retry.
+Several engines: every engine tool takes engine:\"eN\" (default: the most recent); engine_list shows them.
+Changed engine code? engine_stop, then engine_launch again (cargo rebuilds).";
+
+// ------------------------------------------------------------------------------- params
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchParams {
+    /// nogpu: simulation only, no window (fastest, deterministic). headless: renders offscreen
+    /// (screenshots), no window. windowed: a desktop window. web: the wasm build served locally in
+    /// headless Chrome.
+    pub mode: Mode,
+    /// Extra engine arguments, e.g. ["--scene=levels/a.json"]. For web they become page URL
+    /// parameters (--k=v becomes ?k=v).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Build with --release (web: the web-size profile instead of web-dev).
+    #[serde(default)]
+    pub release: bool,
+    /// Start with the simulation paused (advance it with step). Default: true for nogpu/headless,
+    /// false for windowed/web.
+    pub paused: Option<bool>,
+    /// Native modes: run this prebuilt engine binary (path relative to the project root) instead
+    /// of `cargo run -p gravivarg`. Default: $GV_ENGINE_BIN when set.
+    pub bin: Option<String>,
+    /// Web only: show the browser window instead of running Chrome headless.
+    #[serde(default)]
+    pub visible: bool,
+    /// Seconds to wait for build + start + connect (default 300).
+    pub timeout_s: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachParams {
+    /// Seconds to wait for an engine to connect (default 30).
+    pub timeout_s: Option<f64>,
+    /// Wait for a NEW connection even if an engine is already connected.
+    #[serde(default)]
+    pub new: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListParams {
+    /// Include sim.status of every connected engine (default true).
+    pub status: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StopParams {
+    /// Engine id ("e1"); default: the most recent engine.
+    pub engine: Option<String>,
+    /// Stop every engine this bridge knows.
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoverParams {
+    /// Only this group (e.g. "world"), with full params schemas.
+    pub group: Option<String>,
+    /// Only this method (e.g. "entity.spawn"), with its full params schema.
+    pub method: Option<String>,
+    /// Also return component and resource JSON schemas.
+    #[serde(default)]
+    pub types: bool,
+    /// Engine id; default: the most recent connected engine.
+    pub engine: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallParams {
+    /// Engine method, e.g. "world.query" (discover lists them).
+    pub method: String,
+    /// Method params object (default {}).
+    pub params: Option<Value>,
+    /// Engine id; default: the most recent connected engine.
+    pub engine: Option<String>,
+    /// Seconds to wait for the reply (default 30).
+    pub timeout_s: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchCall {
+    /// Engine method.
+    pub method: String,
+    /// Method params object (default {}).
+    pub params: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchParams {
+    /// Calls run in order inside one frame boundary (deferred methods such as render.screenshot
+    /// are not allowed here).
+    pub calls: Vec<BatchCall>,
+    /// Restore the state from before the batch if any call fails.
+    #[serde(default)]
+    pub atomic: bool,
+    /// Stop at the first failing call (default true; always true when atomic).
+    pub stop_on_error: Option<bool>,
+    /// Engine id; default: the most recent connected engine.
+    pub engine: Option<String>,
+    /// Seconds to wait for the reply (default 60).
+    pub timeout_s: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepParams {
+    /// Fixed ticks to run now (default 1, max 100000). Works while paused.
+    pub ticks: Option<u64>,
+    /// Include the FNV state hash (determinism checks).
+    #[serde(default)]
+    pub hash: bool,
+    /// Engine id; default: the most recent connected engine.
+    pub engine: Option<String>,
+    /// Seconds to wait for the reply (default 120).
+    pub timeout_s: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenshotParams {
+    /// Width in pixels (default 320). Small images save tokens.
+    pub width: Option<u32>,
+    /// Height in pixels (default 180).
+    pub height: Option<u32>,
+    /// Engine id; default: the most recent connected engine.
+    pub engine: Option<String>,
+    /// Seconds to wait for the frame (default 30).
+    pub timeout_s: Option<f64>,
+}
+
+/// Where log lines come from.
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogSource {
+    /// Engine log.tail when connected; otherwise the bridge buffer plus the process stderr.
+    #[default]
+    Auto,
+    /// The engine's own ring buffer (log.tail); needs a connected engine.
+    Engine,
+    /// Records the engine pushed to the bridge (survive crashes and disconnects).
+    Bridge,
+    /// The launched process's stderr / build output / browser console (raw lines).
+    Stderr,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LogsParams {
+    /// Engine id; default: the most recent engine (connected or not).
+    pub engine: Option<String>,
+    /// Only records with seq > after (pass the cursor from the previous call).
+    pub after: Option<u64>,
+    /// Minimum level: error | warn | info | debug | trace (default info).
+    pub level: Option<String>,
+    /// Only targets starting with this prefix (e.g. "physics").
+    pub target: Option<String>,
+    /// Max records/lines (default 100, max 1000).
+    pub limit: Option<usize>,
+    /// auto | engine | bridge | stderr (default auto).
+    pub source: Option<LogSource>,
+    /// Return records as JSON objects instead of compact text lines.
+    #[serde(default)]
+    pub json: bool,
+}
+
+// ------------------------------------------------------------------------------- helpers
+
+fn ok(v: Value) -> Result<CallToolResult, McpError> {
+    Ok(CallToolResult::success(vec![ContentBlock::text(util::pretty(&v))]))
+}
+
+fn fail(e: Value) -> Result<CallToolResult, McpError> {
+    Ok(CallToolResult::error(vec![ContentBlock::text(util::pretty(&json!({ "error": e })))]))
+}
+
+fn reply(r: Result<Value, Value>) -> Result<CallToolResult, McpError> {
+    match r {
+        Ok(v) => ok(v),
+        Err(e) => fail(e),
+    }
+}
+
+/// Validate a timeout in seconds.
+fn secs(v: Option<f64>, default: f64) -> Result<Duration, Value> {
+    let s = v.unwrap_or(default);
+    if !s.is_finite() || s <= 0.0 || s > 86_400.0 {
+        return Err(err(
+            codes::BAD_ARGS,
+            format!("timeout_s must be in (0, 86400], got {s}"),
+            format!("omit it for the default ({default} s)"),
+        ));
+    }
+    Ok(Duration::from_secs_f64(s))
+}
+
+fn obj_params(p: Option<Value>) -> Result<Value, Value> {
+    match p {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(v @ Value::Object(_)) => Ok(v),
+        Some(other) => Err(err(
+            codes::BAD_ARGS,
+            format!("params must be a JSON object, got {}", kind(&other)),
+            "pass {\"key\": value} (discover {method} shows the expected fields)",
+        )),
+    }
+}
+
+fn kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// `#12 t34 INFO target: message` (compact, one line per record).
+fn log_line(r: &Value) -> String {
+    format!(
+        "#{} t{} {} {}: {}",
+        r["seq"].as_u64().unwrap_or(0),
+        r["tick"].as_u64().unwrap_or(0),
+        r["level"].as_str().unwrap_or("?").to_ascii_uppercase(),
+        r["target"].as_str().unwrap_or(""),
+        r["msg"].as_str().unwrap_or("")
+    )
+}
+
+fn shape_logs(mut v: Value, as_json: bool) -> Value {
+    if !as_json && let Some(recs) = v.get_mut("records").map(Value::take) {
+        let lines: Vec<String> = recs.as_array().into_iter().flatten().map(log_line).collect();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("records");
+            o.insert("lines".into(), json!(lines));
+        }
+    }
+    v
+}
+
+// ------------------------------------------------------------------------------- server
+
+#[derive(Clone)]
+pub struct GvMcp {
+    bridge: Arc<Bridge>,
+    tool_router: ToolRouter<GvMcp>,
+}
+
+#[tool_router]
+impl GvMcp {
+    pub fn new(bridge: Arc<Bridge>) -> Self {
+        Self { bridge, tool_router: Self::tool_router() }
+    }
+
+    #[tool(
+        description = "Start an engine that connects back to this bridge and wait until it is ready. mode: nogpu | headless | windowed | web. Builds with cargo first (stderr/build output: logs {source:\"stderr\"}). Returns the engine id, summary and sim.status.",
+        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn engine_launch(&self, Parameters(p): Parameters<LaunchParams>) -> Result<CallToolResult, McpError> {
+        let timeout = match secs(p.timeout_s, 300.0) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        let req =
+            launch::Request { mode: p.mode, args: p.args, release: p.release, paused: p.paused, bin: p.bin, visible: p.visible, timeout };
+        reply(launch::launch(&self.bridge, req).await)
+    }
+
+    #[tool(
+        description = "Wait for an engine started elsewhere (e.g. `cargo run -p gravivarg -- --control=auto`, or a browser tab with ?control=auto) to connect. Returns immediately if one is connected unless new:true.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn engine_attach(&self, Parameters(p): Parameters<AttachParams>) -> Result<CallToolResult, McpError> {
+        let timeout = match secs(p.timeout_s, 30.0) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        let before = self.bridge.connected_ids();
+        if !p.new
+            && let Ok(id) = self.bridge.resolve(None)
+        {
+            return ok(json!({"engine": self.bridge.summary(&id), "waited": false}));
+        }
+        let t0 = std::time::Instant::now();
+        let got = self
+            .bridge
+            .wait_until(timeout, |engines| {
+                engines
+                    .iter()
+                    .filter(|e| e.connected() && !before.iter().any(|(id, v)| *id == e.id && *v == e.version))
+                    .max_by_key(|e| e.connected_unix)
+                    .map(|e| e.id.clone())
+            })
+            .await;
+        match got {
+            Some(id) => ok(json!({"engine": self.bridge.summary(&id), "waited_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0})),
+            None => {
+                let list = self.bridge.list();
+                fail(with(
+                    with(
+                        err(
+                            codes::NO_ENGINE,
+                            format!("no engine connected within {:.0} s", timeout.as_secs_f64()),
+                            format!(
+                                "start one with engine_launch, or run the engine with --control=auto (it reads {}); recent_events shows rejected connections (stale token, wrong origin)",
+                                self.bridge.bridge_file.display()
+                            ),
+                        ),
+                        "bridge_url",
+                        json!(self.bridge.engine_url()),
+                    ),
+                    "recent_events",
+                    list["recent_events"].clone(),
+                ))
+            }
+        }
+    }
+
+    #[tool(
+        description = "List engines (id, state, mode, pid, logs, exit reason) with each connected engine's sim.status, plus the bridge address and recent connection events.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn engine_list(&self, Parameters(p): Parameters<ListParams>) -> Result<CallToolResult, McpError> {
+        let mut v = self.bridge.list();
+        if p.status.unwrap_or(true) {
+            for (id, _) in self.bridge.connected_ids() {
+                let st = self.bridge.call(Some(&id), "sim.status", json!({}), Duration::from_secs(2)).await;
+                if let Some(e) = v["engines"].as_array_mut().and_then(|a| a.iter_mut().find(|e| e["id"] == id.as_str())) {
+                    e["status"] = match st {
+                        Ok((_, s)) => s,
+                        Err(e) => json!({"error": e}),
+                    };
+                }
+            }
+        }
+        ok(v)
+    }
+
+    #[tool(
+        description = "Stop an engine: asks it to quit (control.quit), then kills processes this bridge launched. engine defaults to the most recent; all:true stops every engine.",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn engine_stop(&self, Parameters(p): Parameters<StopParams>) -> Result<CallToolResult, McpError> {
+        if p.all {
+            let ids: Vec<String> = self.bridge.list()["engines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| !matches!(e["state"].as_str(), Some("stopped" | "exited" | "failed")))
+                .filter_map(|e| e["id"].as_str().map(str::to_string))
+                .collect();
+            let mut out = Vec::new();
+            for id in ids {
+                out.push(launch::stop(&self.bridge, &id).await);
+            }
+            return ok(json!({"stopped": out}));
+        }
+        let Some(id) = self.bridge.any_engine(p.engine.as_deref()) else {
+            return fail(err(
+                if p.engine.is_some() { codes::UNKNOWN_ENGINE } else { codes::NO_ENGINE },
+                match &p.engine {
+                    Some(e) => format!("no engine '{e}'"),
+                    None => "no engine to stop".into(),
+                },
+                "engine_list shows engine ids",
+            ));
+        };
+        ok(launch::stop(&self.bridge, &id).await)
+    }
+
+    #[tool(
+        description = "List engine API methods (no args: one line each, plus group, component and resource names). {group} or {method}: full params schemas and examples. types:true adds component/resource schemas.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn discover(&self, Parameters(p): Parameters<DiscoverParams>) -> Result<CallToolResult, McpError> {
+        let mut params = json!({});
+        if let Some(g) = p.group {
+            params["group"] = json!(g);
+        }
+        if let Some(m) = p.method {
+            params["method"] = json!(m);
+        }
+        if p.types {
+            params["types"] = json!(true);
+        }
+        let r = self.bridge.call(p.engine.as_deref(), "rpc.discover", params, Duration::from_secs(30)).await;
+        reply(r.map(|(_, v)| v))
+    }
+
+    #[tool(
+        description = "Call one engine method with params, e.g. {method:\"world.query\", params:{with:[\"core.Transform2D\"], limit:10}}. Returns the method's result; engine errors come back as {error:{code, message, data:{hint}}}.",
+        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn call(&self, Parameters(p): Parameters<CallParams>) -> Result<CallToolResult, McpError> {
+        let (timeout, params) = match (secs(p.timeout_s, 30.0), obj_params(p.params)) {
+            (Ok(t), Ok(params)) => (t, params),
+            (Err(e), _) | (_, Err(e)) => return fail(e),
+        };
+        if p.method.trim().is_empty() {
+            return fail(err(codes::BAD_ARGS, "method is empty", "discover lists method names"));
+        }
+        reply(self.bridge.call(p.engine.as_deref(), &p.method, params, timeout).await.map(|(_, v)| v))
+    }
+
+    #[tool(
+        description = "Run several engine methods in order in ONE round trip at one frame boundary. atomic:true restores the previous state if any call fails. Returns {tick, failed, rolled_back, results:[{i, method, ok, result|error}]}; any failure makes the tool result an error.",
+        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn batch(&self, Parameters(p): Parameters<BatchParams>) -> Result<CallToolResult, McpError> {
+        let timeout = match secs(p.timeout_s, 60.0) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        if p.calls.is_empty() {
+            return fail(err(codes::BAD_ARGS, "calls is empty", "pass calls:[{method, params}, ...]"));
+        }
+        let mut calls = Vec::with_capacity(p.calls.len());
+        for (i, c) in p.calls.into_iter().enumerate() {
+            match obj_params(c.params) {
+                Ok(params) => calls.push(json!({"method": c.method, "params": params})),
+                Err(e) => return fail(with(e, "call_index", json!(i))),
+            }
+        }
+        let params = json!({"calls": calls, "atomic": p.atomic, "stop_on_error": p.stop_on_error.unwrap_or(true)});
+        match self.bridge.call(p.engine.as_deref(), "rpc.batch", params, timeout).await {
+            Ok((_, v)) if v["failed"].as_u64().unwrap_or(0) > 0 => Ok(CallToolResult::error(vec![ContentBlock::text(util::pretty(&v))])),
+            Ok((_, v)) => ok(v),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(
+        description = "Advance the simulation by N fixed ticks right now (works while paused; deterministic). hash:true returns the state hash for determinism checks. Returns sim.status after the step.",
+        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn step(&self, Parameters(p): Parameters<StepParams>) -> Result<CallToolResult, McpError> {
+        let timeout = match secs(p.timeout_s, 120.0) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        let ticks = p.ticks.unwrap_or(1);
+        if ticks == 0 || ticks > 100_000 {
+            return fail(err(
+                codes::BAD_ARGS,
+                format!("ticks must be in 1..=100000, got {ticks}"),
+                "split long runs into several step calls",
+            ));
+        }
+        let r = self.bridge.call(p.engine.as_deref(), "sim.step", json!({"ticks": ticks, "hash": p.hash}), timeout).await;
+        reply(r.map(|(_, v)| v))
+    }
+
+    #[tool(
+        description = "Capture the engine's current frame as a PNG (image content plus a JSON caption with tick and the saved file path under .gravivarg/shots/). Keep it small (default 320x180).",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn screenshot(&self, Parameters(p): Parameters<ScreenshotParams>) -> Result<CallToolResult, McpError> {
+        let timeout = match secs(p.timeout_s, 30.0) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        let (w, h) = (p.width.unwrap_or(320), p.height.unwrap_or(180));
+        if !(8..=4096).contains(&w) || !(8..=4096).contains(&h) {
+            return fail(err(
+                codes::BAD_ARGS,
+                format!("size {w}x{h} is out of range"),
+                "width and height must be 8..=4096 (small images save tokens)",
+            ));
+        }
+        let (id, v) = match self.bridge.call(p.engine.as_deref(), "render.screenshot", json!({"width": w, "height": h}), timeout).await {
+            Ok(r) => r,
+            Err(e) => return fail(e),
+        };
+        let shot = match shots::from_reply(v, &self.bridge.root) {
+            Ok(s) => s,
+            Err(e) => return fail(e),
+        };
+        let saved = match shots::save(&shot, &self.bridge.state, &id) {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        };
+        let (png, iw, ih) = shots::inline(&shot, shots::MAX_INLINE);
+        let caption = shots::caption(&shot, &saved, &self.bridge.root, (iw, ih), &id);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        Ok(CallToolResult::success(vec![ContentBlock::image(b64, "image/png"), ContentBlock::text(util::pretty(&caption))]))
+    }
+
+    #[tool(
+        description = "Engine log records as compact lines ('#seq tTick LEVEL target: msg'). Filter by level (min), target prefix, after (cursor from the previous call). After a crash or build failure, source:auto falls back to the bridge buffer and the process stderr.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn logs(&self, Parameters(p): Parameters<LogsParams>) -> Result<CallToolResult, McpError> {
+        let limit = p.limit.unwrap_or(100).clamp(1, 1000);
+        let level = p.level.clone().unwrap_or_else(|| "info".into());
+        if !matches!(level.to_ascii_lowercase().as_str(), "error" | "warn" | "warning" | "info" | "debug" | "trace") {
+            return fail(err(codes::BAD_ARGS, format!("unknown level '{level}'"), "use error | warn | info | debug | trace"));
+        }
+        let source = p.source.unwrap_or_default();
+        let Some(id) = self.bridge.any_engine(p.engine.as_deref()) else {
+            return fail(err(
+                if p.engine.is_some() { codes::UNKNOWN_ENGINE } else { codes::NO_ENGINE },
+                "no such engine",
+                "engine_list shows engine ids; engine_launch starts one",
+            ));
+        };
+        let connected = self.bridge.is_connected(&id);
+        let engine_tail = || async {
+            let mut params = json!({"limit": limit, "level": level});
+            if let Some(a) = p.after {
+                params["after"] = json!(a);
+            }
+            if let Some(t) = &p.target {
+                params["target"] = json!(t);
+            }
+            self.bridge.call(Some(&id), "log.tail", params, Duration::from_secs(10)).await.map(|(_, v)| v)
+        };
+        let stderr = |n: usize| -> Value {
+            let files = self.bridge.log_files(&id);
+            json!(files
+                .iter()
+                .map(|f| json!({"file": f.strip_prefix(&self.bridge.root).unwrap_or(f).display().to_string(), "tail": util::tail_lines(f, n)}))
+                .collect::<Vec<_>>())
+        };
+        let mut out = match source {
+            LogSource::Engine => match engine_tail().await {
+                Ok(v) => shape_logs(v, p.json),
+                Err(e) => return fail(e),
+            },
+            LogSource::Bridge => shape_logs(self.bridge.buffered_logs(&id, p.after, &level, p.target.as_deref(), limit), p.json),
+            LogSource::Stderr => json!({"stderr": stderr(limit)}),
+            LogSource::Auto => {
+                let from_engine = if connected { engine_tail().await.ok() } else { None };
+                match from_engine {
+                    Some(v) => shape_logs(v, p.json),
+                    None => {
+                        let mut v = shape_logs(self.bridge.buffered_logs(&id, p.after, &level, p.target.as_deref(), limit), p.json);
+                        v["source"] = json!("bridge");
+                        if self.bridge.launched(&id) {
+                            v["stderr"] = stderr(limit.min(40));
+                        }
+                        v
+                    }
+                }
+            }
+        };
+        out["engine"] = json!(id);
+        ok(out)
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for GvMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("gv-mcp", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_lines_are_compact() {
+        let v = json!({"records": [{"seq": 3, "tick": 9, "level": "warn", "target": "phys", "msg": "slow"}], "cursor": 3});
+        let s = shape_logs(v.clone(), false);
+        assert_eq!(s["lines"][0], "#3 t9 WARN phys: slow");
+        assert_eq!(s["cursor"], 3);
+        assert_eq!(shape_logs(v, true)["records"][0]["seq"], 3);
+    }
+
+    #[test]
+    fn params_validation() {
+        assert!(secs(Some(0.0), 1.0).is_err() && secs(Some(f64::NAN), 1.0).is_err() && secs(None, 2.0).is_ok());
+        assert_eq!(obj_params(None).unwrap(), json!({}));
+        assert_eq!(obj_params(Some(json!([1]))).unwrap_err()["code"], codes::BAD_ARGS);
+        let e: Result<CallParams, _> = serde_json::from_value(json!({"method": "x", "bogus": 1}));
+        assert!(e.is_err(), "unknown fields are rejected");
+    }
+
+    #[test]
+    fn instructions_stay_short() {
+        let lines = INSTRUCTIONS.lines().count();
+        assert!((8..=20).contains(&lines), "{lines} lines");
+    }
+}
