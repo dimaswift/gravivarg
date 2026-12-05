@@ -257,15 +257,15 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
   states verbatim (world positions included).
   - `golden_input_record_and_replay` checks that an API-driven session gives the same hash
     when re-run from a snapshot, when replayed by name, and when replayed inline in a fresh
-    engine. Golden `GOLDEN_INPUT_HASH = 59cafba9aeef6b85`.
+    engine. Golden `GOLDEN_INPUT_HASH = 71804336031e7287`.
   - `golden_camera_follow_input_record_and_replay` does the same with the mouse mapped through a
     perspective camera that follows the entity the mouse drives (a feedback loop through the
     mapping), a touch, a timed key, a viewport change mid-session and `set_mouse {world}`; the
     named replay runs with a different viewport and still matches. Golden
-    `GOLDEN_CAMERA_INPUT_HASH = 321006484189d4cb`.
+    `GOLDEN_CAMERA_INPUT_HASH = af5c69a604cf7358`.
 - **Fast mode** ticks with the fixed `dt` only. The batch size and the control pump between
   batches do not change results.
-  - Golden `GOLDEN_RUN_HASH = 497a448538159e02` (nogpu, 300 ticks, seed 42).
+  - Golden `GOLDEN_RUN_HASH = f6f8000a76cf7404` (nogpu, 300 ticks, seed 42).
   - All three golden hashes are identical natively and under wasm/node
     (`cargo wtest -p gv_engine`).
 - **Real-time mode** turns `real_dt` into a whole number of fixed ticks through the accumulator.
@@ -302,7 +302,7 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
     boot), and asynchronous IO; plus the `[scripts] main` mod's `on_load` at tick 0 and a
     corrupt collider that opens the gate with collider status `error`. Natively and under node.
 - **Sandbox:** `gravivarg --mode=nogpu --ticks=600 --print-hash` gives
-  `{"tick":600,"hash":"5ddf9d021798eb3f"}` natively, under node, and in Chrome (packages
+  `{"tick":600,"hash":"11c94aefdbc0b7a0"}` natively, under node, and in Chrome (packages
   fetched over HTTP). 1200 ticks and the showcase's physical checks: physics.md "Showcase".
 
 ## Web shell (`web/`)
@@ -362,7 +362,7 @@ that cooked meshes load over HTTP and render with WebGL2. `cargo xtask web` does
 cargo xtask web                                                          # build + dist/web
 node web/smoke.mjs                                                       # windowed: start scene loaded
 node web/smoke.mjs --scene=web/smoke/parts.scene.json                    # cooked parts (screenshot)
-node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"5ddf9d021798eb3f"'
+node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"11c94aefdbc0b7a0"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
 node web/smoke.mjs --regress                                             # DPR change, save after reload
@@ -386,7 +386,7 @@ All measurements are on an Apple Silicon Mac with debug builds.
 ## Tests
 
 ```
-cargo test  -p gv_engine     # unit (config, input folding/queue/advance, camera projection) + e2e (tests/e2e.rs, tests/input_regressions.rs) + loading (tests/loading.rs) + driver (tests/driver.rs)
+cargo test  -p gv_engine     # unit (config, input folding/queue/advance, camera projection) + e2e (tests/e2e.rs, tests/input_regressions.rs) + loading (tests/loading.rs) + driver (tests/driver.rs) + layouts (tests/layouts.rs)
 cargo wtest -p gv_engine     # same under node; same golden hashes
 ```
 
@@ -420,6 +420,11 @@ process; native only), a quit served by `pump_idle` finishes the run at once and
 once, a paused headless engine renders only after a step or a request, still answers
 screenshots, and renders every frame once resumed (macOS GPU), and `render.debug {"physics":
 true}` draws the collider outlines, which follow the simulation and go away with the toggle.
+
+`tests/layouts.rs` requires a complete layout trace (ARCHITECTURE.md §8, `gv_core::layout`) for
+every component and resource the engine plugins register: every variant of every enum and
+every field read to its end under every value set it accepts, nothing cut and no swallowed
+error, so a layout change in a saved type refuses old saves instead of misreading them.
 
 `tests/loading.rs` covers content loading (see Determinism): the driver-independence
 acceptance test, a corrupt collider, exit 101 for a panic on the last tick and in a real-time

@@ -524,7 +524,7 @@ fn golden_scene_state_hash_matches_across_platforms() {
     assert_eq!(h, GOLDEN, "state hash changed: determinism broken or the golden content changed");
     assert_eq!(golden_app().state_hash_hex(), h, "reproducible");
 }
-const GOLDEN: &str = "ca03a93720911112";
+const GOLDEN: &str = "799747e9391ab99a";
 
 /// The repo start scene (the mechanical showcase) is valid data: it parses, sets physics.Settings,
 /// and every prefab it uses resolves. Without the physics plugin its load fails atomically.

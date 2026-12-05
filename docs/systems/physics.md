@@ -191,7 +191,11 @@ rapier steps with, plus the derived tolerances in metres).
   `{format, rapier version, gravity, postcard payload}`; `snapshot.export {"full": true}` emits the
   payload as base64 (`postcard_base64`), which `snapshot.import` restores exactly. A snapshot of
   another rapier version / format is not decoded: the world is rebuilt from the components at
-  the next sync. Bodies keep their pose; only bodies with `physics.Velocity` keep their velocity
+  the next sync. The payload's layout is not part of the snapshot fingerprint, so a change to
+  what it holds besides the rapier world (body/joint entries, removed colliders) must bump
+  `STATE_FORMAT`. A test in `state.rs` pins that layout to the format number (the trace of
+  `Payload<()>`, the payload with the rapier world left out), and a payload with bytes left over
+  is refused as corrupt. Bodies keep their pose; only bodies with `physics.Velocity` keep their velocity
   (the others restart at rest); contacts, sleeping state and joint warm-start are reset. It is
   reported by a warning at the restore and at the rebuild, and by `physics.stats.rebuild`
   (`{format, rapier, pending}` of the foreign world; `rebuilt_from_components: true`). Until the
@@ -328,7 +332,7 @@ impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity with
   limit, a convex_parts washer with a hole that one ball falls THROUGH while another rests on it,
   a captive ball inside a falling closed ring, a sensor, a kinematic pusher, plus scripted
   despawns, a teleport, a joint break, a gravity change, an impulse and a motor reversal) for 360
-  ticks; the state hash (components + rapier world + folded signal log) is `e74ca1b70d27844d`
+  ticks; the state hash (components + rapier world + folded signal log) is `e2551cd66564381e`
   natively and under wasm/node.
 
 ## Showcase
@@ -398,8 +402,8 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 
 | command | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
-| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `5ddf9d021798eb3f` | `7e48b79c82b3b0d5` |
-| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `5ddf9d021798eb3f` | `7e48b79c82b3b0d5` |
+| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `11c94aefdbc0b7a0` | `295e62e426213918` |
+| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `11c94aefdbc0b7a0` | `295e62e426213918` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change. They
 are recorded here, not asserted by a test; the engine e2e goldens use no packages.

@@ -16,7 +16,9 @@ use rapier2d::prelude::{ColliderHandle, ImpulseJointHandle, PhysicsWorld, RigidB
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use std::collections::BTreeMap;
 
-/// Envelope format of the serialized resource. Bump on layout changes of [`Payload`].
+/// Envelope format of the serialized resource. Bump on layout changes of [`Payload`]: the
+/// payload is postcard inside the resource's bytes, so the snapshot fingerprint does not see its
+/// layout (a test pins it to this number; the rapier world is guarded by the rapier version).
 pub const STATE_FORMAT: u32 = 1;
 
 /// Collider build status of a body entry.
@@ -192,6 +194,7 @@ impl PhysicsState {
 
 // ------------------------------------------------------------------------------------ serde
 
+/// What [`PhysicsState`] writes: the fields of [`Payload`], in its order.
 #[derive(Serialize)]
 struct PayloadRef<'a> {
     world: &'a PhysicsWorld,
@@ -201,9 +204,11 @@ struct PayloadRef<'a> {
     steps: u64,
 }
 
+/// The postcard payload of the resource. Generic over the rapier world so its layout can be
+/// traced without rapier's (see the pin test): `W` is [`PhysicsWorld`] everywhere else.
 #[derive(Deserialize)]
-struct Payload {
-    world: PhysicsWorld,
+struct Payload<W = PhysicsWorld> {
+    world: W,
     bodies: BTreeMap<Entity, BodyEntry>,
     joints: BTreeMap<Entity, JointEntry>,
     removed: BTreeMap<(u32, u32), RemovedCollider>,
@@ -253,7 +258,10 @@ impl PhysicsState {
             s.set_gravity(gravity);
             return Ok(s);
         }
-        let p: Payload = postcard::from_bytes(payload).map_err(|e| format!("corrupt physics.World payload: {e}"))?;
+        let (p, rest): (Payload, _) = postcard::take_from_bytes(payload).map_err(|e| format!("corrupt physics.World payload: {e}"))?;
+        if !rest.is_empty() {
+            return Err(format!("corrupt physics.World payload: {} bytes left after it", rest.len()));
+        }
         Ok(PhysicsState {
             world: p.world,
             bodies: p.bodies,
@@ -333,5 +341,26 @@ impl PhysicsRuntime {
             if self.last_step_ms == 0.0 && self.avg_step_ms == 0.0 { ms } else { self.avg_step_ms + 0.05 * (ms - self.avg_step_ms) };
         self.last_step_ms = ms;
         self.max_step_ms = self.max_step_ms.max(ms);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The payload's layout with the rapier world left out (rapier's version guards it), pinned
+    /// to [`STATE_FORMAT`]: a layout change there would be misread from old snapshots, and only
+    /// the format number catches it.
+    #[test]
+    fn payload_layout_is_pinned_to_the_state_format() {
+        let t = gv_core::registry::layout_trace::<Payload<()>>();
+        assert!(t.complete, "{}", t.text);
+        let pin = (STATE_FORMAT, format!("{:016x}", gv_core::snapshot::fnv1a(t.text.as_bytes())));
+        assert_eq!(
+            pin,
+            (1, "1f0d6f005243492a".to_string()),
+            "physics.World payload layout changed: bump STATE_FORMAT and update this pin\n{}",
+            t.text
+        );
     }
 }

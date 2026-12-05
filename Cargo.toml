@@ -34,6 +34,8 @@ serde = { version = "1.0.229", features = ["derive", "rc"] }
 # round-trips of simulation state are bit-exact everywhere (snapshot.import, Lua vars).
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 erased-serde = "0.4.11"
+# TypeId of non-'static types (serde visitors): in-memory identity for the layout probe, never persisted.
+typeid = "1.0.3"
 schemars = "=1.2.3"
 postcard = { version = "=1.2.0", default-features = false, features = ["use-std"] }
 toml = "1.2.3"

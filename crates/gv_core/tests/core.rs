@@ -105,7 +105,7 @@ fn golden_state_hash_matches_across_platforms() {
     eprintln!("golden hash = {h}");
     assert_eq!(h, GOLDEN, "state hash changed: determinism broken or demo changed");
 }
-const GOLDEN: &str = "aa7d45900eb76e31";
+const GOLDEN: &str = "d3d65eb9f9495d25";
 
 #[test]
 fn json_export_import_roundtrip_is_exact() {

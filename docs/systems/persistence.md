@@ -149,6 +149,14 @@ Rust API for the engine and tools:
    the world). If restore fails, for example because a component was saved with a different
    layout, the previous state is kept, `data.world_restored` is `true`, and the error names the
    failing part (`data.part`, `data.name`, `data.row`, `data.entity`) with a hint for it.
+   Layouts are compared by fingerprint (ARCHITECTURE §8): the type's canonical schema
+   plus a trace of what postcard reads, covering field order and every enum variant (including
+   the paths a hand-written impl takes by a version tag it read). A field reordered or retyped
+   inside a later variant is therefore refused rather than misread (`gv_engine`'s
+   tests check that every registered type is traced completely; physics.World's nested payload
+   is guarded by `gv_physics::STATE_FORMAT`, pinned by a test). Saves of snapshot format 1
+   carry no fingerprints and load unchecked. Old saves are refused, not migrated: re-export them
+   as JSON with the build that wrote them.
 4. Warn about:
    - an engine version mismatch;
    - each **missing package**, naming its orphaned component columns (for example
@@ -221,7 +229,7 @@ Settings are never part of snapshots and never affect the simulation hash.
   change it, so they never change the tick order or the hash.
 - Golden test: `tests/persist.rs::golden_save_restore_hash_matches_across_platforms` runs a
   demo world for 60 ticks, saves, runs 25 more, loads the save, then runs 30 ticks. It gets
-  `5bc66a58a343c02a` both natively and under `cargo wtest`, and the same value on a second run.
+  `49f3e9f348a1142f` both natively and under `cargo wtest`, and the same value on a second run.
 
 ## Performance
 

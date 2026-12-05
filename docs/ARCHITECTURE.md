@@ -183,11 +183,30 @@ chunk, so snapshots stay exact. Hot reload keeps `vars`. See docs/systems/script
 - Snapshots are untrusted input: decoding builds a detached world and validates the allocator,
   the tick (≤ 2^53), every row's entity (alive, unique, in range), each type's
   `check_invariants`, full consumption of every part and, in format 2, a per-column/resource
-  **layout fingerprint** (canonical schema + field order). A refused image changes nothing and
-  names the failing part (`INVALID_PARAMS`, `data.part/name/row/entity`). postcard is
-  positional: adding, removing, reordering or retyping a field changes the layout (doc comments
-  and numeric bounds such as `#[schemars(range(..))]` do not; `length` and `regex` do), and
-  `#[serde(default)]` does not make old binary data readable; re-export old data as JSON with
+  **layout fingerprint** (format-1 images carry none and load unchecked): the canonical schema
+  plus a trace of the `Deserialize` requests a positional format sees, which holds the field
+  order and every variant of every enum type (see `gv_core::layout`). Each enum type is listed
+  once; types that read the same all the way down count as one, and labels are numbered in a
+  canonical order. Each stream is read under four value sets (ones, varied, zeros, large), and
+  every distinct record of a stream is kept, so validators do not hide a variant. A hand-written
+  impl whose layout depends on a value, enum tag or flag it read earlier (a version enum) shows
+  each path it took; at the type's top level every usable variant of such a tag is taken, under
+  a value set that reaches it (the trace does not say which variant led to which).
+  `gv_engine`'s tests require a complete trace (every variant and field read to its end, no
+  swallowed error, nothing cut, no top-level tag variant left) for every registered component
+  and resource.
+  Complete is not exhaustive: variants are not read in every combination (the limits are listed
+  under "Not covered" in `gv_core::layout`). The schema half is canonicalized as a minimal graph
+  (linear time without recursion; the nodes that reach a recursion are refined in rounds, as
+  many as their longest chain of nodes that read alike). Payloads a type nests as bytes (physics.World's
+  rapier world and bookkeeping) are guarded by their own format number instead, pinned by a test
+  where they are defined. A refused image changes nothing and names the failing part
+  (`INVALID_PARAMS`, `data.part/name/row/entity`). postcard is positional: adding, removing,
+  reordering or retyping a field or variant changes the layout and the fingerprint. Doc
+  comments, numeric bounds such as `#[schemars(range(..))]`, validators, `#[serde(default)]`,
+  `deny_unknown_fields`, newtype wrappers and sets versus sequences change neither; field
+  aliases and `length`/`regex` on inlined field types change the fingerprint only.
+  `#[serde(default)]` does not make old binary data readable: re-export old data as JSON with
   the build that wrote it. Restores report what they had to do beyond a plain load in `notes`
   (`World::restore_notes`; plugins add theirs with `World::note_restore`).
 - JSON export/import of the same image for agents (`snapshot.export`), structural diffs

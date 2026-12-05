@@ -603,6 +603,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "typeid",
 ]
 
 [[package]]
