@@ -343,6 +343,11 @@ interact with it, colliders on every layer (the body meets them where it is), an
 to it by a joint with `contacts_enabled: false`. `blocked_by` is in entity order. A blocked
 snap changes nothing (the state hash is unchanged).
 
+For Rust callers `gv_physics::layers` has the same checks without the API: `blockers`,
+`overlap(a, b)` (one pair, whatever joins it and whatever its layers: for a caller that is about
+to remove the joint between the two, like the game's pin locks and grips) and their `_at` forms,
+which test a body at a pose to try instead of where it is (no sync, no state change).
+
 Error codes: `INVALID_PARAMS` (bad/unknown fields, zero `dir`, `min > max`, `mask: 0`, nothing to
 change, `to` and `delta` both or neither, a layer out of the i32 range, `layered_only` without `depth_layer`, gravity or velocity above 1e6, invalid settings: `data.field` names the field, `data.current` shows the current settings), `NOT_FOUND` (dead entity), `BAD_STATE` (entity without a body, body not created yet,
 impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity without

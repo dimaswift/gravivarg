@@ -356,6 +356,48 @@ fn snap_layer_ignores_what_cannot_collide_with_the_body() {
     assert_eq!(ents(&r["blocked_by"]), vec![hub], "{r}");
 }
 
+/// `layers::overlap` answers for one pair whatever joins it and whatever its layers: for a
+/// caller that knows the joint will not outlive the move (a game's pin lock).
+#[test]
+fn overlap_tests_one_pair_whatever_joins_it() {
+    use gv_physics::{PhysicsState, layers};
+    let mut app = app();
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();
+    let hub = spawn(
+        &mut app,
+        "hub",
+        json!({"physics.RigidBody": {}, "physics.DepthLayer": {"index": 1}, "physics.Collider": {"shape": {"circle": {"radius": 0.4}}}}),
+    );
+    let b = ball(&mut app, "b", 0.0, 0.0, Some(0));
+    spawn(&mut app, "axle", json!({"physics.Joint": {"a": hub, "b": b, "kind": {"revolute": {}}}}));
+    let far = ball(&mut app, "far", 5.0, 0.0, Some(1));
+    let touching = ball(&mut app, "touching", 0.5, 0.0, Some(0));
+    let zone = spawn(&mut app, "zone", json!({"physics.Collider": {"shape": {"circle": {"radius": 1.0}}, "sensor": true}}));
+    let other =
+        spawn(&mut app, "other_category", json!({"physics.Collider": {"shape": {"circle": {"radius": 1.0}}, "layer": 2, "mask": 2}}));
+    let no_body = spawn(&mut app, "no_body", json!({"core.Transform2D": {"pos": [0.0, 0.0]}}));
+    run(&mut app, 1);
+    let r = snap(&mut app, json!({"entity": b, "to": 1, "dry_run": true}));
+    assert_eq!(r["blocked_by"], json!([]), "the joined hub does not block: {r}");
+    let before = app.state_hash_hex();
+    let st = app.world.resource::<PhysicsState>();
+    let tol = layers::default_tolerance(&st);
+    assert!(layers::overlap(&st, b, hub, tol) && layers::overlap(&st, hub, b, tol), "joined, on two layers, inside each other");
+    for (e, why) in
+        [(far, "apart"), (touching, "just touching"), (zone, "a sensor"), (other, "another category"), (no_body, "no body"), (b, "itself")]
+    {
+        assert!(!layers::overlap(&st, b, e, tol), "{why}");
+    } // The `_at` forms try a pose without moving the body: `far` at the hub's place.
+    let (there, here) = (gv_core::Transform2D { pos: [0.1, 0.0], rot: 1.0 }, gv_core::Transform2D { pos: [5.0, 0.0], rot: 0.0 });
+    assert!(!layers::overlap(&st, far, hub, tol) && layers::blockers(&st, far, 1, tol).is_empty());
+    assert!(layers::overlap_at(&st, far, Some(&there), hub, tol) && !layers::overlap_at(&st, far, Some(&here), hub, tol));
+    assert_eq!(layers::blockers_at(&st, far, Some(&there), 1, tol), vec![hub]);
+    assert_eq!(layers::blockers_at(&st, far, Some(&there), 0, tol), vec![b, touching], "on layer 0 it would be inside these two");
+    assert!(layers::blockers_at(&st, far, Some(&here), 1, tol).is_empty() && layers::blockers_at(&st, far, None, 1, tol).is_empty());
+    drop(st);
+    assert_eq!(app.state_hash_hex(), before, "queries change nothing");
+}
+
 #[test]
 fn snap_layer_tests_compound_shapes_part_by_part() {
     let mut app = app();

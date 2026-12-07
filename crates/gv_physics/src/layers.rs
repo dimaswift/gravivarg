@@ -7,13 +7,14 @@
 //! without one (no `physics.DepthLayer`) are on every layer. The filter is a pure function of
 //! the two `user_data` values, so it is deterministic.
 //!
-//! Queries here ([`circle_hits`], [`blockers`]) test colliders at their current poses in entity
-//! order, like the `physics.*` queries; they never sync or change state.
+//! Queries here ([`circle_hits`], [`blockers`], [`overlap`]) test colliders at their current
+//! poses in entity order, like the `physics.*` queries; they never sync or change state. The
+//! `_at` forms test one body at a pose to try instead of where it is.
 use crate::{
     shapes::v2,
     state::{BodyEntry, PhysicsState},
 };
-use gv_core::Entity;
+use gv_core::{Entity, Transform2D};
 use rapier2d::parry;
 use rapier2d::prelude as rp;
 use rapier2d::prelude::{Pose, Vector};
@@ -105,6 +106,16 @@ fn collider_of<'a>(st: &'a PhysicsState, entry: &BodyEntry) -> Option<(&'a rp::C
     Some((co, *body.position() * local))
 }
 
+/// [`collider_of`] with the body at pose `at` instead of where it is, when given.
+fn collider_at<'a>(st: &'a PhysicsState, entry: &BodyEntry, at: Option<&Transform2D>) -> Option<(&'a rp::Collider, Pose)> {
+    let (co, pose) = collider_of(st, entry)?;
+    let pose = match at {
+        Some(t) => Pose::new(v2(t.pos), t.rot) * co.position_wrt_parent().copied().unwrap_or(Pose::IDENTITY),
+        None => pose,
+    };
+    Some((co, pose))
+}
+
 /// The depth layer of an entity's body as physics last applied it (None: on every layer, or the
 /// entity has no body).
 pub fn applied_layer(st: &PhysicsState, e: Entity) -> Option<i32> {
@@ -188,8 +199,14 @@ fn penetration(p1: &Pose, s1: &dyn rp::Shape, p2: &Pose, s2: &dyn rp::Shape) -> 
 /// every layer are not counted (`e` meets them where it is). Category bits are respected, and
 /// bodies joined to `e` with contacts disabled never block. Entity order.
 pub fn blockers(st: &PhysicsState, e: Entity, layer: i32, tolerance: f32) -> Vec<Entity> {
+    blockers_at(st, e, None, layer, tolerance)
+}
+
+/// [`blockers`] with `e`'s body at pose `at` instead of where it is, when given: what would
+/// block it there (for trying poses without moving the body).
+pub fn blockers_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>, layer: i32, tolerance: f32) -> Vec<Entity> {
     let Some(mine) = st.bodies.get(&e) else { return Vec::new() };
-    let Some((co, pose)) = collider_of(st, mine) else { return Vec::new() };
+    let Some((co, pose)) = collider_at(st, mine, at) else { return Vec::new() };
     if co.is_sensor() || !co.is_enabled() {
         return Vec::new();
     }
@@ -220,6 +237,26 @@ pub fn blockers(st: &PhysicsState, e: Entity, layer: i32, tolerance: f32) -> Vec
         }
     }
     out
+}
+
+/// Whether the solid colliders of `a` and `b` overlap by more than `tolerance` metres, whatever
+/// their layers and whatever joins them (category bits are respected). For a caller about to
+/// remove the joint between the two: [`blockers`] never counts joined bodies.
+pub fn overlap(st: &PhysicsState, a: Entity, b: Entity, tolerance: f32) -> bool {
+    overlap_at(st, a, None, b, tolerance)
+}
+
+/// [`overlap`] with `a`'s body at pose `at` instead of where it is, when given.
+pub fn overlap_at(st: &PhysicsState, a: Entity, at: Option<&Transform2D>, b: Entity, tolerance: f32) -> bool {
+    let (Some(ea), Some(eb)) = (st.bodies.get(&a), st.bodies.get(&b)) else { return false };
+    let (Some((ca, pa)), Some((cb, pb))) = (collider_at(st, ea, at), collider_of(st, eb)) else { return false };
+    let solid = |c: &rp::Collider| !c.is_sensor() && c.is_enabled();
+    a != b
+        && solid(ca)
+        && solid(cb)
+        && ca.collision_groups().test(cb.collision_groups())
+        && aabb_overlap(&ca.shape().compute_aabb(&pa), &cb.shape().compute_aabb(&pb))
+        && penetration(&pa, ca.shape(), &pb, cb.shape()) > tolerance
 }
 
 fn aabb_overlap(a: &rp::Aabb, b: &rp::Aabb) -> bool {
