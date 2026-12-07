@@ -2228,3 +2228,263 @@ fn the_nearest_hole_goes_on_the_pin() {
     );
     assert_eq!(pos(app, rod), [0.0, 0.1]);
 }
+
+// ------------------------------------------------------------------------------------ devices
+// The local player's hand driven the way a player drives it: mouse and keys through
+// `hand::device_binder` (`input.set_mouse`, `input.press`), not `hand.*`.
+
+/// Put the mouse over world point `at` of the board plane (layer 0).
+fn mouse_to(app: &mut App, at: [f32; 2]) {
+    call(app, "input.set_mouse", json!({"world": at}));
+}
+
+/// Press a key or a mouse button for one tick and run that tick.
+fn tap(app: &mut App, key: &str) {
+    call(app, "input.press", json!({"key": key, "ticks": 1}));
+    step(app, 1);
+}
+
+/// One player's session with mouse and keys only: every binding of the device table.
+fn device_session(app: &mut App) {
+    let part = app.world.find_by_name("wheel")[0];
+    let at = pos(app, part);
+    // The cursor is the point under the mouse on the plane of the hand's layer.
+    mouse_to(app, [at[0], at[1] + 0.05]);
+    step(app, 2);
+    assert!(dist(cursor(app, 1), [at[0], at[1] + 0.05]) < 1e-4, "{:?}", cursor(app, 1));
+    assert_eq!(hand(app, 1)["solid"], false, "a ghost until the right button goes down");
+    // Right button held: a physical hand. It comes down onto the wheel with the mouse.
+    call(app, "input.press", json!({"key": "mouse_right"}));
+    step(app, 2);
+    assert_eq!((hand(app, 1)["solid"].clone(), hand(app, 1)["held"].clone()), (json!(true), json!(["materialize"])));
+    let top = clear_above(app, part, at[0]);
+    mouse_to(app, [at[0], top]);
+    step(app, 30);
+    // Left button held: grab.
+    call(app, "input.press", json!({"key": "mouse_left"}));
+    step(app, 1);
+    assert_eq!(hand(app, 1)["grip"]["target"], json!(part), "{}", hand(app, 1));
+    // One wheel notch: hand and part go one layer up, and the cursor is where the same mouse
+    // ray meets the new layer's plane.
+    let before = cursor(app, 1);
+    call(app, "input.set_mouse", json!({"wheel": [0.0, 1.0]}));
+    step(app, 2);
+    assert_eq!(
+        (hand(app, 1)["layer"].clone(), layer(app, part), note(app, 1)),
+        (json!(1), Some(1), "hop: layer 1 with 1 held".to_string())
+    );
+    let shift = dist(before, cursor(app, 1));
+    assert!(shift > 0.0005 && shift < gravivarg::build::LOCK_TOLERANCE, "the cursor moved {shift} m along the ray");
+    // Keys: T / R turn the grip, Q hops back, X snaps the part a layer up and lets go.
+    tap(app, "t");
+    assert_eq!(note(app, 1), "turn: 15 degrees");
+    tap(app, "r");
+    assert_eq!(note(app, 1), "turn: -15 degrees");
+    tap(app, "q");
+    assert_eq!((hand(app, 1)["layer"].clone(), layer(app, part)), (json!(0), Some(0)), "{}", note(app, 1));
+    tap(app, "e");
+    assert_eq!((hand(app, 1)["layer"].clone(), layer(app, part)), (json!(1), Some(1)), "{}", note(app, 1));
+    tap(app, "z");
+    assert_eq!(
+        (note(app, 1), layer(app, part), hand(app, 1)["grip"].clone()),
+        ("snap: moved 1, locked 0, released 0".to_string(), Some(0), json!(null))
+    );
+    // Both buttons up: a ghost again.
+    call(app, "input.release", json!({"key": "mouse_left"}));
+    call(app, "input.release", json!({"key": "mouse_right"}));
+    step(app, 2);
+    assert_eq!((hand(app, 1)["solid"].clone(), hand(app, 1)["held"].clone()), (json!(false), json!([])));
+    // Q: the ghost goes back to the board's layer. B spawns an anchor item at the ghost; it
+    // drops onto the bench, the solid hand comes down on it, grabs it and carries it up, F uses
+    // it there: a pin.
+    tap(app, "q");
+    assert_eq!(hand(app, 1)["layer"], json!(0), "{}", note(app, 1));
+    mouse_to(app, [0.215, 0.2]);
+    step(app, 2);
+    tap(app, "b");
+    assert!(note(app, 1).starts_with("spawn: anchor "), "{}", note(app, 1));
+    let item = *parts(app, "anchor").last().unwrap();
+    step(app, 60);
+    let x = pos(app, item)[0];
+    let top = clear_above(app, item, x);
+    mouse_to(app, [x, top + 0.02]);
+    step(app, 1);
+    call(app, "input.press", json!({"key": "mouse_right"}));
+    step(app, 2);
+    mouse_to(app, [x, top]);
+    step(app, 30);
+    call(app, "input.press", json!({"key": "mouse_left"}));
+    step(app, 1);
+    assert_eq!(hand(app, 1)["grip"]["target"], json!(item), "{}", hand(app, 1));
+    mouse_to(app, [0.215, 0.1]);
+    step(app, 40);
+    tap(app, "f");
+    assert!(note(app, 1).starts_with("use: anchor "), "{}", note(app, 1));
+    let st = call(app, "build.state", json!({}));
+    let pins = st["anchors"].as_array().unwrap();
+    assert_eq!(pins.len(), 1, "{st}");
+    // Delete removes the pin under the hand; with nothing there it says what it needs.
+    mouse_to(app, [f(&pins[0]["pos"][0]), f(&pins[0]["pos"][1])]);
+    step(app, 20);
+    tap(app, "delete");
+    assert!(note(app, 1).starts_with("delete: connector "), "{}", note(app, 1));
+    tap(app, "backspace");
+    assert_eq!(note(app, 1), "delete: hold a part, or point at a pin, screw or weld");
+    call(app, "input.release", json!({"all": true}));
+    step(app, 2);
+    // The number row and M N spawn parts and tool items at the ghost.
+    for (i, (key, kind)) in gravivarg::hand::SPAWN_KEYS.into_iter().enumerate() {
+        let had = parts(app, kind).len();
+        mouse_to(app, [-0.2 + 0.03 * i as f32, 0.25]);
+        step(app, 1);
+        tap(app, key);
+        assert!(parts(app, kind).len() > had, "{key} spawns a {kind}: {}", note(app, 1));
+        step(app, 40);
+    }
+}
+
+/// The user's controls, never driven by a test before: the right button materializes for as
+/// long as it is held, the left one grabs, the wheel and Q / E hop, Z / X snap, R / T turn, F
+/// uses, Delete deletes, the number row spawns. Recorded and replayed, the session reproduces
+/// its state hash.
+#[test]
+fn a_hand_driven_by_mouse_and_keys() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 61);
+    let start = app.snapshot().unwrap();
+    let t0 = app.world.tick;
+    call(app, "input.record", json!({"action": "start", "name": "devices"}));
+    device_session(app);
+    let rec = call(app, "input.record", json!({"action": "stop", "include": true}))["recording"].clone();
+    let (h1, ticks) = (app.state_hash_hex(), app.world.tick - t0);
+    // The same device input again from the same snapshot.
+    app.restore(&start).unwrap();
+    call(app, "input.record", json!({"action": "start", "name": "devices"}));
+    device_session(app);
+    call(app, "input.record", json!({"action": "stop"}));
+    assert_eq!(app.state_hash_hex(), h1, "the same mouse and keys give another state");
+    // Replayed: no device at all, only the recorded input.
+    app.restore(&start).unwrap();
+    call(app, "input.replay", json!({"recording": rec}));
+    step(app, ticks);
+    assert_eq!(app.state_hash_hex(), h1, "replay diverged");
+}
+
+/// The device binder remembered the cursor it had last sent in a variable of its own, outside
+/// the world. After a snapshot was restored that memory was of another time: with the mouse at
+/// rest, a hop no longer moved the cursor to where the mouse ray meets the new layer, and the
+/// same snapshot with the same device input gave two different states.
+#[test]
+fn the_device_binder_keeps_nothing_outside_the_world() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    call(app, "input.set_mouse", json!({"screen": [0.7, 0.4]}));
+    step(app, 2);
+    let (still, on0) = (app.snapshot().unwrap(), cursor(app, 1));
+    let hop = |app: &mut App| {
+        tap(app, "e");
+        step(app, 3);
+        (app.state_hash_hex(), hand(app, 1)["layer"].clone(), cursor(app, 1))
+    };
+    let first = hop(app);
+    assert_eq!(first.1, json!(1));
+    assert!(dist(first.2, on0) > 0.001, "on layer 1 the mouse ray meets another point: {:?} against {on0:?}", first.2);
+    for again in 0..2 {
+        app.restore(&still).unwrap();
+        assert_eq!(hop(app), first, "run {again} after a restore: same snapshot, same mouse and keys");
+    }
+    // A cursor an agent set is not the device's: a hop leaves it where it is.
+    app.restore(&still).unwrap();
+    call(app, "hand.move", json!({"to": [0.05, 0.1]}));
+    step(app, 1);
+    tap(app, "e");
+    step(app, 3);
+    assert_eq!((hand(app, 1)["layer"].clone(), cursor(app, 1)), (json!(1), [0.05, 0.1]));
+}
+
+/// Send wheel movements through the device, one a tick.
+fn wheel(app: &mut App, amounts: &[f32]) {
+    for a in amounts {
+        call(app, "input.set_mouse", json!({"wheel": [0.0, a]}));
+        step(app, 1);
+    }
+}
+
+fn hand_layer(app: &mut App, player: u32) -> i64 {
+    hand(app, player)["layer"].as_i64().unwrap()
+}
+
+/// The wheel hopped a layer on every tick with any wheel movement: a third of a notch spread
+/// over five ticks took the hand from layer 0 to layer 5, and a trackpad or touch-mouse swipe
+/// (many small movements, more while it coasts) sent the hand, and what it held, across all
+/// layers. One wheel gesture (movements at most 8 ticks apart) hops one layer.
+#[test]
+fn the_wheel_hops_one_layer_a_gesture() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 61);
+    call(app, "input.set_mouse", json!({"screen": [0.5, 0.3]}));
+    step(app, 2);
+    // A third of a notch in five small movements: one hop, at the first of them.
+    wheel(app, &[0.1]);
+    assert_eq!((hand_layer(app, 1), note(app, 1)), (1, "hop: layer 1".to_string()));
+    wheel(app, &[0.1, 0.05, 0.05, 0.02]);
+    assert_eq!(hand_layer(app, 1), 1, "{}", hand(app, 1));
+    // However long the swipe coasts, and whichever way it wobbles.
+    wheel(app, &[0.5; 40]);
+    wheel(app, &[-0.2, 0.3, -0.1]);
+    assert_eq!(hand_layer(app, 1), 1, "one swipe, one layer");
+    // The wheel rests: the gesture is over and leaves nothing on the hand.
+    let he = hand_entity(app, 1);
+    let gesture =
+        |app: &mut App| call(app, "entity.get", json!({"entity": he, "components": ["hand.Scroll"]}))["components"]["hand.Scroll"].clone();
+    assert!(gesture(app).is_object(), "{}", gesture(app));
+    step(app, 10);
+    assert_eq!(gesture(app), json!(null));
+    // A notched wheel: a notch after a rest is a hop, whatever number the platform gives a notch
+    // (0.1 for a slow one on macOS, 4 on Windows, 0.04 in a browser on macOS).
+    for (amount, to) in [(1.0, 2), (0.1, 3), (4.0, 4), (-3.0, 3), (-0.04, 2)] {
+        wheel(app, &[amount]);
+        assert_eq!(hand_layer(app, 1), to, "a notch of {amount}");
+        step(app, 10);
+    }
+    // Notches without a rest between them are one gesture, however long it lasts.
+    for _ in 0..6 {
+        wheel(app, &[1.0]);
+        step(app, 6);
+    }
+    assert_eq!(hand_layer(app, 1), 3, "{}", hand(app, 1));
+    step(app, 10);
+    // A gesture is simulation state: a snapshot taken in the middle of one goes on the same way.
+    wheel(app, &[0.4, 0.3]);
+    let mid = app.snapshot().unwrap();
+    wheel(app, &[0.2, 0.2, 0.2]);
+    let (straight, went_to) = (app.state_hash_hex(), hand_layer(app, 1));
+    app.restore(&mid).unwrap();
+    wheel(app, &[0.2, 0.2, 0.2]);
+    assert_eq!((app.state_hash_hex(), hand_layer(app, 1), went_to), (straight, 4, 4));
+
+    // With a part in the hand: a decaying swipe of 1.4 notches used to carry it to layer 7.
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 61);
+    let part = app.world.find_by_name("wheel")[0];
+    pick(app, 1, part);
+    wheel(app, &[0.2, 0.4, 0.3, 0.2, 0.1, 0.1, 0.05, 0.05, 0.02, 0.01]);
+    assert_eq!((hand_layer(app, 1), layer(app, part), note(app, 1)), (1, Some(1), "hop: layer 1 with 1 held".to_string()));
+    // Through the API a hop is a hop, gesture or not.
+    call(app, "hand.hop", json!({"delta": 1}));
+    call(app, "hand.hop", json!({"delta": 1}));
+    step(app, 1);
+    assert_eq!((hand_layer(app, 1), layer(app, part)), (3, Some(3)));
+    // The action takes any amount, from anyone; two in one tick are one gesture.
+    step(app, 10);
+    let far = json!({"name": "scroll", "value": -1e30});
+    call(app, "input.player", json!({"player": 1, "actions": [far, far]}));
+    step(app, 1);
+    assert_eq!((hand_layer(app, 1), layer(app, part)), (2, Some(2)), "{}", hand(app, 1));
+    call(app, "input.player", json!({"player": 1, "actions": [{"name": "scroll", "value": 0.0}]}));
+    step(app, 1);
+    assert_eq!(hand_layer(app, 1), 2);
+}

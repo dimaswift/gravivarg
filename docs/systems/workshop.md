@@ -71,6 +71,7 @@ reports `note`, the outcome of the hand's last action (`"snap: blocked by 7v1"`,
 | `build.Fastener` | a `physics.Joint` entity | `kind`: `screw` (adjacent layers), `weld` (one layer), `link` (rope segments) |
 | `build.Kit` | a scene placeholder | `kind`, `layer`: replaced by the catalog part at its `core.Transform2D` on the first tick |
 | `hand.Hand` | a player's hand | `player`, `layer`, `solid`, `blocked`, `angle`, `grip` `{target, joint, pin, mass, inertia}`, `note` |
+| `hand.Scroll` | a wheel gesture in progress on a hand (only while it lasts) | `tick` of its last movement |
 
 ### Catalog (`build.catalog`)
 
@@ -220,12 +221,22 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   radius), it goes as near to the pin as it fits on the straight way from where it is, and
   holds the pin from there, like a handle (1.5 mm off for that rod).
 - **Actions** (one tick each): `hop ±1` (the hand goes one layer with everything it holds, if it
-  all fits), `snap ±1` (what it holds goes to the adjacent layer alone and the hand lets go),
+  all fits), `scroll ±n` (wheel movement: see below), `snap ±1` (what it holds goes to the
+  adjacent layer alone and the hand lets go),
   `turn n` (the grip angle turns n × 15°, a quarter turn at most per action), `use` (apply the
   held tool item, else switch the motor pin under the hand), `spawn` (a catalog kind at a ghost
   hand, or beside a solid one), `delete` (the held part, else the connector under the hand).
   A hand takes four actions a tick (`MAX_ACTIONS_PER_TICK`); more are dropped and its note says
   so.
+- **The wheel hops one layer a gesture.** `scroll` movements at most 8 ticks apart
+  (`SCROLL_IDLE`, 0.13 s) are one gesture; it hops at its first movement, the way that movement
+  goes, and the rest of it does nothing. So a notch of a wheel is a hop, and so is a whole swipe
+  on a trackpad or a touch mouse, which sends tens of small movements and goes on sending while
+  it coasts (every tick with wheel movement used to be a hop: a swipe sent the hand and what it
+  held across all layers). Only sign and timing count: what a device calls a notch differs a
+  hundredfold between platforms (a slow wheel notch is 0.1 on macOS, 4 on Windows, 0.04 in a
+  browser on macOS), so no amount can tell a notch from a part of a swipe. The gesture is a
+  component on the hand (`hand.Scroll`), so snapshots and replays carry it.
 - **A grip ends** when the grab is released, and when it no longer holds: the part or the pin
   left the hand's layer (another player or `build.snap` sent it away), or was removed. The note
   says why (`"grab: released (the part left this layer)"`). This is checked before a hand acts
@@ -249,7 +260,8 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
 | mouse | cursor: the point under the mouse on the plane of the hand's layer |
 | right button (held) | materialize |
 | left button (held) | grab |
-| wheel, `E` / `Q` | hop +1 / −1 |
+| wheel | scroll: one hop a gesture, +1 / −1 by its first movement |
+| `E` / `Q` | hop +1 / −1 |
 | `X` / `Z` | snap +1 / −1 |
 | `T` / `R` | turn +15° / −15° |
 | `F` | use |
@@ -257,7 +269,12 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
 | `1 2 3` gears 12/20/32, `4 5 6` rods 5/7/11, `7` crank, `8` wheel, `9` rope, `0` screw, `B` anchor, `M` motor, `N` welder | spawn |
 
 The binder (`hand::device_binder`) turns device state into `PlayerChange`s for the local player
-and emits only on device activity, so an idle device leaves the player to `input.player`.
+and emits only on device activity, so an idle device leaves the player to `input.player`. It is
+a function of the world and the devices and keeps nothing of its own: a restored snapshot with
+the same device input gives the same state (test). When the hand changes layer under a resting
+mouse, the binder sends the point where the same mouse ray meets the new layer; it knows that
+the cursor is the device's because it is where that ray meets the plane of another layer, so a
+cursor set through `input.player` / `hand.move` stays where it was put.
 
 ## API
 
@@ -341,7 +358,13 @@ and emits only on device activity, so an idle device leaves the player to `input
   tool item leaves it on the bench; a part held by its pin rests against a wall. Review
   regressions: a hand takes a pin that is close to the bench (and drags, sets down, takes it
   again); a part lined up on screen over a pin of the next layer locks (four screen spots, the
-  cursor taken from the mouse ray); the nearest hole of a rod goes on the pin.
+  cursor taken from the mouse ray); the nearest hole of a rod goes on the pin; the device
+  binder keeps nothing outside the world (a hop after a restored snapshot moves the cursor along
+  the mouse ray, three runs with one hash). Devices: one session with mouse and keys only, every
+  binding of the table above (right and left button, wheel, `Q E`, `Z`, `T R`, `F`, `Delete`,
+  `Backspace`, all thirteen spawn keys), run twice from one snapshot and replayed from its
+  recording with one state hash; the wheel hops one layer a gesture (small movements, a long
+  swipe, notches of every size, a snapshot in the middle of a gesture, a held part).
 - `tools/agent/engine_e2e.py` (`cargo xtask test mcp`): the session above over MCP.
 
 ## Known limits
@@ -374,6 +397,10 @@ and emits only on device activity, so an idle device leaves the player to `input
   hand's full 5 N). It returns to its length. An end-to-end length
   limit needs a rope joint in gv_physics.
 - **`turn` swings the part about the grip point**, not about the part's own centre.
+- **Wheel notches less than 0.13 s apart are one hop**, and after a fast trackpad swipe the next
+  hop has to wait until the coasting ends (about a second on macOS). `E` / `Q` hop at once,
+  every press. The smallest wheel movement starts a gesture, so a finger resting on a touch
+  mouse can hop one layer.
 - **A tool acts where the item is**, and a carried item hangs under the hand: aim with the item,
   not the cursor.
 - **A refused call can move the hash until the next tick.** Layer checks sync components into

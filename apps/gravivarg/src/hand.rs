@@ -9,7 +9,7 @@
 //! near to it as it fits).
 //!
 //! Controls (held): `materialize`, `grab`. Actions (one tick): `hop` ±1 (change layer, taking
-//! the gripped group along), `snap` ±1 (send the gripped group to the adjacent layer and let
+//! the gripped group along), `scroll` ±n (wheel movement: one gesture is one hop), `snap` ±1 (send the gripped group to the adjacent layer and let
 //! go), `turn` ±n (rotate the grip by n × 15°), `use` (apply the gripped tool, or switch the
 //! motor pin under the hand), `spawn` (text = catalog kind, at the hand), `delete` (the gripped
 //! part, or the connector under the hand).
@@ -26,9 +26,10 @@ use gv_engine::view::{active_camera_view, sane_aspect};
 use gv_engine::{InputState, PlayerAction, PlayerInput, Players};
 use gv_physics::{BodyKind, Collider, DepthLayer, Joint, JointKind, MassMode, MassProps, RigidBody, Shape, Velocity};
 use gv_render::Visual;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 
+/// A wheel gesture is over when the wheel has rested for more than this many ticks (0.13 s).
+pub const SCROLL_IDLE: u64 = 8;
 /// Radius of a hand's collider (m).
 pub const HAND_RADIUS: f32 = 0.006;
 /// Mass (kg) and inertia (kg·m²) of a solid hand. A few times a part's mass and no more: the
@@ -281,6 +282,37 @@ fn try_grab(app: &mut App, e: Entity, h: &mut Hand) {
     h.note = "grab: nothing within reach".into();
 }
 
+/// `hand.Scroll`: a wheel gesture in progress on a hand (the `scroll` action). On the hand only
+/// while the gesture lasts.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Scroll {
+    /// Tick of the gesture's last wheel movement.
+    pub tick: u64,
+}
+impl Component for Scroll {
+    const NAME: &'static str = "hand.Scroll";
+}
+
+/// The wheel moved by `amount`. Movements at most [`SCROLL_IDLE`] ticks apart are one gesture,
+/// and a gesture hops one layer, at its first movement, the way that movement goes.
+///
+/// Only the sign and the timing count. What a device calls one notch differs a hundredfold
+/// between platforms (a slow notch of a wheel is 0.1 on macOS, 4 on Windows, 0.04 in a browser
+/// on macOS; a trackpad or touch mouse sends tens of small movements for one swipe and goes on
+/// sending while it coasts), so no amount can tell a notch from a part of a swipe.
+fn scroll(app: &mut App, e: Entity, h: &mut Hand, amount: f32) {
+    if !amount.is_finite() || amount == 0.0 {
+        return;
+    }
+    let tick = app.world.tick;
+    let going = app.world.get::<Scroll>(e).is_some_and(|s| tick.saturating_sub(s.tick) <= SCROLL_IDLE);
+    app.world.insert(e, Scroll { tick });
+    if !going {
+        hop(app, e, h, if amount < 0.0 { -1 } else { 1 });
+    }
+}
+
 fn hop(app: &mut App, e: Entity, h: &mut Hand, delta: i32) {
     let to = h.layer.saturating_add(delta);
     if !(MIN_LAYER..=MAX_LAYER).contains(&to) {
@@ -393,6 +425,7 @@ fn act(app: &mut App, e: Entity, h: &mut Hand, a: &PlayerAction) {
     let sign = if a.value < 0.0 { -1 } else { 1 };
     match a.name.as_str() {
         "hop" => hop(app, e, h, sign),
+        "scroll" => scroll(app, e, h, a.value),
         "snap" => snap(app, e, h, sign),
         "turn" => {
             let most = MAX_TURN_STEPS as f32;
@@ -476,6 +509,10 @@ fn step_hand(app: &mut App, e: Entity, input: &PlayerInput, dt: f32) {
     // What happened since this hand's last step (an API call, another player) may have ended its
     // grip: it must not act on it.
     drop_lost_grip(app, &mut h);
+    // A wheel gesture ends when the wheel rests.
+    if app.world.get::<Scroll>(e).is_some_and(|s| app.world.tick.saturating_sub(s.tick) > SCROLL_IDLE) {
+        app.world.remove::<Scroll>(e);
+    }
     let want = input.is_held("materialize");
     if !want {
         h.blocked = false;
@@ -607,32 +644,40 @@ fn local_layer(world: &World, player: u32) -> i32 {
 }
 
 /// Mouse and keyboard → the local player: the cursor is the point under the mouse on the plane
-/// of the hand's layer; right button = materialize, left = grab, wheel / Q E = hop, Z X = snap,
+/// of the hand's layer; right button = materialize, left = grab, wheel = scroll (one hop a
+/// gesture), Q E = hop, Z X = snap,
 /// F = use, R T = turn, Delete = delete, 1..0 B M N = spawn. Emits only on device activity, so
 /// an idle device leaves the player to `input.player`.
+///
+/// A function of the world and the devices and nothing else (the binder's contract): it keeps
+/// no memory of its own, so a restored snapshot behaves like the run it was taken from.
 fn device_binder() -> impl Fn(&World, &InputState, u32) -> Vec<PlayerChange> {
-    // The cursor this device last sent and the layer it was computed for: when the hand changes
-    // layer the same mouse ray meets another point, which is sent even if the mouse is still.
-    let sent: Cell<Option<([f32; 2], i32)>> = Cell::new(None);
     move |world, device, player| {
         let prev = world.resource::<InputState>().mouse.clone();
         let m = &device.mouse;
         let mut out = Vec::new();
         if m.inside {
             let layer = local_layer(world, player);
+            let aspect = sane_aspect(device.viewport[0] / device.viewport[1]);
+            let view = active_camera_view(world);
+            // Where the mouse ray meets the plane of a layer.
+            let on = |layer: i32| match &view {
+                Some((_, view)) => view.screen_to_plane_z(m.screen, aspect, build::layer_z(layer)),
+                None => m.pos,
+            };
+            let at = on(layer);
             let moved = m.screen != prev.screen || !prev.inside;
-            let own = sent.get().is_some_and(|(c, _)| world.resource::<Players>().get(player).is_some_and(|p| p.cursor == c));
-            let relayer = own && sent.get().is_some_and(|(_, l)| l != layer);
-            if moved || relayer {
-                let aspect = sane_aspect(device.viewport[0] / device.viewport[1]);
-                let at = match active_camera_view(world) {
-                    Some((_, view)) => view.screen_to_plane_z(m.screen, aspect, build::layer_z(layer)),
-                    None => m.pos,
-                };
-                if at.iter().all(|x| x.is_finite()) {
-                    out.push(PlayerChange::Cursor(at));
-                    sent.set(Some((at, layer)));
-                }
+            // The mouse is still, but the player's cursor is where this ray meets the plane of
+            // another layer: the hand has changed layer since, and the ray meets its new layer
+            // at another point. (A cursor set through `input.player` is on no such point and is
+            // left alone.)
+            let relayer = !moved
+                && world
+                    .resource::<Players>()
+                    .get(player)
+                    .is_some_and(|p| p.cursor != at && (MIN_LAYER..=MAX_LAYER).any(|l| l != layer && p.cursor == on(l)));
+            if (moved || relayer) && at.iter().all(|x| x.is_finite()) {
+                out.push(PlayerChange::Cursor(at));
             }
         }
         for (button, control) in [("right", "materialize"), ("left", "grab")] {
@@ -643,8 +688,9 @@ fn device_binder() -> impl Fn(&World, &InputState, u32) -> Vec<PlayerChange> {
                 out.push(PlayerChange::Up(control.into()));
             }
         }
-        if m.wheel[1] != 0.0 {
-            out.push(action("hop", if m.wheel[1] > 0.0 { 1.0 } else { -1.0 }, ""));
+        // As it comes: the hand makes one hop of a gesture (`hand.Scroll`), nothing is kept here.
+        if m.wheel[1] != 0.0 && m.wheel[1].is_finite() {
+            out.push(action("scroll", m.wheel[1], ""));
         }
         for (key, name, value) in ACTION_KEYS {
             if device.just_pressed(key) {
@@ -871,9 +917,11 @@ impl Plugin for HandPlugin {
         "hand"
     }
     fn build(&self, app: &mut App) {
-        app.world.register::<Hand>(
-            "A player's hand: {player, layer, solid, blocked, angle, grip, note}. Driven only by input.Players (hand.* API, devices, peers).",
-        );
+        app.world
+            .register::<Hand>(
+                "A player's hand: {player, layer, solid, blocked, angle, grip, note}. Driven only by input.Players (hand.* API, devices, peers).",
+            )
+            .register::<Scroll>("A wheel gesture in progress on a hand: {tick of its last movement}. One gesture hops one layer.");
         declare_player_controls(
             app,
             &[
@@ -882,6 +930,10 @@ impl Plugin for HandPlugin {
             ],
             &[
                 ("hop", "value ±1: move the hand (and what it holds) one depth layer"),
+                (
+                    "scroll",
+                    "value = wheel movement (only its sign counts): movements at most 8 ticks apart are one gesture, which hops one layer",
+                ),
                 ("snap", "value ±1: send what the hand holds to the adjacent layer and let go"),
                 ("turn", "value n (-6..=6): rotate the grip by n × 15 degrees"),
                 ("use", "apply the held tool item, or switch the motor pin under the hand"),
