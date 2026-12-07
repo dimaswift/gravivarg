@@ -399,6 +399,77 @@ fn overlap_tests_one_pair_whatever_joins_it() {
 }
 
 #[test]
+fn box_blockers_use_bounding_outlines_that_turn_with_their_bodies() {
+    use gv_physics::{PhysicsState, layers};
+    let mut app = app();
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();
+    // a ring of a gear: its box is the square around it, the shape is the circle
+    let wheel = ball(&mut app, "wheel", 0.0, 0.0, Some(0));
+    let corner = ball(&mut app, "corner", 0.43, 0.43, Some(0)); // circles 0.11 apart, boxes overlap
+    let bar = spawn(
+        &mut app,
+        "bar",
+        json!({"core.Transform2D": {"pos": [3.0, 0.0], "rot": std::f32::consts::FRAC_PI_4}, "physics.RigidBody": {}, "physics.DepthLayer": {"index": 0},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [1.0, 0.05]}}}}),
+    );
+    let floor = spawn(
+        &mut app,
+        "floor",
+        json!({"core.Transform2D": {"pos": [0.0, -5.0]}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [10.0, 0.5]}}}}),
+    );
+    let other_layer = ball(&mut app, "other_layer", 0.0, 0.0, Some(1));
+    // an octagon made of two halves (a compound, like a gear): its own world box is its turned
+    // local box; its outline is cut to the halves' upright boxes
+    let (r, d) = (0.5f32, 0.5f32 * std::f32::consts::FRAC_1_SQRT_2);
+    let halves = json!([[[r, 0.0], [d, d], [0.0, r], [-d, d], [-r, 0.0]], [[-r, 0.0], [-d, -d], [0.0, -r], [d, -d], [r, 0.0]]]);
+    let octagon = spawn(
+        &mut app,
+        "octagon",
+        json!({"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.RigidBody": {}, "physics.DepthLayer": {"index": 2},
+               "physics.Collider": {"shape": {"convex_parts": {"parts": halves}}}}),
+    );
+    run(&mut app, 1);
+    let before = app.state_hash_hex();
+    let st = app.world.resource::<PhysicsState>();
+    let eighth = gv_core::Transform2D { pos: [0.0, 3.0], rot: std::f32::consts::FRAC_PI_4 };
+    let o = layers::box_outline_at(&st, octagon, Some(&eighth)).unwrap();
+    assert_eq!(o.len(), 8, "{o:?}");
+    assert!(o.iter().all(|p| p[0].abs() <= r + 1e-4 && (p[1] - 3.0).abs() <= r + 1e-4), "no wider than upright: {o:?}");
+    let c = layers::box_outline_at(&st, bar, None).unwrap();
+    let half_diag = (1.0f32 * 1.0 + 0.05 * 0.05).sqrt();
+    assert_eq!(c.len(), 4, "a turned bar's outline is its turned box: {c:?}");
+    for p in &c {
+        let d = ((p[0] - 3.0).powi(2) + p[1].powi(2)).sqrt();
+        assert!((d - half_diag).abs() < 1e-4, "corners turned with the bar: {c:?}");
+    }
+    // a round part's outline never grows as it turns: its turned box cut to its upright box
+    let turned = gv_core::Transform2D { pos: [0.0, 0.0], rot: std::f32::consts::FRAC_PI_4 };
+    let o = layers::box_outline_at(&st, wheel, Some(&turned)).unwrap();
+    assert_eq!(o.len(), 8, "an octagon: {o:?}");
+    assert!(o.iter().all(|p| p[0].abs() <= 0.2501 && p[1].abs() <= 0.2501), "{o:?}");
+    assert!(layers::blocker_depths_at(&st, wheel, None, 0, 0.0).is_empty(), "the shapes are apart");
+    let boxes = layers::box_blocker_depths_at(&st, wheel, None, 0, 0.0);
+    assert_eq!(boxes.iter().map(|b| b.0).collect::<Vec<_>>(), vec![corner], "the boxes are not: {boxes:?}");
+    // on the bar's diagonal the bar's turned box is clear where its upright box would not be
+    let near_bar = gv_core::Transform2D { pos: [2.3, 0.55], rot: 0.0 };
+    assert!(layers::box_blocker_depths_at(&st, wheel, Some(&near_bar), 0, 0.0).is_empty(), "{:?}", layers::box_outline_at(&st, bar, None));
+    // turned 45°, the wheel's outline clears the corner ball's (they overlap upright)
+    assert!(layers::box_blocker_depths_at(&st, wheel, Some(&turned), 0, 0.0).is_empty(), "{o:?}");
+    let on_bar = gv_core::Transform2D { pos: [3.0, 0.0], rot: 0.0 };
+    let hit = layers::box_blocker_depths_at(&st, wheel, Some(&on_bar), 0, 0.0);
+    assert_eq!(hit.iter().map(|b| b.0).collect::<Vec<_>>(), vec![bar]);
+    // bodies on every layer count at a pose to try; other layers never
+    let low = gv_core::Transform2D { pos: [0.0, -4.4], rot: 0.0 };
+    assert_eq!(layers::box_blocker_depths_at(&st, wheel, Some(&low), 0, 0.0).iter().map(|b| b.0).collect::<Vec<_>>(), vec![floor]);
+    assert!(layers::box_blocker_depths_at(&st, other_layer, None, 1, 0.0).is_empty());
+    // the tolerance: depths at or under it do not count
+    let d = boxes[0].1;
+    assert!(layers::box_blocker_depths_at(&st, wheel, None, 0, d).is_empty() && d > 0.0);
+    drop(st);
+    assert_eq!(app.state_hash_hex(), before, "queries change nothing");
+}
+
+#[test]
 fn snap_layer_tests_compound_shapes_part_by_part() {
     let mut app = app();
     app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();

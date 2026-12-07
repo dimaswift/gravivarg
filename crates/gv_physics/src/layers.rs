@@ -251,6 +251,174 @@ pub fn blocker_depths_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>,
     out
 }
 
+/// The bounding outline of `e`'s collider with the body at pose `at` (or where it is): the
+/// bounding box of the collider turned with its body, cut down to the axis-aligned world box of
+/// the shape. So a round part's outline does not grow as it turns and a turned bar's stays slim.
+/// Convex, counter-clockwise, 3 to 8 corners in the world. None without a collider.
+pub fn box_outline_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>) -> Option<Vec<[f32; 2]>> {
+    let (_, outline) = box_of(st, st.bodies.get(&e)?, at)?;
+    Some(outline)
+}
+
+fn box_of<'a>(st: &'a PhysicsState, entry: &BodyEntry, at: Option<&Transform2D>) -> Option<(&'a rp::Collider, Vec<[f32; 2]>)> {
+    let (co, pose) = collider_at(st, entry, at)?;
+    let a = co.shape().compute_local_aabb();
+    let turned = [a.mins, Vector::new(a.maxs.x, a.mins.y), a.maxs, Vector::new(a.mins.x, a.maxs.y)].map(|p| {
+        let w = pose.transform_point(p);
+        [w.x, w.y]
+    });
+    let [lo, hi] = upright_box(&pose, co.shape());
+    let upright = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
+    let cut = clip_convex(&turned, &upright);
+    Some((co, if cut.len() >= 3 { cut } else { turned.to_vec() }))
+}
+
+/// The axis-aligned world box of a shape at `pose`, part by part for a compound (whose own box
+/// is its turned local box, as loose as the turned box itself).
+fn upright_box(pose: &Pose, shape: &dyn rp::Shape) -> [[f32; 2]; 2] {
+    if let Some(c) = shape.as_compound() {
+        let mut out = [[f32::MAX; 2], [f32::MIN; 2]];
+        for (lp, s) in c.shapes() {
+            let [lo, hi] = upright_box(&(*pose * *lp), &**s);
+            out = [[out[0][0].min(lo[0]), out[0][1].min(lo[1])], [out[1][0].max(hi[0]), out[1][1].max(hi[1])]];
+        }
+        return out;
+    }
+    let w = shape.compute_aabb(pose);
+    [[w.mins.x, w.mins.y], [w.maxs.x, w.maxs.y]]
+}
+
+fn finite(pts: &[[f32; 2]]) -> bool {
+    pts.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+}
+
+fn signed_area(pts: &[[f32; 2]]) -> f32 {
+    let mut s = 0.0f32;
+    for i in 0..pts.len() {
+        let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
+        s += p[0] * q[1] - q[0] * p[1];
+    }
+    s * 0.5
+}
+
+/// The part of convex polygon `a` inside convex polygon `b` (either way round; Sutherland-
+/// Hodgman), without repeated corners. Empty when they share no area.
+fn clip_convex(a: &[[f32; 2]], b: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let turn = signed_area(b);
+    if !(finite(a) && finite(b)) || turn == 0.0 || signed_area(a) == 0.0 {
+        return Vec::new();
+    }
+    let dir = turn.signum();
+    let mut poly: Vec<[f32; 2]> = a.to_vec();
+    for i in 0..b.len() {
+        let (p0, p1) = (b[i], b[(i + 1) % b.len()]);
+        let side = |q: [f32; 2]| dir * ((p1[0] - p0[0]) * (q[1] - p0[1]) - (p1[1] - p0[1]) * (q[0] - p0[0]));
+        let input = std::mem::take(&mut poly);
+        for j in 0..input.len() {
+            let (cur, next) = (input[j], input[(j + 1) % input.len()]);
+            let (sc, sn) = (side(cur), side(next));
+            if sc >= 0.0 {
+                poly.push(cur);
+            }
+            if (sc >= 0.0) != (sn >= 0.0) {
+                let t = sc / (sc - sn);
+                poly.push([cur[0] + (next[0] - cur[0]) * t, cur[1] + (next[1] - cur[1]) * t]);
+            }
+        }
+        if poly.len() < 3 {
+            return Vec::new();
+        }
+    }
+    let same = |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).abs() <= 1e-6 && (p[1] - q[1]).abs() <= 1e-6;
+    let mut out: Vec<[f32; 2]> = Vec::with_capacity(poly.len());
+    for p in poly {
+        if out.last().is_none_or(|q| !same(p, *q)) {
+            out.push(p);
+        }
+    }
+    while out.len() > 1 && same(out[0], out[out.len() - 1]) {
+        out.pop();
+    }
+    if out.len() < 3 || signed_area(&out) == 0.0 { Vec::new() } else { out }
+}
+
+/// How deep two convex polygons (corners in order, e.g. [`box_outline_at`]) are inside each
+/// other: their overlap along the edge normal that separates them most (separating axes).
+/// 0 when they do not overlap; a degenerate or non-finite polygon overlaps nothing.
+pub fn box_depth(a: &[[f32; 2]], b: &[[f32; 2]]) -> f32 {
+    if !(finite(a) && finite(b)) || a.len() < 3 || b.len() < 3 {
+        return 0.0;
+    }
+    let mut depth = f32::MAX;
+    for poly in [a, b] {
+        for i in 0..poly.len() {
+            let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
+            let (ex, ey) = (q[0] - p[0], q[1] - p[1]);
+            let len = (ex * ex + ey * ey).sqrt();
+            if len < 1e-9 {
+                continue; // a zero-length edge (a flat box) has no normal of its own
+            }
+            let n = [-ey / len, ex / len];
+            let span = |pts: &[[f32; 2]]| {
+                pts.iter().map(|p| p[0] * n[0] + p[1] * n[1]).fold((f32::MAX, f32::MIN), |(lo, hi), d| (lo.min(d), hi.max(d)))
+            };
+            let ((alo, ahi), (blo, bhi)) = (span(a), span(b));
+            let overlap = ahi.min(bhi) - alo.max(blo);
+            if overlap <= 0.0 {
+                return 0.0;
+            }
+            depth = depth.min(overlap);
+        }
+    }
+    if depth == f32::MAX { 0.0 } else { depth }
+}
+
+/// The area two convex polygons (corners in order, either way round) share: unlike
+/// [`box_depth`], it keeps growing as one goes deeper into the other. 0 when they do not overlap
+/// or one is degenerate or not finite.
+pub fn box_overlap_area(a: &[[f32; 2]], b: &[[f32; 2]]) -> f32 {
+    signed_area(&clip_convex(a, b)).abs()
+}
+
+/// [`blocker_depths_at`] with bounding outlines ([`box_outline_at`]) instead of shapes: coarse and
+/// cheap, what a layout editor checks. The same rules: colliders on `layer`, and those on every
+/// layer when `at` is given; category bits respected; sensors and bodies joined to `e` with
+/// contacts disabled never block. Entity order.
+pub fn box_blocker_depths_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>, layer: i32, tolerance: f32) -> Vec<(Entity, f32)> {
+    let Some(mine) = st.bodies.get(&e) else { return Vec::new() };
+    let Some((co, outline)) = box_of(st, mine, at) else { return Vec::new() };
+    if co.is_sensor() || !co.is_enabled() {
+        return Vec::new();
+    }
+    let joined: Vec<rp::RigidBodyHandle> = st
+        .world
+        .impulse_joints
+        .iter()
+        .filter(|(_, j)| !j.data.contacts_enabled && (j.body1() == mine.body || j.body2() == mine.body))
+        .map(|(_, j)| if j.body1() == mine.body { j.body2() } else { j.body1() })
+        .collect();
+    let mut out = Vec::new();
+    for (other, entry) in st.bodies.iter() {
+        if *other == e || joined.contains(&entry.body) {
+            continue;
+        }
+        let Some((oc, other_outline)) = box_of(st, entry, None) else { continue };
+        let on = layer_of(oc.user_data);
+        if oc.is_sensor()
+            || !oc.is_enabled()
+            || !(on == Some(layer) || (on.is_none() && at.is_some()))
+            || !co.collision_groups().test(oc.collision_groups())
+        {
+            continue;
+        }
+        let depth = box_depth(&outline, &other_outline);
+        if depth > tolerance {
+            out.push((*other, depth));
+        }
+    }
+    out
+}
+
 /// Whether the solid colliders of `a` and `b` overlap by more than `tolerance` metres, whatever
 /// their layers and whatever joins them (category bits are respected). For a caller about to
 /// remove the joint between the two: [`blockers`] never counts joined bodies.
@@ -371,5 +539,49 @@ mod tests {
         }
         assert!(layers_meet(None, Some(3)) && layers_meet(Some(3), Some(3)) && layers_meet(None, None));
         assert!(!layers_meet(Some(3), Some(4)));
+    }
+
+    fn quad(c: [f32; 2], h: [f32; 2], rot: f32) -> [[f32; 2]; 4] {
+        let (s, k) = (rot.sin(), rot.cos());
+        [[-h[0], -h[1]], [h[0], -h[1]], [h[0], h[1]], [-h[0], h[1]]].map(|p| [c[0] + k * p[0] - s * p[1], c[1] + s * p[0] + k * p[1]])
+    }
+
+    #[test]
+    fn box_depth_is_the_least_overlap_along_the_separating_axes() {
+        let a = quad([0.0, 0.0], [1.0, 1.0], 0.0);
+        assert!((box_depth(&a, &quad([1.5, 0.0], [1.0, 1.0], 0.0)) - 0.5).abs() < 1e-6);
+        assert!((box_depth(&a, &quad([0.0, 1.9], [1.0, 1.0], 0.0)) - 0.1).abs() < 1e-6);
+        assert_eq!(box_depth(&a, &quad([2.5, 0.0], [1.0, 1.0], 0.0)), 0.0, "apart");
+        assert_eq!(box_depth(&a, &quad([2.0, 0.0], [1.0, 1.0], 0.0)), 0.0, "touching");
+        // a thin bar turned 45° whose axis-aligned boxes would overlap, but not the bar itself
+        let bar = quad([1.3, 1.3], [1.0, 0.05], -std::f32::consts::FRAC_PI_4);
+        assert_eq!(box_depth(&a, &bar), 0.0, "an oriented box is no wider than its part");
+        assert!(box_depth(&a, &quad([1.02, 1.02], [1.0, 0.05], -std::f32::consts::FRAC_PI_4)) > 0.0);
+        let flat = [[0.0, 0.0]; 4];
+        assert_eq!(box_depth(&flat, &flat), 0.0);
+        assert_eq!(box_depth(&a, &quad([f32::NAN, 0.0], [1.0, 1.0], 0.0)), 0.0);
+    }
+
+    #[test]
+    fn box_overlap_area_grows_where_the_depth_stops_growing() {
+        let a = quad([0.0, 0.0], [1.0, 1.0], 0.0);
+        assert!((box_overlap_area(&a, &quad([1.5, 0.0], [1.0, 1.0], 0.0)) - 1.0).abs() < 1e-5);
+        assert!((box_overlap_area(&a, &a) - 4.0).abs() < 1e-5);
+        // a thin bar going into the square: the depth stays its thickness, the area grows
+        let bar = |x: f32| quad([x, 0.0], [1.0, 0.05], 0.0);
+        assert!((box_depth(&a, &bar(1.5)) - box_depth(&a, &bar(1.0))).abs() < 1e-6, "the depth saturates");
+        assert!((box_overlap_area(&a, &bar(1.5)) - 0.05).abs() < 1e-5);
+        assert!((box_overlap_area(&a, &bar(1.0)) - 0.1).abs() < 1e-5);
+        // either way round, turned, apart, touching, flat, not finite
+        let mut rev = quad([1.5, 0.0], [1.0, 1.0], 0.0);
+        rev.reverse();
+        assert!((box_overlap_area(&a, &rev) - 1.0).abs() < 1e-5 && (box_overlap_area(&rev, &a) - 1.0).abs() < 1e-5);
+        let diamond = quad([0.0, 0.0], [1.0, 1.0], std::f32::consts::FRAC_PI_4);
+        let octagon = 8.0 * (std::f32::consts::SQRT_2 - 1.0); // a square and its turned copy share a regular octagon
+        assert!((box_overlap_area(&a, &diamond) - octagon).abs() < 1e-4, "{}", box_overlap_area(&a, &diamond));
+        assert_eq!(box_overlap_area(&a, &quad([2.5, 0.0], [1.0, 1.0], 0.0)), 0.0);
+        assert_eq!(box_overlap_area(&a, &quad([2.0, 0.0], [1.0, 1.0], 0.0)), 0.0);
+        assert_eq!(box_overlap_area(&[[0.0, 0.0]; 4], &a), 0.0);
+        assert_eq!(box_overlap_area(&a, &quad([f32::INFINITY, 0.0], [1.0, 1.0], 0.0)), 0.0);
     }
 }

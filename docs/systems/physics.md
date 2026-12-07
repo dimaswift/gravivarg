@@ -409,6 +409,15 @@ its bench). `blocker_depths_at` and `overlap_depth_at` give the depth with it (m
 for a pair of shapes that has no depth, like polylines), for a caller that picks the best of
 several poses: the game seats a gear at the turn where its teeth are clear of its neighbour's.
 
+Coarse checks for a layout editor (the game's stasis mode, [editor.md](editor.md)):
+`box_outline_at(e, at)` is a body's bounding **outline** — its collider's local bounding box
+turned with the body, cut to the shape's axis-aligned world box (part by part for a compound) —
+so a round part's outline does not grow as it turns and a turned bar's stays slim (convex, 3 to
+8 corners). `box_blocker_depths_at` is `blocker_depths_at` with outlines (the same layer, group,
+sensor and joint rules); `box_depth(a, b)` is the overlap of two convex polygons along their
+separating axes and `box_overlap_area(a, b)` the area they share (it keeps growing on the way
+in after the depth stops: a bar going into a wheel). Plain f32 arithmetic, no state change.
+
 Error codes: `INVALID_PARAMS` (bad/unknown fields, zero `dir`, `min > max`, `mask: 0`, nothing to
 change, `to` and `delta` both or neither, a layer out of the i32 range, `layered_only` without `depth_layer`, gravity or velocity above 1e6, invalid settings: `data.field` names the field, `data.current` shows the current settings), `NOT_FOUND` (dead entity), `BAD_STATE` (entity without a body, body not created yet,
 impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity without
