@@ -1030,7 +1030,7 @@ fn hands_and_grips_are_part_of_snapshots() {
 // physics or the hand change: edit a constant only when native and wasm fail with the same new
 // value.
 /// A motor, an anchor and two gears placed with the hand, then two seconds of running.
-const GOLDEN_GEAR_TRAIN_HASH: &str = "3c8520036485261b";
+const GOLDEN_GEAR_TRAIN_HASH: &str = "9c871f2cdda7911f";
 /// `duo_session`: two players carry, hop, turn, snap, spawn and leave.
 const GOLDEN_DUO_SESSION_HASH: &str = "2f93ed654e8cbd65";
 /// The workshop scene after five seconds, then a player carries the wheel to layer 1.
@@ -2487,4 +2487,172 @@ fn the_wheel_hops_one_layer_a_gesture() {
     call(app, "input.player", json!({"player": 1, "actions": [{"name": "scroll", "value": 0.0}]}));
     step(app, 1);
     assert_eq!(hand_layer(app, 1), 2);
+}
+
+// ------------------------------------------------------------------------------------ gears
+
+fn rot(app: &App, e: Entity) -> f32 {
+    app.world.get::<Transform2D>(e).unwrap_or_else(|| panic!("{e} has no pose")).rot
+}
+
+fn pin_at(app: &mut App, peg: Entity) -> [f32; 2] {
+    let p = pin(app, peg);
+    [f(&p["pos"][0]), f(&p["pos"][1])]
+}
+
+/// A motor pin at [0, 0.1] with gear `ka` on it, an anchor pin `d` to its right, and gear `kb`
+/// snapped down onto that pin from the layer in front. Returns the two gears, the anchor pin
+/// and what the snap said.
+fn gear_pair(app: &mut App, ka: &str, kb: &str, d: f32) -> (Entity, Entity, Entity, Result<Value, gv_core::ApiError>) {
+    world_pin(app, "motor", [0.0, 0.1], 0);
+    let a = spawn(app, ka, [0.0, 0.1], 1);
+    call(app, "build.snap", json!({"entity": a, "delta": -1}));
+    let peg = world_pin(app, "anchor", [d, 0.1], 0);
+    let b = spawn(app, kb, [d, 0.1], 1);
+    let snapped = app.call("build.snap", json!({"entity": b, "delta": -1}));
+    (a, b, peg, snapped)
+}
+
+/// Five seconds with the motor on (3 rad/s): the driver's share of the motor's speed, the turn
+/// of `driven` per turn of `driver`, and the deepest overlap seen.
+fn run_gears(app: &mut App, driver: Entity, driven: Entity) -> (f32, f32, f32) {
+    step(app, 60);
+    let (a0, b0, mut deepest) = (rot(app, driver), rot(app, driven), 0.0f32);
+    for _ in 0..30 {
+        step(app, 10);
+        deepest = deepest.max(stuck(app).1);
+    }
+    let (da, db) = (rot(app, driver) - a0, rot(app, driven) - b0);
+    (da / 15.0, db / da, deepest)
+}
+
+/// Two gears meshed only when the second pin was put down, by eye, within about 2.5 mm of the
+/// right distance, whose lower edge was the exact sum of the pitch radii. A pin 0.2 to 1 mm too
+/// close was taken by the snap (the seat stopped at the first turn with less than 0.5 mm of
+/// tooth inside tooth) and the motor then stood still; a pin 3 mm too far jammed on the tooth
+/// tips. A seat is now clear of the neighbour's teeth, and the pin gives up to 2 mm so that the
+/// two mesh.
+#[test]
+fn gears_mesh_when_their_pins_are_a_little_off() {
+    let teeth = |k: &str| k[5..].parse::<f32>().unwrap();
+    // Small drives large, large drives small; the pin from 1.5 mm too close to 4.4 mm too far.
+    for (ka, kb) in [("gear_12", "gear_20"), ("gear_32", "gear_12"), ("gear_20", "gear_32")] {
+        let nominal = (teeth(ka) + teeth(kb)) * 0.001;
+        for off in [-1.5f32, -0.5, -0.2, 0.0, 1.5, 2.9, 3.3, 3.9, 4.4] {
+            let at = format!("{ka} drives {kb}, the pin {off:+} mm off");
+            let mut e = floor();
+            let app = &mut e.app;
+            let (a, b, peg, snapped) = gear_pair(app, ka, kb, nominal + off * 0.001);
+            let snapped = snapped.unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert_eq!(snapped["locked"], json!([peg]), "{at}");
+            // Within the range the pin stays; outside it goes to 0.2 mm or 2.5 mm past the sum.
+            let now = (dist(pin_at(app, peg), [0.0, 0.1]) - nominal) * 1000.0;
+            let (stays, to) = match off {
+                x if x < -0.05 => (false, 0.2),
+                x if x > 3.0 => (false, 2.5),
+                x => (true, x),
+            };
+            assert_eq!(snapped["nudged"], if stays { json!([]) } else { json!([peg]) }, "{at}");
+            assert!((now - to).abs() < 0.01, "{at}: the pin is {now} mm past the sum of the pitch radii");
+            assert!(dist(pos(app, b), pin_at(app, peg)) < 1e-5, "{at}: the gear is on the pin");
+            // Seated clear of the driver's teeth, and it runs: full speed, the right ratio, the
+            // other way round, and no tooth stuck in a tooth.
+            assert!(stuck(app).1 < 0.00003, "{at}: seated {} m inside", stuck(app).1);
+            let (speed, ratio, deepest) = run_gears(app, a, b);
+            assert!(speed > 0.98 && speed < 1.01, "{at}: the motor runs at {speed} of its speed");
+            assert!((ratio * teeth(kb) / teeth(ka) + 1.0).abs() < 0.02, "{at}: ratio {ratio}");
+            assert!(deepest < STUCK, "{at}: {deepest} m inside while running");
+        }
+    }
+    // Too close for a pin to give (2 mm): refused with the distances, and nothing moved.
+    let mut e = floor();
+    let app = &mut e.app;
+    let (a, b, peg, snapped) = gear_pair(app, "gear_12", "gear_20", 0.0295);
+    let err = snapped.unwrap_err();
+    let numbers = "their pins are 29.5 mm apart, these two mesh at 32.0 to 35.0 mm, and a pin gives 2 mm at most";
+    assert!(err.message.contains(numbers) && err.message.contains(&format!("gear {b} cannot mesh with gear {a}")), "{err}");
+    assert_eq!(err.data["blocked_by"], json!([a]));
+    assert_eq!((layer(app, b), pin(app, peg)["lock"].clone()), (Some(1), json!(null)));
+    assert!(dist(pin_at(app, peg), [0.0295, 0.1]) < 1e-6);
+    // Far enough for the teeth not to meet at all: two gears that have nothing to do with
+    // each other. The pin stays, the second gear stands still.
+    let mut e = floor();
+    let app = &mut e.app;
+    let (a, b, peg, snapped) = gear_pair(app, "gear_12", "gear_20", 0.037);
+    assert_eq!(snapped.unwrap()["nudged"], json!([]));
+    assert!(dist(pin_at(app, peg), [0.037, 0.1]) < 1e-6);
+    let (speed, ratio, _) = run_gears(app, a, b);
+    assert!(speed > 0.98 && ratio.abs() < 1e-3, "speed {speed}, ratio {ratio}");
+
+    // An idler between two gears: its pin gives until it meshes with both, and the third gear
+    // turns the way the first does.
+    let mut e = floor();
+    let app = &mut e.app;
+    let (a, c, _, snapped) = gear_pair(app, "gear_12", "gear_20", 0.0566);
+    assert_eq!(snapped.unwrap()["nudged"], json!([]), "24.6 mm from the pinion's teeth");
+    let mid = world_pin(app, "anchor", [0.023, 0.1005], 0);
+    let b = spawn(app, "gear_12", [0.023, 0.1005], 1);
+    let snapped = call(app, "build.snap", json!({"entity": b, "delta": -1}));
+    assert_eq!((snapped["locked"].clone(), snapped["nudged"].clone()), (json!([mid]), json!([mid])));
+    let (from_a, from_c) = (dist(pin_at(app, mid), [0.0, 0.1]) * 1000.0, dist(pin_at(app, mid), [0.0566, 0.1]) * 1000.0);
+    assert!((from_a - 24.2).abs() < 0.01 && (31.95..=35.0).contains(&from_c), "{from_a} mm and {from_c} mm");
+    let (speed, ratio, deepest) = run_gears(app, a, c);
+    assert!(speed > 0.98 && (ratio - 0.6).abs() < 0.012 && deepest < STUCK, "speed {speed}, ratio {ratio}, {deepest} m inside");
+    // No room between two gears: refused, the pin and the gear stay.
+    let mut e = floor();
+    let app = &mut e.app;
+    let (a, _, _, _) = gear_pair(app, "gear_12", "gear_20", 0.054);
+    let mid = world_pin(app, "anchor", [0.023, 0.1], 0);
+    let b = spawn(app, "gear_12", [0.023, 0.1], 1);
+    let err = app.call("build.snap", json!({"entity": b, "delta": -1})).unwrap_err();
+    assert!(err.message.contains(&format!("gear {b} cannot mesh with gear {a} from this pin: their pins are 23.0 mm apart")), "{err}");
+    assert_eq!((layer(app, b), pin(app, mid)["lock"].clone()), (Some(1), json!(null)));
+    assert!(dist(pin_at(app, mid), [0.023, 0.1]) < 1e-6);
+
+    // A pin never takes a gear beside a gear it would jam with, however the gear comes to it:
+    // a hand carries it onto the pin's layer (when the turning pinion's teeth let it pass).
+    for (off, takes) in [(-0.4f32, false), (1.0, true)] {
+        let mut e = floor();
+        let app = &mut e.app;
+        world_pin(app, "motor", [0.0, 0.1], 0);
+        let a = spawn(app, "gear_12", [0.0, 0.1], 1);
+        call(app, "build.snap", json!({"entity": a, "delta": -1}));
+        let at = [0.032 + off * 0.001, 0.1];
+        let peg = world_pin(app, "anchor", at, 0);
+        let b = spawn(app, "gear_20", [0.15, 0.03], 1);
+        step(app, 30);
+        ghost_to_layer(app, 1, 1);
+        pick(app, 1, b);
+        carry(app, 1, b, at);
+        for _ in 0..240 {
+            call(app, "hand.hop", json!({"delta": -1}));
+            step(app, 1);
+            if layer(app, b) == Some(0) {
+                break;
+            }
+        }
+        assert_eq!((layer(app, b), note(app, 1)), (Some(0), "hop: layer 0 with 1 held".to_string()), "{off:+} mm");
+        assert_eq!(pin(app, peg)["lock"]["part"], if takes { json!(b) } else { json!(null) }, "{off:+} mm");
+    }
+
+    // With the hand, as the review did it: pins 31.5 mm apart, the gear carried over the second
+    // and snapped down. The note says that the pin moved, and the train turns.
+    let mut e = floor();
+    let app = &mut e.app;
+    world_pin(app, "motor", [-0.02, 0.12], 0);
+    let a = spawn(app, "gear_12", [-0.02, 0.12], 1);
+    call(app, "build.snap", json!({"entity": a, "delta": -1}));
+    let peg = world_pin(app, "anchor", [0.0115, 0.12], 0);
+    let b = spawn(app, "gear_20", [0.1, 0.03], 1);
+    step(app, 30);
+    ghost_to_layer(app, 1, 1);
+    pick(app, 1, b);
+    carry(app, 1, b, [0.0115, 0.12]);
+    call(app, "hand.snap", json!({"delta": -1}));
+    step(app, 1);
+    assert_eq!(note(app, 1), "snap: moved 1, locked 1, released 0, the pin moved to let the gears mesh");
+    assert!((dist(pin_at(app, peg), [-0.02, 0.12]) - 0.0322).abs() < 1e-5, "{:?}", pin_at(app, peg));
+    call(app, "hand.materialize", json!({"on": false}));
+    let (speed, ratio, deepest) = run_gears(app, a, b);
+    assert!(speed > 0.98 && (ratio + 0.6).abs() < 0.012 && deepest < STUCK, "speed {speed}, ratio {ratio}, {deepest} m inside");
 }

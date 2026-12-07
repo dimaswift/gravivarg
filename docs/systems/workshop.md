@@ -164,9 +164,15 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   straight down the line of sight. With several sockets or pins within reach the nearest pairs
   lock first, each socket and pin once (a rod's holes are 10 mm apart).
 - **Seating.** A single part sent alone onto a pin (`hand.snap`, `build.snap`) is put with its
-  socket exactly on the pin. If it does not fit like that, it is turned about the pin, one
-  degree at a time up to ±15° (`SEAT_STEPS`), until it does: a gear's teeth find the gaps of the
-  gear it will mesh with. If no turn fits, the snap is refused and the part stays as it was.
+  socket exactly on the pin, at the nearest turn (up to ±15°, `SEAT_STEPS`) where it is clear of
+  everything (less than 0.02 mm inside, `SEAT_CLEAR`): a gear's teeth find the gaps of the gear
+  it will mesh with. The turn is looked for at whole degrees first, then in tenths of a degree
+  down the slope from the whole degrees that nearly fit (two gears at their exact distance have
+  half a degree of play, less than the step between whole degrees). Where no turn is clear (a
+  part that rests against something) it is seated straight, or at the nearest whole degree,
+  when it is less than 0.5 mm inside there; if no turn fits, the snap is refused and the part
+  stays as it was. The seat used to be the first whole degree within those 0.5 mm, which left
+  the teeth of two gears pressed into each other.
   "Fits" counts the parts of the pin's layer and the bodies on every layer: a part whose seat
   would be in the bench (a pin lower than the hole of a part that lies on the bench) is refused
   with the bench in `blocked_by`.
@@ -176,6 +182,23 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   6 mm. It is made only if the part moved that far, or else the pin's host moved the other way,
   is clear of the parts of its layer and of the bench; if neither is, the part arrives unlocked
   (`locked` does not list the pin).
+- **Gears mesh.** Two gears on pins of one layer and one host (the board, or one body) turn
+  together when the pins are the sum of the pitch radii apart (12, 20 and 32 mm: 32 mm for a
+  12 and a 20) or up to 3 mm more (`MESH_LOOSE`). Measured with a motor on every pair of the
+  catalog, either gear driving: full motor speed and the tooth ratio within 2 % all through
+  that range. Closer, the teeth are pressed into each other and the train drags or stands
+  still; further (up to 4 mm more, where the teeth no longer meet), only the tips of the teeth
+  touch, and they can jam. A pin is put down by eye, so **a pin gives**: when a gear is seated
+  (`snap`) on a pin that is a little too close to a pinned gear or a little too far from it,
+  the pin moves, by 2 mm at most (`MESH_REACH`), to where the two mesh (to 0.2 mm or 2.5 mm
+  more than the sum of the pitch radii, whichever is nearer). `build.snap` lists it in `nudged`
+  and the hand's note says `the pin moved to let the gears mesh`. With gears on several sides
+  (an idler) the pin goes where it meshes with all of them. Where no such spot is within reach
+  the snap is refused and says why:
+  `gear 9v0 cannot mesh with gear 7v0 from this pin: their pins are 29.5 mm apart, these two
+  mesh at 32.0 to 35.0 mm, and a pin gives 2 mm at most`. A gear that comes to a pin another
+  way (carried by `hand.hop`, a fastened group) is locked only if it meshes with the gears it
+  reaches as the pin is; else it arrives unlocked.
 - **Motor pins.** `build.motor {anchor, on?, speed?, max_torque?}` reads or sets the drive; a
   hand's `use` over a motor pin cycles on → reversed → off. The drive holds its speed with
   whatever torque that takes up to `max_torque` (a force-model joint motor with a gain of
@@ -299,7 +322,7 @@ cursor set through `input.player` / `hand.move` stays where it was put.
 | `build.catalog` | | kinds with `sockets` and the room they need (`radius`, `bar`, `rope`); `max_parts`, `bounds` |
 | `build.spawn` | `kind`, `pos`, `layer` 0, `rot` 0, `name?`, `force` false | refuses when something is in the way (`blocked_by`), outside the workshop, or when it is full |
 | `build.use` | `item` | apply a tool item where it is → `{made, entity, bodies, consumed}` |
-| `build.snap` | `entity`, `delta: ±1` | move a body and its group one layer (seats and locks) → `{moved, locked, released}`; not a hand (`hand.hop`) |
+| `build.snap` | `entity`, `delta: ±1` | move a body and its group one layer (seats and locks) → `{moved, locked, released, nudged}` (`nudged`: pins that moved to let gears mesh); not a hand (`hand.hop`) |
 | `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?` | sets what is given and returns the pin; with no field it only reads (`build.state` lists motors too) |
 | `build.delete` | `entity` | part, pin or fastener |
 | `build.state` | | parts, anchors (lock, motor), fasteners, layer range |
@@ -322,7 +345,7 @@ cursor set through `input.player` / `hand.move` stays where it was put.
   in entity order.
 - **Native == wasm**: the workshop tests run natively and as wasm under node
   (`cargo wtest -p gravivarg`, part of `cargo xtask check`), and four golden hashes must match
-  on both: a gear train built with the hand (`3c8520036485261b`), a two-player session
+  on both: a gear train built with the hand (`9c871f2cdda7911f`), a two-player session
   (`2f93ed654e8cbd65`), the workshop scene with a carried wheel (`02e9489588dee5dd`) and the
   rover on a marble pile (`a8e06d4e16e52151`). Over
   MCP, `tools/agent/engine_e2e.py` runs a two-player session (two hands hold a gear each, mount
@@ -364,7 +387,13 @@ cursor set through `input.player` / `hand.move` stays where it was put.
   binding of the table above (right and left button, wheel, `Q E`, `Z`, `T R`, `F`, `Delete`,
   `Backspace`, all thirteen spawn keys), run twice from one snapshot and replayed from its
   recording with one state hash; the wheel hops one layer a gesture (small movements, a long
-  swipe, notches of every size, a snapshot in the middle of a gesture, a held part).
+  swipe, notches of every size, a snapshot in the middle of a gesture, a held part). Gears:
+  three pairs with the second pin from 1.5 mm too close to 4.4 mm too far (the pin stays or
+  gives, the seat is clear of the neighbour's teeth, the train runs at full speed and the right
+  ratio with nothing stuck); the refusals with their distances; an idler between two gears; no
+  lock for a carried gear that would jam; the review's hand-built pair 31.5 mm apart.
+- `apps/gravivarg/src/build.rs` (unit, native and wasm): the seat search on made-up depths
+  (nearest clear turn, a dip between whole degrees, the fallbacks, the bound on turns tried).
 - `tools/agent/engine_e2e.py` (`cargo xtask test mcp`): the session above over MCP.
 
 ## Known limits
@@ -408,8 +437,12 @@ cursor set through `input.player` / `hand.move` stays where it was put.
   component changes were pending (parts spawned or moved since the last tick) the state hash
   differs right after it; after the next tick it is the same as without the call (checked over
   MCP). Compare hashes at tick boundaries.
+- **Gears mesh by their pins only.** The pin gives only for a gear seated by `snap`, and only
+  beside gears on pins of the same host; a gear carried onto a pin by `hand.hop` beside a gear
+  it would jam with is left unlocked without a note (snap it instead). Gears that are not on
+  pins, or on pins of bodies that move against each other, are left to the physics.
 - **What a tick can cost.** Every layer check walks all bodies. With 1000 parts on one layer, a
-  refused seated snap (31 poses) takes about 10 ms and a refused spawn beside a solid hand about
+  refused seated snap (31 poses; a seat tries 95 at most) takes about 10 ms and a refused spawn beside a solid hand about
   1.5 ms in the dev build; four actions a tick per hand bound it. A broad-phase query in
   gv_physics would make both cheap.
 - **Remove pins and hands through `build.delete` / `hand.leave`.** The generic `entity.despawn`

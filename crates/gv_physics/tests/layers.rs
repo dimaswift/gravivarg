@@ -768,3 +768,40 @@ fn a_pose_to_try_is_blocked_by_bodies_on_every_layer() {
     drop(st);
     assert_eq!(app.state_hash_hex(), before, "queries change nothing");
 }
+
+/// How deep a body would be in what blocks it at a pose to try: what lets a caller pick the
+/// best of several poses (the workshop seats a gear at the turn where its teeth are clear of
+/// its neighbour's) instead of the first within the tolerance.
+#[test]
+fn blockers_come_with_their_depth() {
+    use gv_physics::{PhysicsState, layers};
+    let mut app = app();
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();
+    let g = ground(&mut app);
+    let b = ball(&mut app, "b", 0.0, 0.25, Some(1));
+    let other = ball(&mut app, "other", 0.4, 0.25, Some(1));
+    let apart = ball(&mut app, "apart", 0.4, 0.25, Some(2));
+    gv_physics::sync_world(&mut app.world);
+    let before = app.state_hash_hex();
+    let st = app.world.resource::<PhysicsState>();
+    let at = |x: f32, y: f32| gv_core::Transform2D { pos: [x, y], rot: 0.0 };
+    let depths = |pose: &gv_core::Transform2D, tol: f32| layers::blocker_depths_at(&st, b, Some(pose), 1, tol);
+    let near = |x: f32, y: f32| (x - y).abs() < 1e-5;
+    // 5 cm into the ground, 9.7 cm into the ball of its layer (two radii less the distance of
+    // the centres); the ball of layer 2 is not there.
+    let hit = depths(&at(0.0, 0.2), 0.0);
+    assert_eq!(hit.iter().map(|(e, _)| *e).collect::<Vec<_>>(), vec![g, other]);
+    assert!(near(hit[0].1, 0.05) && near(hit[1].1, 0.5 - (0.4f32 * 0.4 + 0.05 * 0.05).sqrt()), "{hit:?}");
+    // Only what is deeper than the tolerance, and the plain list is the same entities.
+    assert_eq!(depths(&at(0.0, 0.2), 0.07).iter().map(|(e, _)| *e).collect::<Vec<_>>(), vec![other]);
+    assert_eq!(layers::blockers_at(&st, b, Some(&at(0.0, 0.2)), 1, 0.07), vec![other]);
+    assert!(depths(&at(-0.2, 0.3), 0.0).is_empty(), "clear of both");
+    // Between two bodies, whatever their layers: 0 when apart.
+    assert!(near(layers::overlap_depth_at(&st, b, Some(&at(0.0, 0.25)), apart), 0.1));
+    assert!(near(layers::overlap_depth_at(&st, b, None, other), 0.1));
+    assert_eq!(layers::overlap_depth_at(&st, b, Some(&at(-0.2, 0.25)), other), 0.0);
+    assert_eq!(layers::overlap_depth_at(&st, b, None, b), 0.0);
+    assert!(layers::overlap_at(&st, b, None, other, 0.09) && !layers::overlap_at(&st, b, None, other, 0.11));
+    drop(st);
+    assert_eq!(app.state_hash_hex(), before, "queries change nothing");
+}

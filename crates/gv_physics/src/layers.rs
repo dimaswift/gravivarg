@@ -208,6 +208,13 @@ pub fn blockers(st: &PhysicsState, e: Entity, layer: i32, tolerance: f32) -> Vec
 /// every layer count too: the body meets them where it is, not where it would be put (a part
 /// seated on a pin a little lower must not end up in the bench).
 pub fn blockers_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>, layer: i32, tolerance: f32) -> Vec<Entity> {
+    blocker_depths_at(st, e, at, layer, tolerance).into_iter().map(|(b, _)| b).collect()
+}
+
+/// [`blockers_at`] with how deep (metres, more than `tolerance`) each blocker and `e` would be
+/// inside each other: for choosing the best of several poses. A pair of shapes without a depth
+/// (polylines) that intersects counts as `f32::MAX`.
+pub fn blocker_depths_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>, layer: i32, tolerance: f32) -> Vec<(Entity, f32)> {
     let Some(mine) = st.bodies.get(&e) else { return Vec::new() };
     let Some((co, pose)) = collider_at(st, mine, at) else { return Vec::new() };
     if co.is_sensor() || !co.is_enabled() {
@@ -236,8 +243,9 @@ pub fn blockers_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>, layer
         {
             continue;
         }
-        if penetration(&pose, co.shape(), &opose, oc.shape()) > tolerance {
-            out.push(*other);
+        let depth = penetration(&pose, co.shape(), &opose, oc.shape());
+        if depth > tolerance {
+            out.push((*other, depth));
         }
     }
     out
@@ -252,15 +260,25 @@ pub fn overlap(st: &PhysicsState, a: Entity, b: Entity, tolerance: f32) -> bool 
 
 /// [`overlap`] with `a`'s body at pose `at` instead of where it is, when given.
 pub fn overlap_at(st: &PhysicsState, a: Entity, at: Option<&Transform2D>, b: Entity, tolerance: f32) -> bool {
-    let (Some(ea), Some(eb)) = (st.bodies.get(&a), st.bodies.get(&b)) else { return false };
-    let (Some((ca, pa)), Some((cb, pb))) = (collider_at(st, ea, at), collider_of(st, eb)) else { return false };
+    overlap_depth_at(st, a, at, b) > tolerance
+}
+
+/// How deep (metres) the solid colliders of `a` (at pose `at`, when given) and `b` are inside
+/// each other; 0 when they are apart or do not collide at all. See [`overlap`].
+pub fn overlap_depth_at(st: &PhysicsState, a: Entity, at: Option<&Transform2D>, b: Entity) -> f32 {
+    let (Some(ea), Some(eb)) = (st.bodies.get(&a), st.bodies.get(&b)) else { return 0.0 };
+    let (Some((ca, pa)), Some((cb, pb))) = (collider_at(st, ea, at), collider_of(st, eb)) else { return 0.0 };
     let solid = |c: &rp::Collider| !c.is_sensor() && c.is_enabled();
-    a != b
+    if a != b
         && solid(ca)
         && solid(cb)
         && ca.collision_groups().test(cb.collision_groups())
         && aabb_overlap(&ca.shape().compute_aabb(&pa), &cb.shape().compute_aabb(&pb))
-        && penetration(&pa, ca.shape(), &pb, cb.shape()) > tolerance
+    {
+        penetration(&pa, ca.shape(), &pb, cb.shape())
+    } else {
+        0.0
+    }
 }
 
 /// Two solid colliders that are inside each other.

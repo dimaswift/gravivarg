@@ -362,7 +362,8 @@ fn snap(app: &mut App, e: Entity, h: &mut Hand, delta: i32) {
     match build::shift(app, g.target, delta, None) {
         Ok(s) => {
             release(app, h);
-            h.note = format!("snap: moved {}, locked {}, released {}", s.moved.len(), s.locked.len(), s.released.len());
+            let nudged = if s.nudged.is_empty() { "" } else { ", the pin moved to let the gears mesh" };
+            h.note = format!("snap: moved {}, locked {}, released {}{nudged}", s.moved.len(), s.locked.len(), s.released.len());
         }
         Err(r) => h.note = format!("snap: {}", r.reason),
     }

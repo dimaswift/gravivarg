@@ -22,7 +22,7 @@ use gv_physics::{
     BodyKind, Collider, DepthLayer, Joint, JointKind, MassMode, MassProps, Motor, MotorModel, PhysicsState, RigidBody, Shape, sync_world,
 };
 use gv_render::Visual;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// World Z distance between adjacent depth layers (m); layer `i` is drawn at `i * LAYER_SPACING`.
 pub const LAYER_SPACING: f32 = 0.008;
@@ -45,6 +45,29 @@ pub const LOCK_TOLERANCE: f32 = 0.006;
 pub const SEAT_STEPS: i32 = 15;
 pub const SEAT_STEP: f32 = std::f32::consts::PI / 180.0;
 pub const SEAT_TURN: f32 = SEAT_STEPS as f32 * SEAT_STEP;
+/// Between whole degrees a seat is looked for in tenths of a degree.
+pub const SEAT_FINE: f32 = SEAT_STEP / 10.0;
+/// A seated part is clear of something when they are less than this deep in each other (m):
+/// 0.02 mm, a tenth of the gap two bodies in resting contact keep.
+pub const SEAT_CLEAR: f32 = 0.00002;
+/// Turns between whole degrees tried at most for one seat.
+const SEAT_FINE_TRIES: u32 = 64;
+/// Two gears on pins mesh when the pins are the sum of their pitch radii apart, or a little
+/// more: from [`MESH_TIGHT`] less (closer, the teeth are pressed into each other and the train
+/// drags or jams) to [`MESH_LOOSE`] more (further, only the tips of the teeth meet and jam).
+/// Measured with a motor on every pair of the catalog: full speed and the right ratio all the
+/// way through this range.
+pub const MESH_TIGHT: f32 = 0.00005;
+pub const MESH_LOOSE: f32 = 0.003;
+/// Where a pin goes that is moved to let its gear mesh: this much more than the sum of the
+/// pitch radii when it was too close, [`MESH_FAR`] when it was too far.
+pub const MESH_NEAR: f32 = 0.0002;
+pub const MESH_FAR: f32 = 0.0025;
+/// A pin moves this far at most to let its gear mesh (m).
+pub const MESH_REACH: f32 = 0.002;
+/// Height of a gear tooth above the pitch circle (module 2 mm): gears whose pins are further
+/// apart than their pitch radii and two of these do not touch.
+const ADDENDUM: f32 = 0.002;
 /// A hand reaches pins and connectors within this distance of its centre (m).
 pub const PIN_REACH: f32 = 0.012;
 /// The welder joins the two nearest bodies within this distance of its centre (m).
@@ -678,13 +701,153 @@ fn unlock(app: &mut App, pin_e: Entity) -> bool {
     }
 }
 
-/// Can the pin at `pp` take `socket` of `part`? A lock pulls the socket onto the pin (up to
+/// Pitch radius (m) of a gear kind.
+fn pitch_radius(kind: &str) -> Option<f32> {
+    match kind {
+        "gear_12" => Some(0.012),
+        "gear_20" => Some(0.020),
+        "gear_32" => Some(0.032),
+        _ => None,
+    }
+}
+
+/// A gear on a pin near another pin.
+struct GearNear {
+    gear: Entity,
+    /// Its centre: its pin.
+    c: [f32; 2],
+    /// The distance at which it meshes with the gear in question: the sum of the pitch radii.
+    nominal: f32,
+}
+
+impl GearNear {
+    /// The two mesh with the other pin at `p`.
+    fn meshes(&self, p: [f32; 2]) -> bool {
+        let d = dist(p, self.c);
+        d >= self.nominal - MESH_TIGHT && d <= self.nominal + MESH_LOOSE
+    }
+    /// Their teeth reach each other with the other pin at `p`.
+    fn touches(&self, p: [f32; 2]) -> bool {
+        dist(p, self.c) < self.nominal + 2.0 * ADDENDUM
+    }
+}
+
+/// Pin `pe`'s position and the gears that gear `part` would turn with on it: gears locked on
+/// other pins of the same layer and the same host (the board, or one body), so that the
+/// distance between the pins is fixed. None when `part` is no gear.
+fn gears_around(world: &World, pe: Entity, part: Entity) -> Option<([f32; 2], Vec<GearNear>)> {
+    let a = world.get_cloned::<Anchor>(pe)?;
+    let r = pitch_radius(&world.get::<Part>(part)?.kind)?;
+    let pin = pin_pos(world, &a)?;
+    let near = anchors(world)
+        .into_iter()
+        .filter(|(oe, o)| *oe != pe && o.layer == a.layer && o.host == a.host)
+        .filter_map(|(_, o)| {
+            let gear = o.lock.map(|l| l.part).filter(|g| *g != part)?;
+            let nominal = r + pitch_radius(&world.get::<Part>(gear)?.kind)?;
+            Some(GearNear { gear, c: pin_pos(world, &o)?, nominal })
+        })
+        .collect();
+    Some((pin, near))
+}
+
+/// Gear `part` on pin `pe` meshes with every gear around whose teeth it reaches (true for a
+/// part that is no gear).
+fn meshes(world: &World, pe: Entity, part: Entity) -> bool {
+    gears_around(world, pe, part).is_none_or(|(pin, near)| near.iter().all(|n| n.meshes(pin) || !n.touches(pin)))
+}
+
+/// Where pin `pe` has to be for gear `part`, seated on it, to mesh with the gears around: None
+/// when it does where it is (or `part` is no gear, or no gear is near); a point at most
+/// [`MESH_REACH`] away when the pin is a little too close to a gear or a little too far from it
+/// (a pin put down by eye); refused when no such point exists. Changes nothing.
+fn mesh_spot(world: &World, pe: Entity, part: Entity) -> Result<Option<[f32; 2]>, Refused> {
+    let Some((pin, near)) = gears_around(world, pe, part) else { return Ok(None) };
+    // The gears it is to turn with: all that are not further than a pin gives.
+    let with: Vec<&GearNear> = near.iter().filter(|n| dist(pin, n.c) <= n.nominal + MESH_FAR + MESH_REACH).collect();
+    if with.iter().all(|n| n.meshes(pin)) {
+        return Ok(None);
+    }
+    // Into the range of each gear in turn (a gear that meshes already only has to go on
+    // meshing), until the pin is in all of them.
+    let range = |n: &GearNear| match n.meshes(pin) {
+        true => (n.nominal - MESH_TIGHT, n.nominal + MESH_LOOSE),
+        false => (n.nominal + MESH_NEAR, n.nominal + MESH_FAR),
+    };
+    let mut p = pin;
+    for _ in 0..32 {
+        let mut settled = true;
+        for n in &with {
+            let (d, (lo, hi)) = (dist(p, n.c), range(n));
+            if d >= lo && d <= hi {
+                continue;
+            }
+            settled = false;
+            if d > 1e-6 {
+                let k = d.clamp(lo, hi) / d;
+                p = [n.c[0] + (p[0] - n.c[0]) * k, n.c[1] + (p[1] - n.c[1]) * k];
+            }
+        }
+        if settled {
+            break;
+        }
+    }
+    let a_layer = world.get::<Anchor>(pe).map(|a| a.layer);
+    let crowded = anchors(world)
+        .iter()
+        .any(|(oe, o)| *oe != pe && Some(o.layer) == a_layer && pin_pos(world, o).is_some_and(|pp| dist(pp, p) < 2.0 * PIN_RADIUS));
+    let fine = finite2(p)
+        && inside(p)
+        && !crowded
+        && dist(p, pin) <= MESH_REACH
+        && with.iter().all(|n| {
+            let (d, (lo, hi)) = (dist(p, n.c), range(n));
+            d >= lo - 1e-6 && d <= hi + 1e-6
+        })
+        && near.iter().all(|n| n.meshes(p) || !n.touches(p));
+    if fine {
+        return Ok(Some(p));
+    }
+    // Say which: the first that does not mesh from where the pin is.
+    let Some(n) = with.iter().find(|n| !n.meshes(pin)) else { return Ok(None) };
+    let mm = |x: f32| x * 1000.0;
+    Err(Refused::new(
+        format!(
+            "gear {part} cannot mesh with gear {} from this pin: their pins are {:.1} mm apart, these two mesh at {:.1} to {:.1} mm, and a pin gives {:.0} mm at most",
+            n.gear,
+            mm(dist(pin, n.c)),
+            mm(n.nominal),
+            mm(n.nominal + MESH_LOOSE),
+            mm(MESH_REACH)
+        ),
+        vec![n.gear],
+    ))
+}
+
+/// Put pin `pe` at world point `to`.
+fn move_pin(world: &mut World, pe: Entity, to: [f32; 2]) {
+    let Some(mut a) = world.get_cloned::<Anchor>(pe) else { return };
+    a.local = match a.host.and_then(|h| pose(world, h)) {
+        Some(t) => to_local(&t, to),
+        None => to,
+    };
+    world.insert(pe, a);
+    if let Some(mut t) = world.get_mut::<Transform2D>(pe) {
+        t.pos = to;
+    }
+}
+
+/// Can pin `pin` at `pp` take `socket` of `part`? A lock pulls the socket onto the pin (up to
 /// [`LOCK_TOLERANCE`]): the part gives way, or the pin's `host` when it can move. True when one of
 /// the two, moved that far, is clear of everything it collides with: the parts of its layer and
 /// the bodies on every layer (the bench), not counting what is fastened to it and moves along.
-/// Else the pin would hold the part inside something for good. Reads the physics state as last
-/// synced.
-fn lock_fits(app: &App, host: Option<Entity>, pp: [f32; 2], part: Entity, socket: [f32; 2]) -> bool {
+/// Else the pin would hold the part inside something for good. A gear is not taken beside a
+/// gear it would not mesh with ([`meshes`]): the pin would hold the two jammed. Reads the
+/// physics state as last synced.
+fn lock_fits(app: &App, pin: Entity, host: Option<Entity>, pp: [f32; 2], part: Entity, socket: [f32; 2]) -> bool {
+    if !meshes(&app.world, pin, part) {
+        return false;
+    }
     let Some(t) = pose(&app.world, part) else { return false };
     let at = to_world(&t, socket);
     let pull = [pp[0] - at[0], pp[1] - at[1]];
@@ -735,7 +898,7 @@ fn lock_part(app: &mut App, part: Entity) -> Vec<Entity> {
     pairs.sort_by(|x, y| x.d.total_cmp(&y.d).then(x.socket.cmp(&y.socket)).then(x.pin.cmp(&y.pin)));
     let (mut used, mut locked) = (Vec::new(), Vec::new());
     for Pair { socket, pin, host, at, .. } in pairs {
-        if used.contains(&socket) || locked.contains(&pin) || !lock_fits(app, host, at, part, p.sockets[socket]) {
+        if used.contains(&socket) || locked.contains(&pin) || !lock_fits(app, pin, host, at, part, p.sockets[socket]) {
             continue;
         }
         lock(app, pin, part, p.sockets[socket]);
@@ -764,7 +927,11 @@ fn lock_pin(app: &mut App, pin_e: Entity) -> bool {
         let Some(t) = pose(&app.world, e) else { continue };
         for s in p.sockets {
             let d = dist(to_world(&t, s), pp);
-            if d <= LOCK_TOLERANCE && !taken.contains(&(e, s)) && best.is_none_or(|(bd, _, _)| d < bd) && lock_fits(app, a.host, pp, e, s) {
+            if d <= LOCK_TOLERANCE
+                && !taken.contains(&(e, s))
+                && best.is_none_or(|(bd, _, _)| d < bd)
+                && lock_fits(app, pin_e, a.host, pp, e, s)
+            {
                 best = Some((d, e, s));
             }
         }
@@ -842,6 +1009,9 @@ pub struct Shift {
     pub locked: Vec<Entity>,
     /// Pins that let go of their part.
     pub released: Vec<Entity>,
+    /// Pins that moved a little (at most [`MESH_REACH`]) so that the gear seated on them meshes
+    /// with the gears around.
+    pub nudged: Vec<Entity>,
 }
 
 /// Pairs of bodies joined by a joint that ends when only one of them changes layer: a pin's
@@ -855,11 +1025,11 @@ fn passing_joints(world: &World) -> Vec<(Entity, Entity)> {
 }
 
 /// Where `part` is seated when it arrives on `layer`: the free socket (part-local) that goes on
-/// a free pin of that layer, and the pin's position. Each free socket looks for its nearest
+/// a free pin of that layer, the pin and its position. Each free socket looks for its nearest
 /// free pin within [`LOCK_TOLERANCE`]; when they all find the same pin, the socket nearest to it
 /// is the one (two holes of a rod can both be within reach of a pin between them). None when no
 /// socket is over a pin, or when sockets are over different pins: they cannot all be seated.
-fn seat_for(world: &World, part: Entity, layer: i32) -> Option<([f32; 2], [f32; 2])> {
+fn seat_for(world: &World, part: Entity, layer: i32) -> Option<([f32; 2], Entity, [f32; 2])> {
     let (p, t) = (world.get::<Part>(part)?, pose(world, part)?);
     let pins = anchors(world);
     // (distance, socket, pin, the pin's position).
@@ -889,7 +1059,7 @@ fn seat_for(world: &World, part: Entity, layer: i32) -> Option<([f32; 2], [f32; 
         return None;
     }
     // The first of equally near sockets (`min_by` keeps the first minimum).
-    seats.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, socket, _, pp)| (socket, pp))
+    seats.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, socket, pe, pp)| (socket, pe, pp))
 }
 
 /// What stops the group (and its rider) from arriving on its new layers. `st` is the synced
@@ -903,13 +1073,34 @@ fn blocked(
     rider_to: Option<(Entity, i32)>,
     trying: Option<(Entity, &Transform2D)>,
 ) -> BTreeSet<Entity> {
-    let tol = layers::default_tolerance(st);
+    hits(st, pairs, group, to, rider_to, trying, layers::default_tolerance(st)).into_keys().collect()
+}
+
+/// [`blocked`] with how deep (m, more than `tol`) each body in the way and what arrives would
+/// be inside each other.
+fn hits(
+    st: &PhysicsState,
+    pairs: &[(Entity, Entity)],
+    group: &[Entity],
+    to: &[i32],
+    rider_to: Option<(Entity, i32)>,
+    trying: Option<(Entity, &Transform2D)>,
+    tol: f32,
+) -> BTreeMap<Entity, f32> {
     // Where a body goes (None: it stays), and the pose to test it at (None: where it is).
     let goes = |e: Entity| group.iter().zip(to).map(|(g, n)| (*g, *n)).chain(rider_to).find(|(g, _)| *g == e).map(|(_, n)| n);
     let at = |e: Entity| trying.filter(|(t, _)| *t == e).map(|(_, pose)| pose);
-    let mut blocked = BTreeSet::new();
+    let mut blocked: BTreeMap<Entity, f32> = BTreeMap::new();
+    let mut add = |b: Entity, depth: f32| {
+        let d = blocked.entry(b).or_insert(0.0);
+        *d = d.max(depth);
+    };
     for (e, n) in group.iter().zip(to).map(|(e, n)| (*e, *n)).chain(rider_to) {
-        blocked.extend(layers::blockers_at(st, e, at(e), n, tol).into_iter().filter(|b| goes(*b).is_none()));
+        for (b, depth) in layers::blocker_depths_at(st, e, at(e), n, tol) {
+            if goes(b).is_none() {
+                add(b, depth);
+            }
+        }
     }
     // The layer check passes bodies joined with contacts disabled. A lock or a grip does not
     // outlive this move when only one of its two bodies goes: they must not end on one layer
@@ -920,11 +1111,59 @@ fn blocked(
             (None, Some(n)) => (*b, n, *a),
             _ => continue,
         };
-        if layers::applied_layer(st, stays) == Some(n) && layers::overlap_at(st, goer, at(goer), stays, tol) {
-            blocked.insert(stays);
+        if layers::applied_layer(st, stays) == Some(n) {
+            let depth = layers::overlap_depth_at(st, goer, at(goer), stays);
+            if depth > tol {
+                add(stays, depth);
+            }
         }
     }
     blocked
+}
+
+/// The turn (in steps of [`SEAT_FINE`]) at which a part is seated on a pin, from how deep it
+/// would be inside something at a turn (`depth`, m). In this order: straight, when it is clear
+/// of everything ([`SEAT_CLEAR`]); the nearest whole degree that is clear; a clear turn found
+/// from a whole degree that fits within `loose` by going down the slope a tenth of a degree at a
+/// time (a gear's teeth have a tenth of a degree to a few degrees of play between its
+/// neighbour's); straight, when it fits within `loose`; the nearest whole degree that does.
+/// None: it fits at no turn.
+fn seat_turn(mut depth: impl FnMut(i32) -> f32, loose: f32) -> Option<i32> {
+    let per_degree = (SEAT_STEP / SEAT_FINE).round() as i32;
+    let mut coarse: Vec<(i32, f32)> = Vec::with_capacity(2 * SEAT_STEPS as usize + 1);
+    for d in std::iter::once(0).chain((1..=SEAT_STEPS).flat_map(|i| [i, -i])) {
+        let x = depth(d * per_degree);
+        if x <= SEAT_CLEAR {
+            return Some(d * per_degree);
+        }
+        coarse.push((d, x));
+    }
+    let at = |d: i32| coarse.iter().find(|(c, _)| *c == d).map(|(_, x)| *x);
+    let mut tries = SEAT_FINE_TRIES;
+    for (d, x) in &coarse {
+        // Down the slope from the bottom of each dip of the whole degrees.
+        if *x > loose || [d - 1, d + 1].iter().any(|n| at(*n).is_some_and(|y| y < *x)) {
+            continue;
+        }
+        for dir in [1, -1] {
+            let (mut t, mut cur) = (d * per_degree, *x);
+            for _ in 0..per_degree {
+                if tries == 0 {
+                    break;
+                }
+                tries -= 1;
+                let y = depth(t + dir);
+                if y <= SEAT_CLEAR {
+                    return Some(t + dir);
+                }
+                if y >= cur {
+                    break;
+                }
+                (t, cur) = (t + dir, y);
+            }
+        }
+    }
+    coarse.iter().find(|(_, x)| *x <= loose).map(|(d, _)| d * per_degree)
 }
 
 /// Move `root` and everything fastened to it `delta` layers, if every body fits where it goes.
@@ -963,10 +1202,17 @@ pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> 
     // The poses to try: as it is, or seated on a pin (straight, then turned a little).
     let seat = match (rider, group.as_slice()) {
         (None, [part]) => {
-            seat_for(&app.world, *part, to[0]).zip(pose(&app.world, *part)).map(|((socket, pin), was)| (*part, socket, pin, was))
+            seat_for(&app.world, *part, to[0]).zip(pose(&app.world, *part)).map(|((socket, pe, pin), was)| (*part, socket, pe, pin, was))
         }
         _ => None,
     };
+    // A gear seated beside pinned gears: the pin gives a little so that they mesh, or the seat
+    // is refused. The part is seated on the pin where it will be.
+    let nudge = match seat {
+        Some((part, _, pe, _, _)) => mesh_spot(&app.world, pe, part)?.map(|to| (pe, to)),
+        None => None,
+    };
+    let seat = seat.map(|(part, socket, _, pin, was)| (part, socket, nudge.map_or(pin, |(_, to)| to), was));
     // Poses are tried against the physics state as it is: nothing moves unless the group fits.
     sync_world(&mut app.world);
     let pairs = passing_joints(&app.world);
@@ -975,24 +1221,18 @@ pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> 
         match seat {
             None => (blocked(&st, &pairs, &group, &to, rider_to, None), None),
             Some((part, socket, pin, was)) => {
-                let turns = std::iter::once(0).chain((1..=SEAT_STEPS).flat_map(|i| [i, -i]));
-                let (mut straight, mut fit) = (BTreeSet::new(), None);
-                for turn in turns {
-                    let rot = was.rot + turn as f32 * SEAT_STEP;
+                // The part on the pin, turned by `fine` steps.
+                let pose_at = |fine: i32| {
+                    let rot = was.rot + fine as f32 * SEAT_FINE;
                     let off = rotate(socket, rot);
-                    let pose = Transform2D { pos: [pin[0] - off[0], pin[1] - off[1]], rot };
-                    let b = blocked(&st, &pairs, &group, &to, rider_to, Some((part, &pose)));
-                    if b.is_empty() {
-                        fit = Some((part, pose));
-                        break;
-                    }
-                    if turn == 0 {
-                        straight = b;
-                    }
-                }
-                match fit {
-                    Some(_) => (BTreeSet::new(), fit),
-                    None => (straight, None),
+                    Transform2D { pos: [pin[0] - off[0], pin[1] - off[1]], rot }
+                };
+                let depth = |fine: i32| {
+                    hits(&st, &pairs, &group, &to, rider_to, Some((part, &pose_at(fine))), 0.0).into_values().fold(0.0, f32::max)
+                };
+                match seat_turn(depth, layers::default_tolerance(&st)) {
+                    Some(fine) => (BTreeSet::new(), Some((part, pose_at(fine)))),
+                    None => (blocked(&st, &pairs, &group, &to, rider_to, Some((part, &pose_at(0)))), None),
                 }
             }
         }
@@ -1003,6 +1243,9 @@ pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> 
     }
     if let Some((part, pose)) = seated {
         app.world.insert(part, pose);
+    }
+    if let Some((pe, to)) = nudge {
+        move_pin(&mut app.world, pe, to);
     }
     for (e, n) in group.iter().zip(&to).map(|(e, n)| (*e, *n)).chain(rider_to) {
         app.world.insert(e, DepthLayer { index: n });
@@ -1019,7 +1262,7 @@ pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> 
             }
         }
     }
-    Ok(Shift { moved: group, locked, released })
+    Ok(Shift { moved: group, locked, released, nudged: nudge.map(|(pe, _)| pe).into_iter().collect() })
 }
 
 // ------------------------------------------------------------------------------------ tools
@@ -1522,5 +1765,55 @@ impl Plugin for BuildPlugin {
             }
         });
         register_api(app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `seat_turn` over a depth that depends on the turn (in tenths of a degree) alone, with
+    /// the number of turns it looked at.
+    fn seat(depth: impl Fn(i32) -> f32) -> (Option<i32>, u32) {
+        let mut looked = 0;
+        let found = seat_turn(
+            |fine| {
+                looked += 1;
+                depth(fine)
+            },
+            0.0005,
+        );
+        (found, looked)
+    }
+
+    #[test]
+    fn a_seat_is_the_nearest_clear_turn() {
+        // Nothing near: straight, one look.
+        assert_eq!(seat(|_| 0.0), (Some(0), 1));
+        // Clear from 4 degrees on: the nearest whole degree that is clear, either way.
+        assert_eq!(seat(|t| if t >= 40 { 0.0 } else { 0.001 }).0, Some(40));
+        assert_eq!(seat(|t| if t <= -30 || t >= 40 { 0.0 } else { 0.001 }).0, Some(-30));
+        // Teeth between teeth: a dip 0.2 degrees wide between two whole degrees (clear from 3.3
+        // to 3.5 degrees, 0.1 mm deeper every tenth of a degree away from it).
+        let teeth = |t: i32| ((t - 34).abs() - 1).max(0) as f32 * 0.0001;
+        let (found, looked) = seat(teeth);
+        assert!(matches!(found, Some(33..=35)), "{found:?}");
+        assert!(looked <= 31 + 8, "{looked} turns");
+        // The same dip beside one that is nearer but never clear: the clear one.
+        let two = |t: i32| teeth(t).min(0.0001 + (t + 12).abs() as f32 * 0.0001);
+        assert!(matches!(seat(two).0, Some(33..=35)), "{:?}", seat(two));
+        // No turn is clear: straight when it fits within the tolerance, else the nearest whole
+        // degree that does.
+        assert_eq!(seat(|t| 0.0001 + t.abs() as f32 * 0.00001).0, Some(0));
+        assert_eq!(seat(|t| if t == 0 { 0.001 } else { 0.0004 }).0, Some(10));
+        assert_eq!(seat(|t| 0.0003 + (t + 20).abs() as f32 * 0.0001).0, Some(-20));
+        // Nothing fits.
+        assert_eq!(seat(|_| 0.001).0, None);
+        assert_eq!(seat(|_| f32::MAX).0, None);
+        // A round part resting on something is as deep at every turn: straight, and the search
+        // is bounded.
+        let (found, looked) = seat(|_| 0.0002);
+        assert_eq!(found, Some(0));
+        assert!(looked <= 31 + 64, "{looked} turns");
     }
 }
