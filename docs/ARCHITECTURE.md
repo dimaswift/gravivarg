@@ -32,7 +32,8 @@ crates/gv_gfx           sokol_gfx renderer, shaders, offscreen + readback, headl
 crates/gv_platform      sokol_app window/loop, input events, audio device, web JS glue
 crates/gv_control       engine side of the agent link (WebSocket dial-out, JSON-RPC pump)
 crates/gv_engine        composition root: plugins, run modes, frame loop, loading gate, input
-apps/gravivarg          the game binary (native + web; a `sandbox` plugin until the game lands)
+apps/gravivarg          the game binary (native + web): `build` + `hand` plugins (the workshop:
+                        depth layers, ghost hands, building tools) and `sandbox` (showcase extras)
 apps/gv-mcp             MCP server for agents (stdio) + engine launcher/bridge
 tools/xtask             `cargo xtask …`: bootstrap check fmt test web serve cook golden mcp ci
 tools/gv_cook           SolidCraft designs → cooked meshes/colliders/parts (native-only tool)
@@ -268,7 +269,8 @@ frame:  control.pump (agent requests run here, between ticks)
    it does not stop the engine). A source still loading registers the mod as pending; its
    `on_load` runs at the first tick (tick 0).
 3. Start scene: `--scene=<asset path>`, else the topmost package's `[scenes] start`
-   (`core:/scenes/sandbox.scene.json` today); `--scene=none` starts empty. It is requested
+   (`core:/scenes/sandbox.scene.json`, the showcase); the game binary names its own default,
+   `core:/scenes/workshop.scene.json`; `--scene=none` starts empty. It is requested
    through `scene.load`, then the prefetchers run. A start scene that fails, even after its
    load went pending, exits 4. A restore that came before content boot (an agent's
    `save.load`) wins: no start scene, no mod boot.
@@ -392,7 +394,7 @@ under wasm/node; changing it on purpose is called out in the commit message.
 | cooked assets | `cargo xtask cook check` | committed meshes/colliders/parts match their designs and cook settings |
 | engine e2e | `cargo xtask test e2e` | gv-mcp bridge e2e, nogpu replay hashes, echo engine parity |
 | web smoke | `cargo xtask web --smoke [--smoke-args ".." --expect ..]` | wasm build boots in headless Chrome with no uncaught error, abort, panic or `console.error`, and prints `--expect`; `ci` runs it twice: `mode=nogpu ticks=600 print-hash` against the native hash, and the windowed start scene (`: spawned `). It saves a screenshot but does not compare it |
-| agent e2e | `cargo xtask test mcp` | scripted MCP sessions: the echo engine (bridge mechanics, web launch) and the real engine through gv-mcp (`tools/agent/engine_e2e.py`: discover, inspect, physics, step/step_until, snapshots, Lua, saves, logs, perf, errors, headless screenshot decoded, nogpu == headless == node hashes, latency) |
+| agent e2e | `cargo xtask test mcp` | scripted MCP sessions: the echo engine (bridge mechanics, web launch) and the real engine through gv-mcp (`tools/agent/engine_e2e.py`: discover, inspect, physics, step/step_until, snapshots, Lua, saves, logs, perf, errors, headless screenshot decoded, a two-player hands-and-gears session, nogpu == headless == node hashes, latency) |
 | everything | `cargo xtask ci` | check + test e2e + test mcp + web --smoke |
 
 ## 16. Web specifics

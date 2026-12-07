@@ -9,7 +9,7 @@ fn player_with_negative_bounds_does_not_panic() {
     let args: Vec<String> = ["--mode=nogpu", "--audio=off", "--packages=", "--ticks=60"].iter().map(|s| s.to_string()).collect();
     let cfg = EngineConfig::from_args_and_env(&args, &|_| None).unwrap();
     let mut e = Engine::new(cfg, |app| {
-        app.add_plugin(gravivarg::sandbox::SandboxPlugin { mode: "test" });
+        app.add_plugin(gravivarg::sandbox::SandboxPlugin { mode: "test", marker: true });
     });
     e.app.startup();
     let p = e.app.world.find_by_name("player")[0];

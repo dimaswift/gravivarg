@@ -54,6 +54,43 @@ Items 1–5 are fixed (see the Fixed table).
    `engine_launch` waits for it (the showcase's async colliders made this real natively too).
 9. ~~**Every node call costs a frame (≈16 ms p50 vs 0.5 ms natively).**~~ Fixed (see the table
    above): each control message wakes the node engine.
+20. **A CCD body is stopped by the body it is jointed to** (gv_physics, found building the
+    workshop hands). rapier's CCD sweep honours collision groups and the pair-filter hooks but
+    not joints with `contacts_enabled: false`, and it takes the other body at its end-of-step
+    pose. A `ccd: true` hand carrying a rod was clamped against the rod every step (the rod
+    sagged 6 cm, its velocity said 1.4 m/s, its position did not change). Worked around in the
+    game: a hand is a bullet only while it holds nothing (`hand.rs`, test
+    `a_held_part_never_stalls_the_hand`). Proposal: let `layers::LayerHooks` also refuse pairs
+    joined by a contact-disabled joint (the hook needs the joint set, and jointed colliders need
+    `ActiveHooks::FILTER_CONTACT_PAIRS`), with a gv_physics test of a bullet pulling a jointed
+    body.
+21. **`physics.body`'s collider `aabb` is loose for rotated compound shapes** (gv_physics). It is
+    rapier's AABB of the rotated local AABB, so "just above the part" computed from it was
+    millimetres off and a hand's grab missed a gear that had rolled. Workaround: scan with
+    `physics.query_circle` (exact). Proposal: return the tight AABB of the posed shape, or add a
+    `physics.extent {entity, dir}` support-point query.
+22. **The state hash includes the device** (gv_engine input). `input.State.viewport` follows the
+    window, so the same calls on a 1280×633 browser canvas and on a nogpu engine (1280×720) give
+    identical worlds (every entity and component equal) and different `snapshot.hash` values.
+    Workaround: compare `world.query {include: ["*"]}` dumps, or use equal viewports. Proposal:
+    a hash scope without device resources (what netcode has to compare anyway), e.g.
+    `snapshot.hash {scope: "shared"}`; decided with the netcode design.
+23. **No rope / distance joint** (gv_physics): a chain of revolute joints stretches under loads
+    much heavier than its segments (workshop.md, Known limits). Proposal: `JointKind::Rope
+    {max_length}` between what holds a rope's two ends.
+26. **Layer queries walk every body, and each caller syncs first** (gv_physics `layers::*`,
+    `sync_world`): about 0.4 ms per `sync_world` and 0.3 ms per `blockers` with 1000 bodies in
+    the dev build, so a game check that tries many poses or spots adds up (workshop.md, Known
+    limits: the game bounds it with four actions per hand and tick). Proposal: answer
+    `circle_hits` / `blockers` from rapier's broad phase, and let `sync_world` skip when no
+    physics component changed since the last sync.
+27. **Reads that sync change the state hash between ticks** (gv_physics `sync_world`, called by
+    queries and by refused checks): with component changes pending, `snapshot.hash` before and
+    after such a read differ; the next tick brings both to the same hash in the case tried (a
+    rod, a pin and a gear spawned at tick 0, two refused `build.snap`). Not verified: whether an
+    early sync can change rapier's handle order (and so the world) when entity slots were
+    reused in between. Proposal: decide it with the netcode design (hash at tick boundaries
+    only; a test that a local-only read never changes the hash after the next tick).
 
 ## Open: build and tooling (tools/xtask, tools/gv_cook)
 
@@ -63,6 +100,12 @@ Items 1–5 are fixed (see the Fixed table).
     both).
 18. ~~**The MCP `screenshot` tool is slow at 1280×720 in dev builds**~~ — fixed (see the Fixed
     table): Fast compression for the display copy and gv-mcp at opt-level 2.
+24. **The agent e2e scripts leave their temp directories behind** (`gv-engine-e2e-*`,
+    `gv-mcp-e2e-*` under `$TMPDIR`; 83 directories, 540 MB on this machine). Proposal: remove
+    the work directory on success in `engine_e2e.py` / `mcp_e2e.py`.
+25. **`mcp_e2e.py` "attach_node" failed once in four runs** on a busy machine: the node echo
+    engine had not exited 5 s after `control.quit`. Proposal: wait longer, or find why the node
+    process lingers.
 
 ## Open: docs outside this change
 

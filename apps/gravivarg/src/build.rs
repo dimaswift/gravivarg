@@ -1,0 +1,1436 @@
+//! Building on depth layers: parts, tool items and connectors (docs/systems/workshop.md).
+//!
+//! - `build.Part`: something a hand can carry (gears, rods, wheels, rope segments, tool items).
+//!   `sockets` are part-local points that lock onto an anchor pin.
+//! - `build.Anchor`: a pin fixed to a host body (or to the world) that sticks into the layer in
+//!   front of it. A part that arrives on that layer with a socket over the pin is locked onto it
+//!   (revolute joint); a motor anchor drives it. Hands on the pin's layer can grab the host by it.
+//! - `build.Fastener` (on a `physics.Joint` entity): `screw` (two bodies on adjacent layers),
+//!   `weld` (two bodies on one layer), `link` (rope segments). Fastened bodies form one group
+//!   that changes layer together ([`shift`]).
+//! - Tool items (`screw`, `anchor`, `motor`, `welder`) are parts; [`use_item`] applies one where
+//!   it is.
+//!
+//! Everything here is simulation state (components) changed by tick systems or `build.*` API
+//! calls: deterministic, snapshotted, replayable. Angles use libm sin/cos (the platform's differ
+//! between native and wasm).
+use crate::hand::Hand;
+use gv_assets::scene::{Placement, spawn_prefab};
+use gv_core::{ApiError, App, Component, Deserialize, Entity, JsonSchema, Plugin, Serialize, Stage, Transform2D, Value, World, json, spec};
+use gv_physics::layers::{self, CircleQuery};
+use gv_physics::{
+    BodyKind, Collider, DepthLayer, Joint, JointKind, MassMode, MassProps, Motor, PhysicsState, RigidBody, Shape, sync_world,
+};
+use gv_render::Visual;
+use std::collections::BTreeSet;
+
+/// World Z distance between adjacent depth layers (m); layer `i` is drawn at `i * LAYER_SPACING`.
+pub const LAYER_SPACING: f32 = 0.008;
+/// Depth layers hands and parts may use.
+pub const MIN_LAYER: i32 = 0;
+pub const MAX_LAYER: i32 = 7;
+/// The workshop is the square |x|, |y| <= `BOUNDS` (m): cursors stay inside it, nothing is
+/// spawned outside it, and a part that leaves it is removed.
+pub const BOUNDS: f32 = 10.0;
+/// Most `build.Part` entities a workshop holds (a rope is [`ROPE_SEGMENTS`] of them): spawns
+/// beyond it are refused, so no player can grow the world, and its snapshots, without end.
+pub const MAX_PARTS: usize = 1024;
+/// A socket locks onto a pin when they are at most this far apart (m).
+pub const LOCK_TOLERANCE: f32 = 0.003;
+/// A part snapped onto a pin is turned at most [`SEAT_STEPS`] steps of [`SEAT_STEP`] (1°) either
+/// way to make it fit: [`SEAT_TURN`] (rad, 15°) is half a tooth of the smallest gear.
+pub const SEAT_STEPS: i32 = 15;
+pub const SEAT_STEP: f32 = std::f32::consts::PI / 180.0;
+pub const SEAT_TURN: f32 = SEAT_STEPS as f32 * SEAT_STEP;
+/// A hand reaches pins and connectors within this distance of its centre (m).
+pub const PIN_REACH: f32 = 0.012;
+/// The welder joins the two nearest bodies within this distance of its centre (m).
+pub const WELD_REACH: f32 = 0.012;
+/// Radius of an anchor pin (m): two pins cannot share a spot.
+pub const PIN_RADIUS: f32 = 0.0035;
+/// Default speed (rad/s) and torque limit (N·m) of a motor anchor.
+pub const MOTOR_SPEED: f32 = 3.0;
+pub const MOTOR_TORQUE: f32 = 0.2;
+/// Rope: segment count, spacing (m), capsule radius (m) and segment mass (kg).
+pub const ROPE_SEGMENTS: usize = 12;
+pub const ROPE_PITCH: f32 = 0.008;
+pub const ROPE_RADIUS: f32 = 0.0015;
+pub const ROPE_SEGMENT_MASS: f32 = 0.008;
+
+// ------------------------------------------------------------------------------------ math
+
+/// `v` rotated by `rot` radians (CCW).
+pub fn rotate(v: [f32; 2], rot: f32) -> [f32; 2] {
+    let (s, c) = (libm::sinf(rot), libm::cosf(rot));
+    [c * v[0] - s * v[1], s * v[0] + c * v[1]]
+}
+/// Body-local point → world.
+pub fn to_world(t: &Transform2D, local: [f32; 2]) -> [f32; 2] {
+    let r = rotate(local, t.rot);
+    [t.pos[0] + r[0], t.pos[1] + r[1]]
+}
+/// World point → body-local.
+pub fn to_local(t: &Transform2D, world: [f32; 2]) -> [f32; 2] {
+    rotate([world[0] - t.pos[0], world[1] - t.pos[1]], -t.rot)
+}
+pub fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let (dx, dy) = (a[0] - b[0], a[1] - b[1]);
+    (dx * dx + dy * dy).sqrt()
+}
+/// World Z of a depth layer's plane.
+pub fn layer_z(layer: i32) -> f32 {
+    layer as f32 * LAYER_SPACING
+}
+/// Inside the workshop (false for a NaN).
+pub fn inside(p: [f32; 2]) -> bool {
+    p[0].abs() <= BOUNDS && p[1].abs() <= BOUNDS
+}
+fn finite2(p: [f32; 2]) -> bool {
+    p[0].is_finite() && p[1].is_finite()
+}
+fn pose(world: &World, e: Entity) -> Option<Transform2D> {
+    world.get::<Transform2D>(e).map(|t| *t)
+}
+pub fn layer_of(world: &World, e: Entity) -> Option<i32> {
+    world.get::<DepthLayer>(e).map(|l| l.index)
+}
+fn is_dynamic(world: &World, e: Entity) -> bool {
+    world.get::<RigidBody>(e).is_some_and(|rb| rb.kind == BodyKind::Dynamic)
+}
+
+// ------------------------------------------------------------------------------------ components
+
+/// `build.Part`: a thing hands carry and connect. Spawn one with `build.spawn` (or a hand's
+/// `spawn` action); `build.catalog` lists the kinds.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Part {
+    /// Catalog kind, e.g. "gear_20", "rod_7", "screw".
+    pub kind: String,
+    /// Part-local points [x, y] (m) that lock onto an anchor pin when the part arrives on the
+    /// pin's layer (gear bores, rod holes, rope ends).
+    #[serde(default)]
+    pub sockets: Vec<[f32; 2]>,
+}
+impl Component for Part {
+    const NAME: &'static str = "build.Part";
+}
+
+/// Drive of a motor anchor.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PinMotor {
+    /// Running. Off = the locked part turns freely.
+    pub on: bool,
+    /// Target speed of the locked part relative to the host, rad/s (CCW positive).
+    pub speed: f32,
+    /// Torque limit, N·m.
+    pub max_torque: f32,
+}
+
+/// A part locked onto an anchor pin.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Lock {
+    /// The locked part.
+    pub part: Entity,
+    /// The revolute `physics.Joint` entity holding it.
+    pub joint: Entity,
+    /// The part's socket on the pin (part-local).
+    pub socket: [f32; 2],
+}
+
+/// `build.Anchor`: a pin on a host body (or the world) sticking into depth layer `layer`.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Anchor {
+    /// Body the pin is fixed to; none = the world (the pin entity is then a fixed body itself).
+    #[serde(default)]
+    pub host: Option<Entity>,
+    /// Pin position in the host's frame (world position for a world pin), m.
+    pub local: [f32; 2],
+    /// Depth layer the pin is in: parts on it lock onto the pin, hands on it can grab the pin.
+    /// For a hosted pin this is always the host's layer + 1.
+    pub layer: i32,
+    /// Motor anchors drive the locked part.
+    #[serde(default)]
+    pub motor: Option<PinMotor>,
+    /// The part locked on the pin, if any.
+    #[serde(default)]
+    pub lock: Option<Lock>,
+}
+impl Component for Anchor {
+    const NAME: &'static str = "build.Anchor";
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FastenerKind {
+    /// Fixed joint between two bodies on adjacent layers.
+    Screw,
+    /// Fixed joint between two bodies on the same layer.
+    Weld,
+    /// Revolute joint between two rope segments.
+    Link,
+}
+
+/// `build.Fastener`: marks a `physics.Joint` entity as a screw, weld or rope link. Bodies joined
+/// by fasteners change layer together; despawn the entity to undo it.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Fastener {
+    /// screw | weld | link.
+    pub kind: FastenerKind,
+}
+impl Component for Fastener {
+    const NAME: &'static str = "build.Fastener";
+}
+
+/// `build.Kit`: scene placeholder replaced by a catalog part at the entity's `core.Transform2D`
+/// on the first tick (so scenes can place parts without repeating their components).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Kit {
+    /// Catalog kind (`build.catalog`).
+    pub kind: String,
+    /// Depth layer of the part.
+    #[serde(default)]
+    pub layer: i32,
+}
+impl Component for Kit {
+    const NAME: &'static str = "build.Kit";
+}
+
+// ------------------------------------------------------------------------------------ catalog
+
+/// One spawnable kind.
+pub struct Kind {
+    pub name: &'static str,
+    pub doc: &'static str,
+    /// Cooked part stem ("core:/prefabs/parts/<stem>.prefab.json"); none = built in code.
+    pub cooked: Option<&'static str>,
+    pub sockets: &'static [[f32; 2]],
+    /// Bounding radius about the origin (m).
+    pub radius: f32,
+    /// Long parts: `(x0, x1, r)`, a bar of half-width `r` along local X from `x0 - r` to
+    /// `x1 + r`. The room `build.spawn` needs is this bar, else the bounding circle.
+    pub bar: Option<(f32, f32, f32)>,
+    /// Tool item (`build.use` / a hand's `use` applies it).
+    pub tool: bool,
+}
+
+const BORE: &[[f32; 2]] = &[[0.0, 0.0]];
+const HOLES_5: &[[f32; 2]] = &[[-0.02, 0.0], [-0.01, 0.0], [0.0, 0.0], [0.01, 0.0], [0.02, 0.0]];
+const HOLES_7: &[[f32; 2]] = &[[-0.03, 0.0], [-0.02, 0.0], [-0.01, 0.0], [0.0, 0.0], [0.01, 0.0], [0.02, 0.0], [0.03, 0.0]];
+const HOLES_11: &[[f32; 2]] = &[
+    [-0.05, 0.0],
+    [-0.04, 0.0],
+    [-0.03, 0.0],
+    [-0.02, 0.0],
+    [-0.01, 0.0],
+    [0.0, 0.0],
+    [0.01, 0.0],
+    [0.02, 0.0],
+    [0.03, 0.0],
+    [0.04, 0.0],
+    [0.05, 0.0],
+];
+const CRANK: &[[f32; 2]] = &[[0.0, 0.0], [0.04, 0.0]];
+
+const fn part(name: &'static str, doc: &'static str, cooked: Option<&'static str>, sockets: &'static [[f32; 2]], radius: f32) -> Kind {
+    Kind { name, doc, cooked, sockets, radius, bar: None, tool: false }
+}
+/// A rod with holes from `-half` to `half` (m): 10 mm wide, round ends.
+const fn rod(name: &'static str, doc: &'static str, cooked: &'static str, sockets: &'static [[f32; 2]], half: f32) -> Kind {
+    Kind { name, doc, cooked: Some(cooked), sockets, radius: half + 0.006, bar: Some((-half, half, 0.0055)), tool: false }
+}
+const fn tool(name: &'static str, doc: &'static str, radius: f32) -> Kind {
+    Kind { name, doc, cooked: None, sockets: &[], radius, bar: None, tool: true }
+}
+
+/// Everything `build.spawn` makes, in toolbox order.
+pub const CATALOG: &[Kind] = &[
+    part("gear_12", "Spur gear, 12 teeth, module 2 mm (pitch radius 12 mm); socket: bore", Some("spur_gear_z12"), BORE, 0.0145),
+    part("gear_20", "Spur gear, 20 teeth, module 2 mm (pitch radius 20 mm); socket: bore", Some("spur_gear"), BORE, 0.0225),
+    part("gear_32", "Spur gear, 32 teeth, module 2 mm (pitch radius 32 mm); socket: bore", Some("spur_gear_z32"), BORE, 0.0345),
+    rod("rod_5", "Perforated rod, 5 holes at 10 mm pitch; sockets: the holes", "perforated_beam_5", HOLES_5, 0.02),
+    rod("rod_7", "Perforated rod, 7 holes at 10 mm pitch; sockets: the holes", "perforated_beam", HOLES_7, 0.03),
+    rod("rod_11", "Perforated rod, 11 holes at 10 mm pitch; sockets: the holes", "perforated_beam_11", HOLES_11, 0.05),
+    Kind {
+        name: "crank",
+        doc: "Crank arm, 40 mm throw; sockets: pivot [0, 0] and crank pin [0.04, 0]",
+        cooked: Some("crank_arm"),
+        sockets: CRANK,
+        radius: 0.047,
+        bar: Some((0.0, 0.037, 0.0095)),
+        tool: false,
+    },
+    part("wheel", "Rubber wheel, radius 20 mm; socket: hub", None, BORE, 0.02),
+    part(
+        "rope",
+        "Rope: 12 linked segments (each a part), 96 mm along X; sockets: the outer end of the first and of the last segment",
+        None,
+        &[],
+        0.05,
+    ),
+    tool("screw", "Tool item. Use it above two bodies on adjacent layers: fixes them together where it is", 0.003),
+    tool(
+        "anchor",
+        "Tool item. Use it above a body (or the bare board): leaves a pin there; parts snapped onto the pin's layer lock on it",
+        0.004,
+    ),
+    tool("motor", "Tool item. Like an anchor, but its pin drives the part locked on it", 0.006),
+    tool("welder", "Tool item (not used up). Use it between two bodies on its own layer: welds them together", 0.004),
+];
+
+pub fn kind(name: &str) -> Option<&'static Kind> {
+    CATALOG.iter().find(|k| k.name == name)
+}
+
+pub fn unknown_kind(method: &str, name: &str) -> ApiError {
+    let names: Vec<&str> = CATALOG.iter().map(|k| k.name).collect();
+    ApiError::invalid(format!("{method}: unknown kind '{name}'"))
+        .hint("build.catalog lists the kinds with what they are")
+        .with("similar", json!(gv_core::registry::similar(name, names.iter().copied())))
+        .with("kinds", json!(names))
+}
+
+fn is_tool(world: &World, e: Entity) -> bool {
+    world.get::<Part>(e).is_some_and(|p| kind(&p.kind).is_some_and(|k| k.tool))
+}
+
+/// Can connectors (screws, welds, anchors) attach to `e`? Any body that is not a hand or a tool.
+fn buildable(world: &World, e: Entity) -> bool {
+    !world.has::<Hand>(e) && !is_tool(world, e)
+}
+
+// ------------------------------------------------------------------------------------ queries
+
+/// Entities whose collider is within `radius` of `center` on `layer` (bodies on every layer
+/// included unless `layered_only`), nearest first.
+pub fn near(app: &mut App, center: [f32; 2], radius: f32, layer: i32, layered_only: bool, exclude: &[Entity]) -> Vec<(Entity, f32)> {
+    sync_world(&mut app.world);
+    let st = app.world.resource::<PhysicsState>();
+    let q = CircleQuery { layer: Some(layer), layered_only, mask: None, exclude, sensors: false };
+    let mut hits: Vec<(Entity, f32)> = layers::circle_hits(&st, center, radius, &q).into_iter().map(|h| (h.entity, h.distance)).collect();
+    // Stable: equal distances keep entity order.
+    hits.sort_by(|a, b| a.1.total_cmp(&b.1));
+    hits
+}
+
+/// The buildable body a pin or screw at world point `p` goes into on `layer`: the nearest one
+/// within the pin's radius, so the middle of a hole counts (bodies on every layer do not).
+fn body_at(app: &mut App, p: [f32; 2], layer: i32, exclude: &[Entity]) -> Option<Entity> {
+    let hits = near(app, p, PIN_RADIUS, layer, true, exclude);
+    hits.into_iter().map(|(e, _)| e).find(|e| buildable(&app.world, *e))
+}
+
+/// World position of an anchor pin.
+pub fn pin_pos(world: &World, a: &Anchor) -> Option<[f32; 2]> {
+    match a.host {
+        Some(h) => pose(world, h).map(|t| to_world(&t, a.local)),
+        None => Some(a.local),
+    }
+}
+
+fn anchors(world: &World) -> Vec<(Entity, Anchor)> {
+    world.store::<Anchor>().iter().map(|(e, a)| (e, a.clone())).collect()
+}
+
+/// `(joint entity, kind, a, b)` of every fastener.
+fn fasteners(world: &World) -> Vec<(Entity, FastenerKind, Entity, Entity)> {
+    let joints = world.store::<Joint>();
+    world.store::<Fastener>().iter().filter_map(|(e, f)| joints.get(e).map(|j| (e, f.kind, j.a, j.b))).collect()
+}
+
+/// Bodies fastened to `root` (screws, welds, rope links), `root` included, sorted.
+pub fn group_of(world: &World, root: Entity) -> Vec<Entity> {
+    let links = fasteners(world);
+    let mut group = BTreeSet::from([root]);
+    let mut todo = vec![root];
+    while let Some(e) = todo.pop() {
+        for (_, _, a, b) in &links {
+            let other = if *a == e {
+                *b
+            } else if *b == e {
+                *a
+            } else {
+                continue;
+            };
+            if group.insert(other) {
+                todo.push(other);
+            }
+        }
+    }
+    group.into_iter().collect()
+}
+
+// ------------------------------------------------------------------------------------ spawning
+
+fn named(app: &mut App, name: &str, pos: [f32; 2], rot: f32) -> Entity {
+    let e = app.world.spawn_named(name);
+    app.world.insert(e, Transform2D { pos, rot });
+    e
+}
+
+struct BodySpec {
+    shape: Shape,
+    mass: f32,
+    friction: f32,
+    /// Collision category / filter bits (`physics.Collider.layer` / `mask`).
+    bits: (u32, u32),
+    /// Linear and angular damping, 1/s.
+    damping: (f32, f32),
+    mesh: String,
+    material: &'static str,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_body(app: &mut App, name: &str, kind: &Kind, pos: [f32; 2], rot: f32, layer: i32, sockets: Vec<[f32; 2]>, b: BodySpec) -> Entity {
+    let e = named(app, name, pos, rot);
+    app.world.insert(e, RigidBody { linear_damping: b.damping.0, angular_damping: b.damping.1, ..RigidBody::default() });
+    let mut c = Collider::new(b.shape);
+    c.friction = b.friction;
+    (c.layer, c.mask) = b.bits;
+    app.world.insert(e, c);
+    app.world.insert(e, MassProps { mass: b.mass, center: Some([0.0, 0.0]), inertia: None, mode: MassMode::Replace });
+    app.world.insert(e, DepthLayer { index: layer });
+    app.world.insert(e, Visual { mesh: b.mesh, material: b.material.into(), z: layer_z(layer), ..Default::default() });
+    app.world.insert(e, Part { kind: kind.name.into(), sockets });
+    e
+}
+
+const ALL: (u32, u32) = (1, u32::MAX);
+/// Rope segments are in category 2 and ignore it: a rope never collides with rope.
+const ROPE_BITS: (u32, u32) = (2, !2);
+
+/// Circles (centre, radius) a new `kind` at `pos` must find empty: they cover its collider.
+pub fn footprint(k: &Kind, pos: [f32; 2], rot: f32) -> Vec<([f32; 2], f32)> {
+    if k.name == "rope" {
+        return (0..ROPE_SEGMENTS).map(|i| (rope_point(pos, rot, i), ROPE_PITCH * 0.5 + ROPE_RADIUS)).collect();
+    }
+    let Some((x0, x1, r)) = k.bar else { return vec![(pos, k.radius)] };
+    // Circles at most 0.9 r apart leave no gap worth a part along the bar's edges.
+    let n = ((x1 - x0) / (0.9 * r)).ceil().max(1.0) as usize;
+    (0..=n)
+        .map(|i| {
+            let p = rotate([x0 + (x1 - x0) * i as f32 / n as f32, 0.0], rot);
+            ([pos[0] + p[0], pos[1] + p[1]], r)
+        })
+        .collect()
+}
+
+/// Centre of rope segment `i` of a rope centred on `pos`.
+fn rope_point(pos: [f32; 2], rot: f32, i: usize) -> [f32; 2] {
+    let x = (i as f32 - (ROPE_SEGMENTS as f32 - 1.0) * 0.5) * ROPE_PITCH;
+    let r = rotate([x, 0.0], rot);
+    [pos[0] + r[0], pos[1] + r[1]]
+}
+
+/// What is in the way of a new `kind` at `pos` on `layer` (colliders on that layer or on every
+/// layer), in entity order.
+pub fn spawn_blockers(app: &mut App, k: &Kind, pos: [f32; 2], rot: f32, layer: i32) -> Vec<Entity> {
+    sync_world(&mut app.world);
+    let st = app.world.resource::<PhysicsState>();
+    let q = CircleQuery { layer: Some(layer), layered_only: false, mask: None, exclude: &[], sensors: false };
+    let mut out = BTreeSet::new();
+    for (c, r) in footprint(k, pos, rot) {
+        out.extend(layers::circle_hits(&st, c, r, &q).into_iter().map(|h| h.entity));
+    }
+    out.into_iter().collect()
+}
+
+/// Spawn a catalog part at `pos` on `layer`. Returns its entities (the root first; a rope has
+/// one per segment). Refuses when something is in the way unless `force`, outside the workshop
+/// ([`BOUNDS`]) and when the workshop is full ([`MAX_PARTS`]).
+pub fn spawn(
+    app: &mut App,
+    kind_name: &str,
+    pos: [f32; 2],
+    rot: f32,
+    layer: i32,
+    name: Option<&str>,
+    force: bool,
+) -> Result<Vec<Entity>, ApiError> {
+    let k = kind(kind_name).ok_or_else(|| unknown_kind("build.spawn", kind_name))?;
+    if !finite2(pos) || !rot.is_finite() {
+        return Err(ApiError::invalid(format!("build.spawn: pos {pos:?} / rot {rot} must be finite"))
+            .hint("pos is [x, y] in metres, rot in radians"));
+    }
+    if !inside(pos) {
+        return Err(ApiError::invalid(format!("build.spawn: pos {pos:?} is outside the workshop (|x|, |y| <= {BOUNDS} m)"))
+            .hint("parts that leave the workshop are removed: spawn inside it"));
+    }
+    if !(MIN_LAYER..=MAX_LAYER).contains(&layer) {
+        return Err(ApiError::invalid(format!("build.spawn: layer {layer} is outside {MIN_LAYER}..={MAX_LAYER}"))
+            .hint("layer 0 is the one nearest the board"));
+    }
+    let (have, more) = (app.world.store::<Part>().len(), if kind_name == "rope" { ROPE_SEGMENTS } else { 1 });
+    if have + more > MAX_PARTS {
+        return Err(ApiError::bad_state(format!("build.spawn: the workshop is full ({have} of {MAX_PARTS} parts)"))
+            .hint("delete parts first (build.delete, a hand's delete); a rope is 12 parts")
+            .with("parts", json!(have))
+            .with("max_parts", json!(MAX_PARTS)));
+    }
+    if !force {
+        let blocked = spawn_blockers(app, k, pos, rot, layer);
+        if !blocked.is_empty() {
+            return Err(ApiError::bad_state(format!("build.spawn: no room for a {kind_name} at {pos:?} on layer {layer}"))
+                .hint("move what is in the way (blocked_by), pick another spot or layer, or pass force: true")
+                .with("blocked_by", json!(blocked)));
+        }
+    }
+    let name = name.unwrap_or(k.name);
+    if let Some(stem) = k.cooked {
+        let path = format!("core:/prefabs/parts/{stem}.prefab.json");
+        let sp =
+            spawn_prefab(app, &path, Some(Placement { pos, rot }), Some(name.to_string()), &serde_json::Map::new())?.ok_or_else(|| {
+                ApiError::bad_state(format!("build.spawn: {path} is still loading")).hint("call engine.wait_ready, then try again")
+            })?;
+        let root =
+            sp.entities.first().map(|s| s.entity).ok_or_else(|| ApiError::internal(format!("build.spawn: {path} spawned nothing")))?;
+        app.world.insert(root, DepthLayer { index: layer });
+        app.world.insert(root, Part { kind: k.name.into(), sockets: k.sockets.to_vec() });
+        if let Some(mut v) = app.world.get_mut::<Visual>(root) {
+            v.z = layer_z(layer);
+        }
+        return Ok(sp.entities.iter().map(|s| s.entity).collect());
+    }
+    let cyl = |r: f32, h: f32| format!("builtin:/prim/cylinder?r={r}&h={h}&seg=32&bevel=0.0004");
+    let one = |app: &mut App, b: BodySpec| vec![spawn_body(app, name, k, pos, rot, layer, k.sockets.to_vec(), b)];
+    Ok(match k.name {
+        "wheel" => one(
+            app,
+            BodySpec {
+                shape: Shape::Circle { radius: 0.02 },
+                mass: 0.03,
+                friction: 1.0,
+                bits: ALL,
+                damping: (0.0, 0.0),
+                mesh: cyl(0.02, 0.006),
+                material: "pm/rubber",
+            },
+        ),
+        "screw" => one(
+            app,
+            BodySpec {
+                shape: Shape::Circle { radius: 0.003 },
+                mass: 0.002,
+                friction: 0.5,
+                bits: ALL,
+                damping: (0.0, 0.0),
+                mesh: cyl(0.003, 0.005),
+                material: "pm/steel_brushed",
+            },
+        ),
+        "anchor" => one(
+            app,
+            BodySpec {
+                shape: Shape::Circle { radius: 0.004 },
+                mass: 0.004,
+                friction: 0.5,
+                bits: ALL,
+                damping: (0.0, 0.0),
+                mesh: cyl(0.004, 0.007),
+                material: "pm/brass",
+            },
+        ),
+        "motor" => one(
+            app,
+            BodySpec {
+                shape: Shape::Circle { radius: 0.006 },
+                mass: 0.02,
+                friction: 0.5,
+                bits: ALL,
+                damping: (0.0, 0.0),
+                mesh: cyl(0.006, 0.007),
+                material: "pm/steel_painted?tint=#d0731a",
+            },
+        ),
+        "welder" => one(
+            app,
+            BodySpec {
+                shape: Shape::Cuboid { half_extents: [0.004, 0.004] },
+                mass: 0.02,
+                friction: 0.5,
+                bits: ALL,
+                damping: (0.0, 0.0),
+                mesh: "builtin:/prim/box?w=0.008&h=0.008&d=0.006&bevel=0.0008".into(),
+                material: "pm/steel_painted?tint=#c8382c",
+            },
+        ),
+        "rope" => spawn_rope(app, name, k, pos, rot, layer),
+        other => return Err(ApiError::internal(format!("build.spawn: kind '{other}' has no builder"))),
+    })
+}
+
+/// A chain of capsule segments along +X of `rot`, joined end to end by revolute links.
+fn spawn_rope(app: &mut App, name: &str, k: &Kind, pos: [f32; 2], rot: f32, layer: i32) -> Vec<Entity> {
+    let half = ROPE_PITCH * 0.5;
+    // Capsules lie along local Y: a quarter turn back puts local +Y on the rope's +X.
+    let seg_rot = rot - std::f32::consts::FRAC_PI_2;
+    let mut segs = Vec::with_capacity(ROPE_SEGMENTS);
+    for i in 0..ROPE_SEGMENTS {
+        let sockets = match i {
+            0 => vec![[0.0, -half]],
+            i if i + 1 == ROPE_SEGMENTS => vec![[0.0, half]],
+            _ => Vec::new(),
+        };
+        let b = BodySpec {
+            shape: Shape::Capsule { half_height: half - ROPE_RADIUS * 0.5, radius: ROPE_RADIUS },
+            mass: ROPE_SEGMENT_MASS,
+            friction: 0.6,
+            bits: ROPE_BITS,
+            // A rope loses its swing to the air and its own fibres.
+            damping: (1.0, 4.0),
+            mesh: format!("builtin:/prim/box?w={}&h={}&d={}&bevel=0.0005", ROPE_RADIUS * 2.0, ROPE_PITCH + ROPE_RADIUS, ROPE_RADIUS * 2.0),
+            material: "pm/plastic?tint=#c9a064",
+        };
+        segs.push(spawn_body(app, name, k, rope_point(pos, rot, i), seg_rot, layer, sockets, b));
+    }
+    for w in segs.windows(2) {
+        let j = app.world.spawn_named("rope_link");
+        let kind = JointKind::Revolute { anchor_a: [0.0, half], anchor_b: [0.0, -half], limits: None, motor: None };
+        app.world.insert(j, Joint { a: w[0], b: w[1], kind, contacts_enabled: false });
+        app.world.insert(j, Fastener { kind: FastenerKind::Link });
+    }
+    segs
+}
+
+// ------------------------------------------------------------------------------------ locks
+
+fn motor_of(m: &Option<PinMotor>) -> Option<Motor> {
+    m.as_ref().filter(|m| m.on).map(|m| Motor { target_vel: m.speed, max_force: Some(m.max_torque), ..Motor::default() })
+}
+
+/// Lock `socket` of `part` onto pin `pin_e` (free, on the part's layer).
+fn lock(app: &mut App, pin_e: Entity, part: Entity, socket: [f32; 2]) {
+    let Some(a) = app.world.get_cloned::<Anchor>(pin_e) else { return };
+    let (body, anchor_a) = match a.host {
+        Some(h) => (h, a.local),
+        None => (pin_e, [0.0, 0.0]),
+    };
+    let j = app.world.spawn_named("lock");
+    let kind = JointKind::Revolute { anchor_a, anchor_b: socket, limits: None, motor: motor_of(&a.motor) };
+    app.world.insert(j, Joint { a: body, b: part, kind, contacts_enabled: false });
+    if let Some(mut a) = app.world.get_mut::<Anchor>(pin_e) {
+        a.lock = Some(Lock { part, joint: j, socket });
+    }
+}
+
+/// Free the part on pin `pin_e`, if any.
+fn unlock(app: &mut App, pin_e: Entity) -> bool {
+    let lock = app.world.get_mut::<Anchor>(pin_e).and_then(|mut a| a.lock.take());
+    match lock {
+        Some(l) => {
+            app.world.despawn(l.joint);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Lock the free sockets of `part` onto free pins of its layer that they are over. Returns the
+/// pins.
+fn lock_part(app: &mut App, part: Entity) -> Vec<Entity> {
+    let (Some(p), Some(t), Some(layer)) = (app.world.get_cloned::<Part>(part), pose(&app.world, part), layer_of(&app.world, part)) else {
+        return Vec::new();
+    };
+    let mut locked = Vec::new();
+    for socket in p.sockets {
+        let pins = anchors(&app.world);
+        if pins.iter().any(|(_, a)| a.lock.is_some_and(|l| l.part == part && l.socket == socket)) {
+            continue;
+        }
+        let at = to_world(&t, socket);
+        let mut best: Option<(f32, Entity)> = None;
+        for (pe, a) in &pins {
+            if a.layer != layer || a.lock.is_some() || a.host == Some(part) {
+                continue;
+            }
+            let Some(pp) = pin_pos(&app.world, a) else { continue };
+            let d = dist(pp, at);
+            if d <= LOCK_TOLERANCE && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, *pe));
+            }
+        }
+        if let Some((_, pe)) = best {
+            lock(app, pe, part, socket);
+            locked.push(pe);
+        }
+    }
+    locked
+}
+
+/// Lock a part of the pin's layer whose free socket is over free pin `pin_e` (a pin pushed into
+/// a part). Returns whether it locked.
+fn lock_pin(app: &mut App, pin_e: Entity) -> bool {
+    let Some(a) = app.world.get_cloned::<Anchor>(pin_e) else { return false };
+    let Some(pp) = pin_pos(&app.world, &a) else { return false };
+    if a.lock.is_some() {
+        return false;
+    }
+    let taken: Vec<(Entity, [f32; 2])> = anchors(&app.world).iter().filter_map(|(_, a)| a.lock.map(|l| (l.part, l.socket))).collect();
+    let parts: Vec<(Entity, Part)> = app.world.store::<Part>().iter().map(|(e, p)| (e, p.clone())).collect();
+    let mut best: Option<(f32, Entity, [f32; 2])> = None;
+    for (e, p) in parts {
+        if Some(e) == a.host || layer_of(&app.world, e) != Some(a.layer) {
+            continue;
+        }
+        let Some(t) = pose(&app.world, e) else { continue };
+        for s in p.sockets {
+            let d = dist(to_world(&t, s), pp);
+            if d <= LOCK_TOLERANCE && !taken.contains(&(e, s)) && best.is_none_or(|(bd, _, _)| d < bd) {
+                best = Some((d, e, s));
+            }
+        }
+    }
+    match best {
+        Some((_, e, s)) => {
+            lock(app, pin_e, e, s);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Keep connectors consistent with the world: drop fasteners, pins and locks whose bodies are
+/// gone, keep hosted pins one layer in front of their host, free locks whose part left the
+/// pin's layer. Returns the pins that lost their part.
+pub fn tidy(app: &mut App) -> Vec<Entity> {
+    for (j, _, a, b) in fasteners(&app.world) {
+        if !app.world.is_alive(a) || !app.world.is_alive(b) {
+            app.world.despawn(j);
+        }
+    }
+    let dead_joints: Vec<Entity> = app.world.store::<Fastener>().iter().map(|(e, _)| e).filter(|e| !app.world.has::<Joint>(*e)).collect();
+    for j in dead_joints {
+        app.world.despawn(j);
+    }
+    let mut released = Vec::new();
+    for (pe, a) in anchors(&app.world) {
+        if a.host.is_some_and(|h| !app.world.is_alive(h)) {
+            unlock(app, pe);
+            app.world.despawn(pe);
+            continue;
+        }
+        // Saturating: a depth layer is data anyone can write, far outside the workshop's layers.
+        let layer = match a.host.and_then(|h| layer_of(&app.world, h)) {
+            Some(host_layer) => host_layer.saturating_add(1),
+            None => a.layer,
+        };
+        if layer != a.layer
+            && let Some(mut a) = app.world.get_mut::<Anchor>(pe)
+        {
+            a.layer = layer;
+        }
+        if let Some(l) = a.lock {
+            let held = app.world.is_alive(l.part) && app.world.has::<Joint>(l.joint) && layer_of(&app.world, l.part) == Some(layer);
+            if !held {
+                unlock(app, pe);
+                released.push(pe);
+            }
+        }
+    }
+    released
+}
+
+// ------------------------------------------------------------------------------------ layer shifts
+
+/// Why a layer shift was refused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refused {
+    pub reason: String,
+    pub blocked_by: Vec<Entity>,
+}
+impl Refused {
+    fn new(reason: impl Into<String>, blocked_by: Vec<Entity>) -> Self {
+        Refused { reason: reason.into(), blocked_by }
+    }
+}
+
+/// Result of [`shift`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Shift {
+    /// Bodies that changed layer (the fastened group), sorted.
+    pub moved: Vec<Entity>,
+    /// Pins that locked a part on arrival.
+    pub locked: Vec<Entity>,
+    /// Pins that let go of their part.
+    pub released: Vec<Entity>,
+}
+
+/// Pairs of bodies joined by a joint that ends when only one of them changes layer: a pin's
+/// lock (the pin's host, or a world pin itself, and the part on it) and a hand's grip (the hand
+/// and what it holds).
+fn passing_joints(world: &World) -> Vec<(Entity, Entity)> {
+    let mut pairs: Vec<(Entity, Entity)> =
+        world.store::<Anchor>().iter().filter_map(|(pe, a)| a.lock.map(|l| (a.host.unwrap_or(pe), l.part))).collect();
+    pairs.extend(world.store::<Hand>().iter().filter_map(|(e, h)| h.grip.map(|g| (e, g.target))));
+    pairs
+}
+
+/// The free pin of `layer` that one free socket of `part` is over (within [`LOCK_TOLERANCE`]):
+/// the socket (part-local) and the pin's position. None when no socket or several are over pins.
+fn seat_for(world: &World, part: Entity, layer: i32) -> Option<([f32; 2], [f32; 2])> {
+    let (p, t) = (world.get::<Part>(part)?, pose(world, part)?);
+    let pins = anchors(world);
+    let mut seats = Vec::new();
+    for socket in &p.sockets {
+        if pins.iter().any(|(_, a)| a.lock.is_some_and(|l| l.part == part && l.socket == *socket)) {
+            continue;
+        }
+        let at = to_world(&t, *socket);
+        let mut best: Option<(f32, [f32; 2])> = None;
+        for (_, a) in &pins {
+            if a.layer != layer || a.lock.is_some() || a.host == Some(part) {
+                continue;
+            }
+            let Some(pp) = pin_pos(world, a) else { continue };
+            let d = dist(pp, at);
+            if d <= LOCK_TOLERANCE && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, pp));
+            }
+        }
+        if let Some((_, pp)) = best {
+            seats.push((*socket, pp));
+        }
+    }
+    match seats.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+/// What stops the group (and its rider) from arriving on its new layers. `st` is the synced
+/// physics state, `pairs` are [`passing_joints`]; `trying` puts one body at a pose to try instead
+/// of where it is. Changes nothing.
+fn blocked(
+    st: &PhysicsState,
+    pairs: &[(Entity, Entity)],
+    group: &[Entity],
+    to: &[i32],
+    rider_to: Option<(Entity, i32)>,
+    trying: Option<(Entity, &Transform2D)>,
+) -> BTreeSet<Entity> {
+    let tol = layers::default_tolerance(st);
+    // Where a body goes (None: it stays), and the pose to test it at (None: where it is).
+    let goes = |e: Entity| group.iter().zip(to).map(|(g, n)| (*g, *n)).chain(rider_to).find(|(g, _)| *g == e).map(|(_, n)| n);
+    let at = |e: Entity| trying.filter(|(t, _)| *t == e).map(|(_, pose)| pose);
+    let mut blocked = BTreeSet::new();
+    for (e, n) in group.iter().zip(to).map(|(e, n)| (*e, *n)).chain(rider_to) {
+        blocked.extend(layers::blockers_at(st, e, at(e), n, tol).into_iter().filter(|b| goes(*b).is_none()));
+    }
+    // The layer check passes bodies joined with contacts disabled. A lock or a grip does not
+    // outlive this move when only one of its two bodies goes: they must not end on one layer
+    // inside each other (a part on the rod it was pinned to, a rod on the hand that holds its pin).
+    for (a, b) in pairs {
+        let (goer, n, stays) = match (goes(*a), goes(*b)) {
+            (Some(n), None) => (*a, n, *b),
+            (None, Some(n)) => (*b, n, *a),
+            _ => continue,
+        };
+        if layers::applied_layer(st, stays) == Some(n) && layers::overlap_at(st, goer, at(goer), stays, tol) {
+            blocked.insert(stays);
+        }
+    }
+    blocked
+}
+
+/// Move `root` and everything fastened to it `delta` layers, if every body fits where it goes.
+/// `rider` (a hand holding the group) moves along and must fit too. Parts that leave a pin's
+/// layer come off the pin; parts that arrive over a free pin lock onto it. Nothing lands on the
+/// body it was pinned to or on a hand that holds it and stays.
+///
+/// A single part sent alone (no rider) onto a pin is seated: its socket is put exactly on the
+/// pin, and if it does not fit as it is, it is turned about the pin, a degree at a time up to
+/// [`SEAT_TURN`] either way, until it does (a gear's teeth find the gaps of its neighbour's).
+pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> Result<Shift, Refused> {
+    let group = group_of(&app.world, root);
+    let mut to = Vec::with_capacity(group.len());
+    for e in &group {
+        let Some(l) = layer_of(&app.world, *e) else {
+            return Err(Refused::new(format!("{e} is on every layer (no physics.DepthLayer)"), vec![*e]));
+        };
+        if !is_dynamic(&app.world, *e) {
+            return Err(Refused::new(format!("it is fastened to {e}, which does not move"), vec![*e]));
+        }
+        let Some(n) = l.checked_add(delta).filter(|n| (MIN_LAYER..=MAX_LAYER).contains(n)) else {
+            return Err(Refused::new(
+                format!("there is no layer {} (layers are {MIN_LAYER}..={MAX_LAYER})", l as i64 + delta as i64),
+                Vec::new(),
+            ));
+        };
+        to.push(n);
+    }
+    let rider_to = match rider {
+        Some(r) => match layer_of(&app.world, r).and_then(|l| l.checked_add(delta)).filter(|n| (MIN_LAYER..=MAX_LAYER).contains(n)) {
+            Some(n) => Some((r, n)),
+            None => return Err(Refused::new(format!("there is no layer for the hand (layers are {MIN_LAYER}..={MAX_LAYER})"), Vec::new())),
+        },
+        None => None,
+    };
+    // The poses to try: as it is, or seated on a pin (straight, then turned a little).
+    let seat = match (rider, group.as_slice()) {
+        (None, [part]) => {
+            seat_for(&app.world, *part, to[0]).zip(pose(&app.world, *part)).map(|((socket, pin), was)| (*part, socket, pin, was))
+        }
+        _ => None,
+    };
+    // Poses are tried against the physics state as it is: nothing moves unless the group fits.
+    sync_world(&mut app.world);
+    let pairs = passing_joints(&app.world);
+    let (blocked_by, seated) = {
+        let st = app.world.resource::<PhysicsState>();
+        match seat {
+            None => (blocked(&st, &pairs, &group, &to, rider_to, None), None),
+            Some((part, socket, pin, was)) => {
+                let turns = std::iter::once(0).chain((1..=SEAT_STEPS).flat_map(|i| [i, -i]));
+                let (mut straight, mut fit) = (BTreeSet::new(), None);
+                for turn in turns {
+                    let rot = was.rot + turn as f32 * SEAT_STEP;
+                    let off = rotate(socket, rot);
+                    let pose = Transform2D { pos: [pin[0] - off[0], pin[1] - off[1]], rot };
+                    let b = blocked(&st, &pairs, &group, &to, rider_to, Some((part, &pose)));
+                    if b.is_empty() {
+                        fit = Some((part, pose));
+                        break;
+                    }
+                    if turn == 0 {
+                        straight = b;
+                    }
+                }
+                match fit {
+                    Some(_) => (BTreeSet::new(), fit),
+                    None => (straight, None),
+                }
+            }
+        }
+    };
+    if !blocked_by.is_empty() {
+        let list: Vec<String> = blocked_by.iter().map(|e| e.to_string()).collect();
+        return Err(Refused::new(format!("blocked by {}", list.join(", ")), blocked_by.into_iter().collect()));
+    }
+    if let Some((part, pose)) = seated {
+        app.world.insert(part, pose);
+    }
+    for (e, n) in group.iter().zip(&to).map(|(e, n)| (*e, *n)).chain(rider_to) {
+        app.world.insert(e, DepthLayer { index: n });
+    }
+    sync_world(&mut app.world);
+    let released = tidy(app);
+    let mut locked = Vec::new();
+    for e in &group {
+        locked.extend(lock_part(app, *e));
+        let hosted: Vec<Entity> = anchors(&app.world).into_iter().filter(|(_, a)| a.host == Some(*e)).map(|(pe, _)| pe).collect();
+        for pe in hosted {
+            if lock_pin(app, pe) {
+                locked.push(pe);
+            }
+        }
+    }
+    Ok(Shift { moved: group, locked, released })
+}
+
+// ------------------------------------------------------------------------------------ tools
+
+/// What using a tool did.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Used {
+    /// "screw" | "weld" | "anchor" | "motor".
+    pub made: &'static str,
+    /// The connector entity (the joint of a screw or weld, the pin of an anchor or motor).
+    pub entity: Entity,
+    /// The bodies it connects (an anchor on the bare board has none).
+    pub bodies: Vec<Entity>,
+    /// The tool item is gone.
+    pub consumed: bool,
+}
+
+/// A fixed joint between `a` and `b` as they are now, marked as a fastener of `kind` and drawn
+/// at `at` with `look` (mesh, material).
+fn fixed_between(app: &mut App, kind: FastenerKind, a: Entity, b: Entity, at: [f32; 2], look: (&str, &str)) -> Option<Entity> {
+    let (ta, tb) = (pose(&app.world, a)?, pose(&app.world, b)?);
+    let name = match kind {
+        FastenerKind::Screw => "screw",
+        FastenerKind::Weld => "weld",
+        FastenerKind::Link => "rope_link",
+    };
+    let j = named(app, name, at, 0.0);
+    let jk = JointKind::Fixed { anchor_a: to_local(&ta, at), anchor_b: to_local(&tb, at), angle: tb.rot - ta.rot };
+    app.world.insert(j, Joint { a, b, kind: jk, contacts_enabled: false });
+    app.world.insert(j, Fastener { kind });
+    app.world.insert(j, Visual { mesh: look.0.into(), material: look.1.into(), ..Default::default() });
+    Some(j)
+}
+
+/// Apply tool item `item` where it is. Screws and anchors are used up; the welder stays.
+pub fn use_item(app: &mut App, item: Entity) -> Result<Used, String> {
+    let (Some(p), Some(t), Some(layer)) = (app.world.get_cloned::<Part>(item), pose(&app.world, item), layer_of(&app.world, item)) else {
+        return Err("it is not a tool item on a layer".into());
+    };
+    // The item's layer is data anyone can write: tools work on the workshop's layers only.
+    if !(MIN_LAYER..=MAX_LAYER).contains(&layer) {
+        return Err(format!("the item is on layer {layer}, outside the layers {MIN_LAYER}..={MAX_LAYER}"));
+    }
+    let at = t.pos;
+    match p.kind.as_str() {
+        "screw" => {
+            // From above (the two layers behind the screw), else from below.
+            for (la, lb) in [(layer - 1, layer - 2), (layer + 1, layer + 2)] {
+                let (Some(a), Some(b)) = (body_at(app, at, la, &[item]), body_at(app, at, lb, &[item])) else { continue };
+                let mesh = "builtin:/prim/cylinder?r=0.0028&h=0.002&seg=24&bevel=0.0004";
+                let Some(j) = fixed_between(app, FastenerKind::Screw, a, b, at, (mesh, "pm/steel_brushed")) else { continue };
+                app.world.despawn(item);
+                return Ok(Used { made: "screw", entity: j, bodies: vec![a, b], consumed: true });
+            }
+            Err(format!("a screw needs two bodies under it on layers {} and {} (or {} and {})", layer - 1, layer - 2, layer + 1, layer + 2))
+        }
+        "anchor" | "motor" => {
+            let taken = anchors(&app.world)
+                .iter()
+                .any(|(_, a)| a.layer == layer && pin_pos(&app.world, a).is_some_and(|pp| dist(pp, at) < 2.0 * PIN_RADIUS));
+            if taken {
+                return Err("there is already a pin here".into());
+            }
+            let host = body_at(app, at, layer - 1, &[item]);
+            let is_motor = p.kind == "motor";
+            let pin = named(app, if is_motor { "motor" } else { "anchor" }, at, 0.0);
+            let local = match host.and_then(|h| pose(&app.world, h)) {
+                Some(th) => to_local(&th, at),
+                None => at,
+            };
+            let motor = is_motor.then_some(PinMotor { on: true, speed: MOTOR_SPEED, max_torque: MOTOR_TORQUE });
+            app.world.insert(pin, Anchor { host, local, layer, motor, lock: None });
+            if host.is_none() {
+                app.world.insert(pin, RigidBody { kind: BodyKind::Fixed, ..RigidBody::default() });
+            }
+            let (mesh, material) = if is_motor {
+                (format!("builtin:/prim/cylinder?r={PIN_RADIUS}&h=0.012&seg=24&bevel=0.0004"), "pm/steel_painted?tint=#d0731a")
+            } else {
+                (format!("builtin:/prim/cylinder?r={PIN_RADIUS}&h=0.012&seg=24&bevel=0.0004"), "pm/brass")
+            };
+            app.world.insert(pin, Visual { mesh, material: material.into(), z: layer_z(layer), ..Default::default() });
+            app.world.despawn(item);
+            Ok(Used { made: if is_motor { "motor" } else { "anchor" }, entity: pin, bodies: host.into_iter().collect(), consumed: true })
+        }
+        "welder" => {
+            let found: Vec<Entity> = near(app, at, WELD_REACH, layer, false, &[item])
+                .into_iter()
+                .map(|(e, _)| e)
+                .filter(|e| buildable(&app.world, *e))
+                .collect();
+            // The two nearest bodies that can move; a fixed one (the bench) only as the second.
+            let (free, fixed): (Vec<Entity>, Vec<Entity>) = found.into_iter().partition(|e| is_dynamic(&app.world, *e));
+            let (Some(a), Some(b)) = (free.first().copied(), free.get(1).or(fixed.first()).copied()) else {
+                return Err("a weld needs two bodies within reach on the welder's layer".into());
+            };
+            let already =
+                fasteners(&app.world).iter().any(|(_, k, x, y)| *k == FastenerKind::Weld && ((*x == a && *y == b) || (*x == b && *y == a)));
+            if already {
+                return Err("these two are already welded".into());
+            }
+            let mesh = "builtin:/prim/sphere?r=0.002&seg=12";
+            let j = fixed_between(app, FastenerKind::Weld, a, b, at, (mesh, "pm/copper")).ok_or("a body has no pose")?;
+            Ok(Used { made: "weld", entity: j, bodies: vec![a, b], consumed: false })
+        }
+        other => Err(format!("a {other} is not a tool")),
+    }
+}
+
+/// Switch the motor pin nearest `pos` on `layer` (within reach): on → reversed → off → on.
+pub fn cycle_motor_near(app: &mut App, pos: [f32; 2], layer: i32) -> Option<(Entity, PinMotor)> {
+    let mut best: Option<(f32, Entity)> = None;
+    for (pe, a) in anchors(&app.world) {
+        if a.motor.is_none() || a.layer != layer {
+            continue;
+        }
+        let Some(pp) = pin_pos(&app.world, &a) else { continue };
+        let d = dist(pp, pos);
+        if d <= PIN_REACH && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, pe));
+        }
+    }
+    let (_, pe) = best?;
+    let m = app.world.get::<Anchor>(pe)?.motor?;
+    // By the sign bit, so a motor at speed 0 goes through "reversed" (-0) to off as well.
+    let next = match (m.on, !m.speed.is_sign_negative()) {
+        (true, true) => PinMotor { speed: -m.speed, ..m },
+        (true, false) => PinMotor { on: false, speed: -m.speed, ..m },
+        (false, _) => PinMotor { on: true, ..m },
+    };
+    set_motor(app, pe, next);
+    Some((pe, next))
+}
+
+/// Set the drive of motor pin `pin_e` (and of the joint of the part locked on it).
+pub fn set_motor(app: &mut App, pin_e: Entity, m: PinMotor) {
+    let lock = match app.world.get_mut::<Anchor>(pin_e) {
+        Some(mut a) => {
+            a.motor = Some(m);
+            a.lock
+        }
+        None => return,
+    };
+    if let Some(l) = lock
+        && let Some(mut j) = app.world.get_mut::<Joint>(l.joint)
+        && let Some(slot) = j.motor_mut()
+    {
+        *slot = motor_of(&Some(m));
+    }
+}
+
+/// Remove a part (a whole rope for one of its segments), a pin or a fastener, with everything
+/// that hung on it. Returns the despawned entities.
+pub fn delete(app: &mut App, e: Entity) -> Vec<Entity> {
+    let mut gone = Vec::new();
+    if app.world.has::<Anchor>(e) {
+        unlock(app, e);
+        gone.push(e);
+    } else if app.world.has::<Fastener>(e) {
+        gone.push(e);
+    } else if app.world.get::<Part>(e).is_some_and(|p| p.kind == "rope") {
+        // The segments linked to this one (links only: a rope screwed to a gear leaves the gear).
+        let links: Vec<(Entity, Entity)> =
+            fasteners(&app.world).into_iter().filter(|(_, k, _, _)| *k == FastenerKind::Link).map(|(_, _, a, b)| (a, b)).collect();
+        let mut rope = BTreeSet::from([e]);
+        let mut todo = vec![e];
+        while let Some(s) = todo.pop() {
+            for (a, b) in &links {
+                let other = if *a == s {
+                    *b
+                } else if *b == s {
+                    *a
+                } else {
+                    continue;
+                };
+                if rope.insert(other) {
+                    todo.push(other);
+                }
+            }
+        }
+        gone.extend(rope);
+    } else {
+        gone.push(e);
+    }
+    for g in &gone {
+        app.world.despawn(*g);
+    }
+    tidy(app);
+    gone
+}
+
+/// The pin or fastener nearest `pos` (within reach) that a hand on `layer` can get at.
+pub fn connector_near(app: &App, pos: [f32; 2], layer: i32) -> Option<Entity> {
+    let mut best: Option<(f32, Entity)> = None;
+    let mut consider = |d: f32, e: Entity| {
+        if d <= PIN_REACH && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, e));
+        }
+    };
+    for (pe, a) in anchors(&app.world) {
+        if a.layer == layer
+            && let Some(pp) = pin_pos(&app.world, &a)
+        {
+            consider(dist(pp, pos), pe);
+        }
+    }
+    for (j, k, a, b) in fasteners(&app.world) {
+        if k == FastenerKind::Link {
+            continue;
+        }
+        let near_layer = [a, b].iter().any(|e| layer_of(&app.world, *e).is_none_or(|l| (l as i64 - layer as i64).abs() <= 1));
+        if near_layer && let Some(t) = pose(&app.world, j) {
+            consider(dist(t.pos, pos), j);
+        }
+    }
+    best.map(|(_, e)| e)
+}
+
+// ------------------------------------------------------------------------------------ systems
+
+/// Tick 180: replace scene placeholders by parts, remove parts that left the workshop, then
+/// tidy connectors.
+fn prepare(app: &mut App) {
+    let kits: Vec<(Entity, Kit)> = app.world.store::<Kit>().iter().map(|(e, k)| (e, k.clone())).collect();
+    for (e, k) in kits {
+        let t = pose(&app.world, e).unwrap_or_default();
+        let name = app.world.get::<gv_core::Name>(e).map(|n| n.0.clone());
+        app.world.despawn(e);
+        if let Err(err) = spawn(app, &k.kind, t.pos, t.rot, k.layer, name.as_deref(), true) {
+            log::warn!(target: "build", "build.Kit {e}: {err}");
+        }
+    }
+    // A part that left the workshop (fell off the bench, was thrown, got a NaN) is gone; its
+    // pins, fasteners and locks go with it below, and hands let go of it.
+    let lost: Vec<Entity> =
+        app.world.store::<Part>().iter().map(|(e, _)| e).filter(|e| pose(&app.world, *e).is_some_and(|t| !inside(t.pos))).collect();
+    for e in lost {
+        app.world.despawn(e);
+    }
+    tidy(app);
+}
+
+/// Tick 520 (after the physics write-back): pins and fastener marks follow their bodies, and
+/// everything is drawn at its layer's depth.
+fn follow(app: &mut App) {
+    for (pe, a) in anchors(&app.world) {
+        let Some(pp) = pin_pos(&app.world, &a) else { continue };
+        if let Some(mut t) = app.world.get_mut::<Transform2D>(pe) {
+            t.pos = pp;
+        }
+        if let Some(mut v) = app.world.get_mut::<Visual>(pe) {
+            v.z = layer_z(a.layer) - 0.002;
+        }
+    }
+    for (j, kind, a, b) in fasteners(&app.world) {
+        let Some(JointKind::Fixed { anchor_a, .. }) = app.world.get::<Joint>(j).map(|j| j.kind.clone()) else { continue };
+        let Some(ta) = pose(&app.world, a) else { continue };
+        let at = to_world(&ta, anchor_a);
+        if let Some(mut t) = app.world.get_mut::<Transform2D>(j) {
+            t.pos = at;
+        }
+        // A screw's head sits on the body nearest the camera; a weld bead on its layer's face.
+        let top = [a, b].iter().filter_map(|e| layer_of(&app.world, *e)).max().unwrap_or(0);
+        if let Some(mut v) = app.world.get_mut::<Visual>(j) {
+            v.z = layer_z(top) + if kind == FastenerKind::Screw { 0.004 } else { 0.003 };
+        }
+    }
+    let parts: Vec<Entity> = app.world.store::<Part>().iter().map(|(e, _)| e).collect();
+    for e in parts {
+        let Some(l) = layer_of(&app.world, e) else { continue };
+        if let Some(mut v) = app.world.get_mut::<Visual>(e) {
+            v.z = layer_z(l);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------ API
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NoParams {}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SpawnParams {
+    /// Catalog kind (`build.catalog`), e.g. "gear_20".
+    kind: String,
+    /// Where: [x, y] in metres (the part's origin; a rope's middle).
+    pos: [f32; 2],
+    /// Depth layer, 0..=7 (default 0, the one nearest the board).
+    #[serde(default)]
+    layer: i32,
+    /// Rotation, radians CCW (default 0).
+    #[serde(default)]
+    rot: f32,
+    /// Entity name (default: the kind).
+    #[serde(default)]
+    name: Option<String>,
+    /// Spawn even when something is in the way (default false).
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UseParams {
+    /// A tool item (`build.Part` of kind screw | anchor | motor | welder).
+    item: Entity,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SnapParams {
+    /// A part; everything fastened to it moves along.
+    entity: Entity,
+    /// +1 = one layer toward the camera, -1 = one layer toward the board.
+    delta: i32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MotorParams {
+    /// A motor pin (`build.Anchor` with a motor).
+    anchor: Entity,
+    /// Run it or let the part turn freely.
+    #[serde(default)]
+    on: Option<bool>,
+    /// Target speed, rad/s (CCW positive), |speed| <= 100.
+    #[serde(default)]
+    speed: Option<f32>,
+    /// Torque limit, N·m (0 < t <= 100).
+    #[serde(default)]
+    max_torque: Option<f32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DeleteParams {
+    /// A part, a pin (`build.Anchor`) or a screw / weld (`build.Fastener`).
+    entity: Entity,
+}
+
+fn alive(app: &App, method: &str, e: Entity) -> Result<(), ApiError> {
+    if app.world.is_alive(e) {
+        Ok(())
+    } else {
+        Err(ApiError::not_found("entity", e).hint(format!("{method}: build.state lists the parts, pins and fasteners")))
+    }
+}
+
+fn anchor_json(world: &World, e: Entity, a: &Anchor) -> Value {
+    json!({"entity": e, "host": a.host, "layer": a.layer, "pos": pin_pos(world, a), "motor": a.motor, "lock": a.lock})
+}
+
+fn state(app: &mut App, _: NoParams) -> Result<Value, ApiError> {
+    let w = &app.world;
+    let parts: Vec<Value> = w
+        .store::<Part>()
+        .iter()
+        .map(|(e, p)| json!({"entity": e, "kind": p.kind, "layer": layer_of(w, e), "pos": pose(w, e).map(|t| t.pos), "rot": pose(w, e).map(|t| t.rot)}))
+        .collect();
+    let pins: Vec<Value> = anchors(w).iter().map(|(e, a)| anchor_json(w, *e, a)).collect();
+    let fast: Vec<Value> = fasteners(w)
+        .into_iter()
+        .filter(|(_, k, _, _)| *k != FastenerKind::Link)
+        .map(|(j, k, a, b)| json!({"entity": j, "kind": k, "a": a, "b": b, "pos": pose(w, j).map(|t| t.pos)}))
+        .collect();
+    Ok(json!({"parts": parts, "anchors": pins, "fasteners": fast, "layers": [MIN_LAYER, MAX_LAYER], "layer_spacing": LAYER_SPACING}))
+}
+
+fn register_api(app: &mut App) {
+    let api = &mut app.api;
+    api.add(
+        "build.catalog",
+        spec("build", "Kinds build.spawn makes: parts and tool items, with sockets and the room they need (radius, bar, rope)"),
+        |_, _: NoParams| {
+            let kinds: Vec<Value> = CATALOG
+                .iter()
+                .map(|k| {
+                    // A rope's sockets are on its end segments (segment-local), not on one origin.
+                    let rope = (k.name == "rope").then(|| json!({"segments": ROPE_SEGMENTS, "pitch": ROPE_PITCH, "radius": ROPE_RADIUS}));
+                    json!({"kind": k.name, "doc": k.doc, "tool": k.tool, "sockets": k.sockets, "radius": k.radius, "bar": k.bar, "rope": rope})
+                })
+                .collect();
+            Ok(json!({"kinds": kinds, "max_parts": MAX_PARTS, "bounds": BOUNDS}))
+        },
+    );
+    api.add(
+        "build.spawn",
+        spec("build", "Spawn a catalog part or tool item on a depth layer, if there is room")
+            .mutates()
+            .example(json!({"kind": "gear_20", "pos": [0.0, 0.1], "layer": 1})),
+        |app, p: SpawnParams| {
+            let es = spawn(app, &p.kind, p.pos, p.rot, p.layer, p.name.as_deref(), p.force)?;
+            Ok(json!({"entity": es[0], "entities": es, "kind": p.kind, "layer": p.layer}))
+        },
+    );
+    api.add(
+        "build.use",
+        spec("build", "Apply a tool item where it is: screw / anchor / motor (used up) or welder").mutates().example(json!({"item": "9v0"})),
+        |app, p: UseParams| {
+            alive(app, "build.use", p.item)?;
+            use_item(app, p.item).map_err(|why| {
+                ApiError::bad_state(format!("build.use: {why}"))
+                    .hint("screw: hold it one layer in front of two stacked bodies; anchor / motor: one layer in front of the host (or over the bare board); welder: touching two bodies on its own layer")
+            })
+        },
+    );
+    api.add(
+        "build.snap",
+        spec(
+            "build",
+            "Move a part and everything fastened to it one layer; parts come off pins they leave and lock onto pins they land on",
+        )
+        .mutates()
+        .example(json!({"entity": "9v0", "delta": -1})),
+        |app, p: SnapParams| {
+            alive(app, "build.snap", p.entity)?;
+            if app.world.has::<Hand>(p.entity) {
+                return Err(ApiError::bad_state(format!("build.snap: {} is a hand", p.entity))
+                    .hint("a hand changes layer with hand.hop (with what it holds); hand.snap sends what it holds"));
+            }
+            if p.delta != 1 && p.delta != -1 {
+                return Err(ApiError::invalid(format!("build.snap: delta must be 1 or -1, got {}", p.delta))
+                    .hint("layers are adjacent planes: call it once per layer"));
+            }
+            shift(app, p.entity, p.delta, None).map_err(|r| {
+                ApiError::bad_state(format!("build.snap: {}", r.reason))
+                    .hint("move what is in the way, or remove the fastener that holds it (build.delete)")
+                    .with("blocked_by", json!(r.blocked_by))
+            })
+        },
+    );
+    api.add(
+        "build.motor",
+        spec("build", "Read or set a motor pin: on, speed (rad/s), max_torque (N·m)")
+            .mutates()
+            .example(json!({"anchor": "12v0", "speed": -2.0})),
+        |app, p: MotorParams| {
+            alive(app, "build.motor", p.anchor)?;
+            let Some(mut m) = app.world.get::<Anchor>(p.anchor).and_then(|a| a.motor) else {
+                return Err(ApiError::bad_state(format!("build.motor: {} is not a motor pin", p.anchor))
+                    .hint("build.state lists anchors; motor pins have a `motor` value"));
+            };
+            if p.speed.is_some_and(|s| !(s.is_finite() && s.abs() <= 100.0))
+                || p.max_torque.is_some_and(|t| !(t.is_finite() && t > 0.0 && t <= 100.0))
+            {
+                return Err(ApiError::invalid("build.motor: speed must be within -100..=100 rad/s and max_torque within (0, 100] N·m")
+                    .hint("e.g. {\"speed\": 3.0, \"max_torque\": 0.2}"));
+            }
+            m.on = p.on.unwrap_or(m.on);
+            m.speed = p.speed.unwrap_or(m.speed);
+            m.max_torque = p.max_torque.unwrap_or(m.max_torque);
+            set_motor(app, p.anchor, m);
+            let a = app.world.get_cloned::<Anchor>(p.anchor).ok_or_else(|| ApiError::internal("build.motor: pin vanished"))?;
+            Ok(anchor_json(&app.world, p.anchor, &a))
+        },
+    );
+    api.add(
+        "build.delete",
+        spec("build", "Remove a part (a whole rope), a pin or a screw / weld, with what hung on it")
+            .mutates()
+            .example(json!({"entity": "9v0"})),
+        |app, p: DeleteParams| {
+            alive(app, "build.delete", p.entity)?;
+            let w = &app.world;
+            if !(w.has::<Part>(p.entity) || w.has::<Anchor>(p.entity) || w.has::<Fastener>(p.entity)) {
+                return Err(ApiError::bad_state(format!("build.delete: {} is not a part, pin or fastener", p.entity))
+                    .hint("use entity.despawn for other entities"));
+            }
+            Ok(json!({"deleted": delete(app, p.entity)}))
+        },
+    );
+    api.add("build.state", spec("build", "Parts, anchor pins (with locks and motors) and fasteners, with layers and positions"), state);
+}
+
+/// Parts, tools and connectors. Needs the physics and assets plugins (the engine adds them).
+pub struct BuildPlugin;
+
+impl Plugin for BuildPlugin {
+    fn name(&self) -> &'static str {
+        "build"
+    }
+    fn build(&self, app: &mut App) {
+        app.world
+            .register::<Part>("A thing hands carry and connect: {kind, sockets}. build.spawn makes them; build.catalog lists kinds.")
+            .register::<Anchor>(
+                "A pin on a host body (or the world) in depth layer `layer`: parts landing on it lock (revolute); `motor` drives them.",
+            )
+            .register::<Fastener>("Marks a physics.Joint entity as screw | weld | link (rope). Fastened bodies change layer together.")
+            .register::<Kit>("Scene placeholder {kind, layer}: replaced by that catalog part on the first tick.");
+        app.add_system(Stage::Tick, "build.prepare", 180, prepare);
+        app.add_system(Stage::Tick, "build.follow", 520, follow);
+        // Collider files of cooked parts: requested up front, so a spawn never waits for one.
+        app.add_prefetch("build", |app| {
+            let Some(mut assets) = app.world.runtime_mut::<gv_assets::Assets>() else { return };
+            for k in CATALOG {
+                if let Some(stem) = k.cooked {
+                    let _ = assets.request(&format!("core:/colliders/{stem}.gvcol"), gv_assets::Priority::Critical);
+                }
+            }
+        });
+        register_api(app);
+    }
+}

@@ -269,8 +269,9 @@ with a hint.
 
 ## The start scene (mechanical showcase)
 
-`core:/scenes/sandbox.scene.json` is the game's start scene and the reference for what the
-renderer is meant to show. It is a working machine built from cooked SolidCraft part prefabs
+`core:/scenes/sandbox.scene.json` is the `core` package's start scene and the reference for what
+the renderer is meant to show (the game binary boots the workshop instead; pass
+`--scene=core:/scenes/sandbox.scene.json` to see this one). It is a working machine built from cooked SolidCraft part prefabs
 (physics and verification: [physics.md "Showcase"](physics.md#showcase)).
 
 ![Showcase: brass z12 pinion driving a z32 gear, crank, beam con-rod and copper slider on an aluminium frame; loose parts on a wooden bench](../img/showcase_overview.png)
@@ -292,8 +293,9 @@ renderer is meant to show. It is a working machine built from cooked SolidCraft 
   `render.settings {"backdrop_z": -0.04, "grid_spacing": 0.05}` at startup. With the default
   backdrop, 0.6 m behind the parts, the shadows of 5 cm parts land far off-screen.
 - **How the images were made:**
-  - The overview is `cargo run -p gravivarg -- --mode=headless --ticks=600 --audio=off
-    --screenshot=docs/img/showcase_overview.png` (1280×720).
+  - The overview is `cargo run -p gravivarg -- --scene=core:/scenes/sandbox.scene.json
+    --mode=headless --ticks=600 --audio=off --screenshot=docs/img/showcase_overview.png`
+    (1280×720).
   - The close-up is the same scene at tick 330 with the camera at [0.06, 0.2, 0.25] looking at
     [0.012, 0.12, 0]. It was rendered from a copy of the scene in a throwaway package:
     `--packages=packages,<dir> --scene=<pkg>:/scenes/<copy>.scene.json`.

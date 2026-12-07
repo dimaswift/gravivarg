@@ -10,8 +10,10 @@ gv_engine is the composition root. It:
 - owns **deterministic input**: `input.State`, record and replay, and agent input injection;
 - provides the `engine.*` API.
 
-`apps/gravivarg` is the game binary. For now it runs a small deterministic sandbox. `web/` holds
-the page shell and the headless-Chrome smoke test for the wasm build.
+`apps/gravivarg` is the game binary: the workshop ([workshop.md](workshop.md): depth layers,
+ghost hands, building tools; it boots `core:/scenes/workshop.scene.json` unless `--scene=` is
+given) plus the `sandbox` plugin of the showcase scene. `web/` holds the page shell and the
+headless-Chrome smoke test for the wasm build.
 
 ```rust
 pub fn build_app(cfg: &EngineConfig) -> App;                 // Assets, Persist, Input, Physics, Script, Audio, Render, Engine; then seed
@@ -288,11 +290,12 @@ or buttons add `similar` suggestions. Recording is capped at 32 768 ticks, about
 | PostRestore | 0 | `engine.restore_before_boot` |
 | Frame | -10 | `engine.physics_overlay`: while `render.debug {"physics": true}` is on, asks `physics.debug_shapes` (read-only) and puts the outlines in gv_render's `OverlayLines` before `render.extract` (0); empties it when off (`debug_overlay.rs`). The engine calls `run_stage(Frame)` during loading and in fast batches too. |
 
-The sandbox adds these:
+The game adds `build.prepare` (Tick 180), `hand.update` (Tick 200) and `build.follow`
+(Tick 520), see [workshop.md](workshop.md#systems). The sandbox adds these:
 
 | Stage | Order | System |
 |---|---|---|
-| Startup | 0 | `sandbox.setup`: spinner, player with an `audio.Emitter`, ears with an `audio.Listener`, and the banner |
+| Startup | 0 | `sandbox.setup`: render settings for a centimetre-scale bench, the banner, and (showcase scene only) the player marker with an `audio.Emitter` |
 | Tick | 200 | `sandbox.player`: moves the player with the arrow keys or WASD; sends a `bump` signal on the tick the edge is reached and a `jump` signal on space |
 | Tick | 210 | `sandbox.spin`: rotates the spinner, wrapping the angle without `fmod` |
 
@@ -352,9 +355,10 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
     frames of 1/2/4/5 ticks, snapshots restored into fresh engines (before and after content
     boot), and asynchronous IO; plus the `[scripts] main` mod's `on_load` at tick 0 and a
     corrupt collider that opens the gate with collider status `error`. Natively and under node.
-- **Sandbox:** `gravivarg --mode=nogpu --ticks=600 --print-hash` gives
-  `{"tick":600,"hash":"558f511d71a8196d"}` natively, under node, and in Chrome (packages
-  fetched over HTTP). 1200 ticks and the showcase's physical checks: physics.md "Showcase".
+- **Game:** `gravivarg --mode=nogpu --ticks=600 --print-hash` (the workshop scene) gives
+  `{"tick":600,"hash":"4a7e12ff1b713247"}` natively, under node, and in Chrome (packages
+  fetched over HTTP); with `--scene=core:/scenes/sandbox.scene.json` (the showcase) it gives
+  `558f511d71a8196d`. 1200 ticks and the showcase's physical checks: physics.md "Showcase".
 
 ## Web shell (`web/`)
 
@@ -413,7 +417,7 @@ that cooked meshes load over HTTP and render with WebGL2. `cargo xtask web` does
 cargo xtask web                                                          # build + dist/web
 node web/smoke.mjs                                                       # windowed: start scene loaded
 node web/smoke.mjs --scene=web/smoke/parts.scene.json                    # cooked parts (screenshot)
-node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"558f511d71a8196d"'
+node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"4a7e12ff1b713247"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
 node web/smoke.mjs --regress                                             # DPR change, save after reload

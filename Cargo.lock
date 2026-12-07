@@ -500,11 +500,14 @@ dependencies = [
 name = "gravivarg"
 version = "0.1.0"
 dependencies = [
+ "gv_assets",
  "gv_audio",
  "gv_core",
  "gv_engine",
+ "gv_physics",
  "gv_platform",
  "gv_render",
+ "libm",
  "log",
  "memchr",
  "schemars",

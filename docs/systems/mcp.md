@@ -330,9 +330,13 @@ and postcard code runs there (agent-friction #11, #18, #19).
     delete on disk (`GV_DATA_DIR` in a temp dir), log.mark + `logs` cursor, perf.stats,
     structured errors, atomic batch rollback, a headless screenshot (the PNG is decoded: size,
     not one colour, the spawned ball drawn at the pixel `render.project` reports), and that
-    nogpu, headless and node reach the same state hashes after the same calls. It prints the
-    latency figures below and writes them to `target/engine-e2e-metrics.json`. It never names
-    scene entities: they are discovered, and its own bodies are called `agent_*`. By hand:
+    nogpu, headless and node reach the same state hashes after the same calls. Those calls end
+    with a workshop session ([workshop.md](workshop.md)): two players' hands each pick up a
+    gear, carry it and snap it onto a motor pin and an anchor pin, and the train turns at the
+    12:20 ratio, all through `hand.*` on a bench the session spawns 3 m away from the scene. It
+    prints the latency figures below and writes them to `target/engine-e2e-metrics.json`. It
+    never names scene entities: they are discovered, and its own bodies are called `agent_*`.
+    By hand:
     `python3 tools/agent/engine_e2e.py --gv-mcp target/debug/gv-mcp [--engine-bin
     target/debug/gravivarg] [--node-js …/gravivarg.js] [--no-headless] [--no-node]`.
   - `mcp_e2e.py`, the echo engine session (bridge mechanics), with 19 checks. It uses the

@@ -12,7 +12,8 @@ Without --engine-bin, engine_launch runs `cargo run -p gravivarg` (what an agent
 gets); without --node-js, the node launch builds the wasm engine itself (slow when cold).
 
 Nothing here depends on the scene content in packages/: scene entities are discovered through
-world.query, and the session spawns its own bodies (names start with "agent_").
+world.query, and the session spawns its own bodies (names start with "agent_") and builds on its
+own bench, away from the scene.
 
 Covers: initialize + instructions, engine_launch nogpu/headless/node, discover (summary, a group,
 unknown names), world.stats/query, entity.get on a scene entity, entity.spawn of physics bodies,
@@ -20,8 +21,9 @@ sim.pause/step/step_until, snapshot save -> mutate -> diff -> load (hash restore
 determinism), physics.* queries, Lua (script.eval + gv.call, control-only refusal, runtime error),
 save.* round trip on disk, log.mark + logs cursor, perf.stats, structured errors with hints,
 atomic batch rollback, render.screenshot in headless mode (PNG decoded: right size, not one colour,
-the spawned ball drawn where render.project says), native == headless == wasm (node) state hashes
-after the same calls, MCP latency, engine_stop + clean shutdown. Python stdlib only.
+the spawned ball drawn where render.project says), the game's hands and building tools (two
+players mount a motor-driven gear train through hand.*), native == headless == wasm (node) state
+hashes after the same calls, MCP latency, engine_stop + clean shutdown. Python stdlib only.
 """
 import argparse
 import json
@@ -157,7 +159,127 @@ def parity_sequence(m, eid):
     lua = m.call("call", engine=eid, method="script.eval", params={"code": LUA_BOX})
     h2 = m.call("step", engine=eid, ticks=90, hash=True)
     assert h2["tick"] == h1["tick"] + 90, (h1, h2)
-    return {"ground": ground, "ball": ball, "box": lua["result"], "tick": h2["tick"], "hashes": [h1["hash"], h2["hash"]]}
+    shop = workshop_sequence(m, eid)
+    return {"ground": ground, "ball": ball, "box": lua["result"], "tick": shop["tick"],
+            "hashes": [h1["hash"], h2["hash"]] + shop["hashes"], "speeds": shop["speeds"]}
+
+
+# The game's own layer: two players' hands (apps/gravivarg, docs/systems/workshop.md) build a
+# motor-driven gear train on a bench of their own, 3 m away from whatever the start scene shows.
+SHOP = (3.0, 1.0)  # bench top centre, metres
+HAND_RADIUS = 0.006
+
+
+def workshop_sequence(m, eid):
+    """Hands and building tools on any engine; every player input goes through hand.* (the
+    deterministic input path). Returns the state hashes along the way."""
+    def call(method, **params):
+        return m.call("call", engine=eid, method=method, params=params)
+
+    def run(ticks, hash=False):
+        return m.call("step", engine=eid, ticks=ticks, hash=hash)
+
+    def hand(p):
+        return call("hand.state", player=p)["hands"][0]
+
+    def part(e):
+        return next(x for x in call("build.state")["parts"] if x["entity"] == e)
+
+    def go(p, to, ticks):
+        call("hand.move", player=p, to=to)
+        run(ticks)
+
+    def clear_above(e, layer):
+        """Lowest height at which a hand over the part's origin is clear of it (query_circle)."""
+        x, y0 = part(e)["pos"]
+        y = y0 + 0.03
+        while y > y0 - 0.03:
+            q = call("physics.query_circle", center=[x, y - 0.0005], radius=HAND_RADIUS + 0.0005, depth_layer=layer)
+            if any(h["entity"] == e for h in q["hits"]):
+                return x, y
+            y -= 0.0005
+        raise AssertionError(f"nothing of {e} under x = {x}")
+
+    def pick(p, e, layer):
+        """Player p's ghost hops to the layer, comes down over the part and grips it."""
+        go(p, [SHOP[0], SHOP[1] + 0.2], 1)  # the first input makes the hand
+        for _ in range(8):
+            now = hand(p)["layer"]
+            if now == layer:
+                break
+            call("hand.hop", player=p, delta=1 if layer > now else -1)
+            run(1)
+        x, y = clear_above(e, layer)
+        go(p, [x, y + 0.02], 1)
+        call("hand.materialize", player=p)
+        run(2)
+        assert hand(p)["solid"] is True, hand(p)
+        go(p, [x, y], 30)
+        call("hand.grab", player=p)
+        run(1)
+        assert hand(p)["grip"]["target"] == e, hand(p)
+
+    def carry(p, e, target):
+        """Like a player watching the part: move the cursor by what is still missing."""
+        for _ in range(16):
+            c, at = hand(p)["cursor"], part(e)["pos"]
+            go(p, [c[0] + target[0] - at[0], c[1] + target[1] - at[1]], 30)
+            at = part(e)["pos"]
+            if (at[0] - target[0]) ** 2 + (at[1] - target[1]) ** 2 < 0.0003 ** 2:
+                return
+        raise AssertionError(f"{e} did not reach {target}: {part(e)}")
+
+    def mount(p, e):
+        """Snap the held part one layer down onto the pin under it (retried while teeth block)."""
+        for _ in range(240):
+            call("hand.snap", player=p, delta=-1)
+            run(1)
+            note = hand(p)["note"]
+            if part(e)["layer"] == 0:
+                assert "locked 1" in note, note
+                return
+            assert note.startswith("snap: blocked by"), note
+        raise AssertionError(f"{e} never fitted: {hand(p)}")
+
+    x0, y0 = SHOP
+    call("entity.spawn", name="agent_bench", components={
+        "core.Transform2D": {"pos": [x0, y0 - 0.01]}, "physics.RigidBody": {"kind": "fixed"},
+        "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.3, 0.01]}}, "friction": 0.8}})
+    # A motor pin and a plain pin on the bare board, a z12 and a z20 apart: 2 mm * (12 + 20) / 2.
+    drive, driven = [x0 - 0.02, y0 + 0.12], [x0 + 0.012, y0 + 0.12]
+    pins = []
+    for kind, at in (("motor", drive), ("anchor", driven)):
+        item = call("build.spawn", kind=kind, pos=at, layer=0)["entity"]
+        used = call("build.use", item=item)
+        assert used["made"] == kind and used["consumed"] is True, used
+        pins.append(used["entity"])
+    pinion = call("build.spawn", kind="gear_12", pos=[x0 - 0.1, y0 + 0.02], layer=1)["entity"]
+    gear = call("build.spawn", kind="gear_20", pos=[x0 + 0.1, y0 + 0.03], layer=1)["entity"]
+    run(40)
+    # Both players hold a gear at once; a gear on layer 1 passes over the pins of layer 0.
+    pick(1, pinion, 1)
+    pick(2, gear, 1)
+    carry(1, pinion, drive)
+    h1 = run(1, hash=True)
+    mount(1, pinion)
+    call("hand.materialize", player=1, on=False)
+    carry(2, gear, driven)
+    mount(2, gear)
+    call("hand.materialize", player=2, on=False)
+    run(120)
+    anchors = [a for a in call("build.state")["anchors"] if a["entity"] in pins]
+    assert len(anchors) == 2 and all(a["lock"] is not None and a["layer"] == 0 for a in anchors), anchors
+    # The motor turns the pinion; the gear follows at 12/20 of its speed, the other way.
+    wp = wg = 0.0
+    for _ in range(60):
+        run(1)
+        wp += call("physics.body", entity=pinion)["angvel"] / 60.0
+        wg += call("physics.body", entity=gear)["angvel"] / 60.0
+    assert abs(wp - 3.0) < 0.3 and abs(wg + wp * 12.0 / 20.0) < 0.03, (wp, wg)
+    call("hand.leave", player=2)
+    h2 = run(30, hash=True)
+    assert [h["player"] for h in call("hand.state")["hands"]] == [1], "player 2 left with its hand"
+    return {"tick": h2["tick"], "hashes": [h1["hash"], h2["hash"]], "speeds": [round(wp, 4), round(wg, 4)]}
 
 
 def launch(m, mode, a, **kw):

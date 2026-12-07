@@ -31,7 +31,7 @@ fn booted() -> Engine {
         .collect();
     let cfg = EngineConfig::from_args_and_env(&args, &|_| None).unwrap();
     let mut e = Engine::new(cfg, |app| {
-        app.add_plugin(gravivarg::sandbox::SandboxPlugin { mode: "test" });
+        app.add_plugin(gravivarg::sandbox::SandboxPlugin { mode: "test", marker: true });
     });
     for _ in 0..500 {
         assert_eq!(e.frame(DT), Step::Continue);

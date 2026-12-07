@@ -237,7 +237,7 @@ fn repo_packages_core_and_test_mod() {
     assert_eq!(info["resolution"]["canonical"], "test_mod:/prefabs/long_pair.prefab.json", "explicit override");
     let scenes = app.call("scene.list", json!({})).unwrap();
     let names: Vec<&str> = scenes["scenes"].as_array().unwrap().iter().map(|s| s["path"].as_str().unwrap()).collect();
-    assert_eq!(names, ["/scenes/mod_demo.scene.json", "/scenes/sandbox.scene.json"]);
+    assert_eq!(names, ["/scenes/mod_demo.scene.json", "/scenes/sandbox.scene.json", "/scenes/workshop.scene.json"]);
     assert!(app.call("assets.stats", json!({})).unwrap()["packages_loaded"] == 2);
 }
 

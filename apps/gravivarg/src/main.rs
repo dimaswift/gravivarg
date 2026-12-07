@@ -1,8 +1,7 @@
 //! gravivarg — the game executable. Native: `cargo run -p gravivarg -- [--mode=windowed|headless|nogpu]
 //! [--ticks=N] [--print-hash] ...` (`--help` lists everything). Web: the same binary built for
 //! wasm32-unknown-emscripten, served with web/index.html; URL params become arguments.
-use gravivarg::sandbox;
-
+//! It boots the workshop (`gravivarg::START_SCENE`) unless `--scene=` says otherwise.
 fn main() {
     // Node (wasm): GV_* from process.env (GV_CONTROL_TOKEN, GV_DATA_DIR, GV_SEED…), as natively.
     gv_platform::web::import_node_env();
@@ -18,9 +17,11 @@ fn main() {
             std::process::exit(gv_engine::exit::CONFIG);
         }
     };
-    let mode = cfg.mode.name();
+    let mut cfg = cfg;
+    gravivarg::configure(&mut cfg);
+    let (mode, scene) = (cfg.mode.name(), cfg.scene.clone());
     let code = gv_engine::run(cfg, move |app| {
-        app.add_plugin(sandbox::SandboxPlugin { mode });
+        gravivarg::add_plugins_for(app, mode, scene.as_deref());
     });
     if code != 0 {
         std::process::exit(code);

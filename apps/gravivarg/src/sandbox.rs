@@ -1,5 +1,6 @@
-//! Game-side additions to the start scene (`core:/scenes/sandbox.scene.json`, the mechanical
-//! showcase: gear train, slider-crank, loose parts, camera, lights, listener, motor script).
+//! Game-side additions to the showcase scene (`core:/scenes/sandbox.scene.json`, the `core`
+//! package's start scene: gear train, slider-crank, loose parts, camera, lights, listener, motor
+//! script). The game itself boots the workshop (`crate::START_SCENE`).
 //! The scene is data; this plugin only adds what data cannot express yet:
 //! - a player marker moved by the arrow keys / WASD (via the deterministic `input.State`) in
 //!   front of the machine, which clanks when it reaches the edge of its area (input demo);
@@ -40,11 +41,14 @@ impl Component for Player {
 pub struct SandboxPlugin {
     /// Shown in the banner (run mode).
     pub mode: &'static str,
+    /// Spawn the showcase's player marker at startup (not in the workshop, where every player
+    /// has a hand instead).
+    pub marker: bool,
 }
 
 /// Startup (before the start scene loads): the player marker and render settings. The scene
 /// brings the machine, camera, lights and the `audio.Listener`.
-fn setup(app: &mut App) {
+fn setup(app: &mut App, marker: bool) {
     if app.api.info("render.settings").is_some() {
         // The parts are centimetres: keep the backdrop (and the shadows on it) 4 cm behind the
         // frame plate instead of 60 cm, with a 5 cm grid. Runtime settings: not simulation state.
@@ -52,8 +56,8 @@ fn setup(app: &mut App) {
             log::warn!(target: "sandbox", "render.settings: {e}");
         }
     }
-    if !app.world.find_by_name("player").is_empty() {
-        return; // a scene already provided one
+    if !marker || !app.world.find_by_name("player").is_empty() {
+        return; // not the showcase, or a scene already provided one
     }
     // A small red marker in front of the machine (z = 3 cm), 12 cm/s, in a 44 x 40 cm area.
     let p = app.world.spawn_named("player");
@@ -131,9 +135,9 @@ impl Plugin for SandboxPlugin {
         app.world
             .register::<Spinner>("Rotates the entity at `speed` rad/s (sandbox).")
             .register::<Player>("Moved by arrow keys / WASD within `bounds`; signals `bump` at edges and `jump` on space (sandbox).");
-        let mode = self.mode;
+        let (mode, marker) = (self.mode, self.marker);
         app.add_system(Stage::Startup, "sandbox.setup", 0, move |app| {
-            setup(app);
+            setup(app, marker);
             let banner = format!(
                 "gravivarg {} — sandbox ({mode}, {}): {} API methods, {} entities, plugins {:?}",
                 gv_core::ENGINE_VERSION,

@@ -11,12 +11,16 @@ build = "build.rs"
 gv_core.workspace = true
 gv_engine.workspace = true
 gv_audio.workspace = true
+gv_assets.workspace = true
+gv_physics.workspace = true
 gv_render.workspace = true
 gv_platform.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
+# Deterministic sin/cos for part-local points (the platform libm differs between native and wasm).
+libm = "0.2.16"
 # Feature unification (docs/agent-friction.md #14): `cargo build -p gravivarg -p gv-mcp` resolves
 # the features of shared dependencies over both trees, `cargo run -p gravivarg` (what gv-mcp's
 # engine_launch runs) over this one alone. Each difference rebuilt the whole engine (serde, syn

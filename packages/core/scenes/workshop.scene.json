@@ -1,0 +1,480 @@
+{
+  "format": "gv-scene/1",
+  "doc": "Workshop (start scene): an empty bench between two side boards, in front of a pegboard. The bench, the boards and the unseen ceiling have no physics.DepthLayer, so they are on every depth layer. A starter kit lies on layer 0: gears, rods, a crank, a wheel, a rope and the tools (anchors, a motor, screws, a welder). Players build with ghost hands (docs/systems/workshop.md): right button = materialize, left = grab, Q/E = hop a layer, Z/X = snap the held part a layer, F = use, R/T = turn, Delete = delete, 1..0 B M N = spawn.",
+  "resources": {
+    "physics.Settings": {
+      "length_unit": 0.05,
+      "num_solver_iterations": 8
+    }
+  },
+  "entities": [
+    {
+      "name": "bench",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.0,
+            -0.01
+          ]
+        },
+        "physics.RigidBody": {
+          "kind": "fixed"
+        },
+        "physics.Collider": {
+          "shape": {
+            "cuboid": {
+              "half_extents": [
+                0.27,
+                0.01
+              ]
+            }
+          },
+          "friction": 0.8
+        },
+        "render.Visual": {
+          "mesh": "builtin:/prim/box?w=0.54&h=0.02&d=0.14&bevel=0.002",
+          "material": "pm/wood",
+          "z": 0.03
+        }
+      }
+    },
+    {
+      "name": "board_left",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            -0.26,
+            0.15
+          ]
+        },
+        "physics.RigidBody": {
+          "kind": "fixed"
+        },
+        "physics.Collider": {
+          "shape": {
+            "cuboid": {
+              "half_extents": [
+                0.01,
+                0.15
+              ]
+            }
+          },
+          "friction": 0.6
+        },
+        "render.Visual": {
+          "mesh": "builtin:/prim/box?w=0.02&h=0.3&d=0.14&bevel=0.002",
+          "material": "pm/wood",
+          "z": 0.03
+        }
+      }
+    },
+    {
+      "name": "board_right",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.26,
+            0.15
+          ]
+        },
+        "physics.RigidBody": {
+          "kind": "fixed"
+        },
+        "physics.Collider": {
+          "shape": {
+            "cuboid": {
+              "half_extents": [
+                0.01,
+                0.15
+              ]
+            }
+          },
+          "friction": 0.6
+        },
+        "render.Visual": {
+          "mesh": "builtin:/prim/box?w=0.02&h=0.3&d=0.14&bevel=0.002",
+          "material": "pm/wood",
+          "z": 0.03
+        }
+      }
+    },
+    {
+      "name": "ceiling",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.0,
+            0.31
+          ]
+        },
+        "physics.RigidBody": {
+          "kind": "fixed"
+        },
+        "physics.Collider": {
+          "shape": {
+            "cuboid": {
+              "half_extents": [
+                0.27,
+                0.01
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "pegboard",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.0,
+            0.0
+          ]
+        },
+        "render.Visual": {
+          "mesh": "builtin:/prim/plate?w=0.5&h=0.3&t=0.004&holes=24x14&hole_r=0.003",
+          "material": "pm/aluminium",
+          "offset": [
+            0.0,
+            0.15
+          ],
+          "z": -0.008
+        }
+      }
+    },
+    {
+      "name": "gear_32",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            -0.19,
+            0.036
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "gear_32",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "gear_20",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            -0.12,
+            0.024
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "gear_20",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "gear_12",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            -0.07,
+            0.016
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "gear_12",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "gear_20b",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            -0.03,
+            0.024
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "gear_20",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "rod_11",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.06,
+            0.006
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "rod_11",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "rod_7",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.06,
+            0.018
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "rod_7",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "rod_5",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.06,
+            0.03
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "rod_5",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "crank",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.02,
+            0.042
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "crank",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "wheel",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.15,
+            0.021
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "wheel",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "rope",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.06,
+            0.06
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "rope",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "motor",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.19,
+            0.007
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "motor",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "anchor_a",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.21,
+            0.005
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "anchor",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "anchor_b",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.225,
+            0.005
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "anchor",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "screw_a",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.2,
+            0.02
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "screw",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "screw_b",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.21,
+            0.02
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "screw",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "welder",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.235,
+            0.02
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "welder",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "camera",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.0,
+            0.12
+          ]
+        },
+        "render.Camera": {
+          "projection": {
+            "perspective": {
+              "fov_y": 0.6
+            }
+          },
+          "position": [
+            0.0,
+            0.17,
+            0.52
+          ],
+          "target": [
+            0.0,
+            0.125,
+            0.0
+          ]
+        },
+        "audio.Listener": {
+          "range": 5.0,
+          "inner": 1.0,
+          "pan_width": 0.5
+        }
+      }
+    },
+    {
+      "name": "key_light",
+      "components": {
+        "render.Light": {
+          "kind": {
+            "directional": {
+              "dir": [
+                0.42,
+                -0.62,
+                -0.66
+              ]
+            }
+          },
+          "color": [
+            1.0,
+            0.95,
+            0.88
+          ],
+          "intensity": 3.2,
+          "cast_shadows": true
+        }
+      }
+    },
+    {
+      "name": "fill_light",
+      "components": {
+        "render.Light": {
+          "kind": {
+            "directional": {
+              "dir": [
+                -0.75,
+                -0.2,
+                -0.62
+              ]
+            }
+          },
+          "color": [
+            0.72,
+            0.82,
+            1.0
+          ],
+          "intensity": 0.9
+        }
+      }
+    }
+  ]
+}

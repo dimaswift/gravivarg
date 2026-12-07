@@ -383,7 +383,8 @@ impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity with
 
 ## Showcase
 
-The start scene `core:/scenes/sandbox.scene.json` is a working machine made of cooked SolidCraft
+The `core` package's start scene `core:/scenes/sandbox.scene.json` (the game binary boots the
+workshop instead, see [workshop.md](workshop.md)) is a working machine made of cooked SolidCraft
 part prefabs (`core:/prefabs/parts/*`, see cooking.md) and joints. Screenshots are in
 [render.md](render.md#the-start-scene-mechanical-showcase). Lengths below are in mm, with world
 y up.
@@ -444,12 +445,14 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 - **Axle drift:** below 0.08 mm, peaking at the reversals.
 - **Slider:** between x 20.2 and 100 mm.
 
-**Game hashes.** These are nogpu runs of the start scene with the sandbox plugin and no input:
+**Game hashes.** These are nogpu runs of the game binary with no input, natively
+(`cargo run -p gravivarg -- ARGS`) and as wasm under node
+(`node target/wasm32-unknown-emscripten/web-dev/gravivarg.js ARGS`), which agree:
 
-| command | `--ticks=600` | `--ticks=1200` |
+| ARGS | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
-| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `558f511d71a8196d` | `55a6410fa2b081d7` |
-| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `558f511d71a8196d` | `55a6410fa2b081d7` |
+| `--scene=core:/scenes/sandbox.scene.json --mode=nogpu --ticks=N --print-hash` (this showcase) | `558f511d71a8196d` | `55a6410fa2b081d7` |
+| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `4a7e12ff1b713247` | `33d7a43c2089ecba` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change. They
 are recorded here, not asserted by a test; the engine e2e goldens use no packages.
@@ -539,6 +542,14 @@ compact import, every error with a hint.
   the restore `notes` (`snapshot.load`/`snapshot.import` replies, `save.load`'s LoadReport), in
   `physics.stats.rebuild` and as log warnings.
 - `max_force` cannot be reset to "unlimited" through `physics.joint_motor` (write the component).
+- CCD and joints: rapier's CCD sweep ignores `contacts_enabled: false`, so a `ccd: true` body is
+  stopped by a body it is jointed to when it moves into it fast (the other body is taken at its
+  end-of-step pose). Do not make a body a bullet while it carries another one through a joint
+  (the workshop hand is a bullet only while it holds nothing; agent-friction.md #20).
+- `physics.body`'s collider `aabb` is loose for rotated compound shapes (the AABB of the rotated
+  local AABB). Use `physics.query_circle` or `physics.raycast` for exact extents.
+- A chain of revolute joints is not a rope: it stretches under loads much heavier than its links
+  (solver under-convergence, not joint softness; more iterations help little).
 
 ## Integration (other subsystems)
 
