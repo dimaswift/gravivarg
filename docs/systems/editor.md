@@ -7,12 +7,14 @@ API by an agent:
 
 - **Hand mode**: the simulation runs; the ghost hands build ([workshop.md](workshop.md)).
 - **Stasis mode**: the simulation is stopped; any part can be picked and moved freely, checked
-  only against other parts' bounding boxes (or shapes, or nothing).
+  only against other parts' bounding boxes (or shapes, or nothing), and connected with the
+  **tools**: Axle, Motor, Fix, Rope. Edits can be undone.
 - **Start / Pause / Reset / Step / Speed**, and **projects** (create, save, open, rename,
   delete).
 
-`apps/gravivarg/src/editor.rs` (`editor` plugin) and `apps/gravivarg/src/project.rs`
-(`project` plugin). The editor is host code: its own state (selection, checkpoint, settings) is
+`apps/gravivarg/src/editor.rs` (`editor` plugin), `apps/gravivarg/src/tools.rs` (the tools) and
+`apps/gravivarg/src/project.rs` (`project` plugin). The editor is host code: its own state
+(selection, tool, checkpoint, undo history, settings) is
 never saved or hashed; it changes the world only by editing components between ticks, like an
 agent's `entity.set`, so everything it does is deterministic simulation state afterwards.
 
@@ -33,8 +35,10 @@ simulation state, so state hashes and goldens are unchanged by the editor. `--pa
 ## Moving things (stasis)
 
 **What moves together** (`rigid_set`): a part with everything joined to it — bodies fastened by
-screws, welds and rope links, pins on those bodies and the parts locked on them, the pins a part
-is locked on, and hands gripping any of it. Picking a pin moves the part it holds (or its host).
+screws, welds and rope links, parts tied together by a rope (`build.rope`), pins on those bodies
+and the parts locked on them, the pins a part is locked on, and hands gripping any of it. A rope
+tied to the bench or to a point of the board does not hold a part back: the part moves alone and
+the rope pays out what the move needs (moved closer, it keeps its length and hangs slack). Picking a pin moves the part it holds (or its host).
 A pin fixed to the board moves with the part locked on it (its board position is updated, so the
 joint is where it was made when the simulation runs). Something joined to a fixed body (the
 bench) cannot move: BAD_STATE names it.
@@ -75,6 +79,52 @@ their bodies, and the physics world is synced.
 - `editor.layer {entity?, delta: ±1}`: the part and what moves with it, one layer back or
   forward (`build.shift`; refused with `blocked_by` when the layer is taken there).
 
+## Tools
+
+What a click on the scene does in stasis (`editor.tool {tool}`, the toolbar, the Tools menu, a
+key). Each tool makes what the matching `build.*` call makes ([workshop.md](workshop.md#building-by-pointing-axles-motors-fixings-ropes)),
+at the point under the pointer on the plane of the topmost part there.
+
+| Tool | Key | A click |
+|---|---|---|
+| Select | V | picks and drags (below) |
+| Axle | A | on a part: it turns on an axle there (through its hub or the nearest hole), on what is right behind it or on the board (`build.axle`); on a motor: it becomes a free axle |
+| Motor | M | the same, with a motor (0.2 N·m) that is **parked**: it holds the part still until it is run (`<` / `>` in the Motors panel or the inspector); on a motor that is there it keeps its speed and direction |
+| Fix | F | where a part lies over another, a screw (put where it goes through both when the click is just off the edge of the one behind); where it touches one, a weld (`build.fix`). Not on two parts that turn on each other: delete the axle first, or park its motor |
+| Rope | C | the first click is where it starts (on a drum: the drum's middle, it winds there); Shift+click adds a point it runs over; a click ends it (`build.rope`, taut) |
+
+- While a tool is on, the overlay shows what it would act on: the part under the pointer
+  (green outline; round for wheels, marbles and drums), where the axle, fixing or rope point goes
+  (a ring, snapped to the hub or the hole), a label, and the rope being laid up to the pointer,
+  with each point it runs over drawn on its part's layer. A selected rope is outlined as it is
+  drawn (from the rim of its drum). The status line says how to use it.
+- The status line's note (what the last edit did or why it was refused) goes once the
+  simulation has run 180 ticks past it (`NOTE_TICKS`; 3 s); in stasis it stays.
+- After a click the editor selects what it made (the part on a new axle, the screw or weld, the
+  rope), so the inspector shows its controls at once; the tool stays on for the next click.
+- A refused click changes nothing and the status line says why ("nothing there", "it is fixed
+  to 9v0 (screw or weld 12v0): it could not turn"...).
+- Escape or a right click drops the rope being laid; with none, it goes back to Select; then it
+  deselects.
+- Agents can click too: `editor.tool {tool?, click: [sx, sy], shift}` (normalized screen
+  position), or `editor.tool {tool?, at: [x, y], layer, shift}`: a click where that world point
+  of that layer's plane is drawn, landing on whatever is drawn there nearest the camera, as the
+  mouse's would. The reply says where it `clicked` (screen). `editor.pick {screen}` says what a
+  click there would hit, the world point (`at`) and, with a tool on, what the tool would do
+  there (`aim`); `editor.pick {pos, layer}` says what is at a world point and where it is on
+  screen. Or call the `build.*` methods with world points.
+
+## Undo and redo (stasis)
+
+`editor.undo` / `editor.redo` (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z or Ctrl+Y, the toolbar, the Edit
+menu) go back and forth over edits made in stasis: moves, spawns, deletes, layers, tools, motor
+and rope settings, API calls. The editor looks at the world every 6 frames in stasis
+(`HISTORY_EVERY`, and at once before an undo or a Start) and keeps the world as it was before each
+change it sees: a drag is one edit. 64 are kept (`HISTORY_MAX`). Starting remembers the world as
+it was, so an undo after a run goes back to it, as Reset does. A new edit drops what could be
+redone; opening or starting a project clears the history. Undo is refused while the simulation
+runs. The history is snapshots in memory: host state, never saved.
+
 ## Mouse and keys
 
 In stasis the editor **claims the scene** (`gv_engine::ui_input::claim_scene`): presses on the
@@ -83,15 +133,18 @@ Windows of the UI keep their own clicks.
 
 | Input | Stasis | Hand mode |
 |---|---|---|
-| Left press | select the topmost part or pin under the pointer (nearest layer first) and drag it on its layer's plane; nothing there: deselect | the hand grabs |
+| Left press | Select: the topmost pin, rope or part under the pointer (nearest layer first), and drag it on its layer's plane (a rope is not dragged); nothing there: deselect. Another tool: use it there (Shift: a point a rope runs over) | the hand grabs |
+| Right press | drop the rope being laid, else back to Select | the hand materializes |
+| V / A / M / F / C | tools: select, axle, motor, fix, rope | — (M spawns a motor item) |
+| Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl+Y | undo, redo | — |
 | Wheel, R / T | turn the selection 15° (sliding) | the hand turns |
 | Q / E | selection one layer back / forward | the hand hops |
 | D | duplicate | — |
 | Delete, Backspace | delete the selection | the hand deletes what it holds |
-| Escape | deselect | — |
+| Escape | drop the rope being laid, else back to Select, else deselect | — |
 | Space | start | pause |
 
-Keys with Ctrl or Cmd are left alone.
+Other keys with Ctrl or Cmd are left alone.
 
 ## Projects
 
@@ -114,13 +167,15 @@ Saves live in `.gravivarg/saves/` natively (or `$GV_DATA_DIR`), IndexedDB on the
 
 | Method | Flags | What |
 |---|---|---|
-| `editor.state {viewport?}` | host | Mode, paused, tick, time, timescale, the selection (kind, what, layer, pos, rot, deg, joined count; pins: host, locked, motor), checkpoint, check, spawn layer, note, blocked_by, dragging, pointer; with `viewport: [w, h]` (points) the overlay shapes |
+| `editor.state {viewport?}` | host | Mode, paused, tick, time, timescale, the selection (kind, what, layer, pos, rot, deg, joined count; `axles` `[{pin, part, host, pos, motor}]` for a part or pin, `fixed` `[{entity, kind, to}]` and `ropes` for a part, `ties`, `length`, `hang`, `drum` for a rope), checkpoint, check, spawn layer, note, blocked_by, dragging, pointer, `tool`, `tool_help`, `rope` (points laid), `hover` `{part, pin, layer, at, snap}`, `undo` / `redo` counts, `scale`; with `viewport: [w, h]` (points) the overlay shapes |
 | `editor.start` / `editor.pause` / `editor.reset` | mutates, no_rollback, control_only | Modes (above) |
 | `editor.select {entity \| null}` | mutates, no_rollback, host | Select a part, pin, screw or weld (or nothing) |
-| `editor.pick {pos, layer} \| {screen}` | host | What is under a world point on a layer, or under a normalized screen point (topmost) |
+| `editor.pick {pos, layer} \| {screen}` | host | What is under a world point on a layer (`{hit, screen}`), or under a normalized screen point, topmost (`{hit, at: {pos, layer}, tool, aim}`) |
 | `editor.move {entity?, to? \| by?, rot? \| turn?, check?, slide}` | mutates, control_only | Move (stasis only); default entity: the selection |
 | `editor.layer`, `editor.spawn`, `editor.duplicate`, `editor.delete` | mutates, control_only | Above |
 | `editor.settings {check?, layer?}` | mutates, no_rollback, host | The default check and the spawn layer |
+| `editor.tool {tool?, click? \| at? + layer?, shift}` | mutates, no_rollback, host | Read or pick the tool; `click: [sx, sy]` clicks with it at a normalized screen position, `at` + `layer` where that world point is drawn (stasis) → `{tool, how, rope, note, selected, clicked}` |
+| `editor.undo` / `editor.redo` | mutates, no_rollback, control_only | Undo and redo (above) |
 | `project.*` | see above | Projects |
 
 ## Tests
@@ -132,9 +187,26 @@ duplicate / delete / layers, the mouse and keys through `ui_input::platform_even
 a fast flick across a rod, turn, layer, duplicate, delete, Space), projects in memory storage,
 and the shipped panels driven through `ui.act`.
 
+`cargo test -p gravivarg --test tools`: every tool with the mouse and keys (the hover target
+and its snap, an axle through a wheel's hub, a new motor parked, a motor that keeps its speed,
+back to a free axle,
+a refused click on nothing that changes nothing, a screw, a part fixed to its host refused an
+axle with the reason, a rope from a drum over a board point to a block with Shift+click,
+Escape and right click, a rope picked and deleted, not dragged or moved), undo and redo
+(through the API, Ctrl+Z and Cmd+Shift+Z, after a run, refused while running and after a new
+project), a move that takes rope-tied parts along and pays rope out to the board, and the
+panels: tools, world scale, the Motors panel (back, stop, forward, free) and the inspector's
+motor and rope controls, a fixing removed from the inspector. Also: tool clicks aimed with world
+points (`editor.tool {at, layer}`, `editor.pick`), the overlay's round outlines and the rope
+outline as drawn, a note going 180 ticks into a run, and a parked motor's part turned by a move
+in stasis holding its new angle when the run starts.
+
 ## Known limits
 
 - With `boxes`, gears cannot be pushed into mesh (their outlines overlap first): use `shapes`
   for that, or put them with `check: none`. Gears that already mesh can still be turned and
   moved apart with `boxes`.
-- Projects keep no undo history; Reset goes back only to the last Start.
+- Projects keep no undo history (it is in memory, for the session); Reset goes back only to the
+  last Start.
+- Undo costs a state hash every 6 frames in stasis and a snapshot per edit (both a fraction of
+  a millisecond for the workshop; more for worlds of thousands of bodies).

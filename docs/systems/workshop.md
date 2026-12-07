@@ -7,6 +7,8 @@ of **depth layers**, each with a **ghost hand**, out of parts and connection too
 
 - `apps/gravivarg/src/build.rs` (`build` plugin): parts, anchor pins, fasteners, tool items,
   layer shifts.
+- `apps/gravivarg/src/connect.rs` (part of `build`): **building by pointing** (axles, motors,
+  fixings, ropes where you point; the editor's tools use it) and the workshop's **scale**.
 - `apps/gravivarg/src/hand.rs` (`hand` plugin): one hand per player.
 - `packages/core/scenes/workshop.scene.json`: the scene the game boots (bench, pegboard, a
   starter kit).
@@ -48,6 +50,90 @@ Every `hand.*` call only queues player input; it takes effect at the next tick. 
 reports `note`, the outcome of the hand's last action (`"snap: blocked by 7v1"`,
 `"use: motor 49v0"`): read it after stepping.
 
+## Building by pointing (axles, motors, fixings, ropes)
+
+The simple way to connect parts, for agents and for the editor's stasis tools
+([editor.md](editor.md#tools)): point at a part and say what to do. No tool item to carry or
+aim, no snapping between layers. Every call is refused, changing nothing, with the reason and a
+hint when it cannot do what it says.
+
+| Method | Params | What it does |
+|---|---|---|
+| `build.axle` | `at`, `part?`, `motor` false, `speed?` 0, `max_torque?` 0.2 | The part at `at` (the topmost there, or `part`) turns on an axle through it, on the body **right behind it** (layer − 1), or on the board when nothing is behind it. The axle goes through the part's only socket (a gear's bore, a wheel's or a drum's hub), else its socket nearest `at` within 12 mm (a rod's hole), else right at `at`. `motor: true` drives it; a new motor is **parked** (speed 0: it holds the part still until `build.motor` runs it). On a pin the part already turns on it only gives or takes the drive. → `{made: "axle" \| "motor", pin, part, host, pos, layer, note}` |
+| `build.fix` | `at`, `part?` | Fixes the part at `at` to what it **touches** there on its own layer (a weld), else to what lies **behind** it there on any layer behind (a screw through the layers between, put where it goes through both when `at` is just off the one behind), else to what it touches within 12 mm on its layer (a weld; the bench too). Two parts that turn on each other (an axle) are refused with the `pin`: a fixing would stop it. → `{made: "screw" \| "weld", joint, bodies, pos, note}` |
+| `build.rope` | `from`, `to`, `via` [], `slack` 0 | A rope tied at `from` and `to`, running over the `via` points between (a pulley at a boom's tip), taut plus `slack` m. A point is `[x, y]` (the topmost part there, else the bench or a side board, else a point of the board) or `{at, body}`. A rope that starts or ends on a **drum** winds on it. → `{cable, ties, length, hang, drum, note}` |
+| `build.cable` | `cable`, `length?` \| `by?` | Reads a rope, or winds it in or out by hand (5 mm hanging at least, 1 m at most) |
+| `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?` | Reads or sets a motor; `anchor` may be the pin or the part it drives |
+| `build.motors` | | Every motor: `{pin, part, kind, host, pos, motor, winds}` (`winds`: the ropes a drum winds) |
+| `build.workshop` | `scale?` | Reads or sets the scale (below) → `{scale, gravity}` |
+| `build.delete` | `entity` | A part, pin, screw, weld or rope → `{deleted}`: it, and the ropes, pins and fixings that went with it |
+
+- **An axle joins two layers next to each other**: the part on layer `k` turns on the body of
+  layer `k − 1` (a wheel in front of a chassis rod, a drum in front of a tower). A body behind
+  it on a deeper layer only is refused with `behind` and `behind_layer` (move one of them next
+  to the other); a part fixed to what it would turn on is refused with the `fastener` that holds
+  it (it could not turn); a part that cannot move, or a pin that holds another part, is refused.
+- **Motors** hold their speed with up to `max_torque` (the drive of Motor pins below). Positive
+  speed is counter-clockwise. A motor at speed 0 that is on is **parked**: it holds its part at
+  the angle where it stopped (a spring, `HOLD_GAIN`, up to `max_torque`), so a hanging load does
+  not creep a winch round and a parked wheel does not turn. Off, the part turns freely. New
+  motors made by pointing (`build.axle`, the Motor tool) start parked. The workshop's one
+  solver iteration still lets a vehicle on parked wheels slide a millimetre or two on the bench
+  while it hoists or its load swings; at rest it sleeps.
+- **Ropes hold their length.** A rope is a rapier rope joint from the last point it runs over to
+  where it ends (`build.Cable` on the joint's entity): slack when the ends are closer, a hard
+  limit when they would be further apart. Its length is rewritten only when it changes by more
+  than 10 µm (`JOINT_SLOP`), so a still rope lets what it ties sleep. It does not stretch under any load. The points it
+  runs over act as pulleys without friction; it does not wrap around parts on its way (lay it
+  over the points where it should bend). It is drawn as straight stretches in front of the
+  bodies it ties.
+- **A drum winds.** Tied first (or last) to a drum, a rope winds on as the drum turns
+  counter-clockwise (2π × 9 mm a turn) and off as it turns clockwise, between 5 mm hanging
+  (`MIN_HANG`) and 1 m of rope (`MAX_ROPE`). Put the drum on a motor axle for a winch; a drum
+  turned by hand in stasis does not wind (the editor pays rope out instead).
+- **The scale** (`build.Workshop {scale}`, `build.workshop {scale}`): parts behave as if they
+  were `scale` times their size. Gravity is 9.81 / scale m/s², so a fall, a swing or a roll
+  takes √scale times as long as it would for parts this small (Froude similarity: how a model
+  is made to look like the real thing). The workshop scene runs at **10**: a marble dropped from
+  10 cm lands after 27 ticks (0.45 s) instead of 9 (0.15 s). 1..=100; 1 is real gravity for parts this small; null leaves
+  gravity to `physics.set_gravity`. Motor speeds and torques are not scaled.
+
+### A crane on wheels (what an agent sends)
+
+On a floor whose top is at y = 0 (the bench's top; clear a spot of the starter kit first):
+
+```
+call build.workshop {scale: 10}
+call build.spawn {kind: "rod_11", pos: [0, 0.021], layer: 1}                   # chassis
+call build.spawn {kind: "wheel", pos: [-0.05, 0.021], layer: 2}                # wheels in front of it
+call build.spawn {kind: "wheel", pos: [0.05, 0.021], layer: 2}
+call build.axle {at: [-0.05, 0.021], motor: true}                              # driven, parked
+call build.axle {at: [0.05, 0.021], motor: true}
+call build.spawn {kind: "rod_11", pos: [0, 0.071], layer: 0, rot: 1.5708}      # tower, behind
+call build.fix {at: [0, 0.021]}                                                # screw: chassis + tower
+call build.spawn {kind: "weight", pos: [-0.02, 0.021], layer: 0}               # counterweight
+call build.fix {at: [-0.02, 0.021]}
+call build.spawn {kind: "rod_11", pos: [0.04, 0.121], layer: 1}                # boom, at the tower top
+call build.fix {at: [0, 0.121]}
+call build.spawn {kind: "drum", pos: [0, 0.081], layer: 1}                     # winch on the tower
+call build.axle {at: [0, 0.081], motor: true}
+call build.spawn {kind: "weight", pos: [0.09, 0.014], layer: 3}                # the load
+call build.rope {from: [0, 0.081], via: [[0.09, 0.121]], to: [0.09, 0.02], slack: 0.01}
+step {ticks: 60}
+call build.motor {anchor: <drum pin>, speed: 3}                                # hoist
+step {ticks: 90}
+call build.motor {anchor: <wheel pin>, speed: -4}                              # both: drive right
+call build.motor {anchor: <wheel pin>, speed: 0}                               # both: stop, braked
+```
+
+A block or a weight may be spawned resting on the bench (`[x, 0.012]` for a block): their room
+check is their box, not a circle around them.
+
+`golden_a_crane_on_wheels_lifts_a_load_and_drives_off_with_it` (tests/connect.rs) runs it: the
+load comes 3 cm off the floor, the crane drives 12 cm with it hanging and stays upright, nothing
+is inside anything, and the hash (`5777d247e7b4803c`) is the same natively and in wasm.
+`a_parked_motor_holds_its_part_still_under_a_load` checks the parked wheels and drum.
+
 ## Layers
 
 - Layers are `physics.DepthLayer` indices `0..=7` (`MIN_LAYER`, `MAX_LAYER`). Layer 0 is nearest
@@ -78,6 +164,7 @@ reports `note`, the outcome of the hand's last action (`"snap: blocked by 7v1"`,
 | `build.Anchor` | a pin entity | `host` (body it is fixed to; none = the world, the pin is then a fixed body), `local` (pin position in the host's frame), `layer` (the layer it sticks into: host layer + 1), `motor` `{on, speed, max_torque}`, `lock` `{part, joint, socket}` |
 | `build.Fastener` | a `physics.Joint` entity | `kind`: `screw` (adjacent layers), `weld` (one layer), `link` (rope segments) |
 | `build.Kit` | a scene placeholder | `kind`, `layer`: replaced by the catalog part at its `core.Transform2D` on the first tick |
+| `build.Cable` | a rope's `physics.Joint` entity (`build.rope`) | `ties` `[{body, local, board}]` (where it starts, the points it runs over, where it ends; `board`: a point of the board made for it), `length` (rope out, m), `drum` `{radius, angle}` (its start winds on a drum), `segments` (the entities that draw it) |
 | `hand.Hand` | a player's hand | `player`, `layer`, `solid`, `blocked`, `angle`, `grip` `{target, joint, pin, mass, inertia}`, `note` |
 | `hand.Scroll` | a wheel gesture in progress on a hand (only while it lasts) | `tick` of its last movement |
 
@@ -90,7 +177,10 @@ reports `note`, the outcome of the hand's last action (`"snap: blocked by 7v1"`,
 | `crank` | crank arm, 40 mm throw | pivot and crank pin |
 | `wheel` | rubber wheel, radius 20 mm, 30 g | the hub |
 | `marble` | glass marble, radius 8 mm, 5.4 g | none |
-| `rope` | 12 linked capsule segments, 96 mm, 8 g each | the two ends |
+| `drum` | rope drum, radius 9 mm: a rope tied to it winds as it turns | the hub |
+| `block` | wooden block, 24 × 24 mm, 6 g: a load, a spacer | none |
+| `weight` | steel weight, 20 × 16 mm, 40 g: a counterweight or a load | none |
+| `rope` | chain rope: 12 linked capsule segments, 96 mm, 8 g each (a rope that winds: `build.rope`) | the two ends |
 | `screw` | tool item: fixes two bodies on adjacent layers together | |
 | `anchor` | tool item: leaves a pin on a body or on the bare board | |
 | `motor` | tool item: an anchor whose pin drives the locked part (3 rad/s, 0.2 N·m) | |
@@ -332,22 +422,23 @@ has nothing left to sync and leaves the state hash as it was.
 
 | Method | Params | |
 |---|---|---|
-| `build.catalog` | | kinds with `sockets` and the room they need (`radius`, `bar`, `rope`); `max_parts`, `max_connectors`, `max_forced_overlap`, `bounds` |
-| `build.spawn` | `kind`, `pos`, `layer` 0, `rot` 0, `name?`, `force` false | refuses when something is in the way (`blocked_by`; with `force` only when more than 8 bodies are), outside the workshop, or when it is full |
+| `build.catalog` | | kinds with `sockets` and the room they need (`radius`, `bar`, `box`: the half size of a block or weight, whose room check is that box, `rope`); `max_parts`, `max_connectors`, `max_forced_overlap`, `bounds` |
+| `build.spawn` | `kind`, `pos`, `layer` 0, `rot` 0, `name?`, `force` false | refuses when something is in the way (`blocked_by`, and the hint says the room the kind needs; with `force` only when more than 8 bodies are), outside the workshop, or when it is full. A block or weight may touch what it rests on (0.2 mm) |
 | `build.use` | `item` | apply a tool item where it is → `{made, entity, bodies, consumed}`; refused when the workshop is full of connectors or the two bodies are already screwed together there |
 | `build.snap` | `entity`, `delta: ±1` | move a body and its group one layer (seats and locks) → `{moved, locked, released, nudged}` (`nudged`: pins that moved to let gears mesh); not a hand (`hand.hop`) |
 | `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?` | sets what is given and returns the pin; with no field it only reads (`build.state` lists motors too) |
-| `build.delete` | `entity` | part, pin or fastener |
-| `build.state` | | parts, anchors (lock, motor), fasteners, layer range |
+| `build.delete` | `entity` | part, pin, fastener or rope → `{deleted}`, with the ropes, pins and fixings that went with a part |
+| `build.state` | | parts, anchors (lock, motor), fasteners, cables, scale, layer range |
+| `build.axle`, `build.fix`, `build.rope`, `build.cable`, `build.motors`, `build.workshop` | | Building by pointing (above) |
 
 ## Systems
 
 | Order | System | |
 |---|---|---|
-| 180 | `build.prepare` | kits → parts; remove parts that left the workshop; drop connectors whose bodies are gone, keep hosted pins one layer in front of their host, free locks whose part left |
+| 180 | `build.prepare` | the scale's gravity; kits → parts; remove parts that left the workshop; drop connectors and ropes whose bodies are gone, keep hosted pins one layer in front of their host, free locks whose part left; drums wind their ropes and every rope joint gets the length that hangs from its last point |
 | 200 | `hand.update` | one hand per player, stepped from that player's input in id order; then grips that no longer hold are ended |
 | 490–510 | physics | |
-| 520 | `build.follow` | pins and fastener marks follow their bodies; visuals at their layer's depth |
+| 520 | `build.follow` | pins and fastener marks follow their bodies; ropes are drawn along their ties; visuals at their layer's depth |
 
 ## Determinism
 
@@ -357,10 +448,10 @@ has nothing left to sync and leaves the state hash as it was.
 - Angles use `libm` sin/cos (the platform's differ between native and wasm); queries return hits
   in entity order.
 - **Native == wasm**: the workshop tests run natively and as wasm under node
-  (`cargo wtest -p gravivarg`, part of `cargo xtask check`), and four golden hashes must match
-  on both: a gear train built with the hand (`9c871f2cdda7911f`), a two-player session
-  (`2f93ed654e8cbd65`), the workshop scene with a carried wheel (`02e9489588dee5dd`) and the
-  rover on a marble pile (`a8e06d4e16e52151`). Over
+  (`cargo wtest -p gravivarg`, part of `cargo xtask check`), and five golden hashes must match
+  on both: a gear train built with the hand (`d41330c120a674d2`), a two-player session
+  (`c698d56113c75722`), the workshop scene with a carried wheel (`61f77536ac9d92d6`), the
+  rover on a marble pile (`1982d5159e2d6c93`) and the crane on wheels (`5777d247e7b4803c`). Over
   MCP, `tools/agent/engine_e2e.py` runs a two-player session (two hands hold a gear each, mount
   them on a motor pin and an anchor pin, the train turns at the 12:20 ratio) on native nogpu,
   native headless and the wasm build under node, and requires equal state hashes. In Chrome (windowed web, WebGL2) the same calls give a world identical to native
@@ -376,7 +467,7 @@ has nothing left to sync and leaves the state hash as it was.
   that would put the part into the bench is not made (review regressions); grabbing a part
   of the adjacent layer by its anchor; screw; welder; rope; wheel and motor; delete; a motor
   driving a gear train built only with the hand; record/replay hash; hands and grips in
-  snapshots; the four `golden_*` hashes; the workshop scene's starter kit; catalog sockets
+  snapshots; the four workshop `golden_*` hashes; the workshop scene's starter kit; catalog sockets
   against the cooked parts; regressions: a held part never stalls the hand, layers written far
   out of range never overflow, the grip angle stays within one turn, a pinned part and its host
   never land on each other, a grip ends when its part or pin leaves the hand's layer, a part
@@ -412,6 +503,17 @@ has nothing left to sync and leaves the state hash as it was.
   240 ticks later, against a run without it; the next body made by a forced spawn or by
   `entity.spawn` on a reused entity index); a part is in the physics state when `build.spawn`
   returns.
+- `apps/gravivarg/tests/connect.rs` (native and wasm): the scale (a marble falls 10 cm in
+  √10 times the ticks at scale 10, measured against scale 1); an axle through a wheel on a rod
+  turns it, a motor drives it; an axle through a rod's hole and on the board when nothing is
+  behind; refusals with their reasons (a body two layers behind, nothing there, a pin holding
+  another part); fix screws through layers and welds what touches; a drum on a motor winds a
+  rope in and lets it out, clamped at 5 mm hanging and at 1 m; a rope goes with what it is tied
+  to and is refused where it holds nothing; a rope swings a load without stretching and a
+  snapshot keeps it; a block spawns resting on the bench and is refused 1 mm into it; screws
+  that land just off a rod's edge go where they pass through both; a wheel cannot be fixed to
+  the rod it turns on; deleting a load deletes its rope; a parked motor holds its wheels and drum
+  still under a hanging load; the crane on wheels (golden).
 - `apps/gravivarg/src/build.rs` (unit, native and wasm): the seat search on made-up depths
   (nearest clear turn, a dip between whole degrees, the fallbacks, the bound on turns tried).
 - `tools/agent/engine_e2e.py` (`cargo xtask test mcp`): the session above over MCP.
@@ -441,10 +543,13 @@ has nothing left to sync and leaves the state hash as it was.
   inside each other.
 - **`substeps` is at its maximum (8).** The physics of a tick costs about 0.5 ms on average
   (1.1 ms at most) for the rover scene's 120 bodies in a dev build.
-- **Ropes stretch.** A rope is a chain of revolute joints; under a load much heavier than its
-  segments the solver does not converge (a few percent under its own weight, more under the
-  hand's full 5 N). It returns to its length. An end-to-end length
-  limit needs a rope joint in gv_physics.
+- **Chain ropes stretch.** The `rope` part is a chain of revolute joints; under a load much
+  heavier than its segments the solver does not converge (a few percent under its own weight,
+  more under the hand's full 5 N). It returns to its length. Ropes made with `build.rope` do
+  not stretch (a rope joint), but they do not wrap around what is in their way either: they
+  bend only over the points they were laid over.
+- **A rope runs over its points without friction**, and the drawing shows it straight from point
+  to point. A rope over a point of a part that turns (a pulley wheel) does not turn it.
 - **`turn` swings the part about the grip point**, not about the part's own centre.
 - **Wheel notches less than 0.13 s apart are one hop**, and after a fast trackpad swipe the next
   hop has to wait until the coasting ends (about a second on macOS). `E` / `Q` hop at once,

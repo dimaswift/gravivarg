@@ -175,6 +175,34 @@ pub fn circle_hits(st: &PhysicsState, center: [f32; 2], radius: f32, q: &CircleQ
     out
 }
 
+/// Colliders a box would be inside by more than `depth` metres: half extents `half`, centred on
+/// `center` and turned by `rot` (world). For the room a new box-shaped body needs: unlike a
+/// circle around it, the box may rest on what it touches. Same filters as [`circle_hits`];
+/// entity order.
+pub fn box_hits(st: &PhysicsState, center: [f32; 2], half: [f32; 2], rot: f32, depth: f32, q: &CircleQuery) -> Vec<Entity> {
+    let cuboid = rp::SharedShape::cuboid(half[0].abs(), half[1].abs());
+    let pose = Pose::new(v2(center), rot);
+    let aabb = cuboid.compute_aabb(&pose);
+    let mut out = Vec::new();
+    for (e, entry) in st.bodies.iter() {
+        let Some((co, cpose)) = collider_of(st, entry) else { continue };
+        let layer = layer_of(co.user_data);
+        if !co.is_enabled()
+            || (!q.sensors && co.is_sensor())
+            || q.exclude.contains(e)
+            || q.mask.is_some_and(|m| co.collision_groups().memberships.bits() & m == 0)
+            || q.layer.is_some_and(|l| !layers_meet(Some(l), layer) || (q.layered_only && layer.is_none()))
+            || !aabb_overlap(&aabb, &co.shape().compute_aabb(&cpose))
+        {
+            continue;
+        }
+        if penetration(&pose, &*cuboid, &cpose, co.shape()) > depth {
+            out.push(*e);
+        }
+    }
+    out
+}
+
 /// How deep two shapes overlap (0 = apart or just touching). Compounds are tested part by part.
 fn penetration(p1: &Pose, s1: &dyn rp::Shape, p2: &Pose, s2: &dyn rp::Shape) -> f32 {
     if let Some(c) = s1.as_compound() {

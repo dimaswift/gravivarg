@@ -9,6 +9,9 @@
       "num_internal_pgs_iterations": 4,
       "num_internal_stabilization_iterations": 8,
       "contact_frequency": 480.0
+    },
+    "build.Workshop": {
+      "scale": 10.0
     }
   },
   "entities": [

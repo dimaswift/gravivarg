@@ -1,0 +1,31 @@
+{
+  "format": "gv-ui/1",
+  "name": "motors",
+  "data": {
+    "ed": { "call": "editor.state" },
+    "m": { "call": "build.motors" }
+  },
+  "root": { "type": "window", "id": "motors", "if": "{state.show.motors}", "title": "Motors", "title_bar": true,
+    "anchor": "bottom_left", "offset": [8, 34], "size": [330, 0], "children": [
+    { "type": "text", "id": "motors.none", "if": "{len(m.motors) == 0}", "style": "wrap",
+      "text": "No motors yet. In stasis pick the Motor tool (M) and click a part: a wheel, a gear, a drum. A new motor holds still until you run it here." },
+    { "type": "row", "id": "motors.{d.pin}", "each": "{m.motors}", "as": "d", "key": "{d.pin}", "children": [
+      { "type": "button", "id": "motors.{d.pin}.back", "label": "<", "small": true, "active": "{d.motor.on && d.motor.speed < 0}",
+        "tooltip": "{len(d.winds) > 0 ? 'Let the rope out' : 'Run clockwise'}",
+        "on_click": { "call": "build.motor", "params": { "anchor": "{d.pin}", "on": true, "speed": "{d.motor.speed == 0 ? -3 : -abs(d.motor.speed)}" } } },
+      { "type": "button", "id": "motors.{d.pin}.stop", "label": "Stop", "small": true, "active": "{d.motor.on && d.motor.speed == 0}",
+        "tooltip": "Stop and hold it still (a brake)",
+        "on_click": { "call": "build.motor", "params": { "anchor": "{d.pin}", "on": true, "speed": 0 } } },
+      { "type": "button", "id": "motors.{d.pin}.fwd", "label": ">", "small": true, "active": "{d.motor.on && d.motor.speed > 0}",
+        "tooltip": "{len(d.winds) > 0 ? 'Wind the rope in' : 'Run counter-clockwise'}",
+        "on_click": { "call": "build.motor", "params": { "anchor": "{d.pin}", "on": true, "speed": "{d.motor.speed == 0 ? 3 : abs(d.motor.speed)}" } } },
+      { "type": "button", "id": "motors.{d.pin}.free", "label": "Free", "small": true, "active": "{!d.motor.on}",
+        "tooltip": "Let it turn freely: no drive, no brake",
+        "on_click": { "call": "build.motor", "params": { "anchor": "{d.pin}", "on": false } } },
+      { "type": "item", "id": "motors.{d.pin}.pick",
+        "label": "{default(d.kind, 'pin')} {default(d.part, d.pin)}{len(d.winds) > 0 ? ' (winch)' : ''}{d.motor.on && d.motor.speed != 0 ? ' ' + fmt(d.motor.speed, 1) : ''}",
+        "selected": "{ed.selected != null && (ed.selected.entity == d.part || ed.selected.entity == d.pin)}",
+        "tooltip": "Select it: its speed and strength are in the inspector", "on_click": { "call": "editor.select", "params": { "entity": "{default(d.part, d.pin)}" } } }
+    ] }
+  ] }
+}

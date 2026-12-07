@@ -592,6 +592,55 @@ fn joints_motors_and_limits() {
 }
 
 #[test]
+fn a_rope_holds_at_its_length_goes_slack_closer_and_winds_in() {
+    let mut app = app();
+    let g = ground(&mut app);
+    // A 2 kg block hangs from a point 4 m up on a 1.5 m rope, started 1 m below the point.
+    let load = spawn(
+        &mut app,
+        "load",
+        json!({"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.1, 0.1]}}, "density": 50.0}}),
+    );
+    let rope = spawn(
+        &mut app,
+        "rope",
+        json!({"physics.Joint": {"a": g, "b": load, "kind": {"rope": {"anchor_a": [0.0, 4.5], "anchor_b": [0.0, 0.1], "length": 1.5}}}}),
+    );
+    // Slack at first: it falls freely for half a metre, then hangs at the rope's length.
+    run(&mut app, 12);
+    assert!(pos(&app, load)[1] < 2.95, "slack: it falls {:?}", pos(&app, load));
+    run(&mut app, 240);
+    let j = app.call("physics.joint", json!({"joint": rope})).unwrap();
+    assert_eq!(j["kind"], json!("rope"));
+    assert_eq!(j["active"], json!(true), "{j}");
+    assert_eq!(j["limits"], json!([0.0, 1.5]));
+    assert!(j["motor"].is_null());
+    assert!((f(&j["position"]) - 1.5).abs() < 0.01, "hangs at its length, no stretch: {j}");
+    assert!(dist(pos(&app, load), [0.0, 4.0 - 1.5 - 0.1]) < 0.02, "{:?}", pos(&app, load));
+    // Swing it: it stays on the circle and the bodies turn freely.
+    app.call("physics.set_velocity", json!({"entity": load, "linvel": [3.0, 0.0]})).unwrap();
+    for _ in 0..12 {
+        run(&mut app, 5);
+        let j = app.call("physics.joint", json!({"joint": rope})).unwrap();
+        assert!(f(&j["position"]) < 1.5 + 0.02, "never longer than the rope: {j}");
+    }
+    assert!(pos(&app, load)[0].abs() > 0.2, "it swings {:?}", pos(&app, load));
+    // Wind it in: a shorter length lifts the load.
+    let mut spec: gv_physics::Joint = app.world.get_cloned(rope).unwrap();
+    spec.kind = gv_physics::JointKind::Rope { anchor_a: [0.0, 4.5], anchor_b: [0.0, 0.1], length: 0.5 };
+    app.call("entity.set", json!({"entity": rope, "components": {"physics.Joint": spec}})).unwrap();
+    run(&mut app, 300);
+    let j = app.call("physics.joint", json!({"joint": rope})).unwrap();
+    assert!(f(&j["position"]) < 0.52, "{j}");
+    assert!(pos(&app, load)[1] > 3.3, "lifted {:?}", pos(&app, load));
+    // A rope has no motor axis; a length of zero or less is refused.
+    fails(&mut app, "physics.joint_motor", json!({"joint": rope, "target_vel": 1.0}), codes::UNSUPPORTED);
+    let bad = json!({"a": g, "b": load, "kind": {"rope": {"length": 0.0}}});
+    let e = app.call("entity.set", json!({"entity": rope, "components": {"physics.Joint": bad}})).unwrap_err();
+    assert!(e.message.contains("> 0"), "{e}");
+}
+
+#[test]
 fn joint_errors_are_reported_and_heal() {
     let mut app = app();
     let g = ground(&mut app);

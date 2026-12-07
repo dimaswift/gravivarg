@@ -548,6 +548,20 @@ pub enum JointKind {
         #[serde(default, deserialize_with = "check::finite")]
         angle: f32,
     },
+    /// Rope: the anchors stay at most `length` apart. Closer, the rope is slack and pulls
+    /// nothing; both bodies turn freely (cranes, pendulums, tethers). Change `length` to wind
+    /// it in or out.
+    Rope {
+        /// Rope end in a's local frame.
+        #[serde(default, deserialize_with = "check::vec2")]
+        anchor_a: [f32; 2],
+        /// Rope end in b's local frame.
+        #[serde(default, deserialize_with = "check::vec2")]
+        anchor_b: [f32; 2],
+        /// Longest distance between the anchors, m (> 0).
+        #[serde(deserialize_with = "check::positive")]
+        length: f32,
+    },
 }
 
 /// `physics.Joint`: put it on its OWN entity; it connects the bodies of entities `a` and `b`
@@ -559,7 +573,7 @@ pub struct Joint {
     pub a: Entity,
     /// Second body's entity.
     pub b: Entity,
-    /// revolute | prismatic | fixed, e.g. {"revolute": {"anchor_a": [0, 1]}}.
+    /// revolute | prismatic | fixed | rope, e.g. {"revolute": {"anchor_a": [0, 1]}}.
     pub kind: JointKind,
     /// Let a and b collide with each other (default false).
     #[serde(default)]
@@ -569,13 +583,13 @@ impl Joint {
     pub fn motor(&self) -> Option<&Motor> {
         match &self.kind {
             JointKind::Revolute { motor, .. } | JointKind::Prismatic { motor, .. } => motor.as_ref(),
-            JointKind::Fixed { .. } => None,
+            JointKind::Fixed { .. } | JointKind::Rope { .. } => None,
         }
     }
     pub fn motor_mut(&mut self) -> Option<&mut Option<Motor>> {
         match &mut self.kind {
             JointKind::Revolute { motor, .. } | JointKind::Prismatic { motor, .. } => Some(motor),
-            JointKind::Fixed { .. } => None,
+            JointKind::Fixed { .. } | JointKind::Rope { .. } => None,
         }
     }
     pub fn kind_name(&self) -> &'static str {
@@ -583,6 +597,7 @@ impl Joint {
             JointKind::Revolute { .. } => "revolute",
             JointKind::Prismatic { .. } => "prismatic",
             JointKind::Fixed { .. } => "fixed",
+            JointKind::Rope { .. } => "rope",
         }
     }
 }

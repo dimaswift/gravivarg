@@ -953,6 +953,7 @@ fn joint_info(world: &World, j: Entity, spec: &Joint) -> serde_json::Value {
 fn spec_limits(spec: &Joint) -> Option<[f32; 2]> {
     match &spec.kind {
         JointKind::Revolute { limits, .. } | JointKind::Prismatic { limits, .. } => *limits,
+        JointKind::Rope { length, .. } => Some([0.0, *length]),
         JointKind::Fixed { .. } => None,
     }
 }

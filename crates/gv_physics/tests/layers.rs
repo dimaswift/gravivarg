@@ -398,6 +398,39 @@ fn overlap_tests_one_pair_whatever_joins_it() {
     assert_eq!(app.state_hash_hex(), before, "queries change nothing");
 }
 
+/// The room a new box needs: what it would be inside, deeper than a tolerance. A box resting on
+/// the ground is not inside it (a circle around the box would be); it turns as asked; the
+/// layer, sensor and exclude filters are those of `circle_hits`.
+#[test]
+fn box_hits_let_a_box_rest_on_what_it_touches() {
+    use gv_physics::{PhysicsState, layers};
+    let mut app = app();
+    let g = ground(&mut app);
+    let s = shelf(&mut app, "shelf", 0.0, 1.0, 1);
+    let zone = spawn(&mut app, "zone", json!({"physics.Collider": {"shape": {"circle": {"radius": 3.0}}, "sensor": true}}));
+    run(&mut app, 1);
+    let before = app.state_hash_hex();
+    let st = app.world.resource::<PhysicsState>();
+    let (h, tol) = ([0.2, 0.2], 0.001);
+    let q = |layer| layers::CircleQuery { layer: Some(layer), ..Default::default() };
+    assert!(layers::box_hits(&st, [3.0, 0.2], h, 0.0, tol, &q(0)).is_empty(), "resting on the ground");
+    assert_eq!(layers::box_hits(&st, [3.0, 0.15], h, 0.0, tol, &q(0)), vec![g], "5 cm into the ground");
+    // Turned 45°, its corner reaches 0.283 down: at 0.25 it is 3 cm into the ground.
+    assert_eq!(layers::box_hits(&st, [3.0, 0.25], h, std::f32::consts::FRAC_PI_4, tol, &q(0)), vec![g]);
+    let circle = layers::circle_hits(&st, [3.0, 0.2], 0.283, &q(0));
+    assert_eq!(circle.len(), 1, "a circle around the resting box reaches into the ground");
+    // The shelf is on layer 1: only a query on layer 1 meets it; the ground is on every layer.
+    assert!(layers::box_hits(&st, [0.0, 1.0], h, 0.0, tol, &q(0)).is_empty());
+    assert_eq!(layers::box_hits(&st, [0.0, 1.0], h, 0.0, tol, &q(1)), vec![s]);
+    let skip = [s];
+    let q1 = layers::CircleQuery { layer: Some(1), exclude: &skip, ..Default::default() };
+    assert!(layers::box_hits(&st, [0.0, 1.0], h, 0.0, tol, &q1).is_empty(), "excluded");
+    let qs = layers::CircleQuery { layer: Some(0), sensors: true, ..Default::default() };
+    assert_eq!(layers::box_hits(&st, [0.0, 2.0], h, 0.0, tol, &qs), vec![zone], "sensors when asked");
+    drop(st);
+    assert_eq!(app.state_hash_hex(), before, "queries change nothing");
+}
+
 #[test]
 fn box_blockers_use_bounding_outlines_that_turn_with_their_bodies() {
     use gv_physics::{PhysicsState, layers};

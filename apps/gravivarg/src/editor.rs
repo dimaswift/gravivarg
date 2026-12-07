@@ -12,22 +12,26 @@
 //!   checkpoint unless something was edited in between.
 //!
 //! In stasis the editor has the scene's mouse and keys ([`gv_engine::ui_input::claim_scene`]):
-//! left button picks and drags, the wheel and R / T turn, Q / E change layer, D duplicates,
-//! Delete deletes, Escape lets go, Space starts. In hand mode Space pauses and the game has the
-//! rest.
+//! with the Select tool the left button picks and drags, the wheel and R / T turn, Q / E change
+//! layer, D duplicates, Delete deletes, Escape lets go, Space starts. V / A / M / F / C pick the
+//! tools (select, axle, motor, fix, rope: [`crate::tools`]); Ctrl/Cmd+Z undoes an edit and
+//! Ctrl/Cmd+Shift+Z (or Ctrl+Y) redoes it. In hand mode Space pauses and the game has the rest.
 //!
-//! The editor is host state (selection, checkpoint, drag): never saved or hashed. It edits the
-//! world as API calls do, between ticks, with the same component writes every time.
+//! The editor is host state (selection, tool, checkpoint, drag, undo history): never saved or
+//! hashed. It edits the world as API calls do, between ticks, with the same component writes
+//! every time.
 use crate::build::{
     self, BOUNDS, Fastener, FastenerKind, LAYER_SPACING, MAX_LAYER, MIN_LAYER, PIN_RADIUS, Part, layer_z, to_local, to_world,
 };
+use crate::connect::{self, Cable, RopePoint};
 use crate::hand::{Hand, TURN_STEP};
+use crate::tools::{self, Aim, Tool};
 use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, Plugin, Serialize, Stage, Transform2D, Value, World, json, spec};
 use gv_engine::input::InputView;
 use gv_engine::ui_input::{claim_scene, take_scene_events};
 use gv_engine::view::{active_camera_view, sane_aspect};
 use gv_physics::layers;
-use gv_physics::{BodyKind, Collider, DepthLayer, PhysicsState, RigidBody, sync_world};
+use gv_physics::{BodyKind, Collider, DepthLayer, PhysicsState, RigidBody, Shape, sync_world};
 use gv_platform::{InputEvent, MouseButton, TouchPhase};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -48,6 +52,10 @@ pub const PIN_PICK: f32 = 0.005;
 pub const SPAWN_RINGS: u32 = 24;
 /// Bodies one move takes along at most.
 pub const MAX_SET: usize = 2048;
+/// Edits the editor can undo.
+pub const HISTORY_MAX: usize = 64;
+/// In stasis the world is looked at for an edit to remember at most this many frames apart.
+pub const HISTORY_EVERY: u32 = 6;
 
 /// What a move in stasis is checked against.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -67,6 +75,20 @@ struct Checkpoint {
     tick: u64,
 }
 
+/// A world state the editor can go back to: its hash and snapshot.
+type Saved = (u64, Rc<Vec<u8>>);
+
+/// Undo and redo in stasis: whole-world snapshots, one per edit (an edit is whatever changed the
+/// world between two looks, [`HISTORY_EVERY`] frames apart; a drag is one edit).
+#[derive(Default)]
+struct History {
+    undo: Vec<Saved>,
+    redo: Vec<Saved>,
+    /// The world as last looked at in stasis.
+    base: Option<Saved>,
+    frames: u32,
+}
+
 struct Drag {
     root: Entity,
     /// The plane the pointer moves the root on.
@@ -83,8 +105,12 @@ pub struct Editor {
     pub check: Check,
     /// The layer `editor.spawn` uses when it is not given one.
     pub layer: i32,
-    /// Outcome of the last edit ("moved 3 bodies", "blocked by 9v0").
+    /// Outcome of the last edit ("moved 3 bodies", "blocked by 9v0"). It goes away once the
+    /// simulation has run [`NOTE_TICKS`] past it.
     pub note: String,
+    /// The note when it was last seen, and the tick it was first seen at.
+    note_seen: String,
+    note_tick: u64,
     /// What the last move was blocked by (drawn red).
     pub blocked: Vec<Entity>,
     checkpoint: Option<Checkpoint>,
@@ -96,10 +122,37 @@ pub struct Editor {
     pointer: Option<[f32; 2]>,
     /// A new project's scene placeholders are made into parts while in stasis.
     pub(crate) expand_kits: bool,
+    /// What a click on the scene does in stasis.
+    pub tool: Tool,
+    /// The points of the rope being laid with the Rope tool.
+    rope: Vec<RopePoint>,
+    /// What the pointer is over, for the tool.
+    hover: Option<Aim>,
+    history: History,
 }
 
 fn editor(app: &App) -> std::cell::RefMut<'_, Editor> {
     app.world.runtime_mut::<Editor>().expect("the editor plugin inserts its state")
+}
+
+/// The points of the rope being laid.
+pub(crate) fn rope_points(app: &App) -> Vec<RopePoint> {
+    editor(app).rope.clone()
+}
+pub(crate) fn push_rope_point(app: &App, p: RopePoint) {
+    editor(app).rope.push(p);
+}
+pub(crate) fn clear_rope_points(app: &App) {
+    editor(app).rope.clear();
+}
+
+/// Pick a tool (the rope being laid is dropped).
+fn set_tool(app: &App, t: Tool) {
+    let mut ed = editor(app);
+    ed.tool = t;
+    ed.rope.clear();
+    ed.drag = None;
+    ed.note = t.how().to_string();
 }
 
 pub fn stasis(app: &App) -> bool {
@@ -112,9 +165,12 @@ fn mode_name(app: &App) -> &'static str {
 
 // ------------------------------------------------------------------------------------ what is what
 
-/// What an entity is to the editor: "part", "tool", "pin", "screw", "weld", or None (not
+/// What an entity is to the editor: "part", "tool", "pin", "screw", "weld", "rope" or None (not
 /// editable: hands, the bench, rope links).
 pub fn what(world: &World, e: Entity) -> Option<&'static str> {
+    if world.has::<Cable>(e) {
+        return Some("rope");
+    }
     if let Some(p) = world.get::<Part>(e) {
         return Some(if build::kind(&p.kind).is_some_and(|k| k.tool) { "tool" } else { "part" });
     }
@@ -154,8 +210,35 @@ pub fn describe(world: &World, e: Entity) -> Value {
         v["host"] = json!(a.host);
         v["motor"] = json!(a.motor);
         v["locked"] = json!(a.lock.as_ref().map(|l| l.part));
+        v["axles"] = json!([axle_json(world, e, &a)]);
+    }
+    if world.has::<Part>(e) {
+        let axles: Vec<Value> = build::anchors(world)
+            .into_iter()
+            .filter(|(_, a)| a.lock.is_some_and(|l| l.part == e))
+            .map(|(p, a)| axle_json(world, p, &a))
+            .collect();
+        let fixed: Vec<Value> = build::fasteners(world)
+            .into_iter()
+            .filter(|(_, k, a, b)| *k != FastenerKind::Link && (*a == e || *b == e))
+            .map(|(j, k, a, b)| json!({"entity": j, "kind": if k == FastenerKind::Screw { "screw" } else { "weld" }, "to": if a == e { b } else { a }}))
+            .collect();
+        v["axles"] = json!(axles);
+        v["fixed"] = json!(fixed);
+        v["ropes"] = json!(connect::ropes_on(world, e).into_iter().map(|(r, _)| r).collect::<Vec<_>>());
+    }
+    if let Some(c) = world.get::<Cable>(e) {
+        let j = connect::cable_json(world, e, &c);
+        for k in ["ties", "length", "hang", "drum", "drum_part", "layer"] {
+            v[k] = j[k].clone();
+        }
     }
     v
+}
+
+/// A pin as the inspector shows it: what turns on it, on what, and its drive.
+fn axle_json(world: &World, pin: Entity, a: &build::Anchor) -> Value {
+    json!({"pin": pin, "part": a.lock.map(|l| l.part), "host": a.host, "pos": build::pin_pos(world, a), "motor": a.motor})
 }
 
 /// Everything that moves with `root`: bodies fastened to it (screws, welds, rope links), pins
@@ -165,6 +248,11 @@ pub fn rigid_set(world: &World, root: Entity) -> Vec<Entity> {
     let links = build::fasteners(world);
     let pins = build::anchors(world);
     let hands: Vec<(Entity, Entity)> = world.store::<Hand>().iter().filter_map(|(e, h)| h.grip.as_ref().map(|g| (e, g.target))).collect();
+    // Ropes join the parts they tie (not the bench or the board: a move pays rope out instead).
+    let ropes: Vec<Vec<Entity>> = connect::cables(world)
+        .into_iter()
+        .map(|(_, c)| c.ties.iter().map(|t| t.body).filter(|b| build::is_dynamic(world, *b)).collect())
+        .collect();
     let mut set = BTreeSet::new();
     let mut todo = vec![root];
     while let Some(e) = todo.pop() {
@@ -189,6 +277,9 @@ pub fn rigid_set(world: &World, root: Entity) -> Vec<Entity> {
             }
         }
         todo.extend(hands.iter().filter(|(_, t)| *t == e).map(|(h, _)| *h));
+        for r in ropes.iter().filter(|r| r.contains(&e)) {
+            todo.extend(r.iter().copied());
+        }
     }
     set.into_iter().collect()
 }
@@ -392,6 +483,10 @@ pub fn move_root(app: &mut App, root: Entity, to: Transform2D, check: Check, sli
             ApiError::bad_state(format!("{root} is a screw or weld: it goes where its bodies go")).hint("move one of the bodies it joins")
         );
     }
+    if app.world.has::<Cable>(root) {
+        return Err(ApiError::bad_state(format!("{root} is a rope: it goes where what it ties goes"))
+            .hint("move a part it is tied to; build.cable makes it longer or shorter"));
+    }
     sync_world(&mut app.world);
     let r0 = build::pose(&app.world, root).ok_or_else(|| ApiError::bad_state(format!("{root} has no pose")).hint("pick another entity"))?;
     let ms = movers(&app.world, root)?;
@@ -435,6 +530,7 @@ pub fn move_root(app: &mut App, root: Entity, to: Transform2D, check: Check, sli
 /// After an edit: pins and fastener marks follow their bodies, the moved bodies stand still,
 /// and the physics world has it all.
 fn settle(app: &mut App, moved: &[Entity]) {
+    connect::pay_out(app);
     build::follow(app);
     sync_world(&mut app.world);
     for e in moved {
@@ -462,7 +558,7 @@ fn names(world: &World, es: &[Entity]) -> String {
 // ------------------------------------------------------------------------------------ picking
 
 /// The aspect ratio of the scene's view (framebuffer width / height).
-fn aspect(app: &App) -> f32 {
+pub(crate) fn aspect(app: &App) -> f32 {
     let v = app.world.runtime::<InputView>().map_or([1280.0, 720.0], |v| v.viewport);
     sane_aspect(v[0] / v[1])
 }
@@ -474,8 +570,16 @@ pub fn screen_to_layer(world: &World, screen: [f32; 2], aspect: f32, layer: i32)
     (p[0].is_finite() && p[1].is_finite()).then_some(p)
 }
 
+/// Where world point `p` of layer `layer`'s plane appears: a normalized screen position
+/// (0..1 inside the view, top-left origin).
+pub fn layer_to_screen(world: &World, p: [f32; 2], aspect: f32, layer: i32) -> Option<[f32; 2]> {
+    let (_, view) = active_camera_view(world)?;
+    view.plane_to_screen_z(p, aspect, layer_z(layer)).filter(|s| s[0].is_finite() && s[1].is_finite())
+}
+
 /// The editable thing at world point `p` on `layer`: a pin of that layer within [`PIN_PICK`],
-/// else a part whose collider holds the point.
+/// else a rope drawn on that layer within [`connect::ROPE_PICK`], else a part whose collider
+/// holds the point.
 pub fn pick_at(app: &mut App, p: [f32; 2], layer: i32) -> Option<Entity> {
     let pin = build::anchors(&app.world)
         .into_iter()
@@ -488,6 +592,9 @@ pub fn pick_at(app: &mut App, p: [f32; 2], layer: i32) -> Option<Entity> {
     }
     if !(MIN_LAYER..=MAX_LAYER).contains(&layer) {
         return None;
+    }
+    if let Some(r) = connect::rope_at(&app.world, p, layer) {
+        return Some(r);
     }
     build::near(app, p, 0.0002, layer, true, &[]).into_iter().map(|(e, _)| e).find(|e| what(&app.world, *e).is_some())
 }
@@ -616,6 +723,7 @@ fn start(app: &mut App) -> Result<Value, ApiError> {
     if !stasis(app) {
         return Ok(json!({"mode": "hand", "already": true}));
     }
+    look_now(app);
     let h = app.state_hash();
     let keep = {
         let ed = editor(app);
@@ -630,6 +738,8 @@ fn start(app: &mut App) -> Result<Value, ApiError> {
     app.last_panic = None;
     let mut ed = editor(app);
     ed.drag = None;
+    ed.rope.clear();
+    ed.hover = None;
     ed.was_paused = Some(false);
     ed.note = if keep { "running (from the same checkpoint)".into() } else { "running".into() };
     Ok(json!({"mode": "hand", "checkpoint_tick": ed.checkpoint.as_ref().map(|c| c.tick), "kept_checkpoint": keep}))
@@ -668,6 +778,8 @@ fn reset(app: &mut App) -> Result<Value, ApiError> {
     ed.was_paused = Some(true);
     ed.drag = None;
     ed.blocked.clear();
+    ed.rope.clear();
+    ed.history.base = None;
     ed.note = format!("reset to tick {tick}");
     Ok(json!({"mode": "stasis", "tick": tick}))
 }
@@ -690,6 +802,10 @@ fn delete(app: &mut App, e: Entity) -> Result<Value, ApiError> {
 fn change_layer(app: &mut App, e: Entity, delta: i32) -> Result<Value, ApiError> {
     if delta != 1 && delta != -1 {
         return Err(ApiError::invalid(format!("editor.layer: delta must be 1 or -1, got {delta}")).hint("call it once per layer"));
+    }
+    if app.world.has::<Cable>(e) || app.world.has::<Fastener>(e) {
+        return Err(ApiError::bad_state(format!("editor.layer: {e} is a rope or a fixing: it goes where what it joins goes"))
+            .hint("move a part it joins to another layer"));
     }
     let root = match app.world.get::<build::Anchor>(e).map(|a| (a.host, a.lock.as_ref().map(|l| l.part))) {
         Some((Some(h), _)) => h,
@@ -740,6 +856,104 @@ pub(crate) fn forget(app: &App) {
     ed.blocked.clear();
     ed.was_paused = Some(true);
     ed.note.clear();
+    ed.rope.clear();
+    ed.hover = None;
+    ed.history = History::default();
+}
+
+// ------------------------------------------------------------------------------------ undo
+
+fn push_saved(stack: &mut Vec<Saved>, s: Saved) {
+    if stack.last().is_some_and(|top| top.0 == s.0) {
+        return;
+    }
+    stack.push(s);
+    if stack.len() > HISTORY_MAX {
+        stack.remove(0);
+    }
+}
+
+/// Frame system part: in stasis, remember the world before each edit. Leaving stasis remembers
+/// the world as it was (undo after a run goes back to it, as Reset does).
+fn track_history(app: &mut App, paused: bool) {
+    if !paused {
+        let mut ed = editor(app);
+        if let Some(b) = ed.history.base.take() {
+            push_saved(&mut ed.history.undo, b);
+            ed.history.redo.clear();
+        }
+        return;
+    }
+    if editor(app).drag.is_some() || app.loading_total() > 0 {
+        return;
+    }
+    {
+        let mut ed = editor(app);
+        ed.history.frames += 1;
+        if ed.history.base.is_some() && ed.history.frames < HISTORY_EVERY {
+            return;
+        }
+        ed.history.frames = 0;
+    }
+    let h = app.state_hash();
+    let was = editor(app).history.base.as_ref().map(|b| b.0);
+    if was == Some(h) {
+        return;
+    }
+    let Ok(bytes) = app.snapshot() else { return };
+    let mut ed = editor(app);
+    if let Some(old) = ed.history.base.replace((h, Rc::new(bytes))) {
+        push_saved(&mut ed.history.undo, old);
+        ed.history.redo.clear();
+    }
+}
+
+/// Remember an edit made since the last look at once (before an undo, or a start).
+fn look_now(app: &mut App) {
+    editor(app).history.frames = HISTORY_EVERY;
+    track_history(app, true);
+}
+
+/// Go back one edit (or forward one with `redo`). Stasis only, between frames.
+fn undo(app: &mut App, redo: bool) -> Result<Value, ApiError> {
+    let m = if redo { "editor.redo" } else { "editor.undo" };
+    if app.running_stage().is_some() {
+        return Err(ApiError::bad_state(format!("{m} cannot run inside a stage")).hint("call it between frames (the API and keys do)"));
+    }
+    if !stasis(app) {
+        return Err(ApiError::bad_state(format!("{m} works in stasis")).hint("editor.pause first"));
+    }
+    look_now(app);
+    let h = app.state_hash();
+    let target = {
+        let mut ed = editor(app);
+        let stack = if redo { &mut ed.history.redo } else { &mut ed.history.undo };
+        let mut t = stack.pop();
+        while t.as_ref().is_some_and(|s| s.0 == h) {
+            t = stack.pop();
+        }
+        t
+    };
+    let Some((th, bytes)) = target else {
+        return Err(ApiError::bad_state(format!("{m}: nothing to {}", if redo { "redo" } else { "undo" }))
+            .hint("edits in stasis can be undone (Ctrl/Cmd+Z), undone edits redone (Ctrl/Cmd+Shift+Z)"));
+    };
+    let now = app.snapshot().map_err(|e| ApiError::internal(format!("{m}: snapshot failed: {e}")))?;
+    app.restore(&bytes).map_err(|e| ApiError::internal(format!("{m}: {e}")))?;
+    app.control.paused = true;
+    let alive = |e: &Entity| app.world.is_alive(*e);
+    let selected = editor(app).selected.filter(alive);
+    let mut ed = editor(app);
+    let other = if redo { &mut ed.history.undo } else { &mut ed.history.redo };
+    push_saved(other, (h, Rc::new(now)));
+    ed.history.base = Some((th, bytes));
+    ed.history.frames = 0;
+    ed.selected = selected;
+    ed.drag = None;
+    ed.blocked.clear();
+    ed.rope.clear();
+    ed.note = if redo { "redone".into() } else { "undone".into() };
+    Ok(json!({"undo": ed.history.undo.len(), "redo": ed.history.redo.len(), "tick": app.world.tick}))
 }
 
 /// A new project's scene placeholders become parts at once in stasis (a tick would do it).
@@ -749,7 +963,21 @@ pub(crate) fn expand_kits_in_stasis(app: &App) {
 
 // ------------------------------------------------------------------------------------ the scene tool
 
-/// Frame system: the editor's mouse and keys on the scene (stasis), mode changes, new projects.
+/// Frame system: the editor's mouse and keys on the scene (stasis), mode changes, scene kits.
+/// A note goes away once the simulation has run this many ticks past it (3 s at 60 Hz).
+pub const NOTE_TICKS: u64 = 180;
+
+/// Notes are about the last edit: one the simulation has run [`NOTE_TICKS`] past is stale.
+fn age_note(ed: &mut Editor, tick: u64) {
+    if ed.note != ed.note_seen {
+        ed.note_seen = ed.note.clone();
+        ed.note_tick = tick;
+    } else if !ed.note.is_empty() && tick >= ed.note_tick.saturating_add(NOTE_TICKS) {
+        ed.note.clear();
+        ed.note_seen.clear();
+    }
+}
+
 fn tool(app: &mut App) {
     let paused = stasis(app);
     let was = editor(app).was_paused;
@@ -757,7 +985,10 @@ fn tool(app: &mut App) {
         let h = app.state_hash();
         editor(app).paused_hash = Some(h);
     }
-    if editor(app).expand_kits && paused && app.loading_total() == 0 {
+    // Scene placeholders (a starter kit) become parts in stasis at once, as soon as the content
+    // is loaded: what is on the bench is there to be built around before the first tick.
+    let kits = editor(app).expand_kits || app.world.store::<build::Kit>().iter().next().is_some();
+    if kits && paused && app.loading_total() == 0 {
         build::expand_kits(app);
         build::follow(app);
         sync_world(&mut app.world);
@@ -766,11 +997,14 @@ fn tool(app: &mut App) {
     {
         let mut ed = editor(app);
         ed.was_paused = Some(paused);
+        age_note(&mut ed, app.world.tick);
         if ed.selected.is_some_and(|s| !app.world.is_alive(s)) {
             ed.selected = None;
         }
         if !paused {
             ed.drag = None;
+            ed.rope.clear();
+            ed.hover = None;
         }
     }
     claim_scene(app, paused);
@@ -782,8 +1016,16 @@ fn tool(app: &mut App) {
                 editor(app).pointer = Some(norm);
                 dragged_to = Some(norm);
             }
-            InputEvent::MouseLeave => editor(app).pointer = None,
-            InputEvent::MouseDown { button: MouseButton::Left, norm, .. } if paused => press(app, norm),
+            InputEvent::MouseLeave => {
+                let mut ed = editor(app);
+                ed.pointer = None;
+                ed.hover = None;
+            }
+            InputEvent::MouseDown { button: MouseButton::Left, norm, mods, .. } if paused => press(app, norm, mods.shift),
+            InputEvent::MouseDown { button: MouseButton::Right, .. } if paused => {
+                let r = cancel(app);
+                note_result(app, Ok::<String, ApiError>(r));
+            }
             InputEvent::MouseUp { button: MouseButton::Left, norm, .. } if paused => {
                 drag_to(app, norm);
                 release(app);
@@ -792,7 +1034,7 @@ fn tool(app: &mut App) {
             InputEvent::Touch { phase, touches } if paused => {
                 let Some(t) = touches.iter().find(|t| t.changed) else { continue };
                 match phase {
-                    TouchPhase::Began => press(app, t.norm),
+                    TouchPhase::Began => press(app, t.norm, false),
                     TouchPhase::Moved => dragged_to = Some(t.norm),
                     TouchPhase::Ended | TouchPhase::Cancelled => {
                         drag_to(app, t.norm);
@@ -813,12 +1055,50 @@ fn tool(app: &mut App) {
                 }
             }
             InputEvent::KeyDown { key, repeat, mods } if !(mods.ctrl || mods.super_key) => key_down(app, key.name(), repeat, paused),
+            InputEvent::KeyDown { key, repeat: false, mods } if paused => {
+                let redo = match key.name() {
+                    "z" => mods.shift,
+                    "y" => true,
+                    _ => continue,
+                };
+                app.defer(move |app| {
+                    let r = undo(app, redo).map(|_| if redo { "redone".to_string() } else { "undone".to_string() });
+                    note_result(app, r);
+                });
+            }
             _ => {}
         }
     }
     if let Some(n) = dragged_to {
         drag_to(app, n);
     }
+    let (tool, pointer) = {
+        let ed = editor(app);
+        (ed.tool, ed.pointer)
+    };
+    let hover = match (paused, tool, pointer) {
+        (true, t, Some(s)) if t != Tool::Select => tools::aim(app, s, t),
+        _ => None,
+    };
+    editor(app).hover = hover;
+    track_history(app, paused);
+}
+
+/// Escape / right click: drop the rope being laid, else go back to the Select tool, else let go
+/// of the selection.
+fn cancel(app: &App) -> String {
+    let mut ed = editor(app);
+    ed.drag = None;
+    if !ed.rope.is_empty() {
+        ed.rope.clear();
+        return "rope dropped".into();
+    }
+    if ed.tool != Tool::Select {
+        ed.tool = Tool::Select;
+        return "select".into();
+    }
+    ed.selected = None;
+    "nothing selected".into()
 }
 
 fn note_result<T>(app: &App, r: Result<T, ApiError>) -> Option<T>
@@ -840,15 +1120,35 @@ where
     }
 }
 
-fn press(app: &mut App, screen: [f32; 2]) {
+fn press(app: &mut App, screen: [f32; 2], shift: bool) {
     editor(app).pointer = Some(screen);
+    let tool = editor(app).tool;
+    if tool != Tool::Select {
+        editor(app).blocked.clear();
+        match tools::click(app, tool, screen, shift) {
+            Ok(done) => {
+                sync_world(&mut app.world);
+                let mut ed = editor(app);
+                if done.select.is_some() {
+                    ed.selected = done.select;
+                }
+                ed.note = done.note;
+            }
+            Err(e) => {
+                note_result::<String>(app, Err(e));
+            }
+        }
+        return;
+    }
     match pick_screen(app, screen) {
         Some((e, layer, at)) => {
             let root_pos = build::pose(&app.world, e).map_or(at, |t| t.pos);
+            let rope = app.world.has::<Cable>(e);
             let mut ed = editor(app);
             ed.selected = Some(e);
             ed.blocked.clear();
-            ed.drag = Some(Drag { root: e, layer, offset: [root_pos[0] - at[0], root_pos[1] - at[1]] });
+            // A rope is picked, not dragged: it goes where what it ties goes.
+            ed.drag = (!rope).then_some(Drag { root: e, layer, offset: [root_pos[0] - at[0], root_pos[1] - at[1]] });
         }
         None => {
             let mut ed = editor(app);
@@ -899,14 +1199,13 @@ fn key_down(app: &mut App, key: &str, repeat: bool, paused: bool) {
         return;
     }
     let sel = editor(app).selected;
+    if !repeat && let Some(t) = Tool::from_key(key) {
+        set_tool(app, t);
+        return;
+    }
     let r: Result<String, ApiError> = match (key, sel) {
         ("space", _) if !repeat => start(app).map(|_| "running".to_string()),
-        ("escape", _) => {
-            let mut ed = editor(app);
-            ed.selected = None;
-            ed.drag = None;
-            Ok("nothing selected".into())
-        }
+        ("escape", _) => Ok(cancel(app)),
         ("delete" | "backspace", Some(e)) if !repeat => delete(app, e).map(|_| "deleted".to_string()),
         ("r", Some(e)) => turn(app, e, -TURN_STEP, true).map(|m| format!("turned {}", m.moved.len())),
         ("t", Some(e)) => turn(app, e, TURN_STEP, true).map(|m| format!("turned {}", m.moved.len())),
@@ -932,7 +1231,17 @@ pub fn overlay(app: &App, viewport: [f32; 2]) -> Vec<Value> {
     let mut out = Vec::new();
     let outline = |e: Entity, color: &str, thick: f32, out: &mut Vec<Value>| {
         let z = layer_of(&app.world, e).map_or(0.0, layer_z);
-        if let Some(c) = layers::box_outline_at(&st, e, None) {
+        // A round part is outlined round, however it is turned.
+        let round = app.world.get::<Collider>(e).and_then(|c| match c.shape {
+            Shape::Circle { radius } => Some(radius),
+            _ => None,
+        });
+        if let (Some(r), Some(t)) = (round, build::pose(&app.world, e)) {
+            if let (Some(c), Some(edge)) = (pt(t.pos, z), pt([t.pos[0] + r, t.pos[1]], z)) {
+                let radius = ((edge[0] - c[0]).powi(2) + (edge[1] - c[1]).powi(2)).sqrt().max(4.0);
+                out.push(json!({"circle": [c[0], c[1], radius], "color": color, "thickness": thick}));
+            }
+        } else if let Some(c) = layers::box_outline_at(&st, e, None) {
             let pts: Vec<[f32; 2]> = c.iter().filter_map(|p| pt(*p, z)).collect();
             if pts.len() == c.len() {
                 for i in 0..pts.len() {
@@ -947,16 +1256,62 @@ pub fn overlay(app: &App, viewport: [f32; 2]) -> Vec<Value> {
             out.push(json!({"circle": [c[0], c[1], radius], "color": color, "thickness": thick}));
         }
     };
+    let ring = |p: [f32; 2], z: f32, r: f32, color: &str, thick: f32, out: &mut Vec<Value>| {
+        if let (Some(c), Some(e)) = (pt(p, z), pt([p[0] + r, p[1]], z)) {
+            let radius = ((e[0] - c[0]).powi(2) + (e[1] - c[1]).powi(2)).sqrt().max(4.0);
+            out.push(json!({"circle": [c[0], c[1], radius], "color": color, "thickness": thick}));
+        }
+    };
+    let polyline = |ps: &[[f32; 2]], z: f32, color: &str, thick: f32, out: &mut Vec<Value>| {
+        let s: Vec<[f32; 2]> = ps.iter().filter_map(|p| pt(*p, z)).collect();
+        for w in s.windows(2) {
+            out.push(json!({"line": [w[0][0], w[0][1], w[1][0], w[1][1]], "color": color, "thickness": thick}));
+        }
+    };
     if let Some(sel) = ed.selected.filter(|e| app.world.is_alive(*e)) {
         for e in rigid_set(&app.world, sel).into_iter().take(256) {
             if e != sel && what(&app.world, e).is_some() {
                 outline(e, "accent", 1.0, &mut out);
             }
         }
-        outline(sel, "accent", 2.5, &mut out);
+        if let Some(c) = app.world.get::<Cable>(sel) {
+            let ps = connect::drawn_points(&app.world, &c);
+            let z = layer_z(connect::cable_layer(&app.world, &c)) + LAYER_SPACING * 0.5;
+            polyline(&ps, z, "accent", 3.0, &mut out);
+        } else {
+            outline(sel, "accent", 2.5, &mut out);
+        }
     }
     for e in ed.blocked.iter().filter(|e| app.world.is_alive(**e)).take(64) {
         outline(*e, "danger", 2.0, &mut out);
+    }
+    // The tool: what it would act on, where, and the rope being laid.
+    if let Some(h) = ed.hover {
+        let z = layer_z(h.layer);
+        if let Some(p) = h.part {
+            outline(p, "ok", 1.5, &mut out);
+        }
+        let ps: Vec<[f32; 2]> = ed.rope.iter().map(|p| p.at()).chain([h.snap]).collect();
+        polyline(&ps, z, "ok", 2.0, &mut out);
+        ring(h.snap, z, PIN_RADIUS * 1.2, "ok", 2.0, &mut out);
+        let label = match ed.tool {
+            Tool::Axle => "axle",
+            Tool::Motor => "motor",
+            Tool::Fix => "fix",
+            Tool::Rope if ed.rope.is_empty() => "rope from here",
+            Tool::Rope => "rope to here (Shift: over)",
+            Tool::Select => "",
+        };
+        if let Some(c) = pt(h.snap, z) {
+            out.push(json!({"text": label, "at": [c[0] + 12.0, c[1] - 18.0], "color": "ok"}));
+        }
+    }
+    for p in &ed.rope {
+        let layer = match p {
+            RopePoint::On { body: Some(b), .. } => layer_of(&app.world, *b).unwrap_or(MIN_LAYER),
+            _ => MIN_LAYER,
+        };
+        ring(p.at(), layer_z(layer), PIN_RADIUS * 0.8, "ok", 2.0, &mut out);
     }
     out
 }
@@ -1058,6 +1413,65 @@ struct PickParams {
     screen: Option<[f32; 2]>,
 }
 
+fn pick(app: &mut App, p: PickParams) -> Result<Value, ApiError> {
+    let aspect = aspect(app);
+    match (p.pos, p.layer, p.screen) {
+        (Some(pos), Some(layer), None) => {
+            if !(pos[0].is_finite() && pos[1].is_finite()) {
+                return Err(ApiError::invalid("editor.pick: pos must be finite").hint("[x, y] in metres"));
+            }
+            let hit = pick_at(app, pos, layer);
+            let screen = layer_to_screen(&app.world, pos, aspect, layer);
+            Ok(json!({"hit": hit.map(|e| picked(app, e, layer)), "screen": screen}))
+        }
+        (None, None, Some(s)) => {
+            if !(s[0].is_finite() && s[1].is_finite()) {
+                return Err(ApiError::invalid("editor.pick: screen must be finite").hint("a normalized screen position [0..1, 0..1]"));
+            }
+            let hit = pick_screen(app, s);
+            let tool = editor(app).tool;
+            let aim = if tool == Tool::Select { None } else { tools::aim(app, s, tool) };
+            let at = hit.map(|(_, l, p)| (p, l)).or_else(|| screen_to_layer(&app.world, s, aspect, MIN_LAYER).map(|p| (p, MIN_LAYER)));
+            Ok(json!({
+                "hit": hit.map(|(e, l, _)| picked(app, e, l)),
+                "at": at.map(|(p, l)| json!({"pos": p, "layer": l})),
+                "tool": tool,
+                "aim": aim,
+            }))
+        }
+        _ => Err(ApiError::invalid("editor.pick: pass pos and layer, or screen")
+            .hint("{\"pos\": [0.1, 0.05], \"layer\": 0} or {\"screen\": [0.5, 0.5]}")),
+    }
+}
+
+fn picked(app: &App, e: Entity, layer: i32) -> Value {
+    let mut d = describe(&app.world, e);
+    d["picked_on"] = json!(layer);
+    d
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+struct ToolParams {
+    /// The tool to pick (omit to keep it).
+    #[serde(default)]
+    tool: Option<Tool>,
+    /// Click with the tool at a normalized screen position [0..1, 0..1] (top-left origin), as the
+    /// mouse does.
+    #[serde(default)]
+    click: Option<[f32; 2]>,
+    /// Or click where world point `at` [x, y] (m) of layer `layer`'s plane is drawn: the click
+    /// lands on whatever is drawn there, nearest the camera first, as the mouse's would.
+    #[serde(default)]
+    at: Option<[f32; 2]>,
+    /// The layer of `at`.
+    #[serde(default)]
+    layer: Option<i32>,
+    /// The click is a Shift+click (a point a rope runs over).
+    #[serde(default)]
+    shift: bool,
+}
+
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 struct SettingsParams {
@@ -1092,6 +1506,13 @@ fn state(app: &mut App, p: StateParams) -> Result<Value, ApiError> {
         "blocked_by": ed.blocked,
         "dragging": ed.drag.as_ref().map(|d| d.root),
         "pointer": ed.pointer,
+        "tool": ed.tool,
+        "tool_help": ed.tool.how(),
+        "rope": tools::rope_json(&ed.rope),
+        "hover": ed.hover,
+        "undo": ed.history.undo.len(),
+        "redo": ed.history.redo.len(),
+        "scale": app.world.resource::<connect::Workshop>().scale,
     });
     drop(ed);
     if let Some(vp) = p.viewport {
@@ -1151,20 +1572,13 @@ fn register_api(app: &mut App) {
     );
     api.add(
         "editor.pick",
-        spec("editor", "What is at a world point of a layer, or the topmost thing under a screen position")
-            .host()
-            .example(json!({"pos": [0.15, 0.02], "layer": 1})),
-        |app, p: PickParams| {
-            let hit = match (p.pos, p.layer, p.screen) {
-                (Some(pos), Some(layer), None) => pick_at(app, pos, layer).map(|e| (e, layer)),
-                (None, None, Some(s)) => pick_screen(app, s).map(|(e, l, _)| (e, l)),
-                _ => {
-                    return Err(ApiError::invalid("editor.pick: pass pos and layer, or screen")
-                        .hint("{\"pos\": [0.1, 0.05], \"layer\": 0} or {\"screen\": [0.5, 0.5]}"));
-                }
-            };
-            Ok(json!({"hit": hit.map(|(e, l)| { let mut d = describe(&app.world, e); d["picked_on"] = json!(l); d })}))
-        },
+        spec(
+            "editor",
+            "What is at a world point of a layer (and where it is on screen), or under a screen position (the point there, and what the current tool would act on)",
+        )
+        .host()
+        .example(json!({"pos": [0.15, 0.02], "layer": 1})),
+        pick,
     );
     api.add(
         "editor.move",
@@ -1226,6 +1640,67 @@ fn register_api(app: &mut App) {
             let e = target(app, p.entity, "editor.delete")?;
             delete(app, e)
         },
+    );
+    api.add(
+        "editor.tool",
+        spec("editor", "Read or pick what a click does in stasis: select, axle, motor, fix or rope (keys V A M F C)")
+            .mutates()
+            .no_rollback()
+            .host()
+            .example(json!({"tool": "motor"})),
+        |app, mut p: ToolParams| {
+            match (p.click, p.at, p.layer) {
+                (Some(_), None, None) | (None, None, None) => {}
+                (None, Some(at), Some(layer)) => {
+                    if !(at[0].is_finite() && at[1].is_finite()) {
+                        return Err(ApiError::invalid("editor.tool: at must be finite").hint("[x, y] in metres, with layer"));
+                    }
+                    let aspect = aspect(app);
+                    let s = layer_to_screen(&app.world, at, aspect, layer)
+                        .ok_or_else(|| ApiError::bad_state(format!("editor.tool: {at:?} on layer {layer} is not in view")).hint("move the camera, or click a point in view"))?;
+                    p.click = Some(s);
+                }
+                _ => {
+                    return Err(ApiError::invalid("editor.tool: click at a screen position, or at a world point with its layer")
+                        .hint("{\"tool\": \"fix\", \"click\": [0.5, 0.5]} or {\"tool\": \"fix\", \"at\": [0.0, 0.12], \"layer\": 1}"));
+                }
+            }
+            if let Some(t) = p.tool {
+                set_tool(app, t);
+            }
+            if p.click.is_some() && editor(app).tool == Tool::Select {
+                return Err(ApiError::invalid("editor.tool: click needs a tool other than select")
+                    .hint("pick one first: {\"tool\": \"axle\", \"click\": [0.5, 0.5]}; build.axle / build.fix / build.rope take world points"));
+            }
+            if let Some(s) = p.click {
+                if !stasis(app) {
+                    return Err(ApiError::bad_state("editor.tool: tools work in stasis").hint("editor.pause first"));
+                }
+                if !(s[0].is_finite() && s[1].is_finite()) {
+                    return Err(ApiError::invalid("editor.tool: click must be finite").hint("a normalized screen position [0..1, 0..1]"));
+                }
+                let tool = editor(app).tool;
+                let done = tools::click(app, tool, s, p.shift)?;
+                sync_world(&mut app.world);
+                let mut ed = editor(app);
+                if done.select.is_some() {
+                    ed.selected = done.select;
+                }
+                ed.note = done.note;
+            }
+            let ed = editor(app);
+            Ok(json!({"tool": ed.tool, "how": ed.tool.how(), "rope": tools::rope_json(&ed.rope), "note": ed.note, "selected": ed.selected, "clicked": p.click}))
+        },
+    );
+    api.add(
+        "editor.undo",
+        spec("editor", "Stasis: undo the last edit (Ctrl/Cmd+Z)").mutates().no_rollback().control_only(),
+        |app, _: NoParams| undo(app, false),
+    );
+    api.add(
+        "editor.redo",
+        spec("editor", "Stasis: redo the last undone edit (Ctrl/Cmd+Shift+Z)").mutates().no_rollback().control_only(),
+        |app, _: NoParams| undo(app, true),
     );
     api.add(
         "editor.settings",

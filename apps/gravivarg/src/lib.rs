@@ -1,10 +1,12 @@
 //! gravivarg game crate: the plugins the executable (`src/main.rs`) adds to the engine. A library
 //! so integration tests (`tests/`) can build the same app.
 pub mod build;
+pub mod connect;
 pub mod editor;
 pub mod hand;
 pub mod project;
 pub mod sandbox;
+pub mod tools;
 
 /// The scene the game boots when `--scene` is not given: the workshop (a bench, a starter kit
 /// of parts and tools, one ghost hand per player). It needs this crate's plugins.

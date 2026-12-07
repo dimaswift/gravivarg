@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 const N: u64 = 90;
 const SPAWN_TICK: u64 = 5;
 /// State hash after N ticks of the acceptance package (seed 7), natively and under node.
-const GOLDEN_LOADING_HASH: &str = "63ad63489ab833b7";
+const GOLDEN_LOADING_HASH: &str = "b86690fcea63bd02";
 
 const SPAWNER: &str = r#"
 function on_tick(self)

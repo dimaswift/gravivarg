@@ -5,16 +5,16 @@
     "ed": { "call": "editor.state" }
   },
   "root": { "type": "window", "id": "inspector", "if": "{state.show.inspector}", "title": "Inspector", "title_bar": true,
-    "anchor": "top_right", "offset": [8, 30], "size": [280, 0], "children": [
+    "anchor": "top_right", "offset": [8, 30], "size": [300, 0], "children": [
     { "type": "text", "id": "inspector.none", "if": "{ed.selected == null}", "style": "wrap",
-      "text": "{ed.mode == 'stasis' ? 'Nothing selected: click a part, or spawn one from Parts.' : 'Nothing selected. Pause (Space) to pick and move parts.'}" },
+      "text": "{ed.mode == 'stasis' ? 'Nothing selected: click a part, or spawn one from Parts. Connect parts with the tools on the toolbar: Axle, Motor, Fix, Rope.' : 'Nothing selected. Pause (Space) to pick and move parts; the Motors panel drives motors while it runs.'}" },
     { "type": "group", "if": "{ed.selected != null}", "children": [
       { "type": "heading", "label": "{default(ed.selected.kind, ed.selected.what)} {ed.selected.entity}" },
       { "type": "text", "id": "inspector.set", "if": "{ed.selected.set > 1}", "style": "dim",
         "text": "moves with {ed.selected.set - 1} joined {ed.selected.set == 2 ? 'thing' : 'things'}" },
       { "type": "text", "id": "inspector.pin", "if": "{ed.selected.what == 'pin'}", "style": "dim",
         "text": "{ed.selected.host == null ? 'fixed to the board' : 'on ' + ed.selected.host}{ed.selected.locked == null ? '' : ', holds ' + ed.selected.locked}{ed.selected.motor ? ', motor' : ''}" },
-      { "type": "group", "enabled": "{ed.mode == 'stasis'}", "children": [
+      { "type": "group", "if": "{contains(['part', 'tool', 'pin'], ed.selected.what)}", "enabled": "{ed.mode == 'stasis'}", "children": [
         { "type": "number", "id": "inspector.x", "label": "x", "value": "{ed.selected.pos[0] * 1000}", "format": "%.1f mm", "width": -40,
           "on_commit": { "call": "editor.move", "params": { "to": ["{value / 1000}", "{ed.selected.pos[1]}"] },
             "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } },
@@ -36,6 +36,65 @@
             "on_click": { "call": "editor.layer", "params": { "delta": 1 }, "else": { "set": "state.error", "value": "{error.message}" } } }
         ] }
       ] },
+
+      { "type": "group", "id": "inspector.axle.{a.pin}", "each": "{default(ed.selected.axles, [])}", "as": "a", "key": "{a.pin}", "children": [
+        { "type": "separator" },
+        { "type": "text", "id": "inspector.axle.{a.pin}.what", "style": "wrap",
+          "text": "{a.motor == null ? 'Axle' : 'Motor'} {a.pin}: {a.part == null ? 'nothing on it' : a.part + ' turns'} on {a.host == null ? 'the board' : a.host}" },
+        { "type": "toggle", "id": "inspector.axle.{a.pin}.motor", "label": "Motor", "value": "{a.motor != null}", "enabled": "{a.part != null}",
+          "tooltip": "A motor turns the part by itself; without one it turns freely",
+          "on_change": { "call": "build.axle", "params": { "at": "{a.pos}", "part": "{a.part}", "motor": "{value}" },
+            "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } },
+        { "type": "group", "if": "{a.motor != null}", "children": [
+          { "type": "row", "children": [
+            { "type": "button", "id": "inspector.axle.{a.pin}.back", "label": "<", "active": "{a.motor.on && a.motor.speed < 0}",
+              "tooltip": "Run clockwise (a drum lets its rope out)",
+              "on_click": { "call": "build.motor", "params": { "anchor": "{a.pin}", "on": true, "speed": "{a.motor.speed == 0 ? -3 : -abs(a.motor.speed)}" } } },
+            { "type": "button", "id": "inspector.axle.{a.pin}.stop", "label": "Stop", "active": "{a.motor.on && a.motor.speed == 0}",
+              "tooltip": "Stop and hold it still (a brake)",
+              "on_click": { "call": "build.motor", "params": { "anchor": "{a.pin}", "on": true, "speed": 0 } } },
+            { "type": "button", "id": "inspector.axle.{a.pin}.fwd", "label": ">", "active": "{a.motor.on && a.motor.speed > 0}",
+              "tooltip": "Run counter-clockwise (a drum winds its rope in)",
+              "on_click": { "call": "build.motor", "params": { "anchor": "{a.pin}", "on": true, "speed": "{a.motor.speed == 0 ? 3 : abs(a.motor.speed)}" } } },
+            { "type": "button", "id": "inspector.axle.{a.pin}.free", "label": "Free", "active": "{!a.motor.on}",
+              "tooltip": "Let it turn freely: no drive, no brake",
+              "on_click": { "call": "build.motor", "params": { "anchor": "{a.pin}", "on": false } } }
+          ] },
+          { "type": "slider", "id": "inspector.axle.{a.pin}.speed", "label": "speed", "value": "{a.motor.speed}", "min": -10, "max": 10, "format": "%.1f rad/s", "width": -60,
+            "tooltip": "Turns per second × 6.28; positive is counter-clockwise; 0 holds it still",
+            "on_change": { "call": "build.motor", "params": { "anchor": "{a.pin}", "speed": "{value}" } } },
+          { "type": "slider", "id": "inspector.axle.{a.pin}.torque", "label": "strength", "value": "{a.motor.max_torque}", "min": 0.01, "max": 5, "log": true, "format": "%.2f N·m", "width": -60,
+            "tooltip": "The most torque it gives: a weak motor stalls under a heavy load",
+            "on_change": { "call": "build.motor", "params": { "anchor": "{a.pin}", "max_torque": "{value}" } } }
+        ] }
+      ] },
+
+      { "type": "group", "if": "{len(default(ed.selected.fixed, [])) > 0}", "children": [
+        { "type": "separator" },
+        { "type": "row", "id": "inspector.fixed.{f.entity}", "each": "{ed.selected.fixed}", "as": "f", "key": "{f.entity}", "children": [
+          { "type": "text", "text": "{f.kind == 'screw' ? 'Screwed' : 'Welded'} to {f.to}" },
+          { "type": "button", "id": "inspector.fixed.{f.entity}.remove", "label": "Remove", "small": true, "enabled": "{ed.mode == 'stasis'}",
+            "tooltip": "Take the {f.kind} out",
+            "on_click": { "call": "editor.delete", "params": { "entity": "{f.entity}" }, "else": { "set": "state.error", "value": "{error.message}" } } }
+        ] }
+      ] },
+      { "type": "text", "id": "inspector.ropes", "if": "{len(default(ed.selected.ropes, [])) > 0}", "style": "dim",
+        "text": "tied to {len(ed.selected.ropes) == 1 ? 'rope' : 'ropes'} {join(ed.selected.ropes, ', ')}" },
+
+      { "type": "group", "id": "inspector.rope", "if": "{ed.selected.what == 'rope'}", "children": [
+        { "type": "text", "id": "inspector.rope.what", "style": "wrap",
+          "text": "{fmt(ed.selected.length * 1000, 0)} mm of rope, {fmt(ed.selected.hang * 1000, 0)} mm hanging from its last point{ed.selected.drum == null ? '' : '; a drum winds it'}" },
+        { "type": "number", "id": "inspector.rope.length", "label": "length", "value": "{ed.selected.length * 1000}", "format": "%.0f mm", "width": -60,
+          "on_commit": { "call": "build.cable", "params": { "cable": "{ed.selected.entity}", "length": "{value / 1000}" },
+            "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } },
+        { "type": "row", "children": [
+          { "type": "button", "id": "inspector.rope.shorter", "label": "Shorter", "tooltip": "Wind 1 cm in",
+            "on_click": { "call": "build.cable", "params": { "cable": "{ed.selected.entity}", "by": -0.01 } } },
+          { "type": "button", "id": "inspector.rope.longer", "label": "Longer", "tooltip": "Let 1 cm out",
+            "on_click": { "call": "build.cable", "params": { "cable": "{ed.selected.entity}", "by": 0.01 } } }
+        ] }
+      ] },
+
       { "type": "separator" },
       { "type": "row", "children": [
         { "type": "button", "id": "inspector.duplicate", "label": "Duplicate", "enabled": "{ed.selected.kind != null}", "tooltip": "D",

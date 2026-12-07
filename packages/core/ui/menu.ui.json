@@ -8,7 +8,7 @@
   },
   "state": {
     "error": "",
-    "show": { "parts": true, "inspector": true, "status": true }
+    "show": { "parts": true, "inspector": true, "status": true, "motors": true }
   },
   "root": { "type": "menu_bar", "children": [
     { "type": "menu", "label": "Project", "children": [
@@ -40,9 +40,20 @@
       { "type": "menu", "label": "Speed", "children": [
         { "type": "menu_item", "id": "menu.speed.{s}", "each": [0.1, 0.25, 0.5, 1, 2, 4], "as": "s", "key": "{s}",
           "label": "{s}x", "checked": "{ed.timescale == s}", "on_click": { "call": "sim.set", "params": { "timescale": "{s}" } } }
+      ] },
+      { "type": "menu", "label": "World scale", "children": [
+        { "type": "menu_item", "id": "menu.scale.{s}", "each": [1, 2, 5, 10, 20, 50], "as": "s", "key": "{s}",
+          "label": "{s}x{s == 1 ? ' (real size)' : ''}", "checked": "{ed.scale == s}",
+          "tooltip": "Parts behave as if they were {s} times bigger: falls, swings and rolls take longer",
+          "on_click": { "call": "build.workshop", "params": { "scale": "{s}" }, "else": { "set": "state.error", "value": "{error.message}" } } }
       ] }
     ] },
     { "type": "menu", "label": "Edit", "children": [
+      { "type": "menu_item", "id": "menu.undo", "label": "Undo", "shortcut": "Ctrl+Z", "enabled": "{ed.mode == 'stasis' && ed.undo > 0}",
+        "on_click": { "call": "editor.undo", "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "menu_item", "id": "menu.redo", "label": "Redo", "shortcut": "Ctrl+Shift+Z", "enabled": "{ed.mode == 'stasis' && ed.redo > 0}",
+        "on_click": { "call": "editor.redo", "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "separator" },
       { "type": "menu_item", "id": "menu.duplicate", "label": "Duplicate", "shortcut": "D", "enabled": "{ed.selected != null}",
         "on_click": { "call": "editor.duplicate", "else": { "set": "state.error", "value": "{error.message}" } } },
       { "type": "menu_item", "id": "menu.delete_part", "label": "Delete", "shortcut": "Del", "enabled": "{ed.selected != null}",
@@ -59,9 +70,18 @@
           "on_click": { "call": "editor.settings", "params": { "check": "{c.value}" } } }
       ] }
     ] },
+    { "type": "menu", "label": "Tools", "children": [
+      { "type": "menu_item", "id": "menu.tool.{t.tool}", "each": [
+          { "tool": "select", "label": "Select", "key": "V" }, { "tool": "axle", "label": "Axle", "key": "A" },
+          { "tool": "motor", "label": "Motor", "key": "M" }, { "tool": "fix", "label": "Fix (screw / weld)", "key": "F" },
+          { "tool": "rope", "label": "Rope", "key": "C" } ],
+        "as": "t", "key": "{t.tool}", "label": "{t.label}", "shortcut": "{t.key}", "checked": "{ed.tool == t.tool}", "enabled": "{ed.mode == 'stasis'}",
+        "on_click": { "call": "editor.tool", "params": { "tool": "{t.tool}" } } }
+    ] },
     { "type": "menu", "label": "View", "children": [
       { "type": "menu_item", "id": "menu.show_parts", "label": "Parts", "checked": "{state.show.parts}", "on_click": { "toggle": "state.show.parts" } },
       { "type": "menu_item", "id": "menu.show_inspector", "label": "Inspector", "checked": "{state.show.inspector}", "on_click": { "toggle": "state.show.inspector" } },
+      { "type": "menu_item", "id": "menu.show_motors", "label": "Motors", "checked": "{state.show.motors}", "on_click": { "toggle": "state.show.motors" } },
       { "type": "menu_item", "id": "menu.show_status", "label": "Status bar", "checked": "{state.show.status}", "on_click": { "toggle": "state.show.status" } },
       { "type": "separator" },
       { "type": "menu", "label": "Theme", "children": [

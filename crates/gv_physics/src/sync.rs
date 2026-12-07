@@ -538,7 +538,7 @@ pub(crate) fn joint_axis(spec: &Joint) -> Option<rp::JointAxis> {
     match spec.kind {
         JointKind::Revolute { .. } => Some(rp::JointAxis::AngX),
         JointKind::Prismatic { .. } => Some(rp::JointAxis::LinX),
-        JointKind::Fixed { .. } => None,
+        JointKind::Fixed { .. } | JointKind::Rope { .. } => None,
     }
 }
 
@@ -572,6 +572,12 @@ pub(crate) fn build_joint(spec: &Joint, entity_bits: u64) -> Result<rp::GenericJ
         }
         JointKind::Fixed { anchor_a, anchor_b, angle } => {
             rp::FixedJointBuilder::new().local_frame1(Pose::new(v2(*anchor_a), *angle)).local_frame2(Pose::new(v2(*anchor_b), 0.0)).into()
+        }
+        JointKind::Rope { anchor_a, anchor_b, length } => {
+            if !(length.is_finite() && *length > 0.0) {
+                return Err(format!("rope length must be a positive number of metres, got {length}"));
+            }
+            rp::RopeJointBuilder::new(*length).local_anchor1(v2(*anchor_a)).local_anchor2(v2(*anchor_b)).into()
         }
     };
     g.contacts_enabled = spec.contacts_enabled;
@@ -890,7 +896,8 @@ pub fn writeback(world: &World) {
     }
 }
 
-/// Relative joint position: angle (revolute) or translation along the axis (prismatic).
+/// Relative joint position: angle (revolute), translation along the axis (prismatic) or the
+/// distance between the anchors (rope), with its rate.
 pub(crate) fn joint_position(pw: &rp::PhysicsWorld, j: &rp::ImpulseJoint, spec: &Joint) -> Option<(f32, f32)> {
     let b1 = pw.bodies.get(j.body1())?;
     let b2 = pw.bodies.get(j.body2())?;
@@ -908,6 +915,14 @@ pub(crate) fn joint_position(pw: &rp::PhysicsWorld, j: &rp::ImpulseJoint, spec: 
             let p = (f2.translation - f1.translation).dot(axis);
             let v = (b2.velocity_at_point(f2.translation) - b1.velocity_at_point(f2.translation)).dot(axis);
             Some((p, v))
+        }
+        JointKind::Rope { .. } => {
+            let p1 = (b1.position() * j.data.local_frame1).translation;
+            let p2 = (b2.position() * j.data.local_frame2).translation;
+            let d = p2 - p1;
+            let len = d.length();
+            let v = b2.velocity_at_point(p2) - b1.velocity_at_point(p1);
+            Some((len, if len > 1e-9 { v.dot(d / len) } else { 0.0 }))
         }
         JointKind::Fixed { .. } => None,
     }
