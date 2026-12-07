@@ -60,7 +60,12 @@ reports `note`, the outcome of the hand's last action (`"snap: blocked by 7v1"`,
 - The workshop is the square |x|, |y| ≤ 10 m (`BOUNDS`): cursors are kept inside it, nothing is
   spawned outside it, and a part that leaves it is removed with what hung on it (tick 180).
 - A workshop holds at most 1024 parts (`MAX_PARTS`; a rope is 12): `build.spawn`, a hand's
-  `spawn` and scene kits are refused beyond it.
+  `spawn` and scene kits are refused beyond it. It holds at most 1024 pins, screws and welds
+  (`MAX_CONNECTORS`; a used anchor, motor or screw item frees its part and leaves a connector):
+  beyond it a tool is refused and its item stays.
+- `build.spawn {force: true}` puts a part into what is in the way, into 8 bodies at most
+  (`MAX_FORCED_OVERLAP`): the tenth part forced onto one spot is refused with the nine in its
+  way (`blocked_by`). A hand's spawn never forces; a scene kit is put where its scene says.
 
 ## Components
 
@@ -214,7 +219,9 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
 
 - **Screw** (used up): held one layer in front of two stacked bodies (layers `k-1` and `k-2`, or
   behind them: `k+1`, `k+2`), it fixes them together where it is. The body must be under the
-  screw's centre within the pin radius (3.5 mm): the middle of a rod hole does not count.
+  screw's centre within the pin radius (3.5 mm): the middle of a rod hole does not count. Two
+  bodies take one screw at a point: a second one within 7 mm of it is refused ("already screwed
+  together here") and the item stays.
 - **Welder** (stays): joins the two nearest bodies that can move within 12 mm on its own layer.
   With only one such body within reach, it welds that one to the nearest fixed body within
   reach (the bench): to weld a part to the bench, keep other loose parts 12 mm away.
@@ -319,9 +326,9 @@ cursor set through `input.player` / `hand.move` stays where it was put.
 
 | Method | Params | |
 |---|---|---|
-| `build.catalog` | | kinds with `sockets` and the room they need (`radius`, `bar`, `rope`); `max_parts`, `bounds` |
-| `build.spawn` | `kind`, `pos`, `layer` 0, `rot` 0, `name?`, `force` false | refuses when something is in the way (`blocked_by`), outside the workshop, or when it is full |
-| `build.use` | `item` | apply a tool item where it is → `{made, entity, bodies, consumed}` |
+| `build.catalog` | | kinds with `sockets` and the room they need (`radius`, `bar`, `rope`); `max_parts`, `max_connectors`, `max_forced_overlap`, `bounds` |
+| `build.spawn` | `kind`, `pos`, `layer` 0, `rot` 0, `name?`, `force` false | refuses when something is in the way (`blocked_by`; with `force` only when more than 8 bodies are), outside the workshop, or when it is full |
+| `build.use` | `item` | apply a tool item where it is → `{made, entity, bodies, consumed}`; refused when the workshop is full of connectors or the two bodies are already screwed together there |
 | `build.snap` | `entity`, `delta: ±1` | move a body and its group one layer (seats and locks) → `{moved, locked, released, nudged}` (`nudged`: pins that moved to let gears mesh); not a hand (`hand.hop`) |
 | `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?` | sets what is given and returns the pin; with no field it only reads (`build.state` lists motors too) |
 | `build.delete` | `entity` | part, pin or fastener |
@@ -391,7 +398,10 @@ cursor set through `input.player` / `hand.move` stays where it was put.
   three pairs with the second pin from 1.5 mm too close to 4.4 mm too far (the pin stays or
   gives, the seat is clear of the neighbour's teeth, the train runs at full speed and the right
   ratio with nothing stuck); the refusals with their distances; an idler between two gears; no
-  lock for a carried gear that would jam; the review's hand-built pair 31.5 mm apart.
+  lock for a carried gear that would jam; the review's hand-built pair 31.5 mm apart. Limits:
+  a forced spawn goes into 8 bodies at most (nine gears on one spot, the tenth refused, the
+  pile comes apart in ordinary ticks); pins, screws and welds up to 1024, then every tool is
+  refused (API and hand) until one is deleted; no second screw through two bodies at one point.
 - `apps/gravivarg/src/build.rs` (unit, native and wasm): the seat search on made-up depths
   (nearest clear turn, a dip between whole degrees, the fallbacks, the bound on turns tried).
 - `tools/agent/engine_e2e.py` (`cargo xtask test mcp`): the session above over MCP.
@@ -442,9 +452,17 @@ cursor set through `input.player` / `hand.move` stays where it was put.
   it would jam with is left unlocked without a note (snap it instead). Gears that are not on
   pins, or on pins of bodies that move against each other, are left to the physics.
 - **What a tick can cost.** Every layer check walks all bodies. With 1000 parts on one layer, a
-  refused seated snap (31 poses; a seat tries 95 at most) takes about 10 ms and a refused spawn beside a solid hand about
-  1.5 ms in the dev build; four actions a tick per hand bound it. A broad-phase query in
-  gv_physics would make both cheap.
+  refused seated snap (31 poses; a seat tries 95 at most) takes about 10 ms and a refused spawn
+  beside a solid hand about 1.5 ms in the dev build; four actions a tick per hand bound it. A
+  broad-phase query in gv_physics would make both cheap.
+- **Parts forced into each other are slow.** A pair of gears inside each other costs 1.5 to
+  3 ms a tick in the dev build. `force` goes into 8 bodies at most, so a script that loops on
+  one spot stops at nine parts. One that sets out to can still fill the workshop with such
+  piles: 990 small gears each inside eight others take 12 s for the first tick (less as they
+  come apart: 1.4 s a tick over the next second), 114 piles of nine large gears 15 s a tick,
+  both without a panic (measured; before the limit 997 gears on one spot took 76 s and ended
+  in a solver panic). The generic `entity.spawn` and `scene.spawn` have no room check at all
+  (physics.md, Known limits).
 - **Remove pins and hands through `build.delete` / `hand.leave`.** The generic `entity.despawn`
   on a pin leaves its lock joint behind (the part stays pinned to the host by an unmarked
   `physics.Joint`); on a hand it leaves the grip joint's entity.

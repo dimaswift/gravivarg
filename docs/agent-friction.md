@@ -120,6 +120,13 @@ Items 1–5 are fixed (see the Fixed table).
     presses, and a held 2 g screw is 0.3 mm inside the bench while pushed. Proposal: a
     `physics.Force` component (a force kept over all substeps of a tick) and the hand's spring
     applied through it.
+36. **Bodies spawned inside each other make a tick arbitrarily slow** (gv_physics). The game's
+    `build.spawn` checks for room and its `force` goes into 8 bodies at most, but the generic
+    `entity.spawn` / `scene.spawn` put any number of bodies on one spot: in the workshop 60
+    gear prefabs cost 1.7 s a tick in the dev build and 300 end the tick in a rapier debug
+    assertion (caught; `snapshot.load` recovers). Proposal: a per-step budget in
+    gv_physics (count the narrow-phase pairs of a step, and above a limit pause with a
+    structured error naming the densest spot instead of running the solver).
 
 ## Open: build and tooling (tools/xtask, tools/gv_cook)
 

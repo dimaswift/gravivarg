@@ -2656,3 +2656,99 @@ fn gears_mesh_when_their_pins_are_a_little_off() {
     let (speed, ratio, deepest) = run_gears(app, a, b);
     assert!(speed > 0.98 && (ratio + 0.6).abs() < 0.012 && deepest < STUCK, "speed {speed}, ratio {ratio}, {deepest} m inside");
 }
+
+// ------------------------------------------------------------------------------------ limits
+
+/// `build.spawn {force: true}` skipped the room check altogether: a script could put all 1024
+/// parts on one spot, and the next tick took 80 s and ended in a panic inside the solver. A
+/// forced spawn goes into eight bodies at most.
+#[test]
+fn a_forced_spawn_does_not_pile_parts_without_end() {
+    use gravivarg::build::MAX_FORCED_OVERLAP;
+    let mut e = floor();
+    let app = &mut e.app;
+    let force = |app: &mut App, at: [f32; 2]| app.call("build.spawn", json!({"kind": "gear_12", "pos": at, "layer": 2, "force": true}));
+    for i in 0..=MAX_FORCED_OVERLAP {
+        force(app, [0.0, 0.15]).unwrap_or_else(|e| panic!("gear {i}: {e}"));
+    }
+    let err = force(app, [0.0, 0.15]).unwrap_err();
+    assert!(err.message.contains("9 bodies are in the way") && err.message.contains("into 8 at most"), "{err}");
+    assert_eq!((err.data["blocked_by"].as_array().unwrap().len(), err.data["max_forced_overlap"].clone()), (9, json!(8)));
+    assert!(err.data["hint"].as_str().is_some_and(|h| h.contains("blocked_by")), "{err}");
+    // A little to the side it is still in all nine.
+    assert!(force(app, [0.002, 0.151]).is_err());
+    assert_eq!(parts(app, "gear_12").len(), 9);
+    // Elsewhere force still puts a part into another, and without force nothing has changed.
+    force(app, [0.2, 0.15]).unwrap();
+    force(app, [0.2, 0.15]).unwrap();
+    let err = app.call("build.spawn", json!({"kind": "gear_12", "pos": [0.2, 0.15], "layer": 2})).unwrap_err();
+    assert!(err.message.contains("no room"), "{err}");
+    assert_eq!(call(app, "build.catalog", json!({}))["max_forced_overlap"], json!(8));
+    // The pile is pushed apart by ordinary ticks, and the simulation goes on.
+    step(app, 30);
+    assert_eq!(call(app, "sim.status", json!({}))["last_panic"], json!(null));
+}
+
+/// `MAX_PARTS` did not bound the world: a used anchor, motor or screw item frees its part and
+/// leaves a pin or a screw that nothing counted (3000 pins without a refusal, or the same two
+/// rods screwed together 2000 times at one point).
+#[test]
+fn pins_screws_and_welds_are_limited() {
+    use gravivarg::build::MAX_CONNECTORS;
+    let mut e = space();
+    let app = &mut e.app;
+    // An item at `at` on `layer`, used; a refused item is taken away again.
+    let tool = |app: &mut App, kind: &str, at: [f32; 2], layer: i32| {
+        let item = spawn(app, kind, at, layer);
+        let used = app.call("build.use", json!({"item": item}));
+        if used.is_err() {
+            assert!(app.world.is_alive(item), "a refused item is not used up");
+            call(app, "build.delete", json!({"entity": item}));
+        }
+        used
+    };
+    let count = |app: &mut App| {
+        let st = call(app, "build.state", json!({}));
+        (st["anchors"].as_array().unwrap().len(), st["fasteners"].as_array().unwrap().iter().filter(|f| f["kind"] != "link").count())
+    };
+    // Two rods, one behind the other: a screw joins them once at one point.
+    spawn(app, "rod_7", [0.0, 0.2], 0);
+    spawn(app, "rod_7", [0.0, 0.2], 1);
+    tool(app, "screw", [0.025, 0.2], 2).unwrap();
+    for at in [[0.025, 0.2], [0.028, 0.202]] {
+        let err = tool(app, "screw", at, 2).unwrap_err();
+        assert!(err.message.contains("already screwed together here"), "{err}");
+    }
+    tool(app, "screw", [-0.025, 0.2], 2).unwrap();
+    assert_eq!(count(app), (0, 2));
+    // Pins on a grid up to the limit: the next tool of any kind is refused and says why.
+    let spot = |i: usize| [-0.45 + (i % 90) as f32 * 0.01, 0.3 + (i / 90) as f32 * 0.01];
+    for i in 0..MAX_CONNECTORS - 2 {
+        tool(app, if i % 2 == 0 { "anchor" } else { "motor" }, spot(i), 3).unwrap_or_else(|e| panic!("pin {i}: {e}"));
+    }
+    assert_eq!(count(app), (MAX_CONNECTORS - 2, 2));
+    let full = format!("the workshop is full of connectors ({MAX_CONNECTORS} of {MAX_CONNECTORS} pins, screws and welds)");
+    for (kind, at, layer) in
+        [("anchor", spot(MAX_CONNECTORS), 3), ("motor", spot(MAX_CONNECTORS), 3), ("screw", [0.0, 0.2], 2), ("welder", [0.0, 0.21], 1)]
+    {
+        let err = tool(app, kind, at, layer).unwrap_err();
+        assert!(err.message.contains(&full), "{kind}: {err}");
+    }
+    assert_eq!(count(app), (MAX_CONNECTORS - 2, 2));
+    assert_eq!(call(app, "build.catalog", json!({}))["max_connectors"], json!(MAX_CONNECTORS));
+    // A hand's tool says the same and keeps its item.
+    let item = spawn(app, "anchor", [0.3, 0.1], 0);
+    step(app, 1);
+    pick(app, 1, item);
+    call(app, "hand.use", json!({}));
+    step(app, 1);
+    assert_eq!(note(app, 1), format!("use: {full}: delete some first"));
+    assert_eq!(hand(app, 1)["grip"]["target"], json!(item));
+    // Room again once a connector is deleted.
+    let one = ent(&call(app, "build.state", json!({}))["anchors"][0]["entity"]);
+    call(app, "build.delete", json!({"entity": one}));
+    call(app, "hand.use", json!({}));
+    step(app, 1);
+    assert!(note(app, 1).starts_with("use: anchor "), "{}", note(app, 1));
+    assert_eq!(count(app), (MAX_CONNECTORS - 2, 2));
+}

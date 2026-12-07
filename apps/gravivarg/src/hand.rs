@@ -410,7 +410,7 @@ fn spawn_at_hand(app: &mut App, e: Entity, h: &mut Hand, kind: &str) {
     };
     let mut last = String::new();
     for spot in spots {
-        match build::spawn(app, kind, spot, 0.0, h.layer, None, false) {
+        match build::spawn(app, kind, spot, 0.0, h.layer, None, build::Room::Clear) {
             Ok(es) => {
                 h.note = format!("spawn: {kind} {}", es[0]);
                 return;

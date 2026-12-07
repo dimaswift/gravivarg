@@ -619,6 +619,13 @@ compact import, every error with a hint.
   local AABB). Use `physics.query_circle` or `physics.raycast` for exact extents.
 - A chain of revolute joints is not a rope: it stretches under loads much heavier than its links
   (solver under-convergence, not joint softness; more iterations help little).
+- Nothing limits how many bodies are spawned inside each other (`entity.spawn`, `scene.spawn`):
+  the step time grows with the number of overlapping pairs (60 gear prefabs on one spot in the
+  workshop: 1.7 s a tick in the dev build), and 300 of them on one spot end a debug build's
+  tick in a rapier assertion (`solver_contact_graph.rs:80`: more than 4 million contact
+  manifolds in one solver bucket; caught: the simulation pauses with `sim.status.last_panic`,
+  `snapshot.load` recovers). Check for room first (`physics.query_circle`), or use the game's
+  `build.spawn`, which does (agent-friction.md #36).
 
 ## Integration (other subsystems)
 

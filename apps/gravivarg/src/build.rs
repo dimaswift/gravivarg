@@ -35,6 +35,13 @@ pub const BOUNDS: f32 = 10.0;
 /// Most `build.Part` entities a workshop holds (a rope is [`ROPE_SEGMENTS`] of them): spawns
 /// beyond it are refused, so no player can grow the world, and its snapshots, without end.
 pub const MAX_PARTS: usize = 1024;
+/// Most pins, screws and welds a workshop holds: a used anchor, motor or screw item frees its
+/// part and leaves a connector, which [`MAX_PARTS`] does not count.
+pub const MAX_CONNECTORS: usize = 1024;
+/// Most bodies a forced spawn (`build.spawn {force: true}`) may be put into. It bounds what a
+/// pile costs: with it the parts of a full workshop overlap in at most 8 x [`MAX_PARTS`] pairs,
+/// without it in half a million (a tick of more than a minute that ends in a solver panic).
+pub const MAX_FORCED_OVERLAP: usize = 8;
 /// A socket locks onto a pin when they are at most this far apart (m). More than the offset
 /// between adjacent layers as the camera shows them: layers are 8 mm apart in depth and seen in
 /// perspective, so a part lined up on screen over a pin of the next layer is up to 5.2 mm from
@@ -489,8 +496,21 @@ fn harden(app: &mut App, e: Entity) {
     }
 }
 
+/// What [`spawn`] does about bodies in the way of the new part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    /// Refuse when anything is in the way (a hand's spawn, `build.spawn`).
+    Clear,
+    /// Put the part into what is in the way, [`MAX_FORCED_OVERLAP`] bodies at most
+    /// (`build.spawn {force: true}`).
+    Forced,
+    /// Where the scene says (a `build.Kit` placeholder): no check, the scene's author answers
+    /// for it.
+    Authored,
+}
+
 /// Spawn a catalog part at `pos` on `layer`. Returns its entities (the root first; a rope has
-/// one per segment). Refuses when something is in the way unless `force`, outside the workshop
+/// one per segment). Refuses when something is in the way (see [`Room`]), outside the workshop
 /// ([`BOUNDS`]) and when the workshop is full ([`MAX_PARTS`]).
 pub fn spawn(
     app: &mut App,
@@ -499,7 +519,7 @@ pub fn spawn(
     rot: f32,
     layer: i32,
     name: Option<&str>,
-    force: bool,
+    room: Room,
 ) -> Result<Vec<Entity>, ApiError> {
     let k = kind(kind_name).ok_or_else(|| unknown_kind("build.spawn", kind_name))?;
     if !finite2(pos) || !rot.is_finite() {
@@ -521,12 +541,21 @@ pub fn spawn(
             .with("parts", json!(have))
             .with("max_parts", json!(MAX_PARTS)));
     }
-    if !force {
+    if room != Room::Authored {
         let blocked = spawn_blockers(app, k, pos, rot, layer);
-        if !blocked.is_empty() {
+        if room == Room::Clear && !blocked.is_empty() {
             return Err(ApiError::bad_state(format!("build.spawn: no room for a {kind_name} at {pos:?} on layer {layer}"))
                 .hint("move what is in the way (blocked_by), pick another spot or layer, or pass force: true")
                 .with("blocked_by", json!(blocked)));
+        }
+        if blocked.len() > MAX_FORCED_OVERLAP {
+            return Err(ApiError::bad_state(format!(
+                "build.spawn: {} bodies are in the way of a {kind_name} at {pos:?} on layer {layer}, and force puts a part into {MAX_FORCED_OVERLAP} at most",
+                blocked.len()
+            ))
+            .hint("a pile of parts inside each other costs the simulation dearly: move or delete what is in the way (blocked_by), or pick another spot or layer")
+            .with("blocked_by", json!(blocked))
+            .with("max_forced_overlap", json!(MAX_FORCED_OVERLAP)));
         }
     }
     let name = name.unwrap_or(k.name);
@@ -1297,7 +1326,20 @@ fn fixed_between(app: &mut App, kind: FastenerKind, a: Entity, b: Entity, at: [f
     Some(j)
 }
 
+/// Pins, screws and welds in the world: what [`MAX_CONNECTORS`] bounds (a rope's own links come
+/// with its segments, which are parts).
+pub fn connectors(world: &World) -> usize {
+    world.store::<Anchor>().len() + world.store::<Fastener>().iter().filter(|(_, f)| f.kind != FastenerKind::Link).count()
+}
+
+/// Where fastener `j` holds body `a` now (its mark follows only once a tick).
+fn fastener_pos(world: &World, j: Entity, a: Entity) -> Option<[f32; 2]> {
+    let JointKind::Fixed { anchor_a, .. } = world.get::<Joint>(j)?.kind.clone() else { return None };
+    Some(to_world(&pose(world, a)?, anchor_a))
+}
+
 /// Apply tool item `item` where it is. Screws and anchors are used up; the welder stays.
+/// Refuses when the workshop holds [`MAX_CONNECTORS`] pins, screws and welds.
 pub fn use_item(app: &mut App, item: Entity) -> Result<Used, String> {
     let (Some(p), Some(t), Some(layer)) = (app.world.get_cloned::<Part>(item), pose(&app.world, item), layer_of(&app.world, item)) else {
         return Err("it is not a tool item on a layer".into());
@@ -1307,15 +1349,33 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, String> {
         return Err(format!("the item is on layer {layer}, outside the layers {MIN_LAYER}..={MAX_LAYER}"));
     }
     let at = t.pos;
+    let have = connectors(&app.world);
+    if have >= MAX_CONNECTORS && matches!(p.kind.as_str(), "screw" | "anchor" | "motor" | "welder") {
+        return Err(format!("the workshop is full of connectors ({have} of {MAX_CONNECTORS} pins, screws and welds): delete some first"));
+    }
     match p.kind.as_str() {
         "screw" => {
+            let mut doubled = false;
             // From above (the two layers behind the screw), else from below.
             for (la, lb) in [(layer - 1, layer - 2), (layer + 1, layer + 2)] {
                 let (Some(a), Some(b)) = (body_at(app, at, la, &[item]), body_at(app, at, lb, &[item])) else { continue };
+                // One screw holds two bodies at a point; a second one there adds only a joint.
+                let here = fasteners(&app.world).into_iter().any(|(j, k, x, y)| {
+                    k == FastenerKind::Screw
+                        && ((x == a && y == b) || (x == b && y == a))
+                        && fastener_pos(&app.world, j, x).is_some_and(|sp| dist(sp, at) < 2.0 * PIN_RADIUS)
+                });
+                if here {
+                    doubled = true;
+                    continue;
+                }
                 let mesh = "builtin:/prim/cylinder?r=0.0028&h=0.002&seg=24&bevel=0.0004";
                 let Some(j) = fixed_between(app, FastenerKind::Screw, a, b, at, (mesh, "pm/steel_brushed")) else { continue };
                 app.world.despawn(item);
                 return Ok(Used { made: "screw", entity: j, bodies: vec![a, b], consumed: true });
+            }
+            if doubled {
+                return Err("these two are already screwed together here".into());
             }
             Err(format!("a screw needs two bodies under it on layers {} and {} (or {} and {})", layer - 1, layer - 2, layer + 1, layer + 2))
         }
@@ -1490,7 +1550,7 @@ fn prepare(app: &mut App) {
         let t = pose(&app.world, e).unwrap_or_default();
         let name = app.world.get::<gv_core::Name>(e).map(|n| n.0.clone());
         app.world.despawn(e);
-        if let Err(err) = spawn(app, &k.kind, t.pos, t.rot, k.layer, name.as_deref(), true) {
+        if let Err(err) = spawn(app, &k.kind, t.pos, t.rot, k.layer, name.as_deref(), Room::Authored) {
             log::warn!(target: "build", "build.Kit {e}: {err}");
         }
     }
@@ -1560,7 +1620,7 @@ struct SpawnParams {
     /// Entity name (default: the kind).
     #[serde(default)]
     name: Option<String>,
-    /// Spawn even when something is in the way (default false).
+    /// Spawn even when something is in the way, inside 8 bodies at most (default false).
     #[serde(default)]
     force: bool,
 }
@@ -1636,7 +1696,7 @@ fn register_api(app: &mut App) {
     let api = &mut app.api;
     api.add(
         "build.catalog",
-        spec("build", "Kinds build.spawn makes: parts and tool items, with sockets and the room they need (radius, bar, rope)"),
+        spec("build", "Kinds build.spawn makes: parts and tool items, with sockets and the room they need (radius, bar, rope); the limits"),
         |_, _: NoParams| {
             let kinds: Vec<Value> = CATALOG
                 .iter()
@@ -1646,7 +1706,13 @@ fn register_api(app: &mut App) {
                     json!({"kind": k.name, "doc": k.doc, "tool": k.tool, "sockets": k.sockets, "radius": k.radius, "bar": k.bar, "rope": rope})
                 })
                 .collect();
-            Ok(json!({"kinds": kinds, "max_parts": MAX_PARTS, "bounds": BOUNDS}))
+            Ok(json!({
+                "kinds": kinds,
+                "max_parts": MAX_PARTS,
+                "max_connectors": MAX_CONNECTORS,
+                "max_forced_overlap": MAX_FORCED_OVERLAP,
+                "bounds": BOUNDS,
+            }))
         },
     );
     api.add(
@@ -1655,7 +1721,8 @@ fn register_api(app: &mut App) {
             .mutates()
             .example(json!({"kind": "gear_20", "pos": [0.0, 0.1], "layer": 1})),
         |app, p: SpawnParams| {
-            let es = spawn(app, &p.kind, p.pos, p.rot, p.layer, p.name.as_deref(), p.force)?;
+            let room = if p.force { Room::Forced } else { Room::Clear };
+            let es = spawn(app, &p.kind, p.pos, p.rot, p.layer, p.name.as_deref(), room)?;
             Ok(json!({"entity": es[0], "entities": es, "kind": p.kind, "layer": p.layer}))
         },
     );
