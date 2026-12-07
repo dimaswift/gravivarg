@@ -6,10 +6,11 @@ use crate::{
 use std::{path::PathBuf, process::Command};
 
 /// Crates whose tests also run as wasm under node (wasm parity). Override: GV_WASM_CRATES=a,b.
-/// gv_engine runs its nogpu e2e goldens (run, input, camera-mapped input) under node too.
+/// gv_engine runs its nogpu e2e goldens (run, input, camera-mapped input) under node too, and
+/// gravivarg (the game) its showcase and workshop tests with the hand-session goldens.
 /// gv_gfx / gv_platform are excluded: they need a GPU/window or browser APIs.
 pub const WASM_CRATES: &[&str] =
-    &["gv_core", "gv_assets", "gv_persist", "gv_physics", "gv_script", "gv_audio", "gv_render", "gv_control", "gv_engine"];
+    &["gv_core", "gv_assets", "gv_persist", "gv_physics", "gv_script", "gv_audio", "gv_render", "gv_control", "gv_engine", "gravivarg"];
 
 pub fn wasm_crates() -> Vec<String> {
     if let Ok(list) = std::env::var("GV_WASM_CRATES") {
