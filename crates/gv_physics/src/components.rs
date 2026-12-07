@@ -231,7 +231,17 @@ pub struct RigidBody {
     #[serde(deserialize_with = "check::finite")]
     pub gravity_scale: f32,
     /// Bullet mode: also sweep against moving bodies. Fast bodies always sweep fixed geometry.
+    /// The sweep ignores joints with `contacts: false`, so a bullet is stopped by a body it is
+    /// jointed to; for jointed parts use `soft_ccd`.
     pub ccd: bool,
+    /// Soft CCD: how far ahead of the body, in metres, contacts are predicted along its motion
+    /// in one physics step (0 = off, the default). The solver then stops the body at what it is
+    /// about to hit, so a fast body does not end up inside or behind a moving body. Give it the
+    /// distance the body may travel in one step (speed × step time): beyond that it can still
+    /// tunnel. Unlike `ccd` it honours depth layers, category bits and joints with
+    /// `contacts: false`. Costs more contact pairs while the body moves fast.
+    #[serde(deserialize_with = "check::non_negative")]
+    pub soft_ccd: f32,
     /// May fall asleep when at rest (default true). Sleeping bodies cost nothing until touched.
     pub can_sleep: bool,
     /// Never rotate (characters, sliders).
@@ -245,6 +255,7 @@ impl Default for RigidBody {
             angular_damping: 0.0,
             gravity_scale: 1.0,
             ccd: false,
+            soft_ccd: 0.0,
             can_sleep: true,
             lock_rotation: false,
         }
@@ -330,10 +341,16 @@ pub enum Shape {
     },
     /// Cooked 2D collider asset (gv_assets `Collider2D`: `.gvcol` file or an in-memory asset),
     /// e.g. "core:/parts/gear_32.gvcol". Loaded with Priority::Critical; exact convex parts with
-    /// holes preserved.
+    /// holes preserved, unless `solid`.
     Asset {
         /// Asset path "<package>:/<path>" or "/<path>".
         path: String,
+        /// Fill the holes (default false): nothing can sit inside the part, and a part whose
+        /// outline is convex (a beam with pin holes) becomes one polygon instead of the many
+        /// thin pieces around its holes, which lock into each other once two such parts overlap.
+        /// For parts whose holes only take pins (joints); needs the asset's `outlines`.
+        #[serde(default)]
+        solid: bool,
     },
 }
 

@@ -154,7 +154,7 @@ Rust API for the engine and tools:
    the paths a hand-written impl takes by a version tag it read). A field reordered or retyped
    inside a later variant is therefore refused rather than misread (`gv_engine`'s
    tests check that every registered type is traced completely; physics.World's nested payload
-   is guarded by `gv_physics::STATE_FORMAT`, pinned by a test). Saves of snapshot format 1
+   is guarded by `gv_physics::STATE_FORMAT`, now 3, pinned by a test). Saves of snapshot format 1
    carry no fingerprints and load unchecked. Old saves are refused, not migrated: re-export them
    as JSON with the build that wrote them.
 4. Warn about:

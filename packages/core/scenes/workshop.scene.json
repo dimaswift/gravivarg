@@ -4,7 +4,11 @@
   "resources": {
     "physics.Settings": {
       "length_unit": 0.05,
-      "num_solver_iterations": 8
+      "substeps": 8,
+      "num_solver_iterations": 1,
+      "num_internal_pgs_iterations": 4,
+      "num_internal_stabilization_iterations": 8,
+      "contact_frequency": 480.0
     }
   },
   "entities": [

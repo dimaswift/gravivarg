@@ -37,6 +37,11 @@ that fixed it.
 | #18: the MCP `screenshot` tool was slow at 1280×720 in dev builds (p50 110-234 ms while the engine's own reply took 30-35 ms). | Profiled in gv-mcp: re-encoding the downscaled display copy at png's default (Balanced) compression took ~90 ms; Fast takes ~6 ms for ~20% more bytes, and the full-size file is the engine's PNG anyway. `[profile.dev.package.gv-mcp] opt-level = 2` because the generic png and serde_json code runs there (fast encode 44 → 5 ms, a 1.3 MB JSON round trip 27 → 1 ms); png's own crates at opt-level 2 changed nothing. Now p50 51 ms (raw `render.screenshot` 35 ms). |
 | #19: `snapshot.hash` (and `step {hash:true}`) cost ~10 ms on the sandbox world in the dev engine once physics had stepped (0.6 ms at tick 0), so a `batch` of five reads took ~19 ms. | Generic serde/postcard/rapier code instantiated in gv_core and gv_physics ran at opt-level 0 (dependencies were already at 3). `[profile.dev.package.gv_core]` and `gv_physics` `opt-level = 2`: hash 10.3 → 1.9 ms, `step 60` engine wall 8.9 → 7.1 ms, about +1 s per incremental gv_core rebuild; goldens unchanged. |
 
+| #28: small parts fell through each other and stayed stuck (workshop: a dropped rod ended 8 mm inside another, 33 pairs stuck for good after a push). Four causes, none of them gravity: one collision pass per tick, soft contacts, perforated compound colliders that interlock, and the solver order kicking parts that land on two points. | `physics.Settings.substeps` and `contact_frequency`, `physics.RigidBody.soft_ccd`, `{"asset": {"solid": true}}`, and one solver iteration with several sweeps in the workshop scene (physics.md "Small, fast parts", workshop.md "Stability"). Tests: gv_physics `tests/stability.rs`, the stability tests of `apps/gravivarg/tests/workshop.rs` (native and wasm), golden rover on a marble pile. |
+| #29: nothing told an agent that bodies were inside each other: `physics.contacts` lists touching pairs with impulses, not depths, and the solver's own penetration is not what is on screen. | `physics.overlaps {entity?, min_depth?, limit}` measures the shapes where they are: `{overlaps: [{a, b, depth}], count, deepest, tolerance}`. |
+| #30: a motor pin barely turned a light part (an acceleration-model joint motor scales its gain by the driven inertia, so a 30 g wheel got a few thousandths of the torque limit) and a rod on a motor pin sagged under its own weight. | The workshop's pin motor is a force-model motor with a fixed gain (`MOTOR_GAIN`) up to `max_torque` (tests `a_motor_turns_a_light_part_against_its_weight`, `a_motor_wakes_a_sleeping_mechanism`). |
+| #31: a solid hand crushed what it pressed on (0.3 kg and 15 N on 10–50 g parts: stacked rods 5–8 mm inside each other, some for good). | The hand is 0.1 kg, pulls with at most 5 N and has soft CCD (workshop.md "The hand"; tests `a_hand_pressing_on_a_stack_does_not_crush_it`, `a_part_pushed_into_the_kit_comes_out_again`). |
+
 ## Open: engine API (gv_core and plugins)
 
 Items 1–5 are fixed (see the Fixed table).
@@ -63,7 +68,8 @@ Items 1–5 are fixed (see the Fixed table).
     `a_held_part_never_stalls_the_hand`). Proposal: let `layers::LayerHooks` also refuse pairs
     joined by a contact-disabled joint (the hook needs the joint set, and jointed colliders need
     `ActiveHooks::FILTER_CONTACT_PAIRS`), with a gv_physics test of a bullet pulling a jointed
-    body.
+    body. Since #28, `physics.RigidBody.soft_ccd` covers jointed bodies (it honours such
+    joints); the bullet sweep itself is unchanged.
 21. **`physics.body`'s collider `aabb` is loose for rotated compound shapes** (gv_physics). It is
     rapier's AABB of the rotated local AABB, so "just above the part" computed from it was
     millimetres off and a hand's grab missed a gear that had rolled. Workaround: scan with
@@ -91,6 +97,29 @@ Items 1–5 are fixed (see the Fixed table).
     early sync can change rapier's handle order (and so the world) when entity slots were
     reused in between. Proposal: decide it with the netcode design (hash at tick boundaries
     only; a test that a local-only read never changes the hash after the next tick).
+
+32. **No way to watch a metric on every tick from the control plane** (gv_core `sim.*`).
+    Finding the one tick in which a dropped part was 1 mm inside another needed a Rust test:
+    `script.eval` cannot call `sim.step`, `sim.step_until` takes one component pointer, and
+    stepping tick by tick over MCP costs a round trip each. Proposal: `sim.step {ticks, watch:
+    [{method, params, pointer}]}` returning the min/max of each watched value and the tick it
+    occurred at (or `step_until` on a method result).
+33. **Physics limits left after #28** (gv_physics, workshop): `substeps` stops at 8; a hard hit
+    still squeezes light parts 1–4 mm for one to three ticks; a gear dropped from 30 cm rolls
+    about 4 cm; a body many times heavier or stronger than what it presses on squeezes it while
+    it presses. Proposal, if it matters in play: a contact-modification hook that caps the
+    approach speed of light parts, or per-body solver sweeps.
+34. **The showcase scene still runs the old settings** (`sandbox.scene.json`: 8 solver
+    iterations, 1 substep, 30 Hz contacts, perforated colliders). Its machine is jointed and
+    its loose parts only settle on a bench, so its tests pass; parts thrown around in it would
+    interlock as they did in the workshop. Proposal: give it the workshop's settings and
+    re-record its hashes (physics.md "Game hashes").
+35. **A hand's pull is one velocity change per tick** (apps/gravivarg `hand::drive`): at full
+    force that is 0.83 m/s at once, a small blow every tick. With 8 substeps the parts under
+    the hand stay out of each other, but the hand ends each tick up to 1.5 mm above what it
+    presses, and a held 2 g screw is 0.3 mm inside the bench while pushed. Proposal: a
+    `physics.Force` component (a force kept over all substeps of a tick) and the hand's spring
+    applied through it.
 
 ## Open: build and tooling (tools/xtask, tools/gv_cook)
 

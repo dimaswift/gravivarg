@@ -100,6 +100,37 @@ pub(crate) fn lookup_asset(world: &World, path: &str) -> Result<Option<Arc<Colli
     Ok(Some(c))
 }
 
+/// Twice the signed area of a loop (> 0 = counter-clockwise).
+fn area2(l: &[[f32; 2]]) -> f32 {
+    (0..l.len()).map(|i| (l[i], l[(i + 1) % l.len()])).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum()
+}
+
+/// Does a counter-clockwise loop turn left (or go straight) at every corner?
+fn is_convex(l: &[[f32; 2]]) -> bool {
+    (0..l.len()).all(|i| {
+        let (a, b, c) = (l[i], l[(i + 1) % l.len()], l[(i + 2) % l.len()]);
+        let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+        let len = ((u[0] * u[0] + u[1] * u[1]) * (v[0] * v[0] + v[1] * v[1])).sqrt();
+        u[0] * v[1] - u[1] * v[0] >= -1e-4 * len
+    })
+}
+
+/// The convex parts of a cooked collider with its holes filled (`Shape::Asset.solid`): the one
+/// outer loop itself when it is convex, else the cooked parts plus the hull of every hole loop.
+/// Without outlines (an asset that has none) the cooked parts as they are.
+fn solid_parts(c: &Collider2D) -> Vec<Vec<[f32; 2]>> {
+    let loops = || c.outlines.iter().filter(|l| l.len() >= 3);
+    let outer: Vec<&Vec<[f32; 2]>> = loops().filter(|l| area2(l) > 0.0).collect();
+    if let [one] = outer[..]
+        && is_convex(one)
+    {
+        return vec![one.clone()];
+    }
+    let mut parts = c.convex_parts.clone();
+    parts.extend(loops().filter(|l| area2(l) < 0.0).cloned());
+    parts
+}
+
 /// Build the rapier shape of a `Shape` component value.
 pub(crate) fn build_shape(world: &World, shape: &Shape) -> Built {
     let r = match shape {
@@ -122,7 +153,8 @@ pub(crate) fn build_shape(world: &World, shape: &Shape) -> Built {
                 Ok(SharedShape::polyline(points.iter().map(|p| v2(*p)).collect(), None))
             }
         }
-        Shape::Asset { path } => match lookup_asset(world, path) {
+        Shape::Asset { path, solid } => match lookup_asset(world, path) {
+            Ok(Some(c)) if *solid => parts_shape(&solid_parts(&c), &format!("asset '{path}' (solid)")),
             Ok(Some(c)) => parts_shape(&c.convex_parts, &format!("asset '{path}'")),
             Ok(None) => return Built::Pending(format!("waiting for collider asset '{path}'")),
             Err(e) => Err(e),

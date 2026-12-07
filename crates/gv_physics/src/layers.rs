@@ -259,6 +259,71 @@ pub fn overlap_at(st: &PhysicsState, a: Entity, at: Option<&Transform2D>, b: Ent
         && penetration(&pa, ca.shape(), &pb, cb.shape()) > tolerance
 }
 
+/// Two solid colliders that are inside each other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Overlap {
+    pub a: Entity,
+    pub b: Entity,
+    /// How deep they overlap, metres.
+    pub depth: f32,
+}
+
+/// Pairs of solid colliders that push each other apart (same depth layer or one of them on
+/// every layer, category bits that meet, no joint with contacts disabled between them) and
+/// overlap by more than `min_depth` metres, measured on the shapes where they are now, not
+/// read from the solver: what is stuck inside what. With `only`, just the pairs of that entity
+/// (it is then `a`). Deepest first, then entity order.
+pub fn overlaps(st: &PhysicsState, only: Option<Entity>, min_depth: f32) -> Vec<Overlap> {
+    struct Solid<'a> {
+        e: Entity,
+        body: rp::RigidBodyHandle,
+        co: &'a rp::Collider,
+        pose: Pose,
+        aabb: rp::Aabb,
+        fixed: bool,
+    }
+    let solids: Vec<Solid> = st
+        .bodies
+        .iter()
+        .filter_map(|(e, entry)| {
+            let (co, pose) = collider_of(st, entry)?;
+            let fixed = st.world.bodies.get(entry.body).is_none_or(|b| b.is_fixed());
+            (!co.is_sensor() && co.is_enabled()).then(|| Solid {
+                e: *e,
+                body: entry.body,
+                co,
+                pose,
+                aabb: co.shape().compute_aabb(&pose),
+                fixed,
+            })
+        })
+        .collect();
+    let apart: Vec<(rp::RigidBodyHandle, rp::RigidBodyHandle)> =
+        st.world.impulse_joints.iter().filter(|(_, j)| !j.data.contacts_enabled).map(|(_, j)| (j.body1(), j.body2())).collect();
+    let joined = |a: rp::RigidBodyHandle, b: rp::RigidBodyHandle| apart.iter().any(|p| *p == (a, b) || *p == (b, a));
+    let mut out = Vec::new();
+    for (i, a) in solids.iter().enumerate() {
+        for b in &solids[i + 1..] {
+            if only.is_some_and(|e| e != a.e && e != b.e) || (a.fixed && b.fixed) || !aabb_overlap(&a.aabb, &b.aabb) {
+                continue;
+            }
+            if !layers_meet(layer_of(a.co.user_data), layer_of(b.co.user_data))
+                || !a.co.collision_groups().test(b.co.collision_groups())
+                || joined(a.body, b.body)
+            {
+                continue;
+            }
+            let depth = penetration(&a.pose, a.co.shape(), &b.pose, b.co.shape());
+            if depth > min_depth {
+                let (a, b) = if only == Some(b.e) { (b.e, a.e) } else { (a.e, b.e) };
+                out.push(Overlap { a, b, depth });
+            }
+        }
+    }
+    out.sort_by(|x, y| y.depth.total_cmp(&x.depth).then((x.a, x.b).cmp(&(y.a, y.b))));
+    out
+}
+
 fn aabb_overlap(a: &rp::Aabb, b: &rp::Aabb) -> bool {
     let sep: Vector = (a.center() - b.center()).abs() - (a.half_extents() + b.half_extents());
     sep.x <= 0.0 && sep.y <= 0.0

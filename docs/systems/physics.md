@@ -52,6 +52,7 @@ polygon points, ...) are rejected when written, with a message naming the constr
 | `angular_damping` | 0 | 1/s, ≥ 0 |
 | `gravity_scale` | 1 | multiplier on world gravity |
 | `ccd` | false | sweep against moving bodies too (fast bodies always sweep fixed geometry) |
+| `soft_ccd` | 0 | metres, ≥ 0: contacts are predicted this far ahead of the body along its motion in one physics step, so the solver stops it at what it is about to hit. Unlike `ccd` it honours depth layers, category bits and joints with `contacts_enabled: false`. Give it the distance the body may travel in one step (speed × dt / `substeps`) |
 | `can_sleep` | true | may fall asleep at rest |
 | `lock_rotation` | false | never rotates |
 
@@ -96,7 +97,7 @@ Shapes (externally tagged):
 | convex_parts | `{"convex_parts": {"parts": [[[x, y], ...], ...]}}` | one compound collider; gaps stay empty (holes are kept); every part follows the polygon rules |
 | segment | `{"segment": {"a": [x, y], "b": [x, y]}}` | zero thickness |
 | polyline | `{"polyline": {"points": [[x, y], ...]}}` | open chain, static terrain |
-| asset | `{"asset": {"path": "core:/parts/gear.gvcol"}}` | cooked gv_assets `Collider2D` (exact convex parts, holes kept) |
+| asset | `{"asset": {"path": "core:/parts/gear.gvcol", "solid": false}}` | cooked gv_assets `Collider2D` (exact convex parts, holes kept). `solid: true` fills the holes: an outline that is convex (a beam with pin holes) becomes one polygon, any other gets the hull of every hole added to its parts. Needs the asset's `outlines`; without them the cooked parts are used as they are |
 
 Asset shapes are requested with `Priority::Critical`. While the asset loads, the body exists
 without a collider (`collider.status: "pending"`); a failed/missing asset gives
@@ -198,6 +199,13 @@ once). Writes are validated: unknown fields, `length_unit <= 0` and out-of-range
 | `max_ccd_substeps` | 1 | CCD substeps, 0..=16 (0 disables all CCD) |
 | `warmstart_joints` | false | warm-start joint impulses (stiff joint assemblies converge faster) |
 | `contact_recycling` | true | reuse contacts of pairs that moved less than the recycle distance |
+| `substeps` | 1 | physics steps per tick, 1..=8, each over `core.Time.dt / substeps`: collision detection, solver and CCD all run that many times. Not a rapier parameter: `physics.step` reads it from the resource every tick |
+| `contact_frequency` | 30 | Hz, 1..=1000: stiffness of the contact spring (rapier `contact_softness.natural_frequency`; contacts with a fixed body use twice the value, as rapier does). A resting body sinks about g / (2π·f)² into its support: 0.28 mm at 30 Hz, 0.017 mm at 120 Hz, several times that at the bottom of a pile |
+
+`substeps` 1 and `contact_frequency` 30 step exactly as rapier's defaults do (the golden hashes
+of scenes that do not set them are those of the physics before these fields existed, apart from
+the two fields themselves in the serialized resource). See
+[Small, fast parts](#small-fast-parts-what-keeps-them-out-of-each-other) for when to change them.
 
 Application: `physics.sync` (Tick 490) copies the resource into the rapier world's
 `IntegrationParameters` whenever they differ (first sync, after an edit, after a restore or JSON
@@ -206,6 +214,52 @@ import, after a rebuild from components) and then wakes every body (sleep thresh
 next sync holds both values and continues identically. `physics.stats` reports `settings`,
 `settings_pending` (edited but not yet synced) and `integration {applied, derived}` (the values
 rapier steps with, plus the derived tolerances in metres).
+
+## Small, fast parts: what keeps them out of each other
+
+rapier's defaults suit metre-sized bodies at 60 Hz. Centimetre parts under real gravity are a
+different regime: a part that has fallen 2 cm already moves 1 cm, the width of a rod, per
+tick. Gravity is not the thing to change (motors, throws and pendulums would all slow down with
+it). Four separate causes put such parts inside each other, each with its own remedy:
+
+| cause | what you see | remedy |
+|---|---|---|
+| One collision pass per tick. `ccd` sweeps cover fixed geometry and bullets, not a part against a moving part, and not a jointed part | a dropped or thrown part ends up inside or behind another | `substeps` (less travel per collision pass) and `physics.RigidBody.soft_ccd` (contacts predicted along the motion) |
+| Contacts are springs (30 Hz by default) | parts at the bottom of a pile or under a load rest tenths of a millimetre to millimetres inside what carries them | `contact_frequency` |
+| A perforated part is a compound of thin pieces around its holes | two such parts that overlap once lock into each other (a piece of one sits in a hole of the other) and never come apart | `{"asset": {"path", "solid": true}}` for parts whose holes only take pins |
+| Solver order. With several solver iterations of one sweep each, a body that lands on two points at once (a gear on two teeth) gets the whole impact on the contact solved first: it spins, friction turns the spin into a sideways roll, and a large gear rocks on two teeth for ever instead of falling asleep | parts roll away from where they land; stacks never sleep | one solver iteration with several sweeps: `num_solver_iterations` 1, `num_internal_pgs_iterations` 4, `num_internal_stabilization_iterations` 8 |
+
+What the three solver counts do in rapier 0.36 (per physics step, i.e. per substep): the step is
+cut into `num_solver_iterations` equal parts, and each part runs `num_internal_pgs_iterations`
+sweeps over joints and contact normals with position correction, moves the bodies, then runs
+`num_internal_stabilization_iterations` sweeps without correction (normals and friction).
+More iterations make joint chains and stacks stiffer; more sweeps make all the contacts of a
+body agree before it moves. Contact sag grows with the length of one such part, so with a single
+iteration the step itself has to be short (`substeps`) and the contacts stiff
+(`contact_frequency`).
+
+The workshop (workshop.md) runs parts of 1–7 cm weighing 2–50 g with
+
+```json
+"physics.Settings": {"length_unit": 0.05, "substeps": 8, "num_solver_iterations": 1,
+  "num_internal_pgs_iterations": 4, "num_internal_stabilization_iterations": 8,
+  "contact_frequency": 480.0}
+```
+
+`soft_ccd` 0.085 m on every part, and `solid` asset colliders. Measured there (the game's tests
+assert these bounds): a resting kit and a pile of 86 marbles overlap by less than 0.1 mm and
+fall asleep; a part dropped onto others is at most 1 mm inside them for one tick; a marble at
+15 m/s stops on a rod. With rapier's defaults and 8 iterations the same scenes left parts
+8 mm inside each other, some for good.
+
+Check a scene with `physics.overlaps` (API below): it measures the shapes as they are, so it
+also sees what the solver has given up on. A pair deeper than its `tolerance` for more than a
+tick or two is stuck.
+
+Limits that remain: a hard hit still squeezes light parts for a tick or two (the corrective
+velocity is capped at 3 × `length_unit` per second); a heavy or strong body pressing on a stack
+of light ones squeezes them while it presses (keep what pushes within a few times the mass of
+what it pushes); a gear dropped from 30 cm still rolls a few centimetres.
 
 ## Resource and runtime state
 
@@ -218,8 +272,9 @@ rapier steps with, plus the derived tolerances in metres).
   another rapier version / format is not decoded: the world is rebuilt from the components at
   the next sync. The payload's layout is not part of the snapshot fingerprint, so a change to
   what it holds besides the rapier world (body/joint entries, removed colliders) must bump
-  `STATE_FORMAT` (now 2: body entries carry the depth layer last applied; a format 1 world is
-  rebuilt from components like any foreign one). A test in `state.rs` pins that layout to the format number (the trace of
+  `STATE_FORMAT` (now 3: the body and collider values last applied carry `soft_ccd` and `solid`;
+  format 2 added the depth layer last applied; a world of an older format is rebuilt from
+  components like any foreign one). A test in `state.rs` pins that layout to the format number (the trace of
   `Payload<()>`, the payload with the rapier world left out), and a payload with bytes left over
   is refused as corrupt. Bodies keep their pose; only bodies with `physics.Velocity` keep their velocity
   (the others restart at rest); contacts, sleeping state and joint warm-start are reset. It is
@@ -236,7 +291,7 @@ rapier steps with, plus the derived tolerances in metres).
 | stage | order | name | what |
 |---|---|---|---|
 | Tick | 490 | `physics.sync` | ECS → rapier: create/update/remove bodies, colliders, mass, joints; `core.Transform2D` writes = teleport (`kinematic_position`: next target pose); `physics.Velocity` writes = new velocity; despawn cleanup; an edit re-enables a quarantined body; rapier bodies no entity owns are removed |
-| Tick | 500 | `physics.step` | one step at `core.Time.dt`; contact/sensor signals; perf span `physics.step`, gauges `physics.bodies/colliders/joints/awake` |
+| Tick | 500 | `physics.step` | `physics.Settings.substeps` rapier steps over `core.Time.dt` in all (a `kinematic_position` body moves an equal share of its way in each); the contact/sensor signals of all of them; perf span `physics.step`, gauges `physics.bodies/colliders/joints/awake` |
 | Tick | 510 | `physics.writeback` | rapier → `core.Transform2D` (+ `physics.Velocity` if present) for non-fixed bodies with a finite pose |
 | PostRestore | 0 | `physics.post_restore` | reset runtime stats; warn if the world was rebuilt |
 | – | – | `"physics"` prefetcher | not a system: `App::add_prefetch` runs `prefetch_collider_assets` (every asset collider, `Priority::Critical`, no sim state touched) before every gate check |
@@ -306,8 +361,8 @@ the threshold lies above the resting height (the shapes are not touching yet). T
 ## API (`physics.*`)
 
 All params are flat JSON objects with `deny_unknown_fields`; every error carries `data.hint`.
-Queries (`raycast`, `query_point`, `query_aabb`, `query_circle`, `contacts`, `body`, `joint`,
-`stats`, `debug_shapes`) test bodies at their current poses (each collider is tested in entity order; ties
+Queries (`raycast`, `query_point`, `query_aabb`, `query_circle`, `contacts`, `overlaps`, `body`,
+`joint`, `stats`, `debug_shapes`) test bodies at their current poses (each collider is tested in entity order; ties
 go to the smaller entity). Between ticks (agents, tools) they never sync or change state: they see
 bodies as of the last sync/step. Inside a tick (scripts, game systems) they first apply pending
 component edits, exactly like the mutating methods do, so what a script's query sees never
@@ -329,6 +384,7 @@ script's top-level chunk code has no world access at all, see scripting.md.)
 | `physics.joint_motor` | yes | `joint`, `target_vel?`, `target_pos?`, `stiffness?`, `damping?`, `max_force?`, `model?`, `remove` (false) — edits the motor inside the `physics.Joint` component (creating one with defaults) and applies it immediately | same as `physics.joint` |
 | `physics.joint` | no | `joint` | `{joint, kind, a, b, active, error, position, velocity, limits, motor, impulse {motor, limit}, anchors_world, contacts_enabled}`; position = relative angle (revolute) or translation along the axis (prismatic) |
 | `physics.contacts` | no | `entity?` (then it is always `a`), `include_sensors` (true), `limit` (256) | `{contacts: [{a, b, sensor, point, normal (a→b), impulse, points}], count, truncated}` |
+| `physics.overlaps` | no | `entity?` (then it is always `a`), `min_depth?` (m; default `tolerance`), `limit` (256) | `{overlaps: [{a, b, depth}] deepest first, count, deepest, min_depth, tolerance (2 × the solver's allowed penetration), truncated}`: solid bodies stuck inside each other, measured on the shapes where they are now (not read from the solver). Only pairs that push each other apart count: same depth layer or one of them on every layer, categories that meet, no joint with `contacts_enabled: false` between them |
 | `physics.body` | no | `entity` | kind, implicit, pos, angle, rot, linvel, angvel, sleeping, enabled, quarantined, quarantine_hint, mass, inertia, center_of_mass (world), local_center_of_mass, gravity_scale, damping, ccd, can_sleep, lock_rotation, depth_layer (null = every layer), collider {status ready\|pending\|error\|none, message, handle, sensor, aabb, mass, asset {path, built_generation, current_generation, stale, hint} \| null}, mass_props, joints, handles |
 | `physics.stats` | no (host) | — | rapier version, steps, dt, gravity, bodies (+ by kind), awake, sleeping, colliders, joints, contact_pairs, pending_colliders, collider_errors, joint_errors, quarantined [{entity, body, collider}], stale_colliders [{entity, asset}], rebuilt_from_components, rebuild {format, rapier, pending} \| null, settings, settings_pending, integration {applied, derived}, timing {step_ms {last, avg, max}, sync_ms, writeback_ms, signals} |
 | `physics.debug_shapes` | no | `min?` + `max?` (region), `limit` (4096), `joints` (true) | `{shapes: [{entity, body, sleeping, sensor, outlines: [{type: "circle", center, radius, angle} \| {type: "polyline", points, closed}]}], joints: [{joint, kind, a, b, anchor_a, anchor_b, body_a, body_b}], count, truncated}` (world space; for the render debug overlay) |
@@ -375,8 +431,12 @@ impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity with
   limit, a convex_parts washer with a hole that one ball falls THROUGH while another rests on it,
   a captive ball inside a falling closed ring, a sensor, a kinematic pusher, plus scripted
   despawns, a teleport, a joint break, a gravity change, an impulse and a motor reversal) for 360
-  ticks; the state hash (components + rapier world + folded signal log) is `d4128777ae5e9d59`
+  ticks; the state hash (components + rapier world + folded signal log) is `92f97a236594ede5`
   natively and under wasm/node.
+- Substeps: the kinematic share per substep is computed with rapier's own (libm) rotation
+  maths; the signals of all substeps are delivered in the canonical pair order, in step order
+  within a pair.
+  `tests/stability.rs` replays a scene with 4 substeps from a snapshot to the same hash.
 - Depth layers: the pair filter reads only the two colliders' `user_data`; `snap_layer` tests
   blockers in entity order with parry's exact contact query. `tests/layers.rs` replays a scene
   with scripted layer changes from scratch, from a snapshot and in a fresh app to the same hash.
@@ -451,8 +511,8 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 
 | ARGS | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
-| `--scene=core:/scenes/sandbox.scene.json --mode=nogpu --ticks=N --print-hash` (this showcase) | `558f511d71a8196d` | `55a6410fa2b081d7` |
-| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `4a7e12ff1b713247` | `33d7a43c2089ecba` |
+| `--scene=core:/scenes/sandbox.scene.json --mode=nogpu --ticks=N --print-hash` (this showcase) | `7eba6ef21a100658` | `a240fb6d384ecdaa` |
+| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `4d2d238c2051f928` | `ae74abaf0e1f9ceb` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change. They
 are recorded here, not asserted by a test; the engine e2e goldens use no packages.
@@ -481,7 +541,7 @@ per tick, not for thousands. Snapshots are ≈ 1.3 KiB per body.
 
 | command | what |
 |---|---|
-| `cargo test -p gv_physics` | 41 API/behaviour tests (`tests/api.rs`) + 19 depth-layer tests (`tests/layers.rs`) + 8 determinism tests (`tests/determinism.rs`) + 2 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting) + 3 unit tests (decode cache, payload pin, layer bits) |
+| `cargo test -p gv_physics` | 41 API/behaviour tests (`tests/api.rs`) + 20 depth-layer tests (`tests/layers.rs`) + 10 stability tests (`tests/stability.rs`: soft CCD stops a fast body at a moving one and ignores what the body does not touch, substeps run that many steps and move kinematic bodies evenly, signals of every substep, contact frequency against sag, solid asset colliders, `physics.overlaps`, validation, snapshot continuation with substeps) + 8 determinism tests (`tests/determinism.rs`) + 2 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting) + 3 unit tests (decode cache, payload pin, layer bits) |
 | `cargo wtest -p gv_physics` | the same under wasm32/node; the golden hash must match |
 | `cargo test -p gv_physics --test perf --release -- --ignored --nocapture` | perf numbers above |
 | `cargo test -p gravivarg --test showcase` | the start scene as a machine over 1200 ticks (see Showcase); native only |
@@ -530,9 +590,11 @@ compact import, every error with a hint.
 - Only impulse joints (no multibody joints), no joint springs other than the motor's servo, no
   rope/distance joint, no one-way platforms or contact modification hooks, no character
   controller, no per-collider contact-force events.
-- Only the integration parameters listed in `physics.Settings` are exposed; contact softness,
-  prediction distance and the other tolerances follow `length_unit` (rapier's normalized
-  defaults).
+- Only the integration parameters listed in `physics.Settings` are exposed; the contact
+  damping ratio, prediction distance and the other tolerances follow `length_unit` (rapier's
+  normalized defaults).
+- `substeps` stops at 8 and multiplies the step time. A body faster than
+  `soft_ccd` × `substeps` per tick can still pass through a thin moving body.
 - A compact JSON import (`physics.World` = `"<opaque>"`) keeps the importing engine's world only
   when it is exactly the exported one (the image's `opaque` hash); otherwise `physics.World`
   starts from Default and is rebuilt from components: bodies keep their pose, but only bodies
@@ -545,7 +607,8 @@ compact import, every error with a hint.
 - CCD and joints: rapier's CCD sweep ignores `contacts_enabled: false`, so a `ccd: true` body is
   stopped by a body it is jointed to when it moves into it fast (the other body is taken at its
   end-of-step pose). Do not make a body a bullet while it carries another one through a joint
-  (the workshop hand is a bullet only while it holds nothing; agent-friction.md #20).
+  (the workshop hand is a bullet only while it holds nothing; agent-friction.md #20). `soft_ccd`
+  has no such problem: use it for jointed parts.
 - `physics.body`'s collider `aabb` is loose for rotated compound shapes (the AABB of the rotated
   local AABB). Use `physics.query_circle` or `physics.raycast` for exact extents.
 - A chain of revolute joints is not a rope: it stretches under loads much heavier than its links

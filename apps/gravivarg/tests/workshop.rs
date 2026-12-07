@@ -35,10 +35,23 @@ fn engine(scene: Option<&str>) -> Engine {
     e
 }
 
+/// The workshop scene's `physics.Settings` (packages/core/scenes/workshop.scene.json), for the
+/// empty worlds below.
+fn shop_physics() -> Value {
+    json!({
+        "length_unit": 0.05,
+        "substeps": 8,
+        "num_solver_iterations": 1,
+        "num_internal_pgs_iterations": 4,
+        "num_internal_stabilization_iterations": 8,
+        "contact_frequency": 480.0,
+    })
+}
+
 /// Empty world without gravity: parts stay where they are put.
 fn space() -> Engine {
     let mut e = engine(Some("none"));
-    call(&mut e.app, "physics.settings", json!({"length_unit": 0.05, "num_solver_iterations": 8}));
+    call(&mut e.app, "physics.settings", shop_physics());
     call(&mut e.app, "physics.set_gravity", json!({"gravity": [0.0, 0.0]}));
     e
 }
@@ -46,7 +59,7 @@ fn space() -> Engine {
 /// Empty world with gravity and a floor on every layer (top at y = 0).
 fn floor() -> Engine {
     let mut e = engine(Some("none"));
-    call(&mut e.app, "physics.settings", json!({"length_unit": 0.05, "num_solver_iterations": 8}));
+    call(&mut e.app, "physics.settings", shop_physics());
     let c = json!({
         "core.Transform2D": {"pos": [0.0, -0.01]},
         "physics.RigidBody": {"kind": "fixed"},
@@ -284,7 +297,7 @@ fn a_solid_hand_has_inertia_pushes_parts_of_its_layer_and_stops_at_walls() {
     // Inertia: it does not jump to the cursor, it is pulled there and settles.
     go(app, 1, [0.05, 0.1], 1);
     let x = pos(app, h)[0];
-    assert!(x > 0.0 && x < 0.01, "one tick after the cursor moved 5 cm the hand is at x = {x}");
+    assert!(x > 0.0 && x < 0.02, "one tick after the cursor moved 5 cm the hand is at x = {x}");
     step(app, 60);
     assert!(dist(pos(app, h), [0.05, 0.1]) < 0.0002, "{:?}", pos(app, h));
     assert!(f(&body(app, h)["linvel"][0]).abs() < 0.001, "at rest on the cursor");
@@ -396,13 +409,15 @@ fn parts_touch_only_within_their_layer() {
     step(app, 30);
     // Dropped over it on the next layer: falls straight through to the floor (on every layer).
     let through = spawn(app, "gear_12", [0.0, 0.2], 1);
+    step(app, 60);
+    assert!(pos(app, through)[1] < 0.016, "on the floor: {:?}", pos(app, through));
+    assert!(dist(pos(app, through), pos(app, low)) < 0.03, "the two overlap in the plane, on different layers");
+    assert_eq!(stuck(app).0, 0, "which is not being stuck in each other");
     // Dropped over it on its own layer: lands on it.
     let onto = spawn(app, "gear_12", [0.003, 0.2], 0);
     step(app, 240);
-    assert!(pos(app, through)[1] < 0.016, "on the floor: {:?}", pos(app, through));
     assert!(pos(app, onto)[1] > 0.03 || pos(app, onto)[0].abs() > 0.03, "kept out of the big gear: {:?}", pos(app, onto));
     assert!(dist(pos(app, low), [0.0, 0.035]) < 0.03, "the big gear stayed near its place");
-    assert!(dist(pos(app, through), pos(app, low)) < 0.03, "the two overlap in the plane, on different layers");
     // No room on the layer: build.spawn says what is in the way.
     let at = pos(app, low);
     let err = app.call("build.spawn", json!({"kind": "gear_12", "pos": at, "layer": 0})).unwrap_err();
@@ -745,7 +760,7 @@ fn a_rope_hangs_from_a_pin_and_holds_a_load() {
     let len = dist(pos(app, segs[11]), top);
     assert!(len > 0.09 && len < 0.108, "taut: {len}");
     assert!(hand_pos(app, 1)[0] < 0.12, "the hand cannot go where the rope does not reach: {:?}", hand_pos(app, 1));
-    // A hard pull (the hand's full 15 N on a chain of 8 g links) stretches it like a rubber
+    // A hard pull (the hand's full 5 N on a chain of 8 g links) stretches it like a rubber
     // band (a chain of joints is only as stiff as the solver makes it), but the links hold, and
     // it is its own length again once the pull is gone.
     go(app, 1, [0.3, 0.2], 120);
@@ -1015,11 +1030,11 @@ fn hands_and_grips_are_part_of_snapshots() {
 // physics or the hand change: edit a constant only when native and wasm fail with the same new
 // value.
 /// A motor, an anchor and two gears placed with the hand, then two seconds of running.
-const GOLDEN_GEAR_TRAIN_HASH: &str = "fa41955d1be854a9";
+const GOLDEN_GEAR_TRAIN_HASH: &str = "3c8520036485261b";
 /// `duo_session`: two players carry, hop, turn, snap, spawn and leave.
-const GOLDEN_DUO_SESSION_HASH: &str = "e9e525476f81ca35";
+const GOLDEN_DUO_SESSION_HASH: &str = "2f93ed654e8cbd65";
 /// The workshop scene after five seconds, then a player carries the wheel to layer 1.
-const GOLDEN_WORKSHOP_HASH: &str = "b4fe16e4ac0ad036";
+const GOLDEN_WORKSHOP_HASH: &str = "02e9489588dee5dd";
 
 #[test]
 fn golden_gear_train_built_by_hand_hash() {
@@ -1096,7 +1111,10 @@ fn the_workshop_scene_boots_with_a_starter_kit() {
     let kinds: Vec<&str> = cat["kinds"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap()).collect();
     assert_eq!(
         kinds,
-        ["gear_12", "gear_20", "gear_32", "rod_5", "rod_7", "rod_11", "crank", "wheel", "rope", "screw", "anchor", "motor", "welder"]
+        [
+            "gear_12", "gear_20", "gear_32", "rod_5", "rod_7", "rod_11", "crank", "wheel", "marble", "rope", "screw", "anchor", "motor",
+            "welder"
+        ]
     );
 }
 
@@ -1512,4 +1530,495 @@ fn a_hand_takes_four_actions_a_tick() {
     call(app, "input.player", json!({"player": 1, "actions": [{"name": "turn", "value": -1.0}]}));
     step(app, 1);
     assert_eq!(note(app, 1), "turn: -15 degrees");
+}
+
+// ------------------------------------------------------------------------------------ stability
+// Parts never end up inside each other (docs/systems/workshop.md, "Stability"): the scene's
+// physics settings (4 steps a tick, stiff contacts), soft CCD and hole-free colliders on every
+// part. Each test here is a case that failed before.
+
+/// Deeper than this, two parts count as stuck in each other (metres).
+const STUCK: f32 = 0.0003;
+
+/// How many pairs of parts are stuck in each other now, and the deepest overlap in the world.
+fn stuck(app: &mut App) -> (u64, f32) {
+    let o = call(app, "physics.overlaps", json!({"min_depth": STUCK}));
+    (o["count"].as_u64().unwrap(), f(&call(app, "physics.overlaps", json!({"min_depth": 0.0}))["deepest"]))
+}
+
+/// Run `ticks` one at a time. Returns the deepest overlap seen after any tick and the longest
+/// run of ticks in a row with parts stuck in each other.
+fn watch(app: &mut App, ticks: u64) -> (f32, u64) {
+    let (mut worst, mut run, mut longest) = (0.0f32, 0u64, 0u64);
+    for _ in 0..ticks {
+        step(app, 1);
+        let (count, deepest) = stuck(app);
+        worst = worst.max(deepest);
+        run = if count > 0 { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    (worst, longest)
+}
+
+fn speed(app: &mut App, e: Entity) -> f32 {
+    let b = body(app, e);
+    (f(&b["linvel"][0]).powi(2) + f(&b["linvel"][1]).powi(2)).sqrt()
+}
+
+/// The starter kit lies on the bench as it was put there: nothing sinks into anything (the rods
+/// used to rest 2 to 4 mm inside each other; now they touch half a millimetre deep for one tick
+/// as the stack lands) and everything goes to sleep.
+#[test]
+fn the_kit_rests_with_nothing_inside_anything() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    let (worst, longest) = watch(app, 300);
+    assert!(worst < 0.001 && longest <= 1, "deepest overlap while settling {worst} m, stuck for {longest} ticks in a row");
+    assert_eq!(stuck(app).0, 0);
+    let st = call(app, "physics.stats", json!({}));
+    assert_eq!(st["awake"], 0, "everything sleeps (the big gear used to rock on two teeth for ever): {st}");
+}
+
+/// Parts dropped from a quarter of a metre onto the kit land on it: a hard hit squeezes two
+/// parts together for one tick at most, and nothing stays inside anything (a gear used to end
+/// up meshed into a rod's holes for good).
+#[test]
+fn dropped_parts_land_on_the_kit_and_not_in_it() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 120);
+    let drops = [
+        ("wheel", [0.06, 0.27]),
+        ("gear_20", [-0.12, 0.27]),
+        ("rod_11", [-0.05, 0.22]),
+        ("gear_12", [0.15, 0.28]),
+        ("gear_32", [-0.19, 0.25]),
+    ];
+    let dropped: Vec<Entity> = drops.iter().map(|(k, at)| spawn(app, k, *at, 0)).collect();
+    let (worst, longest) = watch(app, 360);
+    assert!(worst < 0.0015, "deepest overlap at an impact: {worst} m");
+    assert!(longest <= 1, "parts stuck in each other for {longest} ticks in a row");
+    assert_eq!(stuck(app).0, 0, "{}", call(app, "physics.overlaps", json!({"min_depth": STUCK})));
+    for d in dropped {
+        let at = pos(app, d);
+        assert!(at[0].abs() < 0.25 && at[1] > 0.0 && at[1] < 0.12, "on the bench or the kit: {at:?}");
+        assert!(speed(app, d) < 0.01, "at rest: {}", speed(app, d));
+    }
+}
+
+/// A marble thrown down at 15 m/s (62 mm a physics step, ten times a rod's thickness) stops on
+/// the rod it hits.
+#[test]
+fn a_fast_marble_stops_on_a_rod() {
+    let mut e = floor();
+    let app = &mut e.app;
+    let rod = spawn(app, "rod_11", [0.0, 0.006], 0);
+    step(app, 60);
+    let top = pos(app, rod)[1];
+    let marble = spawn(app, "marble", [0.01, 0.3], 0);
+    call(app, "physics.set_velocity", json!({"entity": marble, "linvel": [0.0, -15.0]}));
+    let mut lowest = f32::MAX;
+    for _ in 0..30 {
+        step(app, 1);
+        lowest = lowest.min(pos(app, marble)[1]);
+    }
+    assert!(lowest > top + gravivarg::build::MARBLE_RADIUS - 0.002, "it went {lowest} deep; the rod's middle is at {top}");
+    step(app, 120);
+    assert_eq!(stuck(app).0, 0);
+}
+
+/// 86 marbles poured into the workshop on a free layer: where they are 150 ticks later.
+fn pour_marbles(app: &mut App) -> Vec<Entity> {
+    let mut all = Vec::new();
+    for row in 0..3 {
+        for i in 0..29 - (row % 2) {
+            let at = [-0.238 + 0.0165 * i as f32 + (row % 2) as f32 * 0.00825, 0.012 + 0.02 * row as f32];
+            all.push(spawn(app, "marble", at, 3));
+        }
+    }
+    step(app, 150);
+    all
+}
+
+/// A pile of marbles settles: none inside another or the bench, all at rest, all in the
+/// workshop.
+#[test]
+fn a_marble_pile_settles() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 90);
+    let marbles = pour_marbles(app);
+    assert_eq!(marbles.len(), 86);
+    let (worst, longest) = watch(app, 150);
+    assert!(worst < STUCK && longest == 0, "deepest overlap {worst} m, stuck for {longest} ticks in a row");
+    assert_eq!(call(app, "physics.stats", json!({}))["awake"], 0, "the pile sleeps");
+    for m in &marbles {
+        let at = pos(app, *m);
+        assert!(at[0].abs() < 0.25 && at[1] > 0.0 && at[1] < 0.06, "in the pile: {at:?}");
+        assert!(speed(app, *m) < 0.002, "at rest: {}", speed(app, *m));
+    }
+}
+
+/// A rover built with the building tools only: a rod as the chassis (layer 2), two motor pins
+/// on it and a wheel on each (layer 3, where the marbles are).
+fn build_rover(app: &mut App, at: [f32; 2]) -> (Entity, [Entity; 2]) {
+    let chassis = spawn(app, "rod_11", at, 2);
+    let pins: Vec<Entity> = [-0.05, 0.05]
+        .iter()
+        .map(|dx| {
+            let axle = [at[0] + dx, at[1]];
+            let item = spawn(app, "motor", axle, 3);
+            let wheel = spawn(app, "wheel", axle, 4);
+            let used = call(app, "build.use", json!({"item": item}));
+            assert_eq!(used["bodies"], json!([chassis]), "the pin sits on the chassis: {used}");
+            let pin = ent(&used["entity"]);
+            assert_eq!(call(app, "build.snap", json!({"entity": wheel, "delta": -1}))["locked"], json!([pin]));
+            pin
+        })
+        .collect();
+    (chassis, [pins[0], pins[1]])
+}
+
+fn drive(app: &mut App, pins: [Entity; 2], speed: f32) {
+    for pin in pins {
+        call(app, "build.motor", json!({"anchor": pin, "on": true, "speed": speed, "max_torque": 0.02}));
+    }
+}
+
+/// Drives the rover a good way over the marble pile and back; returns the state hash.
+fn rover_run(app: &mut App) -> String {
+    step(app, 90);
+    pour_marbles(app);
+    let (chassis, pins) = build_rover(app, [-0.12, 0.085]);
+    step(app, 60);
+    let start = pos(app, chassis);
+    assert!(start[1] > 0.03 && start[1] < 0.07, "the rover stands on the marbles: {start:?}");
+    drive(app, pins, -5.0);
+    let mut deepest = 0.0f32;
+    for _ in 0..8 {
+        step(app, 20);
+        let (count, d) = stuck(app);
+        deepest = deepest.max(d);
+        assert_eq!(count, 0, "going right: {}", call(app, "physics.overlaps", json!({"min_depth": STUCK})));
+    }
+    let far = pos(app, chassis);
+    assert!(far[0] > start[0] + 0.2 && far[1] > 0.03 && far[1] < 0.08, "it drove over the pile: {start:?} -> {far:?}");
+    drive(app, pins, 5.0);
+    for _ in 0..8 {
+        step(app, 20);
+        let (count, d) = stuck(app);
+        deepest = deepest.max(d);
+        assert_eq!(count, 0, "going back: {}", call(app, "physics.overlaps", json!({"min_depth": STUCK})));
+    }
+    let back = pos(app, chassis);
+    assert!(back[0] < far[0] - 0.2 && back[1] > 0.03 && back[1] < 0.08, "and came back: {far:?} -> {back:?}");
+    app.state_hash_hex()
+}
+
+/// The rover on the marble pile, after its trip there and back.
+const GOLDEN_ROVER_HASH: &str = "a8e06d4e16e52151";
+
+/// A mechanism built by an agent drives over a pile of round marbles: it gets across and back,
+/// and no marble, wheel or rod is ever stuck in another.
+#[test]
+fn golden_rover_on_a_marble_pile_hash() {
+    let mut e = engine(None);
+    let hash = rover_run(&mut e.app);
+    assert_eq!(hash, GOLDEN_ROVER_HASH, "rover hash changed (native vs wasm drift, or a sim change)");
+}
+
+/// A motor pin holds its speed against a load: a rod on a motor pin is swung round against
+/// gravity (the motor used to push with 50 x inertia x speed error, which a light part's weight
+/// beats).
+#[test]
+fn a_motor_turns_a_light_part_against_its_weight() {
+    let mut e = floor();
+    let app = &mut e.app;
+    let at = [0.0, 0.2];
+    let motor = world_pin(app, "motor", at, 0);
+    let end = gravivarg::build::CATALOG.iter().find(|k| k.name == "rod_11").unwrap().sockets[0];
+    let rod = spawn(app, "rod_11", [at[0] - end[0], at[1] - end[1]], 1);
+    assert_eq!(call(app, "build.snap", json!({"entity": rod, "delta": -1}))["locked"], json!([motor]));
+    step(app, 30);
+    let (mut slowest, mut fastest) = (f32::MAX, f32::MIN);
+    for _ in 0..150 {
+        step(app, 1);
+        let w = f(&body(app, rod)["angvel"]);
+        slowest = slowest.min(w);
+        fastest = fastest.max(w);
+    }
+    assert!(slowest > 2.9 && fastest < 3.1, "3 rad/s all the way round: {slowest}..{fastest}");
+}
+
+/// Switching a motor on moves a mechanism that had gone to sleep.
+#[test]
+fn a_motor_wakes_a_sleeping_mechanism() {
+    let mut e = floor();
+    let app = &mut e.app;
+    let (chassis, pins) = build_rover(app, [0.0, 0.03]);
+    for pin in pins {
+        call(app, "build.motor", json!({"anchor": pin, "on": false}));
+    }
+    step(app, 300);
+    assert_eq!(body(app, chassis)["sleeping"], true, "{}", body(app, chassis));
+    let from = pos(app, chassis);
+    drive(app, pins, -5.0);
+    step(app, 60);
+    let to = pos(app, chassis);
+    assert!(to[0] > from[0] + 0.05, "it drove off: {from:?} -> {to:?}");
+}
+
+/// A gear dropped flat on its teeth stays where it lands and comes to rest. It lands on two
+/// teeth at once: solved one after the other with a single sweep, the first tooth took the whole
+/// hit, the gear span and rolled off (27 cm for the big gear) and then rocked for ever.
+#[test]
+fn a_dropped_gear_stays_where_it_lands() {
+    for kind in ["gear_12", "gear_20", "gear_32"] {
+        for height in [0.05, 0.1] {
+            let mut e = floor();
+            let app = &mut e.app;
+            let gear = spawn(app, kind, [0.0, height], 1);
+            step(app, 240);
+            let at = pos(app, gear);
+            assert!(at[0].abs() < 0.005, "{kind} from {height} m rolled to {at:?}");
+            assert_eq!(body(app, gear)["sleeping"], true, "{kind} from {height} m: {}", body(app, gear));
+        }
+    }
+}
+
+/// Every part is hardened: soft CCD on its body, and a cooked collider without its holes.
+#[test]
+fn parts_are_solid_and_swept() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 1);
+    let marble = spawn(app, "marble", [0.1, 0.2], 0);
+    let kit = app.world.find_by_name("gear_20b")[0];
+    let st = call(app, "build.state", json!({}));
+    let mut all: Vec<Entity> = st["parts"].as_array().unwrap().iter().map(|p| ent(&p["entity"])).collect();
+    all.extend([marble, kit]);
+    let mut cooked = 0;
+    for p in all {
+        let c =
+            call(app, "entity.get", json!({"entity": p, "components": ["physics.RigidBody", "physics.Collider"]}))["components"].clone();
+        assert_eq!(f(&c["physics.RigidBody"]["soft_ccd"]), gravivarg::build::SOFT_CCD, "{p}: {c}");
+        if let Some(asset) = c["physics.Collider"]["shape"].get("asset") {
+            assert_eq!(asset["solid"], true, "{p}: {c}");
+            cooked += 1;
+        }
+    }
+    assert!(cooked >= 8, "the kit's gears and rods are cooked parts: {cooked}");
+}
+
+/// A hand pressing down on a stack of rods as hard as it can (it used to crush the rods a
+/// centimetre into each other, where they stayed): the stack gives a little while it is
+/// pressed and is whole again when the hand lets go.
+#[test]
+fn a_hand_pressing_on_a_stack_does_not_crush_it() {
+    let mut e = floor();
+    let app = &mut e.app;
+    for (kind, y) in [("rod_11", 0.007), ("rod_7", 0.02), ("rod_5", 0.033)] {
+        spawn(app, kind, [0.0, y], 0);
+        step(app, 30);
+    }
+    step(app, 30);
+    assert_eq!(stuck(app).0, 0);
+    let rod = parts(app, "rod_5")[0];
+    let top = pos(app, rod)[1];
+    appear(app, 1, [0.0, top + 0.03]);
+    call(app, "hand.move", json!({"player": 1, "to": [0.0, -0.05]}));
+    let (hit, _) = watch(app, 30);
+    let (pressed, _) = watch(app, 90);
+    assert!(hit < 0.003 && pressed < 0.001, "the hand's hit pushed parts {hit} m into each other, its press {pressed} m");
+    assert!(hand_pos(app, 1)[1] > top, "the hand stays on top of the stack: {:?}", hand_pos(app, 1));
+    call(app, "hand.materialize", json!({"player": 1, "on": false}));
+    let (after, longest) = watch(app, 120);
+    assert!(after < 0.0005 && longest <= 1, "let go: {after} m, stuck for {longest} ticks in a row");
+    assert_eq!(stuck(app).0, 0);
+}
+
+/// The same with a held gear pushed into the kit: the parts under it are squeezed for a few
+/// ticks at most and nothing stays stuck (this left 33 pairs of parts 8 mm inside each other).
+#[test]
+fn a_part_pushed_into_the_kit_comes_out_again() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 120);
+    let gear = parts(app, "gear_20")[0];
+    let rod = parts(app, "rod_11")[0];
+    let at = pos(app, rod);
+    pick(app, 1, gear);
+    go(app, 1, [at[0], at[1] + 0.06], 90);
+    call(app, "hand.move", json!({"player": 1, "to": [at[0], -0.05]}));
+    let (hit, _) = watch(app, 60);
+    let (pressed, _) = watch(app, 60);
+    assert!(hit < 0.005 && pressed < 0.0015, "pushed in: {hit} m at the hit, {pressed} m while pressing");
+    call(app, "hand.grab", json!({"player": 1, "on": false}));
+    call(app, "hand.materialize", json!({"player": 1, "on": false}));
+    let (after, longest) = watch(app, 120);
+    assert!(after < 0.0005 && longest <= 1, "let go: {after} m, stuck for {longest} ticks in a row");
+    assert_eq!(stuck(app).0, 0);
+}
+
+/// Eighteen parts of every kind dropped in a heap, and parts dropped on a marble pile: they
+/// land on each other, nothing ends up inside anything, and the heap goes to sleep.
+#[test]
+fn a_heap_of_parts_settles() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 60);
+    let kinds = ["gear_12", "rod_5", "wheel", "gear_20", "crank", "rod_7", "marble", "gear_32", "rod_11"];
+    let mut heap = 0;
+    for i in 0..27 {
+        // The long rods and the big gear find no room in this grid: the rest falls in a heap.
+        let at = [-0.16 + 0.04 * (i % 9) as f32, 0.06 + 0.07 * (i / 9) as f32];
+        heap += app.call("build.spawn", json!({"kind": kinds[(i * 4) % 9], "pos": at, "layer": 1})).is_ok() as u32;
+    }
+    assert_eq!(heap, 18);
+    let (worst, longest) = watch(app, 300);
+    assert!(worst < 0.001 && longest <= 1, "heap: deepest overlap {worst} m, stuck for {longest} ticks in a row");
+    step(app, 300);
+    assert_eq!((stuck(app).0, call(app, "physics.stats", json!({}))["awake"].clone()), (0, json!(0)), "the heap is at rest");
+
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 90);
+    pour_marbles(app);
+    for (kind, at) in [("gear_32", [-0.1, 0.25]), ("rod_11", [0.05, 0.2]), ("wheel", [0.15, 0.25]), ("gear_12", [0.0, 0.28])] {
+        spawn(app, kind, at, 3);
+    }
+    let (worst, longest) = watch(app, 300);
+    assert!(worst < 0.0025 && longest <= 1, "on the marbles: deepest overlap {worst} m, stuck for {longest} ticks in a row");
+    assert_eq!((stuck(app).0, call(app, "physics.stats", json!({}))["awake"].clone()), (0, json!(0)), "the pile is at rest");
+}
+
+/// A wheel (30 g) resting on a rod (7.5 g) used to sit 1.4 mm inside it, deeper than a layer
+/// change tolerates: it could not be snapped away and back, nor handed to an identical rod on
+/// the next layer. It rests on the rod, and each of those snaps goes through.
+#[test]
+fn a_heavy_part_rests_on_a_light_one() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 61);
+    let rod = spawn(app, "rod_11", [-0.1, 0.006], 2);
+    let wheel = spawn(app, "wheel", [-0.1, 0.034], 2);
+    let (worst, longest) = watch(app, 180);
+    let on = call(app, "physics.overlaps", json!({"entity": wheel, "min_depth": 0.0}));
+    assert!(worst < 0.001 && longest <= 1, "landing: deepest overlap {worst} m, stuck for {longest} ticks in a row");
+    assert!(f(&on["deepest"]) < STUCK, "the wheel rests on the rod, not in it: {on}");
+    assert_eq!((body(app, wheel)["sleeping"].clone(), body(app, rod)["sleeping"].clone()), (json!(true), json!(true)));
+    assert_eq!(call(app, "build.snap", json!({"entity": wheel, "delta": 1}))["moved"], json!([wheel]));
+    let back = call(app, "build.snap", json!({"entity": wheel, "delta": -1}));
+    assert_eq!(back["moved"], json!([wheel]), "the rod it rested on is not in its way: {back}");
+    spawn(app, "rod_11", [-0.1, 0.006], 3);
+    step(app, 180);
+    let over = call(app, "build.snap", json!({"entity": wheel, "delta": 1}));
+    assert_eq!(over["moved"], json!([wheel]), "from one rod to the same rod a layer on: {over}");
+    let (worst, longest) = watch(app, 60);
+    assert!(worst < STUCK && longest == 0, "after the snaps: {worst} m, stuck for {longest} ticks");
+}
+
+/// A solid hand pressed on a part or a tool item on the bench, with the cursor at the part's
+/// centre and then far below the bench (the hand's full force): the hand used to end up
+/// wholly inside the wheel and the wheel 3.5 mm inside the bench, for as long as it pressed.
+#[test]
+fn a_pressing_hand_stays_out_of_what_it_presses() {
+    for (name, radius) in [("wheel", 0.02), ("anchor_b", 0.004)] {
+        let mut e = engine(None);
+        let app = &mut e.app;
+        step(app, 61);
+        let part = app.world.find_by_name(name)[0];
+        let at = pos(app, part);
+        appear(app, 1, [at[0], at[1] + radius + 0.03]);
+        call(app, "hand.move", json!({"player": 1, "to": at}));
+        let (hit, _) = watch(app, 60);
+        call(app, "hand.move", json!({"player": 1, "to": [at[0], -0.2]}));
+        let (pressed, _) = watch(app, 120);
+        let (now, h) = (pos(app, part), hand_pos(app, 1));
+        assert!(hit < 0.003 && pressed < 0.001, "{name}: the hand's hit pushed {hit} m deep, its press {pressed} m");
+        assert_eq!(stuck(app).0, 0, "{name}");
+        assert!(dist(now, h) > radius + gravivarg::hand::HAND_RADIUS - STUCK, "{name}: the hand is on it, not in it: {now:?} {h:?}");
+        assert!(now[1] > radius - STUCK, "{name} is on the bench, not in it: {now:?}");
+    }
+}
+
+/// A screw held by a hand that pushes it at the bench with all it has: the screw's centre used
+/// to end up under the bench top, 6 mm from a hand that holds it at 12.5 mm. It gives a third
+/// of a millimetre while it is pressed and lies on the bench once the hand lets go.
+#[test]
+fn a_held_item_pressed_on_the_bench_stays_out_of_it() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 61);
+    appear(app, 1, [0.18, 0.08]);
+    call(app, "hand.spawn", json!({"player": 1, "kind": "screw"}));
+    step(app, 1);
+    call(app, "hand.grab", json!({"player": 1}));
+    step(app, 1);
+    let screw = ent(&hand(app, 1)["grip"]["target"]);
+    let reach = dist(hand_pos(app, 1), pos(app, screw));
+    call(app, "hand.move", json!({"player": 1, "to": [0.17, -0.3]}));
+    let (hit, longest) = watch(app, 40);
+    let (pressed, _) = watch(app, 80);
+    let (s, h) = (pos(app, screw), hand_pos(app, 1));
+    assert!(hit < 0.003 && longest <= 2 && pressed < 0.001, "hit {hit} m for {longest} ticks, pressed {pressed} m");
+    assert!(s[1] > 0.003 - 0.001 && h[1] > gravivarg::hand::HAND_RADIUS, "both stay above the bench: {s:?} {h:?}");
+    assert!((dist(s, h) - reach).abs() < 0.001, "the grip holds its distance: {} against {reach}", dist(s, h));
+    call(app, "hand.materialize", json!({"player": 1, "on": false}));
+    let (after, longest) = watch(app, 60);
+    let s = pos(app, screw);
+    assert!(after < 0.0005 && longest <= 1 && stuck(app).0 == 0, "let go: {after} m, stuck for {longest} ticks in a row");
+    assert!((s[1] - 0.003).abs() < STUCK, "the screw lies on the bench: {s:?}");
+}
+
+/// A solid hand swung down onto a tool item on the bench as fast as it goes: the item (2 to
+/// 4 g) used to be driven through the bench, fell out of the workshop and was removed.
+#[test]
+fn a_hand_slammed_onto_a_tool_item_leaves_it_on_the_bench() {
+    for (name, dx) in [("anchor_b", 0.015), ("anchor_b", 0.0), ("screw_a", 0.0), ("motor", 0.0)] {
+        let mut e = engine(None);
+        let app = &mut e.app;
+        step(app, 61);
+        let item = app.world.find_by_name(name)[0];
+        let at = pos(app, item);
+        let count = call(app, "build.state", json!({}))["parts"].as_array().unwrap().len();
+        appear(app, 1, [at[0] + dx, 0.15]);
+        call(app, "hand.move", json!({"player": 1, "to": [at[0] - 2.0 * dx, -0.2]}));
+        let (worst, longest) = watch(app, 40);
+        step(app, 110);
+        assert!(app.world.is_alive(item), "{name} is still there");
+        assert_eq!(call(app, "build.state", json!({}))["parts"].as_array().unwrap().len(), count, "no part was lost");
+        let now = pos(app, item);
+        assert!(now[1] > 0.0 && now[0].abs() < 0.25, "{name} is on the bench: {now:?}");
+        assert!(worst < 0.003 && longest <= 2, "{name}: the blow pushed {worst} m deep for {longest} ticks in a row");
+        assert_eq!(stuck(app).0, 0, "{name}");
+    }
+}
+
+/// A wheel held by a pin off its centre and pulled against the side board, the cursor far
+/// beyond it: hand and wheel used to bounce 2 cm, four ticks a cycle, for as long as the
+/// player pulled. They come to rest against the board.
+#[test]
+fn a_part_held_by_its_pin_rests_against_a_wall() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 61);
+    let wheel = app.world.find_by_name("wheel")[0];
+    let at = pos(app, wheel);
+    let item = spawn(app, "anchor", [at[0] + 0.007, at[1]], 1);
+    let used = call(app, "build.use", json!({"item": item}));
+    assert_eq!(used["bodies"], json!([wheel]), "{used}");
+    ghost_to_layer(app, 1, 1);
+    appear(app, 1, [at[0] + 0.007, at[1]]);
+    call(app, "hand.grab", json!({"player": 1}));
+    step(app, 1);
+    assert_eq!(hand(app, 1)["grip"]["pin"], used["entity"], "{}", hand(app, 1));
+    go(app, 1, [0.15, 0.1], 60);
+    call(app, "hand.move", json!({"player": 1, "to": [0.5, 0.1]}));
+    let (worst, longest) = watch(app, 120);
+    let xs: Vec<f32> = (0..8).map(|_| (step(app, 1), hand_pos(app, 1)[0]).1).collect();
+    let swing = xs.iter().cloned().fold(f32::MIN, f32::max) - xs.iter().cloned().fold(f32::MAX, f32::min);
+    assert!(swing < 0.0005, "the hand rests: it moved {swing} m in 8 ticks ({xs:?})");
+    assert!(worst < 0.001 && longest <= 1, "deepest overlap {worst} m, stuck for {longest} ticks in a row");
+    assert!(pos(app, wheel)[0] < 0.25 - 0.02 + STUCK, "the wheel is at the board, not in it: {:?}", pos(app, wheel));
 }

@@ -7,7 +7,7 @@ use gv_engine::players::{self, PlayerChange, Players};
 use gv_engine::{Engine, EngineConfig, InputState};
 
 /// The scripted two-player session of `golden_player_input_record_and_replay`.
-const GOLDEN_PLAYER_INPUT_HASH: &str = "542ba1943601ad85";
+const GOLDEN_PLAYER_INPUT_HASH: &str = "b35abb16cecd394d";
 
 /// One per player: follows the player's cursor while "grab" is held, counts presses and hops.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]

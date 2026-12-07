@@ -223,7 +223,10 @@ why the script exports only the cooked `bodies`.
    shapes are re-unioned.
 4. **Exact convex decomposition.** `i_triangle` constrained Delaunay, then merge into convex
    polygons. The union of the parts is the outline: no gaps, and holes are kept. Hull/VHACD
-   approximations are never used because they fill holes.
+   approximations are never used because they fill holes. A body that should have no holes
+   (a rod whose holes only take pins) asks for it itself: `physics.Collider`
+   `{"asset": {"path", "solid": true}}` builds its shape from the cooked `outlines`
+   (physics.md); the `.gvcol` stays exact.
 
 **Mass** (`source.mass_source`):
 - `cad_exact`: SolidCraft `assembly.mass_properties` of occurrence 0, used when its closed

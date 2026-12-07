@@ -1,5 +1,6 @@
 //! `physics.Settings`: the rapier integration parameters that change simulation results (world
-//! length unit, solver iteration counts, CCD substeps, joint warm-starting, contact recycling).
+//! length unit, solver iteration counts, CCD substeps, joint warm-starting, contact recycling)
+//! and the number of physics steps per tick (`substeps`).
 //!
 //! A serialized resource (snapshots, state hash), set by NAME like any resource
 //! (`world.set_resource`, a scene's `"resources"` section, Lua) or through `physics.settings`.
@@ -16,6 +17,9 @@ pub const SOLVER_ITERATIONS: (u32, u32) = (1, 64);
 pub const INTERNAL_PGS_ITERATIONS: (u32, u32) = (1, 16);
 pub const STABILIZATION_ITERATIONS: (u32, u32) = (0, 16);
 pub const CCD_SUBSTEPS: (u32, u32) = (0, 16);
+pub const SUBSTEPS: (u32, u32) = (1, 8);
+/// Valid range of `contact_frequency`, Hz (inclusive).
+pub const CONTACT_FREQUENCY: (f32, f32) = (1.0, 1000.0);
 
 fn in_range<'de, D: Deserializer<'de>>(d: D, (lo, hi): (u32, u32)) -> Result<u32, D::Error> {
     let v = u32::deserialize(d)?;
@@ -33,6 +37,14 @@ fn stabilization_iterations<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::E
 fn ccd_substeps<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     in_range(d, CCD_SUBSTEPS)
 }
+fn substeps<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    in_range(d, SUBSTEPS)
+}
+fn contact_frequency<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let v = f32::deserialize(d)?;
+    let (lo, hi) = CONTACT_FREQUENCY;
+    if (lo..=hi).contains(&v) { Ok(v) } else { Err(D::Error::custom(format!("expected a number in {lo}..={hi}, got {v}"))) }
+}
 
 /// `physics.Settings`: rapier integration parameters (names as in rapier's
 /// `IntegrationParameters`). Every field is optional; `{}` = rapier defaults. Applied at the next
@@ -48,7 +60,9 @@ pub struct Settings {
     #[serde(deserialize_with = "check::positive")]
     pub length_unit: f32,
     /// Constraint-solver iterations per step (rapier `num_solver_iterations`, default 4, 1..=64).
-    /// More = stiffer joints and contacts (machinery: 8..12), proportionally slower.
+    /// More = stiffer joints and contacts (machinery: 8..12), proportionally slower. Loose
+    /// parts that land on several points at once settle better with 1 iteration, several
+    /// sweeps (the two fields below) and more `substeps`.
     #[serde(deserialize_with = "solver_iterations")]
     pub num_solver_iterations: u32,
     /// Projected Gauss-Seidel sweeps inside each solver iteration (rapier
@@ -70,6 +84,22 @@ pub struct Settings {
     /// (rapier `contact_recycling`, default true; the distance is 0.05 × length_unit). Turn it off
     /// for precise meshing of small, fast-moving parts.
     pub contact_recycling: bool,
+    /// Physics steps per simulation tick (default 1, 1..=8), each over `core.Time.dt / substeps`:
+    /// collision detection, the solver and CCD all run that many times, so a body travels that
+    /// much less between two collision checks and stacks, piles and meshing parts are solved at
+    /// the shorter step. Costs about that many times the step time. Not a rapier parameter:
+    /// the step system reads it from this resource every tick.
+    #[serde(deserialize_with = "substeps")]
+    pub substeps: u32,
+    /// How stiff contacts are: the natural frequency in Hz of the spring that pushes two
+    /// touching bodies apart (rapier `contact_softness.natural_frequency`, default 30, 1..=1000;
+    /// contacts with a fixed body use twice this, as rapier does). A body resting under gravity
+    /// g sinks about g / (2π·f)² into what carries it, whatever its size: 0.28 mm at 30 Hz,
+    /// 0.017 mm at 120 Hz, and several times that at the bottom of a pile. Raise it for small
+    /// parts. The spring is integrated implicitly, so every value is stable; above the solver
+    /// rate (substeps × num_solver_iterations / dt) raising it further gains little.
+    #[serde(deserialize_with = "contact_frequency")]
+    pub contact_frequency: f32,
 }
 
 impl Default for Settings {
@@ -91,9 +121,12 @@ pub struct SettingsError {
 }
 
 impl Settings {
-    /// The settings a rapier `IntegrationParameters` currently uses.
+    /// The settings a rapier `IntegrationParameters` currently uses (`substeps`, which rapier
+    /// does not hold, is 1).
     pub fn from_params(ip: &IntegrationParameters) -> Settings {
         Settings {
+            substeps: 1,
+            contact_frequency: ip.contact_softness.natural_frequency,
             length_unit: ip.length_unit,
             num_solver_iterations: ip.num_solver_iterations as u32,
             num_internal_pgs_iterations: ip.num_internal_pgs_iterations as u32,
@@ -104,7 +137,7 @@ impl Settings {
         }
     }
 
-    /// Write these settings into `ip`. Returns true if anything changed.
+    /// Write these settings into `ip` (all but `substeps`). Returns true if anything changed.
     pub fn apply(&self, ip: &mut IntegrationParameters) -> bool {
         let before = *ip;
         ip.length_unit = self.length_unit;
@@ -114,6 +147,8 @@ impl Settings {
         ip.max_ccd_substeps = self.max_ccd_substeps as usize;
         ip.warmstart_joints = self.warmstart_joints;
         ip.contact_recycling = self.contact_recycling;
+        ip.contact_softness.natural_frequency = self.contact_frequency;
+        ip.static_contact_softness.natural_frequency = 2.0 * self.contact_frequency;
         before != *ip
     }
 
@@ -128,6 +163,15 @@ impl Settings {
                     .into(),
             });
         }
+        let (lo, hi) = CONTACT_FREQUENCY;
+        if !(lo..=hi).contains(&self.contact_frequency) {
+            return Err(SettingsError {
+                field: "contact_frequency",
+                message: format!("contact_frequency must be in {lo}..={hi} Hz, got {}", self.contact_frequency),
+                hint: "30 (rapier default); 120..480 for centimetre parts with substeps 4..8 (a resting body sinks g / (2π·f)² into its support)"
+                    .into(),
+            });
+        }
         let counts = [
             ("num_solver_iterations", self.num_solver_iterations, SOLVER_ITERATIONS, "4 (rapier default); 8..12 for machinery"),
             ("num_internal_pgs_iterations", self.num_internal_pgs_iterations, INTERNAL_PGS_ITERATIONS, "1 (rapier default)"),
@@ -138,6 +182,7 @@ impl Settings {
                 "1 (rapier default); 0 = no relax pass",
             ),
             ("max_ccd_substeps", self.max_ccd_substeps, CCD_SUBSTEPS, "1 (rapier default); 0 disables CCD"),
+            ("substeps", self.substeps, SUBSTEPS, "1 (default); 4..8 for small fast parts, piles and machinery"),
         ];
         for (field, v, (lo, hi), typical) in counts {
             if !(lo..=hi).contains(&v) {

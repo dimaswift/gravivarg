@@ -80,6 +80,7 @@ reports `note`, the outcome of the hand's last action (`"snap: blocked by 7v1"`,
 | `rod_5`, `rod_7`, `rod_11` | perforated rods, holes at 10 mm pitch | every hole |
 | `crank` | crank arm, 40 mm throw | pivot and crank pin |
 | `wheel` | rubber wheel, radius 20 mm, 30 g | the hub |
+| `marble` | glass marble, radius 8 mm, 5.4 g | none |
 | `rope` | 12 linked capsule segments, 96 mm, 8 g each | the two ends |
 | `screw` | tool item: fixes two bodies on adjacent layers together | |
 | `anchor` | tool item: leaves a pin on a body or on the bare board | |
@@ -88,6 +89,64 @@ reports `note`, the outcome of the hand's last action (`"snap: blocked by 7v1"`,
 
 Gears, rods and the crank are the cooked SolidCraft parts (`core:/prefabs/parts/*`); a test checks
 the catalog's sockets against the cooked `*.part.json`.
+
+## Stability: nothing gets stuck in anything
+
+The parts are 1–7 cm across and weigh 2–50 g under real gravity (9.81 m/s²). At that scale a
+part that has fallen 2 cm moves a rod's width (1 cm) per tick, and rapier's defaults let parts end
+up inside each other. Gravity stays real; these four things keep parts apart
+([physics.md](physics.md#small-fast-parts-what-keeps-them-out-of-each-other) has the reasons):
+
+- **The scene's settings**, `workshop.scene.json`: `length_unit` 0.05, `substeps` 8,
+  `num_solver_iterations` 1, `num_internal_pgs_iterations` 4,
+  `num_internal_stabilization_iterations` 8, `contact_frequency` 480. A workshop built in another
+  scene needs the same `physics.Settings`.
+- **Every part has soft CCD** (`physics.RigidBody.soft_ccd` = `SOFT_CCD`, 85 mm: a part at
+  20 m/s is still stopped at what it is about to hit), and so has a solid hand.
+- **Cooked parts are solid** (`{"asset": {"path", "solid": true}}`): rod and gear holes only
+  take pins, so nothing can sit in them and two rods cannot lock into each other.
+- **Nothing pushes much harder than a part weighs.** A solid hand is 0.1 kg and pulls with at
+  most 5 N (below); a motor pin holds its speed with at most its `max_torque`.
+
+`physics.overlaps` is the check: it lists the solid pairs that are inside each other deeper
+than `min_depth`, measured on the shapes. What the tests assert, at `min_depth` 0.3 mm:
+
+| scene | bound asserted (measured) | how long |
+|---|---|---|
+| the starter kit landing on the bench | < 1 mm (0.47 mm) | one tick; then everything is asleep |
+| a pile of 86 marbles | < 0.3 mm (0.09 mm) | –; asleep |
+| parts dropped onto the kit | < 1.5 mm (0.95 mm) | one tick |
+| a heap of 18 parts | < 1 mm (0.15 mm) | –; asleep |
+| the same heap dropped onto the marbles | < 2.5 mm (1.6 mm) | one tick; asleep afterwards |
+| a marble at 15 m/s onto a rod | it stops on the rod | – |
+| a hand pressing down on three stacked rods | < 3 mm at the hit (1.8 mm), < 1 mm while it presses (0.4 mm) | < 0.5 mm one tick after the release |
+| a held gear pushed into the kit | < 5 mm at the hit (3.6 mm, 2–3 ticks), < 1.5 mm while it pushes (0.9 mm) | gone after the release |
+| a two-wheeled rover driving across the marbles and back | nothing above 0.3 mm at any of 16 checks | – |
+| a wheel (30 g) resting on a rod (7.5 g) | < 0.3 mm (0.005 mm); it used to rest 1.4 mm deep and could then not change layer | –; asleep |
+| a hand pressing on the wheel or on a tool item, cursor far below the bench | < 3 mm at the hit (1 mm), < 1 mm while it presses (0.1 mm) | – |
+| a held screw pushed at the bench | < 3 mm at the hit (0.5 mm), < 1 mm while pushed (0.3 mm) | gone on release |
+| a hand slammed onto a tool item (2–20 g) from 15 cm | < 3 mm (1.4 mm); the item stays on the bench (it used to go through it and was lost) | at most two ticks |
+| a wheel held by a pin and pulled against a side board | < 1 mm; the hand rests (it used to bounce 2 cm at 15 Hz) | – |
+
+### A rover on marbles (what an agent sends)
+
+```
+call build.spawn {kind: "marble", pos: [x, y], layer: 3}      # × 86: three rows over the bench
+step {ticks: 150}                                              # the pile settles and sleeps
+call build.spawn {kind: "rod_11", pos: [-0.12, 0.085], layer: 2}          # chassis, behind the pile
+call build.spawn {kind: "motor",  pos: [-0.17, 0.085], layer: 3}          # one per end of the rod
+call build.spawn {kind: "wheel",  pos: [-0.17, 0.085], layer: 4}
+call build.use   {item: <motor>}                               # a motor pin on the chassis → entity
+call build.snap  {entity: <wheel>, delta: -1}                  # the wheel locks onto the pin, on layer 3
+...the same at x = -0.07...
+step {ticks: 60}                                               # it comes to stand on the marbles
+call build.motor {anchor: <pin>, on: true, speed: -5, max_torque: 0.02}   # both pins: it drives right
+step {ticks: 160}
+call physics.overlaps {min_depth: 0.0003}                      # count 0
+```
+
+The chassis is on layer 2 and passes behind the marbles; the wheels share layer 3 with them.
+`golden_rover_on_a_marble_pile_hash` runs this there and back, natively and in wasm.
 
 ## Pins, locks and seating
 
@@ -103,7 +162,11 @@ the catalog's sockets against the cooked `*.part.json`.
   gear it will mesh with. If no turn fits, the snap is refused and the part stays as it was.
   A part carried along by `hand.hop` is not seated; it locks where it is and the joint pulls it in.
 - **Motor pins.** `build.motor {anchor, on?, speed?, max_torque?}` reads or sets the drive; a
-  hand's `use` over a motor pin cycles on → reversed → off.
+  hand's `use` over a motor pin cycles on → reversed → off. The drive holds its speed with
+  whatever torque that takes up to `max_torque` (a force-model joint motor with a gain of
+  100 N·m per rad/s, `MOTOR_GAIN`): a light rod is swung against its weight at the set speed,
+  and a blocked part is pushed with `max_torque` and no more. Setting a motor wakes a sleeping
+  mechanism.
 - **The top layer.** The pin of a host on layer 7 sticks out of the workshop (layer 8): nothing
   can be put on it and no hand reaches it until the host comes back down.
 - **Groups.** Bodies joined by screws, welds or rope links form one group; a layer change moves
@@ -128,9 +191,12 @@ the catalog's sockets against the cooked `*.part.json`.
 - **Ghost**: it sits on the cursor and touches nothing. `hop` changes its layer.
 - **Solid** while `materialize` is held, unless the cursor is inside a collider of the hand's
   layer (`blocked`, the ghost turns red; it appears as soon as the spot is free). A solid hand is
-  a dynamic body (0.3 kg, radius 6 mm, no gravity) pulled toward the cursor by an implicit,
-  critically damped spring (`FOLLOW_RATE` 40 rad/s) limited to 15 N. It pushes parts of its
-  layer, is stopped by walls, and what it lets go keeps its velocity (a throw).
+  a dynamic body (0.1 kg, radius 6 mm, no gravity) pulled toward the cursor by an implicit,
+  critically damped spring (`FOLLOW_RATE` 70 rad/s, 490 N/m) limited to 5 N (`MAX_FORCE`). It
+  pushes parts of its layer, is stopped by walls, and what it lets go keeps its velocity (a
+  throw). It lifts about half a kilogram, ten times the heaviest part. It is that light and
+  that weak on purpose: the solver settles a heavy body on a stack of light ones slowly, and a
+  0.3 kg hand with 15 N hammered stacked rods 5–8 mm into each other.
 - **Grab** (held): on the press, a solid hand grips the nearest dynamic body it touches (within
   4 mm) with a fixed joint, and a wrist spring (limited to 0.08 N·m) holds the grip angle. If it
   touches nothing, it takes the nearest free **anchor pin of its own layer** within 12 mm whose
@@ -221,9 +287,10 @@ and emits only on device activity, so an idle device leaves the player to `input
 - Angles use `libm` sin/cos (the platform's differ between native and wasm); queries return hits
   in entity order.
 - **Native == wasm**: the workshop tests run natively and as wasm under node
-  (`cargo wtest -p gravivarg`, part of `cargo xtask check`), and three golden hashes must match
-  on both: a gear train built with the hand (`fa41955d1be854a9`), a two-player session
-  (`e9e525476f81ca35`) and the workshop scene with a carried wheel (`b4fe16e4ac0ad036`). Over
+  (`cargo wtest -p gravivarg`, part of `cargo xtask check`), and four golden hashes must match
+  on both: a gear train built with the hand (`3c8520036485261b`), a two-player session
+  (`2f93ed654e8cbd65`), the workshop scene with a carried wheel (`02e9489588dee5dd`) and the
+  rover on a marble pile (`a8e06d4e16e52151`). Over
   MCP, `tools/agent/engine_e2e.py` runs a two-player session (two hands hold a gear each, mount
   them on a motor pin and an anchor pin, the train turns at the 12:20 ratio) on native nogpu,
   native headless and the wasm build under node, and requires equal state hashes. In Chrome (windowed web, WebGL2) the same calls give a world identical to native
@@ -238,13 +305,22 @@ and emits only on device activity, so an idle device leaves the player to `input
   locking on an anchor and coming off; seating of a snapped gear (regression); grabbing a part
   of the adjacent layer by its anchor; screw; welder; rope; wheel and motor; delete; a motor
   driving a gear train built only with the hand; record/replay hash; hands and grips in
-  snapshots; the three `golden_*` hashes; the workshop scene's starter kit; catalog sockets
+  snapshots; the four `golden_*` hashes; the workshop scene's starter kit; catalog sockets
   against the cooked parts; regressions: a held part never stalls the hand, layers written far
   out of range never overflow, the grip angle stays within one turn, a pinned part and its host
   never land on each other, a grip ends when its part or pin leaves the hand's layer, a part
   never lands on a hand that holds it (also with a grip taken in the same tick), `hand.turn`
   takes a quarter turn at most and never panics, `build.snap` refuses a hand, the workshop's
-  edge and part limit, a motor at speed 0 switches off, four actions a tick.
+  edge and part limit, a motor at speed 0 switches off, four actions a tick. Stability (each
+  with `physics.overlaps` on every tick or at every check): the kit rests with nothing inside
+  anything and falls asleep; dropped parts land on the kit and not in it; a fast marble stops
+  on a rod; a marble pile settles; a rover drives over the pile and back (golden); a motor
+  turns a light part against its weight and wakes a sleeping mechanism; a dropped gear stays
+  where it lands; parts are solid and swept; a hand pressing on a stack does not crush it; a
+  part pushed into the kit comes out again; a heap of parts settles on the bench and on the
+  marbles; a heavy part rests on a light one and can change layer; a pressing hand stays out
+  of what it presses; a held item pressed on the bench stays out of it; a hand slammed onto a
+  tool item leaves it on the bench; a part held by its pin rests against a wall.
 - `tools/agent/engine_e2e.py` (`cargo xtask test mcp`): the session above over MCP.
 
 ## Known limits
@@ -254,11 +330,27 @@ and emits only on device activity, so an idle device leaves the player to `input
   hashes. Netcode has to compare (and synchronize) the state without the local device resource.
 - **A hand is a CCD bullet only while it holds nothing.** rapier's CCD sweep ignores joints with
   `contacts_enabled: false` and takes the other body at its end-of-step pose, so a bullet hand
-  was stopped by the part it carried (physics.md, Known limits). A hand that holds a part can
-  therefore tunnel through a thin part of its layer at high speed; fixed walls stop it either way.
+  was stopped by the part it carried (physics.md, Known limits). While it holds a part, the hand
+  and the part rely on soft CCD (which knows the grip joint) and on the 8 substeps; fixed walls
+  stop it either way.
+- **A hard hit squeezes for a moment.** A part thrown or pushed into others is up to a few
+  millimetres inside them for one to three ticks and is pushed out again (the table under
+  Stability); a hand that keeps pressing keeps up to a millimetre of squeeze. Nothing stays
+  stuck.
+- **A hand pressing at full force rests up to 1.5 mm above what it presses** (0.3 mm over the
+  wheel, 1.3 mm over a small tool item). The pull is one velocity change per tick, which the
+  eight physics steps of the tick then take back; a force spread over the steps would need a
+  force component in gv_physics.
+- **Gears roll when dropped from high up.** From 5–10 cm a gear stays within 5 mm of where it
+  lands and falls asleep; from 30 cm `gear_20` and `gear_32` still roll about 4 cm.
+- **A wheel driven into a side board wedges** between the board and what it stands on (the
+  rover on marbles stalls there until its motors are reversed). That is traction, not parts
+  inside each other.
+- **`substeps` is at its maximum (8).** The physics of a tick costs about 0.5 ms on average
+  (1.1 ms at most) for the rover scene's 120 bodies in a dev build.
 - **Ropes stretch.** A rope is a chain of revolute joints; under a load much heavier than its
-  segments the solver does not converge in 8 iterations (about 3 % under its own weight, up to
-  twice its length under the hand's full 15 N). It returns to its length. An end-to-end length
+  segments the solver does not converge (a few percent under its own weight, more under the
+  hand's full 5 N). It returns to its length. An end-to-end length
   limit needs a rope joint in gv_physics.
 - **`turn` swings the part about the grip point**, not about the part's own centre.
 - **A tool acts where the item is**, and a carried item hangs under the hand: aim with the item,

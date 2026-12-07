@@ -137,7 +137,7 @@ pub fn prefetch_collider_assets(world: &gv_core::World) {
     let cols = world.store::<Collider>();
     let mut paths: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for e in cols.entities() {
-        if let Some(Collider { shape: Shape::Asset { path }, .. }) = cols.get(*e) {
+        if let Some(Collider { shape: Shape::Asset { path, .. }, .. }) = cols.get(*e) {
             paths.insert(path);
         }
     }

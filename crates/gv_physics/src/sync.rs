@@ -4,7 +4,7 @@
 use crate::{
     components::{BodyKind, Collider, DepthLayer, Joint, JointKind, MassProps, Motor, MotorModel, RigidBody, Shape, Velocity},
     layers,
-    settings::Settings,
+    settings::{SUBSTEPS, Settings},
     shapes::{self, Built, v2},
     state::{BodyEntry, ColState, JointEntry, PhysicsRuntime, PhysicsState, RemovedCollider},
 };
@@ -197,6 +197,7 @@ fn new_body(cx: &mut Ctx, e: Entity, rb: Option<&RigidBody>, tf: Transform2D, ve
         .angular_damping(spec.angular_damping)
         .gravity_scale(spec.gravity_scale)
         .ccd_enabled(spec.ccd)
+        .soft_ccd_prediction(spec.soft_ccd)
         .can_sleep(spec.can_sleep)
         .user_data(e.to_bits() as u128);
     if spec.lock_rotation {
@@ -386,6 +387,9 @@ fn apply_rb_changes(b: &mut rp::RigidBody, old: &RigidBody, new: &RigidBody) {
     if old.ccd != new.ccd {
         b.enable_ccd(new.ccd);
     }
+    if old.soft_ccd != new.soft_ccd {
+        b.set_soft_ccd_prediction(new.soft_ccd);
+    }
     if old.can_sleep != new.can_sleep {
         let a = b.activation_mut();
         if new.can_sleep {
@@ -479,7 +483,7 @@ fn remove_collider(cx: &mut Ctx, ch: rp::ColliderHandle, e: Entity) {
 /// never read by the simulation.
 fn note_asset_build(world: &World, e: Entity, shape: Option<&Shape>) {
     let build = match shape {
-        Some(Shape::Asset { path }) => gv_assets::AssetPath::parse(path).ok().map(|p| {
+        Some(Shape::Asset { path, .. }) => gv_assets::AssetPath::parse(path).ok().map(|p| {
             let id = p.id();
             (id.0, world.runtime::<gv_assets::Assets>().map_or(0, |a| a.generation(id)))
         }),
@@ -764,25 +768,61 @@ fn make_signals(st: &PhysicsState, raw: Vec<RawEvent>, alive: impl Fn(Entity) ->
     out
 }
 
-/// One physics step at `core.Time.dt`; emits contact/sensor signals.
+/// The pose a share `f` (0..=1) of the way from `a` to `b` (the rotation takes the short way).
+fn pose_between(a: &Pose, b: &Pose, f: f32) -> Pose {
+    let mut d = b.rotation.angle() - a.rotation.angle();
+    if d > PI {
+        d -= TAU;
+    } else if d < -PI {
+        d += TAU;
+    }
+    Pose::new(a.translation + (b.translation - a.translation) * f, a.rotation.angle() + d * f)
+}
+
+/// The physics of one tick: `physics.Settings.substeps` rapier steps over `core.Time.dt` in
+/// all; emits the contact/sensor signals of all of them (in step order within a pair).
 pub fn step(app: &mut App) {
     let dt = app.world.resource::<Time>().dt;
     if !(dt.is_finite() && dt > 0.0) {
         log::error!(target: "physics", "core.Time.dt = {dt} is invalid; physics step skipped (use sim.set {{\"dt\": 0.016667}})");
         return;
     }
+    let substeps = app.world.try_resource::<Settings>().map_or(1, |s| s.substeps.clamp(SUBSTEPS.0, SUBSTEPS.1));
     let t0 = gv_core::perf::now();
     let collector = Collector::default();
     let (signals, quarantined, counts) = {
         let mut st = app.world.resource_mut::<PhysicsState>();
+        st.world.integration_parameters.dt = dt / substeps as f32;
+        // A kinematic-position body goes to its new pose over the whole tick, an equal share per
+        // substep: left to rapier it would jump there in the first one, at `substeps` times the
+        // speed, and push what it touches that much harder.
+        let moving: Vec<(rp::RigidBodyHandle, Pose, Pose)> = if substeps > 1 {
+            let kinematic = |b: &rp::RigidBody| b.body_type() == rp::RigidBodyType::KinematicPositionBased && b.is_enabled();
+            st.world
+                .bodies
+                .iter()
+                .filter(|(_, b)| kinematic(b) && b.position() != b.next_position())
+                .map(|(h, b)| (h, *b.position(), *b.next_position()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // rapier reports what it quarantined per step: keep the reports of every substep.
+        let mut q: Vec<Entity> = Vec::new();
+        for i in 1..=substeps {
+            for (h, from, to) in &moving {
+                let pose = if i == substeps { *to } else { pose_between(from, to, i as f32 / substeps as f32) };
+                st.world.bodies[*h].set_next_kinematic_position(pose);
+            }
+            st.world.step_with_events(&layers::LayerHooks, &collector);
+            let quarantine = st.world.quarantine();
+            q.extend(quarantine.bodies().iter().filter_map(|h| st.entity_of_body(*h)));
+            q.extend(quarantine.colliders().iter().filter_map(|h| st.entity_of_collider(*h)));
+        }
         st.world.integration_parameters.dt = dt;
-        st.world.step_with_events(&layers::LayerHooks, &collector);
-        st.steps += 1;
+        st.steps += substeps as u64;
         let raw = collector.0.into_inner().unwrap_or_else(|p| p.into_inner());
         let sigs = make_signals(&st, raw, |e| app.world.is_alive(e));
-        let quarantine = st.world.quarantine();
-        let mut q: Vec<Entity> = quarantine.bodies().iter().filter_map(|h| st.entity_of_body(*h)).collect();
-        q.extend(quarantine.colliders().iter().filter_map(|h| st.entity_of_collider(*h)));
         q.sort_unstable();
         q.dedup();
         st.removed.clear();

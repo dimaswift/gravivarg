@@ -19,7 +19,7 @@ use gv_assets::scene::{Placement, spawn_prefab};
 use gv_core::{ApiError, App, Component, Deserialize, Entity, JsonSchema, Plugin, Serialize, Stage, Transform2D, Value, World, json, spec};
 use gv_physics::layers::{self, CircleQuery};
 use gv_physics::{
-    BodyKind, Collider, DepthLayer, Joint, JointKind, MassMode, MassProps, Motor, PhysicsState, RigidBody, Shape, sync_world,
+    BodyKind, Collider, DepthLayer, Joint, JointKind, MassMode, MassProps, Motor, MotorModel, PhysicsState, RigidBody, Shape, sync_world,
 };
 use gv_render::Visual;
 use std::collections::BTreeSet;
@@ -51,6 +51,14 @@ pub const PIN_RADIUS: f32 = 0.0035;
 /// Default speed (rad/s) and torque limit (N·m) of a motor anchor.
 pub const MOTOR_SPEED: f32 = 3.0;
 pub const MOTOR_TORQUE: f32 = 0.2;
+/// Torque a motor pin applies per rad/s it is off its speed, N·m·s (up to its torque limit).
+pub const MOTOR_GAIN: f32 = 100.0;
+/// How far ahead of a moving part contacts are predicted in one physics step (m), its
+/// `physics.RigidBody.soft_ccd`: what a part at 20 m/s covers in two of the workshop's eight
+/// physics steps per tick (a quarter of a tick).
+pub const SOFT_CCD: f32 = 0.085;
+/// Radius of a marble (m).
+pub const MARBLE_RADIUS: f32 = 0.008;
 /// Rope: segment count, spacing (m), capsule radius (m) and segment mass (kg).
 pub const ROPE_SEGMENTS: usize = 12;
 pub const ROPE_PITCH: f32 = 0.008;
@@ -266,6 +274,7 @@ pub const CATALOG: &[Kind] = &[
         tool: false,
     },
     part("wheel", "Rubber wheel, radius 20 mm; socket: hub", None, BORE, 0.02),
+    part("marble", "Glass marble, radius 8 mm; no sockets", None, &[], MARBLE_RADIUS),
     part(
         "rope",
         "Rope: 12 linked segments (each a part), 96 mm along X; sockets: the outer end of the first and of the last segment",
@@ -388,7 +397,8 @@ struct BodySpec {
 #[allow(clippy::too_many_arguments)]
 fn spawn_body(app: &mut App, name: &str, kind: &Kind, pos: [f32; 2], rot: f32, layer: i32, sockets: Vec<[f32; 2]>, b: BodySpec) -> Entity {
     let e = named(app, name, pos, rot);
-    app.world.insert(e, RigidBody { linear_damping: b.damping.0, angular_damping: b.damping.1, ..RigidBody::default() });
+    app.world
+        .insert(e, RigidBody { linear_damping: b.damping.0, angular_damping: b.damping.1, soft_ccd: SOFT_CCD, ..RigidBody::default() });
     let mut c = Collider::new(b.shape);
     c.friction = b.friction;
     (c.layer, c.mask) = b.bits;
@@ -438,6 +448,19 @@ pub fn spawn_blockers(app: &mut App, k: &Kind, pos: [f32; 2], rot: f32, layer: i
         out.extend(layers::circle_hits(&st, c, r, &q).into_iter().map(|h| h.entity));
     }
     out.into_iter().collect()
+}
+
+/// Make a cooked part safe to throw around: contacts predicted along its motion
+/// ([`SOFT_CCD`]) and a collider without holes (its holes only take pins).
+fn harden(app: &mut App, e: Entity) {
+    if let Some(mut rb) = app.world.get_mut::<RigidBody>(e) {
+        rb.soft_ccd = SOFT_CCD;
+    }
+    if let Some(mut c) = app.world.get_mut::<Collider>(e)
+        && let Shape::Asset { solid, .. } = &mut c.shape
+    {
+        *solid = true;
+    }
 }
 
 /// Spawn a catalog part at `pos` on `layer`. Returns its entities (the root first; a rope has
@@ -491,6 +514,7 @@ pub fn spawn(
             sp.entities.first().map(|s| s.entity).ok_or_else(|| ApiError::internal(format!("build.spawn: {path} spawned nothing")))?;
         app.world.insert(root, DepthLayer { index: layer });
         app.world.insert(root, Part { kind: k.name.into(), sockets: k.sockets.to_vec() });
+        harden(app, root);
         if let Some(mut v) = app.world.get_mut::<Visual>(root) {
             v.z = layer_z(layer);
         }
@@ -509,6 +533,18 @@ pub fn spawn(
                 damping: (0.0, 0.0),
                 mesh: cyl(0.02, 0.006),
                 material: "pm/rubber",
+            },
+        ),
+        "marble" => one(
+            app,
+            BodySpec {
+                shape: Shape::Circle { radius: MARBLE_RADIUS },
+                mass: 0.0054,
+                friction: 0.4,
+                bits: ALL,
+                damping: (0.0, 0.0),
+                mesh: format!("builtin:/prim/sphere?r={MARBLE_RADIUS}"),
+                material: "pm/glass",
             },
         ),
         "screw" => one(
@@ -599,8 +635,17 @@ fn spawn_rope(app: &mut App, name: &str, k: &Kind, pos: [f32; 2], rot: f32, laye
 
 // ------------------------------------------------------------------------------------ locks
 
+/// A pin's drive as a joint motor: it holds its speed with whatever torque that takes, up to
+/// the limit ([`MOTOR_GAIN`] as a torque gain; a gain scaled by the driven part's inertia would
+/// stall a light wheel at a few thousandths of the limit).
 fn motor_of(m: &Option<PinMotor>) -> Option<Motor> {
-    m.as_ref().filter(|m| m.on).map(|m| Motor { target_vel: m.speed, max_force: Some(m.max_torque), ..Motor::default() })
+    m.as_ref().filter(|m| m.on).map(|m| Motor {
+        target_vel: m.speed,
+        max_force: Some(m.max_torque),
+        damping: MOTOR_GAIN,
+        model: MotorModel::Force,
+        ..Motor::default()
+    })
 }
 
 /// Lock `socket` of `part` onto pin `pin_e` (free, on the part's layer).

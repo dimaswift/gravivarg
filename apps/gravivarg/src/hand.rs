@@ -30,17 +30,22 @@ use std::collections::BTreeMap;
 
 /// Radius of a hand's collider (m).
 pub const HAND_RADIUS: f32 = 0.006;
-/// Mass (kg) and inertia (kg·m²) of a solid hand.
-pub const HAND_MASS: f32 = 0.3;
+/// Mass (kg) and inertia (kg·m²) of a solid hand. A few times a part's mass and no more: the
+/// solver settles a heavy body on a stack of light ones slowly, so a heavy hand hammers the
+/// parts under it into each other (0.3 kg pushed stacked rods 5 mm into each other).
+pub const HAND_MASS: f32 = 0.1;
 pub const HAND_INERTIA: f32 = 3e-5;
 /// A solid hand grips bodies whose surface is within this distance of its own (m).
 pub const GRAB_REACH: f32 = 0.004;
-/// Stiffness of the pull toward the cursor, as a natural frequency (rad/s).
-pub const FOLLOW_RATE: f32 = 40.0;
+/// Stiffness of the pull toward the cursor, as a natural frequency (rad/s): 490 N/m on the bare
+/// hand, so a carried gear hangs it a millimetre or two below the cursor.
+pub const FOLLOW_RATE: f32 = 70.0;
 /// Stiffness of the wrist (the twist toward the grip angle), as a natural frequency (rad/s).
 pub const WRIST_RATE: f32 = 150.0;
-/// Strongest pull toward the cursor (N) and strongest twist toward the grip angle (N·m).
-pub const MAX_FORCE: f32 = 15.0;
+/// Strongest pull toward the cursor (N) and strongest twist toward the grip angle (N·m). 5 N
+/// lifts half a kilogram and moves the bare hand at up to 50 m/s²; what it presses on is
+/// squeezed with at most that (parts weigh 0.1 to 0.5 N).
+pub const MAX_FORCE: f32 = 5.0;
 pub const MAX_TORQUE: f32 = 0.08;
 /// One `turn` step (rad): 15°.
 pub const TURN_STEP: f32 = std::f32::consts::PI / 12.0;
@@ -172,7 +177,10 @@ fn dematerialize(app: &mut App, e: Entity, h: &mut Hand) {
 
 fn materialize(app: &mut App, e: Entity, h: &mut Hand, at: [f32; 2]) {
     app.world.insert(e, Transform2D { pos: at, rot: 0.0 });
-    app.world.insert(e, RigidBody { gravity_scale: 0.0, can_sleep: false, ccd: true, ..RigidBody::default() });
+    // Soft CCD like every part (it also holds while the hand carries something: it knows about
+    // the grip joint, which the bullet sweep below does not).
+    let rb = RigidBody { gravity_scale: 0.0, can_sleep: false, ccd: true, soft_ccd: crate::build::SOFT_CCD, ..RigidBody::default() };
+    app.world.insert(e, rb);
     let mut c = Collider::new(Shape::Circle { radius: HAND_RADIUS });
     c.friction = 0.6;
     app.world.insert(e, c);

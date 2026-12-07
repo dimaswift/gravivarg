@@ -178,7 +178,7 @@ const STALE_HINT: &str = "the asset was reloaded after this collider was built; 
 /// e.g. after a restore) vs. the asset's current one. `stale` = a hot reload replaced the asset
 /// after the collider was built (the body keeps the old shape until its collider is rebuilt).
 fn asset_build_info(world: &World, e: Entity, entry: &BodyEntry) -> Option<serde_json::Value> {
-    let Some(Collider { shape: Shape::Asset { path }, .. }) = entry.col.as_ref() else { return None };
+    let Some(Collider { shape: Shape::Asset { path, .. }, .. }) = entry.col.as_ref() else { return None };
     let id = gv_assets::AssetPath::parse(path).ok()?.id();
     let current = world.runtime::<gv_assets::Assets>().map(|a| a.generation(id));
     let built = if entry.col_state == ColState::Ready {
@@ -440,6 +440,22 @@ pub struct ContactsParams {
     pub limit: u32,
 }
 
+/// physics.overlaps params.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OverlapsParams {
+    /// Only pairs involving this entity (it is then always `a`).
+    #[serde(default)]
+    pub entity: Option<Entity>,
+    /// Report pairs that overlap deeper than this, metres (default: twice the penetration the
+    /// solver allows between resting bodies, `tolerance` in the result).
+    #[serde(default, deserialize_with = "check::opt_non_negative")]
+    pub min_depth: Option<f32>,
+    /// Maximum pairs returned (default 256), deepest first.
+    #[serde(default = "default_contact_limit")]
+    pub limit: u32,
+}
+
 /// Params with a body entity.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -480,6 +496,14 @@ pub struct SettingsParams {
     /// Recycle contacts of pairs that barely moved (default true).
     #[serde(default)]
     pub contact_recycling: Option<bool>,
+    /// Physics steps per tick (1..=8, default 1), each over dt / substeps: less travel between
+    /// collision checks, stiffer piles and machinery, about that many times the step time.
+    #[serde(default)]
+    pub substeps: Option<u32>,
+    /// Contact stiffness: natural frequency of the contact spring, Hz (1..=1000, default 30). A
+    /// resting body sinks g / (2π·f)² into its support: raise it (120..480) for small parts.
+    #[serde(default)]
+    pub contact_frequency: Option<f32>,
     /// Start from rapier's defaults (then apply the given fields).
     #[serde(default)]
     pub reset: bool,
@@ -841,6 +865,12 @@ fn settings(app: &mut App, p: SettingsParams) -> Result<serde_json::Value, ApiEr
     if let Some(v) = p.contact_recycling {
         next.contact_recycling = v;
     }
+    if let Some(v) = p.substeps {
+        next.substeps = v;
+    }
+    if let Some(v) = p.contact_frequency {
+        next.contact_frequency = v;
+    }
     next.validate().map_err(|e| {
         ApiError::invalid(format!("physics.settings: {}", e.message))
             .hint(e.hint)
@@ -1031,6 +1061,33 @@ fn contacts(app: &mut App, p: ContactsParams) -> Result<serde_json::Value, ApiEr
     Ok(json!({"contacts": out, "count": total, "truncated": total > p.limit as usize}))
 }
 
+fn overlaps(app: &mut App, p: OverlapsParams) -> Result<serde_json::Value, ApiError> {
+    if p.limit == 0 {
+        return Err(ApiError::invalid("physics.overlaps: limit must be >= 1").hint("omit limit for the default (256)"));
+    }
+    sync_if_in_tick(app);
+    if let Some(e) = p.entity {
+        require_alive(&app.world, e)?;
+        if app.world.resource::<PhysicsState>().body_handle(e).is_none() {
+            return Err(no_body(&app.world, e));
+        }
+    }
+    let st = app.world.resource::<PhysicsState>();
+    let tolerance = layers::default_tolerance(&st);
+    let min_depth = p.min_depth.unwrap_or(tolerance);
+    let found = layers::overlaps(&st, p.entity, min_depth);
+    let total = found.len();
+    let list: Vec<_> = found.iter().take(p.limit as usize).map(|o| json!({"a": o.a, "b": o.b, "depth": o.depth})).collect();
+    Ok(json!({
+        "overlaps": list,
+        "count": total,
+        "deepest": found.first().map_or(0.0, |o| o.depth),
+        "min_depth": min_depth,
+        "tolerance": tolerance,
+        "truncated": total > p.limit as usize,
+    }))
+}
+
 fn body(app: &mut App, p: BodyParams) -> Result<serde_json::Value, ApiError> {
     require_alive(&app.world, p.entity)?;
     sync_if_in_tick(app);
@@ -1128,7 +1185,8 @@ fn stats(app: &mut App, _: StatsParams) -> Result<serde_json::Value, ApiError> {
     let contacts = st.world.narrow_phase.contact_pairs().filter(|p| p.has_any_active_contact()).count();
     let settings = app.world.try_resource::<Settings>().map(|s| s.clone());
     let ip = &st.world.integration_parameters;
-    let applied = Settings::from_params(ip);
+    // `substeps` is read from the resource at every step: never pending.
+    let applied = Settings { substeps: settings.as_ref().map_or(1, |s| s.substeps), ..Settings::from_params(ip) };
     let rt = app.world.runtime::<PhysicsRuntime>();
     let timing = rt.as_ref().map(|rt| {
         json!({
@@ -1315,6 +1373,15 @@ pub(crate) fn register(app: &mut App) {
         )
         .example(json!({"entity": "3v0"})),
         contacts,
+    );
+    api.add(
+        "physics.overlaps",
+        spec(
+            "physics",
+            "Solid bodies stuck inside each other: pairs that overlap deeper than min_depth, deepest first, measured on the shapes now",
+        )
+        .example(json!({"min_depth": 0.001})),
+        overlaps,
     );
     api.add(
         "physics.body",

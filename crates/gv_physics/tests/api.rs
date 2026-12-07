@@ -751,7 +751,7 @@ fn settings_resource_api_and_effect() {
         s["settings"],
         json!({"length_unit": 1.0, "num_solver_iterations": 4, "num_internal_pgs_iterations": 1,
                "num_internal_stabilization_iterations": 1, "max_ccd_substeps": 1, "warmstart_joints": false,
-               "contact_recycling": true})
+               "contact_recycling": true, "substeps": 1, "contact_frequency": 30.0})
     );
     assert_eq!(s["changed"], json!(false));
     assert_eq!(app.world.resource_json("physics.Settings").unwrap(), s["settings"], "registered by NAME, inspectable");
