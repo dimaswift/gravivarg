@@ -734,3 +734,37 @@ fn layers_are_rebuilt_from_components_on_compact_import() {
     assert_eq!(body(&mut dst, b2)["depth_layer"], json!(1));
     assert!((pos(&dst, b2)[1] - 0.25).abs() < 0.02, "still falls through the layer 0 shelf: {:?}", pos(&dst, b2));
 }
+
+/// Workshop review: a pose to try was tested only against bodies of the target layer, so a game
+/// "seated" a part inside its bench (a body on every layer). Where the body is, bodies on every
+/// layer never block (it meets them there already); at a pose to try they do.
+#[test]
+fn a_pose_to_try_is_blocked_by_bodies_on_every_layer() {
+    use gv_physics::{PhysicsState, layers};
+    let mut app = app();
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();
+    let g = ground(&mut app);
+    let b = ball(&mut app, "b", 0.0, 0.25, Some(1));
+    let deep = ball(&mut app, "deep", 3.0, 0.1, Some(1));
+    // Never in the way: a sensor and a collider of another category, both on every layer.
+    spawn(&mut app, "zone", json!({"physics.Collider": {"shape": {"circle": {"radius": 9.0}}, "sensor": true}}));
+    spawn(&mut app, "other_category", json!({"physics.Collider": {"shape": {"circle": {"radius": 9.0}}, "layer": 2, "mask": 2}}));
+    // No tick: the bodies are tested exactly where they were put.
+    gv_physics::sync_world(&mut app.world);
+    let before = app.state_hash_hex();
+    let st = app.world.resource::<PhysicsState>();
+    let tol = layers::default_tolerance(&st);
+    let at = |y: f32| gv_core::Transform2D { pos: [0.0, y], rot: 0.0 };
+    for layer in [0, 1, 5] {
+        assert!(layers::blockers(&st, b, layer, tol).is_empty(), "where it is, it rests on the ground: layer {layer}");
+        assert!(layers::blockers_at(&st, b, Some(&at(0.25)), layer, tol).is_empty(), "tried where it is: layer {layer}");
+        assert!(layers::blockers_at(&st, b, Some(&at(0.25 - 0.5 * tol)), layer, tol).is_empty(), "within the tolerance: layer {layer}");
+        assert_eq!(layers::blockers_at(&st, b, Some(&at(0.2)), layer, tol), vec![g], "5 cm lower it is in the ground: layer {layer}");
+        // A body that is inside the ground already is not blocked from changing layer as it is.
+        assert!(layers::blockers(&st, deep, layer, tol).is_empty(), "as it is: layer {layer}");
+    }
+    assert_eq!(layers::blockers_at(&st, deep, Some(&at(0.1)), 1, tol), vec![g, b], "the ground and, on its layer, the ball");
+    assert_eq!(layers::blockers_at(&st, deep, Some(&at(0.1)), 0, tol), vec![g]);
+    drop(st);
+    assert_eq!(app.state_hash_hex(), before, "queries change nothing");
+}

@@ -195,15 +195,18 @@ fn penetration(p1: &Pose, s1: &dyn rp::Shape, p2: &Pose, s2: &dyn rp::Shape) -> 
 }
 
 /// Entities whose solid collider on depth layer `layer` overlaps `e`'s collider by more than
-/// `tolerance` metres: what `e` would be pushed out of if it moved to that layer. Colliders on
-/// every layer are not counted (`e` meets them where it is). Category bits are respected, and
+/// `tolerance` metres: what `e` would be pushed out of if it moved to that layer as it is.
+/// Colliders on every layer are not counted (`e` meets them where it is; [`blockers_at`] with a
+/// pose counts them). Category bits are respected, and
 /// bodies joined to `e` with contacts disabled never block. Entity order.
 pub fn blockers(st: &PhysicsState, e: Entity, layer: i32, tolerance: f32) -> Vec<Entity> {
     blockers_at(st, e, None, layer, tolerance)
 }
 
 /// [`blockers`] with `e`'s body at pose `at` instead of where it is, when given: what would
-/// block it there (for trying poses without moving the body).
+/// block it there (for trying poses without moving the body). At a pose to try, colliders on
+/// every layer count too: the body meets them where it is, not where it would be put (a part
+/// seated on a pin a little lower must not end up in the bench).
 pub fn blockers_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>, layer: i32, tolerance: f32) -> Vec<Entity> {
     let Some(mine) = st.bodies.get(&e) else { return Vec::new() };
     let Some((co, pose)) = collider_at(st, mine, at) else { return Vec::new() };
@@ -224,9 +227,10 @@ pub fn blockers_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>, layer
             continue;
         }
         let Some((oc, opose)) = collider_of(st, entry) else { continue };
+        let on = layer_of(oc.user_data);
         if oc.is_sensor()
             || !oc.is_enabled()
-            || layer_of(oc.user_data) != Some(layer)
+            || !(on == Some(layer) || (on.is_none() && at.is_some()))
             || !co.collision_groups().test(oc.collision_groups())
             || !aabb_overlap(&aabb, &oc.shape().compute_aabb(&opose))
         {

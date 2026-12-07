@@ -402,7 +402,10 @@ snap changes nothing (the state hash is unchanged).
 For Rust callers `gv_physics::layers` has the same checks without the API: `blockers`,
 `overlap(a, b)` (one pair, whatever joins it and whatever its layers: for a caller that is about
 to remove the joint between the two, like the game's pin locks and grips) and their `_at` forms,
-which test a body at a pose to try instead of where it is (no sync, no state change).
+which test a body at a pose to try instead of where it is (no sync, no state change). At a pose
+to try, `blockers_at` counts the colliders on every layer as well: the body meets them where it
+is, not where it would be put (the game seats parts on pins this way and must not seat one into
+its bench).
 
 Error codes: `INVALID_PARAMS` (bad/unknown fields, zero `dir`, `min > max`, `mask: 0`, nothing to
 change, `to` and `delta` both or neither, a layer out of the i32 range, `layered_only` without `depth_layer`, gravity or velocity above 1e6, invalid settings: `data.field` names the field, `data.current` shows the current settings), `NOT_FOUND` (dead entity), `BAD_STATE` (entity without a body, body not created yet,
@@ -541,7 +544,7 @@ per tick, not for thousands. Snapshots are ≈ 1.3 KiB per body.
 
 | command | what |
 |---|---|
-| `cargo test -p gv_physics` | 41 API/behaviour tests (`tests/api.rs`) + 20 depth-layer tests (`tests/layers.rs`) + 10 stability tests (`tests/stability.rs`: soft CCD stops a fast body at a moving one and ignores what the body does not touch, substeps run that many steps and move kinematic bodies evenly, signals of every substep, contact frequency against sag, solid asset colliders, `physics.overlaps`, validation, snapshot continuation with substeps) + 8 determinism tests (`tests/determinism.rs`) + 2 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting) + 3 unit tests (decode cache, payload pin, layer bits) |
+| `cargo test -p gv_physics` | 41 API/behaviour tests (`tests/api.rs`) + 21 depth-layer tests (`tests/layers.rs`) + 10 stability tests (`tests/stability.rs`: soft CCD stops a fast body at a moving one and ignores what the body does not touch, substeps run that many steps and move kinematic bodies evenly, signals of every substep, contact frequency against sag, solid asset colliders, `physics.overlaps`, validation, snapshot continuation with substeps) + 8 determinism tests (`tests/determinism.rs`) + 2 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting) + 3 unit tests (decode cache, payload pin, layer bits) |
 | `cargo wtest -p gv_physics` | the same under wasm32/node; the golden hash must match |
 | `cargo test -p gv_physics --test perf --release -- --ignored --nocapture` | perf numbers above |
 | `cargo test -p gravivarg --test showcase` | the start scene as a machine over 1200 ticks (see Showcase); native only |
@@ -566,7 +569,8 @@ unrelated calls, one decoded copy per asset. Depth layers (`tests/layers.rs`): c
 within a layer (resting, head-on, CCD), bodies without a layer touching every layer, pins and
 welds across layers (and falling once the weld is removed), snapping by `to`/`delta`, blocked
 snaps with their blockers, `dry_run`/`force`/`tolerance`, what never blocks (sensors, other
-categories, omnipresent bodies, contact-free joints), compound shapes with holes, sleeping
+categories, omnipresent bodies, contact-free joints; omnipresent bodies do block a pose to
+try), compound shapes with holes, sleeping
 bodies waking when their support or they themselves change layer, landing on a sleeping body,
 component add/change/remove and collider rebuilds, asset colliders built late, sensors per
 layer, every query's `depth_layer` filter and `query_circle` distances, snapshot restore and

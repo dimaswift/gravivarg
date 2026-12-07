@@ -160,7 +160,15 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   socket exactly on the pin. If it does not fit like that, it is turned about the pin, one
   degree at a time up to ±15° (`SEAT_STEPS`), until it does: a gear's teeth find the gaps of the
   gear it will mesh with. If no turn fits, the snap is refused and the part stays as it was.
+  "Fits" counts the parts of the pin's layer and the bodies on every layer: a part whose seat
+  would be in the bench (a pin lower than the hole of a part that lies on the bench) is refused
+  with the bench in `blocked_by`.
   A part carried along by `hand.hop` is not seated; it locks where it is and the joint pulls it in.
+- **A pin never pulls a part into something.** A lock made on arrival (a carried part, a
+  fastened group, a hosted pin arriving under a socket) pulls the socket onto the pin, up to
+  3 mm. It is made only if the part moved that far, or else the pin's host moved the other way,
+  is clear of the parts of its layer and of the bench; if neither is, the part arrives unlocked
+  (`locked` does not list the pin).
 - **Motor pins.** `build.motor {anchor, on?, speed?, max_torque?}` reads or sets the drive; a
   hand's `use` over a motor pin cycles on → reversed → off. The drive holds its speed with
   whatever torque that takes up to `max_torque` (a force-model joint motor with a gain of
@@ -302,7 +310,8 @@ and emits only on device activity, so an idle device leaves the player to `input
 - `apps/gravivarg/tests/workshop.rs` (native and wasm, through the API only): a ghost hand per player;
   refusing to materialize inside an object; inertia, pushing, walls; grab, carry, pull, throw;
   two players carry one rod; collision only within a layer; hop with a held part, snap alone;
-  locking on an anchor and coming off; seating of a snapped gear (regression); grabbing a part
+  locking on an anchor and coming off; seating of a snapped gear (regression); a seat or a lock
+  that would put the part into the bench is not made (review regressions); grabbing a part
   of the adjacent layer by its anchor; screw; welder; rope; wheel and motor; delete; a motor
   driving a gear train built only with the hand; record/replay hash; hands and grips in
   snapshots; the four `golden_*` hashes; the workshop scene's starter kit; catalog sockets

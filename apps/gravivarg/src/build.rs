@@ -675,8 +675,29 @@ fn unlock(app: &mut App, pin_e: Entity) -> bool {
     }
 }
 
-/// Lock the free sockets of `part` onto free pins of its layer that they are over. Returns the
-/// pins.
+/// Can the pin at `pp` take `socket` of `part`? A lock pulls the socket onto the pin (up to
+/// [`LOCK_TOLERANCE`]): the part gives way, or the pin's `host` when it can move. True when one of
+/// the two, moved that far, is clear of everything it collides with: the parts of its layer and
+/// the bodies on every layer (the bench), not counting what is fastened to it and moves along.
+/// Else the pin would hold the part inside something for good. Reads the physics state as last
+/// synced.
+fn lock_fits(app: &App, host: Option<Entity>, pp: [f32; 2], part: Entity, socket: [f32; 2]) -> bool {
+    let Some(t) = pose(&app.world, part) else { return false };
+    let at = to_world(&t, socket);
+    let pull = [pp[0] - at[0], pp[1] - at[1]];
+    let st = app.world.resource::<PhysicsState>();
+    let tol = layers::default_tolerance(&st);
+    let clear = |e: Entity, by: [f32; 2]| {
+        let (Some(t), Some(layer)) = (pose(&app.world, e), layer_of(&app.world, e)) else { return false };
+        let there = Transform2D { pos: [t.pos[0] + by[0], t.pos[1] + by[1]], rot: t.rot };
+        let along = group_of(&app.world, e);
+        layers::blockers_at(&st, e, Some(&there), layer, tol).iter().all(|b| along.contains(b))
+    };
+    clear(part, pull) || host.is_some_and(|h| is_dynamic(&app.world, h) && clear(h, [-pull[0], -pull[1]]))
+}
+
+/// Lock the free sockets of `part` onto free pins of its layer that they are over and that can
+/// take them ([`lock_fits`]). Returns the pins.
 fn lock_part(app: &mut App, part: Entity) -> Vec<Entity> {
     let (Some(p), Some(t), Some(layer)) = (app.world.get_cloned::<Part>(part), pose(&app.world, part), layer_of(&app.world, part)) else {
         return Vec::new();
@@ -695,7 +716,7 @@ fn lock_part(app: &mut App, part: Entity) -> Vec<Entity> {
             }
             let Some(pp) = pin_pos(&app.world, a) else { continue };
             let d = dist(pp, at);
-            if d <= LOCK_TOLERANCE && best.is_none_or(|(bd, _)| d < bd) {
+            if d <= LOCK_TOLERANCE && best.is_none_or(|(bd, _)| d < bd) && lock_fits(app, a.host, pp, part, socket) {
                 best = Some((d, *pe));
             }
         }
@@ -708,7 +729,7 @@ fn lock_part(app: &mut App, part: Entity) -> Vec<Entity> {
 }
 
 /// Lock a part of the pin's layer whose free socket is over free pin `pin_e` (a pin pushed into
-/// a part). Returns whether it locked.
+/// a part) and that the pin can take ([`lock_fits`]). Returns whether it locked.
 fn lock_pin(app: &mut App, pin_e: Entity) -> bool {
     let Some(a) = app.world.get_cloned::<Anchor>(pin_e) else { return false };
     let Some(pp) = pin_pos(&app.world, &a) else { return false };
@@ -725,7 +746,7 @@ fn lock_pin(app: &mut App, pin_e: Entity) -> bool {
         let Some(t) = pose(&app.world, e) else { continue };
         for s in p.sockets {
             let d = dist(to_world(&t, s), pp);
-            if d <= LOCK_TOLERANCE && !taken.contains(&(e, s)) && best.is_none_or(|(bd, _, _)| d < bd) {
+            if d <= LOCK_TOLERANCE && !taken.contains(&(e, s)) && best.is_none_or(|(bd, _, _)| d < bd) && lock_fits(app, a.host, pp, e, s) {
                 best = Some((d, e, s));
             }
         }

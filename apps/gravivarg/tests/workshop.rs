@@ -2022,3 +2022,82 @@ fn a_part_held_by_its_pin_rests_against_a_wall() {
     assert!(worst < 0.001 && longest <= 1, "deepest overlap {worst} m, stuck for {longest} ticks in a row");
     assert!(pos(app, wheel)[0] < 0.25 - 0.02 + STUCK, "the wheel is at the board, not in it: {:?}", pos(app, wheel));
 }
+
+// ------------------------------------------------------------------------------------ review
+// Findings of the independent review of the workshop (layers, hand, tools), each with the case
+// that failed.
+
+/// A part snapped onto a pin is put exactly on the pin. That pose was tested only against the
+/// parts of the pin's layer, so a gear resting on the floor with its bore 2.8 mm above a low
+/// pin was seated with its teeth inside the floor (a body on every layer) and spun there for
+/// ever. The snap is refused; carried down by a hand, the gear arrives without locking.
+#[test]
+fn a_seat_inside_the_floor_is_refused() {
+    let mut e = floor();
+    let app = &mut e.app;
+    let ground = app.world.find_by_name("floor")[0];
+    let peg = world_pin(app, "anchor", [0.0, 0.019], 0);
+    let gear = spawn(app, "gear_20", [0.0, 0.023], 1);
+    step(app, 120);
+    let rest = *app.world.get::<Transform2D>(gear).unwrap();
+    let above = rest.pos[1] - 0.019;
+    assert!(above > 0.002 && above < gravivarg::build::LOCK_TOLERANCE, "the bore rests {above} m above the pin: within its reach");
+    let err = app.call("build.snap", json!({"entity": gear, "delta": -1})).unwrap_err();
+    assert_eq!(err.data["blocked_by"], json!([ground]), "seated, its teeth would be in the floor: {err}");
+    let pose = *app.world.get::<Transform2D>(gear).unwrap();
+    assert_eq!(
+        (layer(app, gear), pose, pin(app, peg)["lock"].clone()),
+        (Some(1), rest, json!(null)),
+        "a refused snap leaves it where it was"
+    );
+    // The same through a hand: its snap is refused too.
+    ghost_to_layer(app, 1, 1);
+    pick(app, 1, gear);
+    call(app, "hand.snap", json!({"delta": -1}));
+    step(app, 1);
+    assert_eq!(note(app, 1), format!("snap: blocked by {ground}"));
+    assert_eq!((layer(app, gear), pin(app, peg)["lock"].clone()), (Some(1), json!(null)));
+    // Carried down (hop) the gear changes layer as it is, in the hand; the pin, which would pull
+    // it into the floor, does not take it.
+    call(app, "hand.hop", json!({"delta": -1}));
+    step(app, 1);
+    assert_eq!((layer(app, gear), pin(app, peg)["lock"].clone()), (Some(0), json!(null)), "{}", note(app, 1));
+    call(app, "hand.materialize", json!({"on": false}));
+    let (worst, longest) = watch(app, 120);
+    assert!(worst < STUCK && longest == 0, "nothing is in the floor: {worst} m, stuck for {longest} ticks");
+    assert_eq!(body(app, gear)["sleeping"], json!(true), "the gear rests: {}", body(app, gear));
+    // A pin 2 mm above the bore of a resting gear takes it as before: seated, it hangs clear.
+    let high = world_pin(app, "anchor", [0.1, rest.pos[1] + 0.002], 2);
+    let second = spawn(app, "gear_20", [0.1, 0.023], 3);
+    step(app, 120);
+    let moved = call(app, "build.snap", json!({"entity": second, "delta": -1}));
+    assert_eq!(moved["locked"], json!([high]), "{moved}");
+    let (worst, longest) = watch(app, 120);
+    assert!(worst < STUCK && longest == 0, "on the high pin: {worst} m, stuck for {longest} ticks");
+    assert!(dist(pos(app, second), [0.1, rest.pos[1] + 0.002]) < 0.0003, "it hangs on the pin: {:?}", pos(app, second));
+}
+
+/// The same in the workshop, as a player gets there without choosing a number: an anchor item
+/// dropped on the bench and used there leaves a pin 3.9 mm above the bench; a rod lying on the
+/// bench one layer on has its holes at 5 mm. Seated on the pin, the rod would be a millimetre
+/// inside the bench.
+#[test]
+fn a_rod_on_the_bench_is_not_seated_into_it() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 61);
+    let bench = app.world.find_by_name("bench")[0];
+    let item = spawn(app, "anchor", [0.0, 0.006], 4);
+    step(app, 60);
+    let used = call(app, "build.use", json!({"item": item}));
+    let peg = ent(&used["entity"]);
+    let rod = spawn(app, "rod_5", [0.0, 0.0058], 5);
+    step(app, 120);
+    let (pin_y, rod_y) = (f(&pin(app, peg)["pos"][1]), pos(app, rod)[1]);
+    assert!(pin_y < 0.0045 && rod_y > 0.0045 && rod_y - pin_y < gravivarg::build::LOCK_TOLERANCE, "pin at {pin_y}, rod at {rod_y}");
+    let err = app.call("build.snap", json!({"entity": rod, "delta": -1})).unwrap_err();
+    assert_eq!(err.data["blocked_by"], json!([bench]), "{err}");
+    assert_eq!((layer(app, rod), pin(app, peg)["lock"].clone()), (Some(5), json!(null)));
+    let (worst, longest) = watch(app, 60);
+    assert!(worst < STUCK && longest == 0, "nothing is in the bench: {worst} m, stuck for {longest} ticks");
+}
