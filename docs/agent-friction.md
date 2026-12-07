@@ -43,6 +43,20 @@ that fixed it.
 | #31: a solid hand crushed what it pressed on (0.3 kg and 15 N on 10–50 g parts: stacked rods 5–8 mm inside each other, some for good). | The hand is 0.1 kg, pulls with at most 5 N and has soft CCD (workshop.md "The hand"; tests `a_hand_pressing_on_a_stack_does_not_crush_it`, `a_part_pushed_into_the_kit_comes_out_again`). |
 | #32: an edited panel file did not change the UI: `ui.load` only looked for new files, and a headless engine has no file watcher, so the cached text was parsed again (an agent had to know `assets.reload`). | `ui.load` reads every file it loaded before again (and remounts to find new ones; on the web the scan waits for the mount): test `ui_load_reads_edited_and_new_panel_files` (gv_engine e2e, ui.md). |
 | #33: an explicit `id` on a node with `each` gave every copy the same id (`menu.speed`, `menu.speed#2`, …): `key` names only automatic ids. | ui.md says to put the loop item in the id (`"parts.kind.{k.kind}"`); `ui.list` reports the duplicates as problems and the editor test asserts there are none. |
+| #23: no rope joint: a chain of revolute joints stretched under a load. | `physics.Joint` kind `rope` (`length`; slack closer, a hard limit further; `STATE_FORMAT` 4); the workshop's ropes are rope joints from their last point (physics.md, workshop.md). |
+
+Found by an agent building a crane on wheels through gv-mcp (six parts, a screw, two motor axles,
+a rope from a drum over the boom to a block; hoist, drive, lower, both ways):
+
+| Friction | Fix |
+|---|---|
+| #38: a block could not be spawned resting on the bench: the room check was a circle around it (refused 4.5 mm above the bench), and the hint suggested `force`. | Blocks and weights check their box (`layers::box_hits`, 0.2 mm touch allowed; catalog `box`); a refusal's hint says the room the kind needs. Test `a_box_part_spawns_resting_on_what_it_touches`. |
+| #39: aiming a tool click took guesswork: no world → screen conversion, and `editor.pick {screen}` said only what was hit. | `editor.tool {at, layer}` clicks where a world point is drawn (reply: `clicked`); `editor.pick {screen}` adds the world point `at` and the tool's `aim`; `editor.pick {pos, layer}` adds `screen`. Test `an_agent_aims_tool_clicks_with_world_points`. |
+| #40: a motor at speed 0 did not hold: a parked wheel crept 0.2 rad under a hoist (the crane slid 1.9 mm), a parked drum let 1.8 mm of rope out. | A parked motor (on, speed 0) holds the angle it stopped at (`HOLD_GAIN`), and a rope's joint is rewritten only when its length changes by more than 10 µm, so a still machine sleeps. Tests `a_parked_motor_holds_its_part_still_under_a_load`, `a_parked_motor_turned_by_hand_holds_its_new_angle`. What is left: #47. |
+| #41: a Motor tool click made a motor that ran at once (3 rad/s, 0.2 N·m): a crane drove off on Start. | Motors made by pointing start parked (`build.axle`'s `speed` defaults to 0); the note says to run them in the Motors panel. |
+| #42: a screw from a Fix click 1.9 mm off the edge of the part behind was reported where the click was, outside that part. | The screw goes where it passes through both parts (the nearest such point within a pin's radius). Fixing two parts that turn on each other is refused (it would stop the axle). |
+| #43: the status line kept "undone" through 400 ticks of running. | Notes go 180 ticks into a run (`NOTE_TICKS`). Test `a_note_goes_away_once_the_world_runs_past_it`. |
+| #44: in screenshots the selected rope's outline started at the drum's centre (the rope leaves its rim), turned wheels had square outlines, the toolbar read "1.00x Speed 14.67 s", and the Motors panel grew with each motor. | The rope outline follows the drawn rope, round parts get round outlines (test `the_overlay_outlines_ropes_as_drawn_and_round_parts_round`), the time comes before the "time speed" slider, the Motors panel has one compact `< Stop > Free` row per motor, and a drum has eight flats so it is seen to turn. |
 
 ## Open: engine API (gv_core and plugins)
 
@@ -83,9 +97,7 @@ Items 1–5 are fixed (see the Fixed table).
     Workaround: compare `world.query {include: ["*"]}` dumps, or use equal viewports. Proposal:
     a hash scope without device resources (what netcode has to compare anyway), e.g.
     `snapshot.hash {scope: "shared"}`; decided with the netcode design.
-23. **No rope / distance joint** (gv_physics): a chain of revolute joints stretches under loads
-    much heavier than its segments (workshop.md, Known limits). Proposal: `JointKind::Rope
-    {max_length}` between what holds a rope's two ends.
+23. ~~**No rope / distance joint**~~ Fixed (see the table above): `physics.Joint` kind `rope`.
 26. **Layer queries walk every body, and each caller syncs first** (gv_physics `layers::*`,
     `sync_world`): about 0.4 ms per `sync_world` and 0.3 ms per `blockers` with 1000 bodies in
     the dev build, so a game check that tries many poses or spots adds up (workshop.md, Known
@@ -139,6 +151,21 @@ Items 1–5 are fixed (see the Fixed table).
     change, which closes it for parts made by them. Proposal: sync after every mutating API
     call made between ticks (a hook in gv_core's dispatch, so nothing is ever pending between
     calls); it changes the hashes of sessions that reuse entity indices between ticks.
+45. **API clicks and picks go through the UI's windows** (apps/gravivarg `editor.tool {click}`,
+    `editor.pick {screen}`): the crane agent clicked a wheel under the Motors panel, where a
+    mouse would have hit the panel. Proposal: ask gv_ui which window covers the point and refuse
+    the click with `covered_by` (hint: `at` aims at the world point, or close the panel).
+46. **The Motors panel still covers the scene's lower left** once there are several motors
+    (one row each, anchored bottom left). Proposal: dock it beside the scene, or let the camera
+    keep the scene clear of docked panels.
+47. **A parked machine still slides a little under a swinging load** (workshop, one solver
+    iteration): a crane on parked wheels moves about 1 mm while it hoists, 0.3 mm with four
+    iterations; at rest it sleeps. Proposal: more solver iterations for joints only, measured
+    against the stability tests and the goldens.
+48. **The default engine moves to the one launched last** (gv-mcp): an agent saw "calls without
+    engine now go to e16 (before: e15)" for an engine another session had left running, and
+    passed `engine` on every call. The note now says when the engine calls went to before is no
+    longer running. Proposal: each client's default is the engine it launched last.
 
 ## Open: build and tooling (tools/xtask, tools/gv_cook)
 
