@@ -1,0 +1,36 @@
+{
+  "format": "gv-ui/1",
+  "name": "parts",
+  "data": {
+    "ed": { "call": "editor.state" },
+    "catalog": { "call": "build.catalog", "every": 0 }
+  },
+  "state": { "parts": { "filter": "", "kind": "gear_20" } },
+  "root": { "type": "window", "id": "parts", "if": "{state.show.parts}", "title": "Parts", "title_bar": true,
+    "anchor": "top_left", "offset": [8, 30], "size": [230, 470], "children": [
+    { "type": "input", "id": "parts.filter", "bind": "state.parts.filter", "hint": "search", "width": -1 },
+    { "type": "panel", "height": -96, "border": "line", "children": [
+      { "type": "heading", "label": "Parts" },
+      { "type": "item", "id": "parts.kind.{k.kind}", "each": "{where(catalog.kinds, 'tool', false)}", "as": "k",
+        "if": "{icontains(k.kind, state.parts.filter) || icontains(k.doc, state.parts.filter)}",
+        "label": "{k.kind}", "tooltip": "{k.doc}", "selected": "{state.parts.kind == k.kind}",
+        "on_click": { "set": "state.parts.kind", "value": "{k.kind}" },
+        "on_double_click": { "call": "editor.spawn", "params": { "kind": "{k.kind}" },
+          "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "heading", "label": "Tools" },
+      { "type": "item", "id": "parts.kind.{k.kind}", "each": "{where(catalog.kinds, 'tool', true)}", "as": "k",
+        "if": "{icontains(k.kind, state.parts.filter) || icontains(k.doc, state.parts.filter)}",
+        "label": "{k.kind}", "tooltip": "{k.doc}", "selected": "{state.parts.kind == k.kind}",
+        "on_click": { "set": "state.parts.kind", "value": "{k.kind}" },
+        "on_double_click": { "call": "editor.spawn", "params": { "kind": "{k.kind}" },
+          "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } }
+    ] },
+    { "type": "slider", "id": "parts.layer", "label": "Layer", "value": "{ed.layer}", "min": "{ed.layers[0]}", "max": "{ed.layers[1]}", "integer": true, "width": -50,
+      "tooltip": "New parts go on this layer (0 is nearest the board)",
+      "on_change": { "call": "editor.settings", "params": { "layer": "{value}" } } },
+    { "type": "button", "id": "parts.spawn", "label": "Spawn {state.parts.kind}", "style": "primary", "width": -1,
+      "enabled": "{state.parts.kind != ''}", "tooltip": "Puts one in a free spot in the middle of the view (double-click a name does too)",
+      "on_click": { "call": "editor.spawn", "params": { "kind": "{state.parts.kind}" },
+        "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } }
+  ] }
+}

@@ -1,0 +1,9 @@
+{
+  "format": "gv-ui/1",
+  "name": "overlay",
+  "order": -10,
+  "data": {
+    "ed": { "call": "editor.state", "params": { "viewport": ["{ui.width}", "{ui.height}"] } }
+  },
+  "root": { "type": "shapes", "id": "overlay", "layer": "back", "items": "{default(ed.overlay, [])}" }
+}

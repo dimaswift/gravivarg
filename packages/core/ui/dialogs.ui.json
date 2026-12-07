@@ -1,0 +1,102 @@
+{
+  "format": "gv-ui/1",
+  "name": "dialogs",
+  "order": 100,
+  "data": {
+    "projects": { "call": "project.list", "every": 0 }
+  },
+  "state": { "dialog": { "kind": "", "name": "", "target": "", "error": "" } },
+  "root": { "type": "modal", "id": "dialog", "title": "Gravivarg", "open": "{state.dialog.kind != ''}", "closable": true, "size": [440, 0],
+    "on_close": { "set": "state.dialog.kind", "value": "" }, "children": [
+
+    { "type": "group", "id": "dialog.open", "if": "{state.dialog.kind == 'open'}", "children": [
+      { "type": "heading", "label": "Open project" },
+      { "type": "text", "if": "{len(projects.projects) == 0}", "style": "wrap", "text": "No saved projects yet: Project > Save as... saves this one." },
+      { "type": "text", "if": "{projects.persistent == false}", "color": "warn", "style": "wrap",
+        "text": "Projects are kept in {projects.storage}: they are gone when the game closes." },
+      { "type": "panel", "if": "{len(projects.projects) > 0}", "height": 200, "border": "line", "children": [
+        { "type": "item", "id": "dialog.open.{p.name}", "each": "{projects.projects}", "as": "p", "key": "{p.name}",
+          "label": "{p.name}{p.error != null ? '  (unreadable)' : (default(p.label, '') == '' ? '' : '  - ' + p.label)}",
+          "tooltip": "{p.error != null ? p.error : 'tick ' + p.tick + ', ' + p.entities + ' entities'}",
+          "selected": "{state.dialog.target == p.name}",
+          "on_click": { "set": "state.dialog.target", "value": "{p.name}" },
+          "on_double_click": { "call": "project.open", "params": { "name": "{p.name}" },
+            "then": [ { "set": "state.dialog.kind", "value": "" }, { "set": "state.error", "value": "" } ],
+            "else": { "set": "state.dialog.error", "value": "{error.message}" } } }
+      ] },
+      { "type": "row", "if": "{len(projects.projects) > 0}", "children": [
+        { "type": "button", "id": "dialog.open.ok", "label": "Open", "style": "primary",
+          "enabled": "{find(projects.projects, 'name', state.dialog.target) != null}",
+          "on_click": { "call": "project.open", "params": { "name": "{state.dialog.target}" },
+            "then": [ { "set": "state.dialog.kind", "value": "" }, { "set": "state.error", "value": "" } ],
+            "else": { "set": "state.dialog.error", "value": "{error.message}" } } },
+        { "type": "button", "id": "dialog.open.rename", "label": "Rename...",
+          "enabled": "{find(projects.projects, 'name', state.dialog.target) != null}",
+          "on_click": [ { "set": "state.dialog.name", "value": "{state.dialog.target}" }, { "set": "state.dialog.error", "value": "" }, { "set": "state.dialog.kind", "value": "rename" } ] },
+        { "type": "button", "id": "dialog.open.delete", "label": "Delete...", "style": "danger",
+          "enabled": "{find(projects.projects, 'name', state.dialog.target) != null}",
+          "on_click": [ { "set": "state.dialog.error", "value": "" }, { "set": "state.dialog.kind", "value": "delete" } ] }
+      ] }
+    ] },
+
+    { "type": "group", "id": "dialog.save_as", "if": "{state.dialog.kind == 'save_as'}", "children": [
+      { "type": "heading", "label": "Save project as" },
+      { "type": "input", "id": "dialog.save_as.name", "label": "Name", "bind": "state.dialog.name", "hint": "gearbox-2", "focus": true, "max": 56, "width": -60,
+        "on_submit": { "call": "project.save", "params": { "name": "{state.dialog.name}" },
+          "then": [ { "set": "state.dialog.kind", "value": "" }, { "set": "state.error", "value": "" } ],
+          "else": { "set": "state.dialog.error", "value": "{error.message}" } } },
+      { "type": "text", "if": "{find(projects.projects, 'name', state.dialog.name) != null && state.dialog.name != projects.current}", "color": "warn",
+        "text": "'{state.dialog.name}' exists: saving replaces it." },
+      { "type": "button", "id": "dialog.save_as.ok", "label": "Save", "style": "primary", "enabled": "{state.dialog.name != ''}",
+        "on_click": { "call": "project.save", "params": { "name": "{state.dialog.name}" },
+          "then": [ { "set": "state.dialog.kind", "value": "" }, { "set": "state.error", "value": "" } ],
+          "else": { "set": "state.dialog.error", "value": "{error.message}" } } }
+    ] },
+
+    { "type": "group", "id": "dialog.new", "if": "{state.dialog.kind == 'new'}", "children": [
+      { "type": "heading", "label": "New project" },
+      { "type": "text", "style": "wrap", "text": "Starts again from the workshop as the game begins, in stasis. What is not saved is lost." },
+      { "type": "input", "id": "dialog.new.name", "label": "Name", "bind": "state.dialog.name", "hint": "optional: name it now or when saving", "focus": true, "max": 56, "width": -60 },
+      { "type": "button", "id": "dialog.new.ok", "label": "Start new", "style": "primary",
+        "on_click": { "call": "project.new", "params": { "name": "{state.dialog.name == '' ? null : state.dialog.name}" },
+          "then": [ { "set": "state.dialog.kind", "value": "" }, { "set": "state.error", "value": "" } ],
+          "else": { "set": "state.dialog.error", "value": "{error.message}" } } }
+    ] },
+
+    { "type": "group", "id": "dialog.rename", "if": "{state.dialog.kind == 'rename'}", "children": [
+      { "type": "heading", "label": "Rename project" },
+      { "type": "text", "text": "Rename '{state.dialog.target}' to:" },
+      { "type": "input", "id": "dialog.rename.name", "bind": "state.dialog.name", "focus": true, "max": 56, "width": -1,
+        "on_submit": { "call": "project.rename", "params": { "name": "{state.dialog.target}", "to": "{state.dialog.name}" },
+          "then": { "set": "state.dialog.kind", "value": "" }, "else": { "set": "state.dialog.error", "value": "{error.message}" } } },
+      { "type": "button", "id": "dialog.rename.ok", "label": "Rename", "style": "primary", "enabled": "{state.dialog.name != '' && state.dialog.name != state.dialog.target}",
+        "on_click": { "call": "project.rename", "params": { "name": "{state.dialog.target}", "to": "{state.dialog.name}" },
+          "then": { "set": "state.dialog.kind", "value": "" }, "else": { "set": "state.dialog.error", "value": "{error.message}" } } }
+    ] },
+
+    { "type": "group", "id": "dialog.delete", "if": "{state.dialog.kind == 'delete'}", "children": [
+      { "type": "heading", "label": "Delete project" },
+      { "type": "text", "style": "wrap", "text": "Delete the saved project '{state.dialog.target}'? This cannot be undone. The world on screen stays as it is." },
+      { "type": "button", "id": "dialog.delete.ok", "label": "Delete", "style": "danger",
+        "on_click": { "call": "project.delete", "params": { "name": "{state.dialog.target}" },
+          "then": [ { "set": "state.dialog.kind", "value": "" }, { "set": "state.dialog.target", "value": "" } ],
+          "else": { "set": "state.dialog.error", "value": "{error.message}" } } }
+    ] },
+
+    { "type": "group", "id": "dialog.help", "if": "{state.dialog.kind == 'help'}", "children": [
+      { "type": "heading", "label": "Stasis (physics stopped)" },
+      { "type": "text", "style": "bullet", "text": "Left drag: move a part and everything joined to it; it stops at what is in the way" },
+      { "type": "text", "style": "bullet", "text": "Wheel, R / T: turn 15 degrees    Q / E: one layer back / forward" },
+      { "type": "text", "style": "bullet", "text": "D: duplicate    Delete: delete    Escape: deselect    Space: start" },
+      { "type": "heading", "label": "Hand (physics running)" },
+      { "type": "text", "style": "bullet", "text": "1..0, B, M, N choose a part; right click makes it; left click grabs" },
+      { "type": "text", "style": "bullet", "text": "Q / E: hop a layer    Z / X: snap    R / T: turn    F: use a tool" },
+      { "type": "text", "style": "bullet", "text": "Space: pause into stasis    Reset: back to where Start was pressed" }
+    ] },
+
+    { "type": "text", "id": "dialog.error", "if": "{state.dialog.error != ''}", "text": "{state.dialog.error}", "color": "danger", "style": "wrap" },
+    { "type": "separator" },
+    { "type": "button", "id": "dialog.close", "label": "{state.dialog.kind == 'help' ? 'Close' : 'Cancel'}", "style": "flat",
+      "on_click": { "set": "state.dialog.kind", "value": "" } }
+  ] }
+}

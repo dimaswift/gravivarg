@@ -10,6 +10,9 @@ of **depth layers**, each with a **ghost hand**, out of parts and connection too
 - `apps/gravivarg/src/hand.rs` (`hand` plugin): one hand per player.
 - `packages/core/scenes/workshop.scene.json`: the scene the game boots (bench, pegboard, a
   starter kit).
+- The editor on top (`editor` and `project` plugins): hand mode (running) and stasis mode
+  (stopped: move anything freely), Start / Reset, projects, and the UI panels:
+  [editor.md](editor.md), [ui.md](ui.md).
 
 It is game code on top of the engine: collision by layer is `physics.DepthLayer`
 ([physics.md](physics.md)), a hand is driven only by `input.Players`

@@ -1,0 +1,29 @@
+{
+  "format": "gv-ui/1",
+  "name": "toolbar",
+  "order": 10,
+  "data": {
+    "ed": { "call": "editor.state" }
+  },
+  "root": { "type": "window", "anchor": "top", "offset": [0, 30], "children": [
+    { "type": "row", "children": [
+      { "type": "text", "id": "toolbar.mode", "text": "{ed.mode == 'stasis' ? 'STASIS' : 'HAND'}", "color": "{ed.mode == 'stasis' ? 'accent' : 'ok'}",
+        "tooltip": "{ed.mode == 'stasis' ? 'Physics stopped: drag parts anywhere free' : 'Physics running: the hands build'}" },
+      { "type": "button", "id": "toolbar.run", "label": "{ed.mode == 'stasis' ? 'Start' : 'Pause'}", "style": "primary", "width": 64,
+        "tooltip": "Space",
+        "on_click": { "call": "{ed.mode == 'stasis' ? 'editor.start' : 'editor.pause'}", "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "button", "id": "toolbar.step", "label": "Step", "enabled": "{ed.mode == 'stasis'}", "tooltip": "Run one tick",
+        "on_click": { "call": "sim.step", "params": { "ticks": 1 }, "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "button", "id": "toolbar.reset", "label": "Reset", "enabled": "{ed.checkpoint != null}",
+        "tooltip": "{ed.checkpoint == null ? 'Start remembers the world to come back to' : 'Back to tick ' + ed.checkpoint.tick + ', as Start found it'}",
+        "on_click": { "call": "editor.reset", "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "slider", "id": "toolbar.speed", "label": "Speed", "value": "{ed.timescale}", "min": 0.05, "max": 4, "log": true, "format": "%.2fx", "width": 110,
+        "on_change": { "call": "sim.set", "params": { "timescale": "{value}" } } },
+      { "type": "text", "id": "toolbar.time", "text": "{fmt(ed.time, 2)} s", "style": "dim", "tooltip": "tick {ed.tick}" },
+      { "type": "combo", "id": "toolbar.check", "label": "Check", "value": "{ed.check}", "width": 90,
+        "options": [ { "value": "boxes", "label": "boxes" }, { "value": "shapes", "label": "shapes" }, { "value": "none", "label": "none" } ],
+        "tooltip": "What a part stops at when you move it in stasis",
+        "on_change": { "call": "editor.settings", "params": { "check": "{value}" } } }
+    ] }
+  ] }
+}

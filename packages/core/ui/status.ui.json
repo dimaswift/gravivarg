@@ -1,0 +1,18 @@
+{
+  "format": "gv-ui/1",
+  "name": "status",
+  "data": {
+    "ed": { "call": "editor.state" },
+    "projects": { "call": "project.list", "every": 0 }
+  },
+  "root": { "type": "window", "id": "status", "if": "{state.show.status}", "anchor": "bottom", "fill": "width", "offset": [0, 0], "children": [
+    { "type": "row", "children": [
+      { "type": "text", "id": "status.project", "text": "{default(projects.current, 'unsaved project')}", "color": "{projects.current == null ? 'dim' : 'accent'}" },
+      { "type": "text", "text": "|", "style": "dim" },
+      { "type": "text", "id": "status.error", "if": "{state.error != ''}", "text": "{state.error}", "color": "danger" },
+      { "type": "text", "id": "status.note", "if": "{state.error == ''}", "text": "{ed.note}", "style": "dim" },
+      { "type": "text", "id": "status.keys", "if": "{state.error == '' && ed.note == ''}", "style": "dim",
+        "text": "{ed.mode == 'stasis' ? 'drag parts · wheel or R/T turn · Q/E layer · D duplicate · Del delete · Space start' : 'Space pauses · Q/E hop · R/T turn · F use · right click makes, left click grabs'}" }
+    ] }
+  ] }
+}

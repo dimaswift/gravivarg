@@ -129,13 +129,13 @@ pub fn inside(p: [f32; 2]) -> bool {
 fn finite2(p: [f32; 2]) -> bool {
     p[0].is_finite() && p[1].is_finite()
 }
-fn pose(world: &World, e: Entity) -> Option<Transform2D> {
+pub(crate) fn pose(world: &World, e: Entity) -> Option<Transform2D> {
     world.get::<Transform2D>(e).map(|t| *t)
 }
 pub fn layer_of(world: &World, e: Entity) -> Option<i32> {
     world.get::<DepthLayer>(e).map(|l| l.index)
 }
-fn is_dynamic(world: &World, e: Entity) -> bool {
+pub(crate) fn is_dynamic(world: &World, e: Entity) -> bool {
     world.get::<RigidBody>(e).is_some_and(|rb| rb.kind == BodyKind::Dynamic)
 }
 
@@ -375,12 +375,12 @@ pub fn pin_pos(world: &World, a: &Anchor) -> Option<[f32; 2]> {
     }
 }
 
-fn anchors(world: &World) -> Vec<(Entity, Anchor)> {
+pub(crate) fn anchors(world: &World) -> Vec<(Entity, Anchor)> {
     world.store::<Anchor>().iter().map(|(e, a)| (e, a.clone())).collect()
 }
 
 /// `(joint entity, kind, a, b)` of every fastener.
-fn fasteners(world: &World) -> Vec<(Entity, FastenerKind, Entity, Entity)> {
+pub(crate) fn fasteners(world: &World) -> Vec<(Entity, FastenerKind, Entity, Entity)> {
     let joints = world.store::<Joint>();
     world.store::<Fastener>().iter().filter_map(|(e, f)| joints.get(e).map(|j| (e, f.kind, j.a, j.b))).collect()
 }
@@ -1542,18 +1542,24 @@ pub fn connector_near(app: &App, pos: [f32; 2], layer: i32) -> Option<Entity> {
 
 // ------------------------------------------------------------------------------------ systems
 
-/// Tick 180: replace scene placeholders by parts, remove parts that left the workshop, then
-/// tidy connectors.
-fn prepare(app: &mut App) {
+/// Replace scene placeholders (`build.Kit`) by their parts. Returns how many there were.
+pub(crate) fn expand_kits(app: &mut App) -> usize {
     let kits: Vec<(Entity, Kit)> = app.world.store::<Kit>().iter().map(|(e, k)| (e, k.clone())).collect();
-    for (e, k) in kits {
-        let t = pose(&app.world, e).unwrap_or_default();
-        let name = app.world.get::<gv_core::Name>(e).map(|n| n.0.clone());
-        app.world.despawn(e);
+    for (e, k) in &kits {
+        let t = pose(&app.world, *e).unwrap_or_default();
+        let name = app.world.get::<gv_core::Name>(*e).map(|n| n.0.clone());
+        app.world.despawn(*e);
         if let Err(err) = spawn(app, &k.kind, t.pos, t.rot, k.layer, name.as_deref(), Room::Authored) {
             log::warn!(target: "build", "build.Kit {e}: {err}");
         }
     }
+    kits.len()
+}
+
+/// Tick 180: replace scene placeholders by parts, remove parts that left the workshop, then
+/// tidy connectors.
+fn prepare(app: &mut App) {
+    expand_kits(app);
     // A part that left the workshop (fell off the bench, was thrown, got a NaN) is gone; its
     // pins, fasteners and locks go with it below, and hands let go of it.
     let lost: Vec<Entity> =
@@ -1566,7 +1572,7 @@ fn prepare(app: &mut App) {
 
 /// Tick 520 (after the physics write-back): pins and fastener marks follow their bodies, and
 /// everything is drawn at its layer's depth.
-fn follow(app: &mut App) {
+pub(crate) fn follow(app: &mut App) {
     for (pe, a) in anchors(&app.world) {
         let Some(pp) = pin_pos(&app.world, &a) else { continue };
         if let Some(mut t) = app.world.get_mut::<Transform2D>(pe) {

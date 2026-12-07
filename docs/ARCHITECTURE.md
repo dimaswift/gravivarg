@@ -29,11 +29,13 @@ crates/gv_script        Luau plugin
 crates/gv_audio         mixer, decoders, procedural sounds (device lives in gv_platform)
 crates/gv_render        render model: components, camera, materials, extraction (no GPU)
 crates/gv_gfx           sokol_gfx renderer, shaders, offscreen + readback, headless Metal
+crates/gv_ui            UI as data: JSON panels + themes, views for agents, Dear ImGui backend
 crates/gv_platform      sokol_app window/loop, input events, audio device, web JS glue
 crates/gv_control       engine side of the agent link (WebSocket dial-out, JSON-RPC pump)
 crates/gv_engine        composition root: plugins, run modes, frame loop, loading gate, input
 apps/gravivarg          the game binary (native + web): `build` + `hand` plugins (the workshop:
-                        depth layers, ghost hands, building tools) and `sandbox` (showcase extras)
+                        depth layers, ghost hands, building tools), `editor` + `project` (stasis
+                        mode, moving parts, projects) and `sandbox` (showcase extras)
 apps/gv-mcp             MCP server for agents (stdio) + engine launcher/bridge
 tools/xtask             `cargo xtask …`: bootstrap check fmt test web serve cook golden mcp ci
 tools/gv_cook           SolidCraft designs → cooked meshes/colliders/parts (native-only tool)
@@ -42,6 +44,7 @@ tools/bin               pinned binaries (sokol-shdc), gitignored, fetched by `ca
 packages/core           the base game package (assets, scripts, scenes, parts); mods are siblings
 packages/test_mod       example mod (disabled by default): dependency, overrides, a demo scene
 third_party/sokol-rust  vendored sokol bindings (see VENDORED.md for rev + patches)
+third_party/imgui       vendored Dear ImGui v1.93.1, unmodified (VENDORED.md); only gv_ui builds it
 docs/                   this file, systems/*.md (one per subsystem), adr/*.md (decisions),
                         agent-friction.md (what got in agents' way, fixed and open)
 web/                    HTML shell for the wasm build, smoke.mjs (headless-Chrome smoke test)
@@ -79,8 +82,10 @@ other's artifacts); prefer `cargo build`/`test`.
                      │
                  gv_engine ─────────────────────────────┐
    ┌───────┬────────┼────────┬─────────┬────────┐       │
-gv_physics gv_script gv_audio gv_persist gv_render   gv_gfx ── sokol    gv_platform ── sokol
-   │         │        │         │          │          │                   gv_control
+   │       │        │        │         │        │     gv_gfx ── sokol    gv_platform ── sokol
+   │       │        │        │         │        │    ┌──┴───┐             gv_control
+gv_physics gv_script gv_audio gv_persist gv_render   gv_ui (Dear ImGui)
+   │         │        │         │          │          │
    └─────────┴────────┴──── gv_assets ─────┴──────────┘
                               │
                            gv_core   (no platform/GPU/physics/scripting deps)
@@ -88,6 +93,7 @@ gv_physics gv_script gv_audio gv_persist gv_render   gv_gfx ── sokol    gv_p
 Rules: a crate never depends on a sibling at its own level (physics does not know scripting;
 they talk through `core::Signal`s, components by NAME, and the API). Only gv_gfx and
 gv_platform touch sokol. Only gv_engine knows every plugin. gv-mcp knows nothing but JSON.
+gv_gfx draws what gv_render extracts and what gv_ui lays out; gv_ui knows nothing of the GPU.
 
 ## 4. Core model (gv_core)
 
@@ -232,6 +238,13 @@ chunk, so snapshots stay exact. Hot reload keeps `vars`. See docs/systems/script
 - Offscreen + readback for screenshots and golden images: Metal blit to a shared buffer after
   commit (~1 ms at 720p); WebGL2 read FBO + `glReadPixels`. Headless mode runs sokol_gfx on a
   bare Metal device without a window. `render.screenshot` returns a PNG to agents.
+
+**UI (gv_ui, [systems/ui.md](systems/ui.md))**: panels and themes are JSON (`/ui/*.ui.json`
+in packages, or `ui.define`); properties are expressions over read-only API calls and UI state,
+events call the API. Every frame the shown panels become a tree of views with stable ids that
+agents read (`ui.tree`) and act on (`ui.act`) without pixels. Dear ImGui lays them out into a
+neutral draw list that gv_gfx draws over the scene. The UI is host state and sees input first
+(`gv_engine::ui_input`).
 
 ## 10. Audio (gv_audio + gv_platform)
 

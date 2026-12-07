@@ -1,0 +1,1272 @@
+//! The editor: hand and stasis modes, selection, free moves, spawning and the run controls
+//! (docs/systems/editor.md).
+//!
+//! - **Hand mode**: the simulation runs and the players' hands build ([`crate::hand`]).
+//! - **Stasis mode**: the simulation is paused (`sim.paused`): nothing moves by itself, and any
+//!   part, pin or tool item can be moved, turned, put on another layer, duplicated or deleted.
+//!   A move takes along everything joined to what moves (screws, welds, rope links, pins and the
+//!   parts locked on them) and is checked against bounding boxes only ([`Check::Boxes`]): it may
+//!   not push a box deeper into another box of its layer.
+//! - **Start** (`editor.start`) remembers the world (the checkpoint) and runs it; **Reset**
+//!   (`editor.reset`) puts the checkpoint back, in stasis. Starting again after a pause keeps the
+//!   checkpoint unless something was edited in between.
+//!
+//! In stasis the editor has the scene's mouse and keys ([`gv_engine::ui_input::claim_scene`]):
+//! left button picks and drags, the wheel and R / T turn, Q / E change layer, D duplicates,
+//! Delete deletes, Escape lets go, Space starts. In hand mode Space pauses and the game has the
+//! rest.
+//!
+//! The editor is host state (selection, checkpoint, drag): never saved or hashed. It edits the
+//! world as API calls do, between ticks, with the same component writes every time.
+use crate::build::{
+    self, BOUNDS, Fastener, FastenerKind, LAYER_SPACING, MAX_LAYER, MIN_LAYER, PIN_RADIUS, Part, layer_z, to_local, to_world,
+};
+use crate::hand::{Hand, TURN_STEP};
+use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, Plugin, Serialize, Stage, Transform2D, Value, World, json, spec};
+use gv_engine::input::InputView;
+use gv_engine::ui_input::{claim_scene, take_scene_events};
+use gv_engine::view::{active_camera_view, sane_aspect};
+use gv_physics::layers;
+use gv_physics::{BodyKind, Collider, DepthLayer, PhysicsState, RigidBody, sync_world};
+use gv_platform::{InputEvent, MouseButton, TouchPhase};
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+/// A move may not push a body's box (or shape) deeper into another's than this (m), or deeper
+/// than it already is: parts resting on each other sink a fraction of a millimetre.
+pub const OVERLAP_TOLERANCE: f32 = 0.0005;
+/// Halvings a sliding move takes to find how far it gets.
+pub const SLIDE_STEPS: u32 = 12;
+/// A sliding move (a drag) is checked along its way at least this often (m and rad), so it
+/// stops at a thin part instead of jumping over it; at most [`MAX_SLIDE_SAMPLES`] times.
+pub const SLIDE_SAMPLE: f32 = 0.0015;
+pub const SLIDE_SAMPLE_TURN: f32 = 0.05;
+pub const MAX_SLIDE_SAMPLES: usize = 512;
+/// A pin is picked within this distance of the pointer (m).
+pub const PIN_PICK: f32 = 0.005;
+/// Rings of spots `editor.spawn` tries around the place asked for.
+pub const SPAWN_RINGS: u32 = 24;
+/// Bodies one move takes along at most.
+pub const MAX_SET: usize = 2048;
+
+/// What a move in stasis is checked against.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Check {
+    /// Bounding boxes turned with their bodies (coarse: two meshing gears' boxes overlap).
+    #[default]
+    Boxes,
+    /// The colliders' shapes (what the physics sees).
+    Shapes,
+    /// Nothing but the workshop's bounds.
+    None,
+}
+
+struct Checkpoint {
+    bytes: Rc<Vec<u8>>,
+    tick: u64,
+}
+
+struct Drag {
+    root: Entity,
+    /// The plane the pointer moves the root on.
+    layer: i32,
+    /// Root position minus the grabbed point.
+    offset: [f32; 2],
+}
+
+/// Host state of the editor (runtime; never saved).
+#[derive(Default)]
+pub struct Editor {
+    /// The selected part, pin or fastener.
+    pub selected: Option<Entity>,
+    pub check: Check,
+    /// The layer `editor.spawn` uses when it is not given one.
+    pub layer: i32,
+    /// Outcome of the last edit ("moved 3 bodies", "blocked by 9v0").
+    pub note: String,
+    /// What the last move was blocked by (drawn red).
+    pub blocked: Vec<Entity>,
+    checkpoint: Option<Checkpoint>,
+    /// State hash when the simulation last paused: Start keeps the checkpoint when it is unchanged.
+    paused_hash: Option<u64>,
+    was_paused: Option<bool>,
+    drag: Option<Drag>,
+    /// Normalized screen position of the pointer over the scene.
+    pointer: Option<[f32; 2]>,
+    /// A new project's scene placeholders are made into parts while in stasis.
+    pub(crate) expand_kits: bool,
+}
+
+fn editor(app: &App) -> std::cell::RefMut<'_, Editor> {
+    app.world.runtime_mut::<Editor>().expect("the editor plugin inserts its state")
+}
+
+pub fn stasis(app: &App) -> bool {
+    app.control.paused
+}
+
+fn mode_name(app: &App) -> &'static str {
+    if stasis(app) { "stasis" } else { "hand" }
+}
+
+// ------------------------------------------------------------------------------------ what is what
+
+/// What an entity is to the editor: "part", "tool", "pin", "screw", "weld", or None (not
+/// editable: hands, the bench, rope links).
+pub fn what(world: &World, e: Entity) -> Option<&'static str> {
+    if let Some(p) = world.get::<Part>(e) {
+        return Some(if build::kind(&p.kind).is_some_and(|k| k.tool) { "tool" } else { "part" });
+    }
+    if world.has::<build::Anchor>(e) {
+        return Some("pin");
+    }
+    match world.get::<Fastener>(e).map(|f| f.kind) {
+        Some(FastenerKind::Screw) => Some("screw"),
+        Some(FastenerKind::Weld) => Some("weld"),
+        _ => None,
+    }
+}
+
+fn layer_of(world: &World, e: Entity) -> Option<i32> {
+    if let Some(a) = world.get::<build::Anchor>(e) {
+        return Some(a.layer);
+    }
+    world.get::<DepthLayer>(e).map(|l| l.index)
+}
+
+/// The JSON the editor reports for an entity.
+pub fn describe(world: &World, e: Entity) -> Value {
+    let t = build::pose(world, e).unwrap_or_default();
+    let mut v = json!({
+        "entity": e,
+        "what": what(world, e),
+        "layer": layer_of(world, e),
+        "pos": t.pos,
+        "rot": t.rot,
+        "deg": t.rot.to_degrees(),
+        "name": world.get::<gv_core::Name>(e).map(|n| n.0.clone()),
+    });
+    if let Some(p) = world.get::<Part>(e) {
+        v["kind"] = json!(p.kind);
+    }
+    if let Some(a) = world.get::<build::Anchor>(e) {
+        v["host"] = json!(a.host);
+        v["motor"] = json!(a.motor);
+        v["locked"] = json!(a.lock.as_ref().map(|l| l.part));
+    }
+    v
+}
+
+/// Everything that moves with `root`: bodies fastened to it (screws, welds, rope links), pins
+/// on them and the parts locked on those pins, the pins a part is locked on, and hands that
+/// hold any of it. Sorted.
+pub fn rigid_set(world: &World, root: Entity) -> Vec<Entity> {
+    let links = build::fasteners(world);
+    let pins = build::anchors(world);
+    let hands: Vec<(Entity, Entity)> = world.store::<Hand>().iter().filter_map(|(e, h)| h.grip.as_ref().map(|g| (e, g.target))).collect();
+    let mut set = BTreeSet::new();
+    let mut todo = vec![root];
+    while let Some(e) = todo.pop() {
+        if set.len() >= MAX_SET || !set.insert(e) {
+            continue;
+        }
+        for (_, _, a, b) in &links {
+            if *a == e {
+                todo.push(*b);
+            } else if *b == e {
+                todo.push(*a);
+            }
+        }
+        for (pe, a) in &pins {
+            let locked = a.lock.as_ref().map(|l| l.part);
+            if a.host == Some(e) || locked == Some(e) {
+                todo.push(*pe);
+            }
+            if *pe == e {
+                todo.extend(a.host);
+                todo.extend(locked);
+            }
+        }
+        todo.extend(hands.iter().filter(|(_, t)| *t == e).map(|(h, _)| *h));
+    }
+    set.into_iter().collect()
+}
+
+// ------------------------------------------------------------------------------------ moving
+
+/// One thing a move puts somewhere else.
+struct Mover {
+    e: Entity,
+    from: Transform2D,
+    /// Its depth layer, when it has a collider to check.
+    check_on: Option<i32>,
+    /// A pin fixed to the world: its `local` is its world position.
+    world_pin: bool,
+}
+
+/// Where `from` goes when the root goes from `r0` to `r`.
+fn carried(r0: &Transform2D, r: &Transform2D, from: &Transform2D) -> Transform2D {
+    let rel = to_local(r0, from.pos);
+    Transform2D { pos: to_world(r, rel), rot: from.rot + (r.rot - r0.rot) }
+}
+
+fn lerp(a: &Transform2D, b: &Transform2D, t: f32) -> Transform2D {
+    Transform2D { pos: [a.pos[0] + (b.pos[0] - a.pos[0]) * t, a.pos[1] + (b.pos[1] - a.pos[1]) * t], rot: a.rot + (b.rot - a.rot) * t }
+}
+
+/// What moves with `root`, or why it cannot move.
+fn movers(world: &World, root: Entity) -> Result<Vec<Mover>, ApiError> {
+    let set = rigid_set(world, root);
+    let mut out = Vec::new();
+    for e in set {
+        let anchor = world.get::<build::Anchor>(e).map(|a| a.host);
+        if let Some(Some(_)) = anchor {
+            continue; // a pin on a body goes where its body goes
+        }
+        let Some(from) = build::pose(world, e) else { continue };
+        let fixed = world.get::<RigidBody>(e).is_some_and(|rb| rb.kind == BodyKind::Fixed);
+        if fixed && anchor.is_none() {
+            let name = world.get::<gv_core::Name>(e).map_or_else(|| e.to_string(), |n| format!("{} {e}", n.0));
+            return Err(ApiError::bad_state(format!("it is joined to {name}, which is fixed"))
+                .hint("delete the screw or weld that holds it there (editor.delete), then move it")
+                .with("fixed", json!(e)));
+        }
+        let check_on = world.has::<Collider>(e).then(|| world.get::<DepthLayer>(e).map(|l| l.index)).flatten();
+        out.push(Mover { e, from, check_on, world_pin: anchor.is_some() });
+    }
+    Ok(out)
+}
+
+/// Something a mover overlaps: how deep, as checked (boxes or shapes), how deep their shapes
+/// are inside each other, and how much of their bounding outlines they share (which keeps
+/// growing on the way in after a depth stops growing: a bar going into a wheel).
+#[derive(Clone, Copy, Debug)]
+struct Hit {
+    other: Entity,
+    depth: f32,
+    shape: f32,
+    area: f32,
+}
+
+fn blockers(st: &PhysicsState, check: Check, e: Entity, at: &Transform2D, layer: i32) -> Vec<Hit> {
+    let hits = match check {
+        Check::Boxes => layers::box_blocker_depths_at(st, e, Some(at), layer, 0.0)
+            .into_iter()
+            .map(|(other, depth)| (other, depth, layers::overlap_depth_at(st, e, Some(at), other)))
+            .collect(),
+        Check::Shapes => {
+            layers::blocker_depths_at(st, e, Some(at), layer, 0.0).into_iter().map(|(other, depth)| (other, depth, depth)).collect()
+        }
+        Check::None => Vec::new(),
+    };
+    let mine = layers::box_outline_at(st, e, Some(at));
+    hits.into_iter()
+        .map(|(other, depth, shape)| {
+            let area = match (&mine, layers::box_outline_at(st, other, None)) {
+                (Some(a), Some(b)) => layers::box_overlap_area(a, &b),
+                _ => 0.0,
+            };
+            Hit { other, depth, shape, area }
+        })
+        .collect()
+}
+
+/// Whether a mover at its new pose goes further into `hit` than it was (`before`). A new
+/// overlap deeper than the tolerance blocks. Where they overlapped already (meshing gears'
+/// boxes, a bar across a wheel) the shapes decide: moving out, along or turning is fine until
+/// the shapes meet; shapes already inside each other may only come apart (their depth stops
+/// growing early, so the outlines' shared area must not grow either).
+fn deeper(hit: &Hit, before: &[Hit]) -> bool {
+    if hit.depth <= OVERLAP_TOLERANCE {
+        return false;
+    }
+    match before.iter().find(|b| b.other == hit.other) {
+        Some(was) if was.depth > OVERLAP_TOLERANCE => {
+            if was.shape > OVERLAP_TOLERANCE {
+                hit.shape > was.shape + 1e-5 || hit.area > was.area * (1.0 + 1e-6) + 1e-9
+            } else {
+                hit.shape > OVERLAP_TOLERANCE
+            }
+        }
+        _ => true,
+    }
+}
+
+/// Whether the movers fit at the root pose `r` (from `r0`): inside the workshop and no box (or
+/// shape) pushed further into one that does not move. Err = what is in the way.
+fn fits(
+    app: &App,
+    ms: &[Mover],
+    set: &BTreeSet<Entity>,
+    now: &[Vec<Hit>],
+    r0: &Transform2D,
+    r: &Transform2D,
+    check: Check,
+) -> Result<(), Vec<Entity>> {
+    let st = app.world.resource::<PhysicsState>();
+    let mut blocked = BTreeSet::new();
+    for (m, before) in ms.iter().zip(now) {
+        let to = carried(r0, r, &m.from);
+        if !(build::inside(to.pos) && to.rot.is_finite()) {
+            blocked.insert(m.e);
+            continue;
+        }
+        let Some(layer) = m.check_on else { continue };
+        for hit in blockers(&st, check, m.e, &to, layer) {
+            if !set.contains(&hit.other) && deeper(&hit, before) {
+                blocked.insert(hit.other);
+            }
+        }
+    }
+    if blocked.is_empty() { Ok(()) } else { Err(blocked.into_iter().collect()) }
+}
+
+/// How far along the way from `r0` to `to` the movers get (0..1) before something is in the
+/// way, and what. The way is checked every [`SLIDE_SAMPLE`] (and [`SLIDE_SAMPLE_TURN`]), then
+/// the last step is halved [`SLIDE_STEPS`] times.
+fn slide_along(
+    app: &App,
+    ms: &[Mover],
+    set: &BTreeSet<Entity>,
+    now: &[Vec<Hit>],
+    r0: &Transform2D,
+    to: &Transform2D,
+    check: Check,
+) -> (f32, Vec<Entity>) {
+    let way = build::dist(r0.pos, to.pos) / SLIDE_SAMPLE;
+    let turn = (to.rot - r0.rot).abs() / SLIDE_SAMPLE_TURN;
+    let n = (way.max(turn).ceil() as usize).clamp(1, MAX_SLIDE_SAMPLES);
+    let mut lo = 0.0f32;
+    for i in 1..=n {
+        let t = i as f32 / n as f32;
+        if let Err(b) = fits(app, ms, set, now, r0, &lerp(r0, to, t), check) {
+            let mut hi = t;
+            for _ in 0..SLIDE_STEPS {
+                let mid = (lo + hi) * 0.5;
+                if fits(app, ms, set, now, r0, &lerp(r0, to, mid), check).is_ok() { lo = mid } else { hi = mid }
+            }
+            return (lo, b);
+        }
+        lo = t;
+    }
+    (1.0, Vec::new())
+}
+
+/// The outcome of [`move_root`].
+#[derive(Serialize, Debug)]
+pub struct Moved {
+    /// The entity asked for.
+    pub entity: Entity,
+    /// Everything that moved with it.
+    pub moved: Vec<Entity>,
+    /// How much of the way it went (1 = all; less when a sliding move stopped at something).
+    pub fraction: f32,
+    pub pos: [f32; 2],
+    pub rot: f32,
+    /// What stopped it (or the bodies that would leave the workshop).
+    pub blocked_by: Vec<Entity>,
+}
+
+/// Move `root` (with everything joined to it) to pose `to`, checked with `check`. Without
+/// `slide` it is put there if it fits there (a placement: what lies between does not matter);
+/// with `slide` it goes along the way and stops at the first thing in it (a drag). Stasis only.
+pub fn move_root(app: &mut App, root: Entity, to: Transform2D, check: Check, slide: bool) -> Result<Moved, ApiError> {
+    if !stasis(app) {
+        return Err(ApiError::bad_state("editor.move works in stasis (the simulation paused)")
+            .hint("editor.pause first; in hand mode the hands move things"));
+    }
+    if what(&app.world, root).is_none() {
+        return Err(ApiError::bad_state(format!("{root} is not a part, pin or tool"))
+            .hint("editor.state lists the selection; build.state lists parts and pins"));
+    }
+    if !(to.pos[0].is_finite() && to.pos[1].is_finite() && to.rot.is_finite()) {
+        return Err(ApiError::invalid("editor.move: the pose must be finite").hint("pos in metres, rot in radians"));
+    }
+    if !build::inside(to.pos) {
+        return Err(ApiError::invalid(format!("editor.move: {:?} is outside the workshop (|x|, |y| <= {BOUNDS} m)", to.pos))
+            .hint("parts that leave the workshop are removed"));
+    }
+    if app.world.has::<Fastener>(root) {
+        return Err(
+            ApiError::bad_state(format!("{root} is a screw or weld: it goes where its bodies go")).hint("move one of the bodies it joins")
+        );
+    }
+    sync_world(&mut app.world);
+    let r0 = build::pose(&app.world, root).ok_or_else(|| ApiError::bad_state(format!("{root} has no pose")).hint("pick another entity"))?;
+    let ms = movers(&app.world, root)?;
+    let set: BTreeSet<Entity> = rigid_set(&app.world, root).into_iter().collect();
+    let now: Vec<Vec<Hit>> = {
+        let st = app.world.resource::<PhysicsState>();
+        ms.iter().map(|m| m.check_on.map(|l| blockers(&st, check, m.e, &m.from, l)).unwrap_or_default()).collect()
+    };
+    let (t, blocked_by) = if slide {
+        slide_along(app, &ms, &set, &now, &r0, &to, check)
+    } else {
+        match fits(app, &ms, &set, &now, &r0, &to, check) {
+            Ok(()) => (1.0, Vec::new()),
+            Err(b) => {
+                return Err(ApiError::bad_state(format!("editor.move: {} in the way", names(&app.world, &b)))
+                    .hint("move what is in the way, go around it, pass slide: true to go as far as it fits, or check: \"shapes\" (meshing gears' boxes overlap)")
+                    .with("blocked_by", json!(b)));
+            }
+        }
+    };
+    let r = lerp(&r0, &to, t);
+    let mut out = Moved { entity: root, moved: Vec::new(), fraction: t, pos: r.pos, rot: r.rot, blocked_by };
+    if t > 0.0 {
+        for m in &ms {
+            let p = carried(&r0, &r, &m.from);
+            if let Some(mut tf) = app.world.get_mut::<Transform2D>(m.e) {
+                *tf = p;
+            }
+            if m.world_pin
+                && let Some(mut a) = app.world.get_mut::<build::Anchor>(m.e)
+            {
+                a.local = p.pos;
+            }
+            out.moved.push(m.e);
+        }
+        settle(app, &out.moved);
+    }
+    Ok(out)
+}
+
+/// After an edit: pins and fastener marks follow their bodies, the moved bodies stand still,
+/// and the physics world has it all.
+fn settle(app: &mut App, moved: &[Entity]) {
+    build::follow(app);
+    sync_world(&mut app.world);
+    for e in moved {
+        if build::is_dynamic(&app.world, *e) {
+            let _ = app.call("physics.set_velocity", json!({"entity": e, "linvel": [0.0, 0.0], "angvel": 0.0}));
+        }
+    }
+    sync_world(&mut app.world);
+}
+
+fn names(world: &World, es: &[Entity]) -> String {
+    let n: Vec<String> = es
+        .iter()
+        .take(4)
+        .map(|e| match (world.get::<Part>(*e).map(|p| p.kind.clone()), world.get::<gv_core::Name>(*e).map(|n| n.0.clone())) {
+            (Some(k), _) => format!("{k} {e}"),
+            (None, Some(n)) => format!("{n} {e}"),
+            _ => e.to_string(),
+        })
+        .collect();
+    let more = es.len().saturating_sub(4);
+    if more > 0 { format!("{} and {more} more", n.join(", ")) } else { n.join(", ") }
+}
+
+// ------------------------------------------------------------------------------------ picking
+
+/// The aspect ratio of the scene's view (framebuffer width / height).
+fn aspect(app: &App) -> f32 {
+    let v = app.world.runtime::<InputView>().map_or([1280.0, 720.0], |v| v.viewport);
+    sane_aspect(v[0] / v[1])
+}
+
+/// The point of layer `layer`'s plane under the normalized screen position.
+pub fn screen_to_layer(world: &World, screen: [f32; 2], aspect: f32, layer: i32) -> Option<[f32; 2]> {
+    let (_, view) = active_camera_view(world)?;
+    let p = view.screen_to_plane_z(screen, aspect, layer_z(layer));
+    (p[0].is_finite() && p[1].is_finite()).then_some(p)
+}
+
+/// The editable thing at world point `p` on `layer`: a pin of that layer within [`PIN_PICK`],
+/// else a part whose collider holds the point.
+pub fn pick_at(app: &mut App, p: [f32; 2], layer: i32) -> Option<Entity> {
+    let pin = build::anchors(&app.world)
+        .into_iter()
+        .filter(|(_, a)| a.layer == layer)
+        .filter_map(|(e, a)| build::pin_pos(&app.world, &a).map(|pp| (build::dist(pp, p), e)))
+        .filter(|(d, _)| *d <= PIN_PICK)
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((_, e)) = pin {
+        return Some(e);
+    }
+    if !(MIN_LAYER..=MAX_LAYER).contains(&layer) {
+        return None;
+    }
+    build::near(app, p, 0.0002, layer, true, &[]).into_iter().map(|(e, _)| e).find(|e| what(&app.world, *e).is_some())
+}
+
+/// The topmost editable thing under the normalized screen position, with its layer and the
+/// point of its layer's plane under the pointer.
+pub fn pick_screen(app: &mut App, screen: [f32; 2]) -> Option<(Entity, i32, [f32; 2])> {
+    let aspect = aspect(app);
+    for layer in (MIN_LAYER..=MAX_LAYER + 1).rev() {
+        let Some(p) = screen_to_layer(&app.world, screen, aspect, layer) else { continue };
+        if let Some(e) = pick_at(app, p, layer) {
+            return Some((e, layer, p));
+        }
+    }
+    None
+}
+
+// ------------------------------------------------------------------------------------ edits
+
+fn target(app: &App, entity: Option<Entity>, method: &str) -> Result<Entity, ApiError> {
+    let e = entity.or(editor(app).selected).ok_or_else(|| {
+        ApiError::invalid(format!("{method}: nothing is selected"))
+            .hint("pass entity, or select one first (editor.select, a click in stasis)")
+    })?;
+    if !app.world.is_alive(e) {
+        return Err(ApiError::not_found("entity", e).hint(format!("{method}: build.state lists parts and pins")));
+    }
+    Ok(e)
+}
+
+fn kind_room(k: &build::Kind) -> f32 {
+    let bar = k.bar.map_or(0.0, |(x0, x1, r)| (x1 - x0).abs() * 0.5 + r);
+    k.radius.max(bar).max(0.004)
+}
+
+/// Places to try for a new `kind` near `near`: `near` itself, then rings around it.
+fn spots(kind: &build::Kind, near: [f32; 2]) -> Vec<[f32; 2]> {
+    let step = kind_room(kind);
+    let mut tries = vec![near];
+    for ring in 1..=SPAWN_RINGS {
+        let n = 6 * ring;
+        for i in 0..n {
+            let a = std::f32::consts::TAU * i as f32 / n as f32;
+            tries.push([near[0] + ring as f32 * step * libm::cosf(a), near[1] + ring as f32 * step * libm::sinf(a)]);
+        }
+    }
+    tries.retain(|p| build::inside(*p));
+    tries
+}
+
+/// A free spot for a new `kind` near `near` on `layer` (its shape touches nothing there).
+pub fn free_spot(app: &mut App, kind: &build::Kind, near: [f32; 2], rot: f32, layer: i32) -> Option<[f32; 2]> {
+    spots(kind, near).into_iter().find(|p| build::spawn_blockers(app, kind, *p, rot, layer).is_empty())
+}
+
+/// Move the just-spawned `es` (first = the part), spawned at `tries[0]`, to the first of `tries`
+/// where the editor's check finds it clear too, so that it can be moved and turned at once (a
+/// spot clear for its shape may be inside another's box). False when there is none.
+fn clear_for_check(app: &mut App, kind: &build::Kind, es: &[Entity], tries: &[[f32; 2]], rot: f32, layer: i32, check: Check) -> bool {
+    let (Some(&e), Some(&at)) = (es.first(), tries.first()) else { return false };
+    if check == Check::None {
+        return true;
+    }
+    for p in tries {
+        let clear = {
+            let st = app.world.resource::<PhysicsState>();
+            blockers(&st, check, e, &Transform2D { pos: *p, rot }, layer)
+                .iter()
+                .all(|h| h.depth <= OVERLAP_TOLERANCE || es.contains(&h.other))
+        };
+        if !clear || !build::spawn_blockers(app, kind, *p, rot, layer).iter().all(|b| es.contains(b)) {
+            continue;
+        }
+        let d = [p[0] - at[0], p[1] - at[1]];
+        if d != [0.0, 0.0] {
+            for x in es {
+                if let Some(mut tf) = app.world.get_mut::<Transform2D>(*x) {
+                    tf.pos = [tf.pos[0] + d[0], tf.pos[1] + d[1]];
+                }
+            }
+            settle(app, es);
+        }
+        return true;
+    }
+    false
+}
+
+/// Where the view's centre is on `layer` (a spawn's default place).
+fn view_centre(app: &App, layer: i32) -> [f32; 2] {
+    screen_to_layer(&app.world, [0.5, 0.5], aspect(app), layer).filter(|p| build::inside(*p)).unwrap_or([0.0, 0.1])
+}
+
+/// Spawn a catalog `kind` at a free spot near `near` (default: the middle of the view) and
+/// select it.
+pub fn spawn_near(app: &mut App, kind_name: &str, layer: i32, near: Option<[f32; 2]>, rot: f32) -> Result<Value, ApiError> {
+    let k = build::kind(kind_name).ok_or_else(|| build::unknown_kind("editor.spawn", kind_name))?;
+    if !(MIN_LAYER..=MAX_LAYER).contains(&layer) {
+        return Err(ApiError::invalid(format!("editor.spawn: layer {layer} is outside {MIN_LAYER}..={MAX_LAYER}"))
+            .hint("layer 0 is nearest the board"));
+    }
+    if !rot.is_finite() || near.is_some_and(|p| !(p[0].is_finite() && p[1].is_finite())) {
+        return Err(ApiError::invalid("editor.spawn: near and rot must be finite").hint("near is [x, y] in metres"));
+    }
+    let near = near.unwrap_or_else(|| view_centre(app, layer));
+    let tries = spots(k, near);
+    let Some(first) = tries.iter().position(|p| build::spawn_blockers(app, k, *p, rot, layer).is_empty()) else {
+        return Err(ApiError::bad_state(format!("editor.spawn: no room for a {kind_name} near {near:?} on layer {layer}"))
+            .hint("try another layer or place, or delete something"));
+    };
+    let es = build::spawn(app, kind_name, tries[first], rot, layer, None, build::Room::Clear)?;
+    sync_world(&mut app.world);
+    let check = editor(app).check;
+    let clear = clear_for_check(app, k, &es, &tries[first..], rot, layer, check);
+    let at = build::pose(&app.world, es[0]).map_or(tries[first], |t| t.pos);
+    let mut ed = editor(app);
+    ed.selected = es.first().copied();
+    ed.note = if clear {
+        format!("spawned {kind_name} {}", es[0])
+    } else {
+        format!("spawned {kind_name} {} (its box overlaps another's)", es[0])
+    };
+    Ok(json!({"entity": es[0], "entities": es, "kind": kind_name, "pos": at, "layer": layer, "box_clear": clear}))
+}
+
+fn start(app: &mut App) -> Result<Value, ApiError> {
+    if !stasis(app) {
+        return Ok(json!({"mode": "hand", "already": true}));
+    }
+    let h = app.state_hash();
+    let keep = {
+        let ed = editor(app);
+        ed.checkpoint.is_some() && ed.paused_hash == Some(h)
+    };
+    if !keep {
+        let bytes = app.snapshot().map_err(|e| ApiError::internal(format!("editor.start: snapshot failed: {e}")))?;
+        editor(app).checkpoint = Some(Checkpoint { bytes: Rc::new(bytes), tick: app.world.tick });
+    }
+    app.control.paused = false;
+    app.control.accumulator = 0.0;
+    app.last_panic = None;
+    let mut ed = editor(app);
+    ed.drag = None;
+    ed.was_paused = Some(false);
+    ed.note = if keep { "running (from the same checkpoint)".into() } else { "running".into() };
+    Ok(json!({"mode": "hand", "checkpoint_tick": ed.checkpoint.as_ref().map(|c| c.tick), "kept_checkpoint": keep}))
+}
+
+fn pause(app: &mut App) -> Value {
+    if !stasis(app) {
+        app.control.paused = true;
+        let h = app.state_hash();
+        let mut ed = editor(app);
+        ed.paused_hash = Some(h);
+        ed.was_paused = Some(true);
+        ed.note = "stasis".into();
+    }
+    json!({"mode": "stasis", "tick": app.world.tick})
+}
+
+fn reset(app: &mut App) -> Result<Value, ApiError> {
+    if app.running_stage().is_some() {
+        return Err(
+            ApiError::bad_state("editor.reset cannot run inside a stage").hint("call it between frames (the API and UI actions do)")
+        );
+    }
+    let Some(bytes) = editor(app).checkpoint.as_ref().map(|c| c.bytes.clone()) else {
+        return Err(ApiError::bad_state("editor.reset: nothing to go back to").hint("editor.start remembers the world before it runs"));
+    };
+    app.restore(&bytes).map_err(|e| ApiError::internal(format!("editor.reset: {e}")))?;
+    app.control.paused = true;
+    let h = app.state_hash();
+    let tick = app.world.tick;
+    let alive = |e: &Entity| app.world.is_alive(*e);
+    let selected = editor(app).selected.filter(alive);
+    let mut ed = editor(app);
+    ed.selected = selected;
+    ed.paused_hash = Some(h);
+    ed.was_paused = Some(true);
+    ed.drag = None;
+    ed.blocked.clear();
+    ed.note = format!("reset to tick {tick}");
+    Ok(json!({"mode": "stasis", "tick": tick}))
+}
+
+fn delete(app: &mut App, e: Entity) -> Result<Value, ApiError> {
+    if what(&app.world, e).is_none() {
+        return Err(ApiError::bad_state(format!("editor.delete: {e} is not a part, pin, screw or weld"))
+            .hint("entity.despawn removes anything else"));
+    }
+    let gone = build::delete(app, e);
+    sync_world(&mut app.world);
+    let mut ed = editor(app);
+    if ed.selected.is_some_and(|s| gone.contains(&s) || s == e) {
+        ed.selected = None;
+    }
+    ed.note = format!("deleted {}", gone.len().max(1));
+    Ok(json!({"deleted": gone}))
+}
+
+fn change_layer(app: &mut App, e: Entity, delta: i32) -> Result<Value, ApiError> {
+    if delta != 1 && delta != -1 {
+        return Err(ApiError::invalid(format!("editor.layer: delta must be 1 or -1, got {delta}")).hint("call it once per layer"));
+    }
+    let root = match app.world.get::<build::Anchor>(e).map(|a| (a.host, a.lock.as_ref().map(|l| l.part))) {
+        Some((Some(h), _)) => h,
+        Some((None, Some(p))) => p,
+        Some((None, None)) => {
+            return Err(ApiError::bad_state(format!("editor.layer: pin {e} is fixed to the board with nothing on it"))
+                .hint("delete it and put a new one where you want it"));
+        }
+        None => e,
+    };
+    let r = build::shift(app, root, delta, None).map_err(|r| {
+        ApiError::bad_state(format!("editor.layer: {}", r.reason))
+            .hint("move what is in the way first")
+            .with("blocked_by", json!(r.blocked_by))
+    })?;
+    build::follow(app);
+    sync_world(&mut app.world);
+    editor(app).note = format!("layer {}", layer_of(&app.world, e).unwrap_or_default());
+    Ok(serde_json::to_value(r).unwrap_or(Value::Null))
+}
+
+fn turn(app: &mut App, e: Entity, by: f32, slide: bool) -> Result<Moved, ApiError> {
+    let t = build::pose(&app.world, e).unwrap_or_default();
+    let check = editor(app).check;
+    move_root(app, e, Transform2D { pos: t.pos, rot: t.rot + by }, check, slide)
+}
+
+fn duplicate(app: &mut App, e: Entity) -> Result<Value, ApiError> {
+    let Some(kind) = app.world.get::<Part>(e).map(|p| p.kind.clone()) else {
+        return Err(
+            ApiError::bad_state(format!("editor.duplicate: {e} is not a part or tool")).hint("pins and fasteners are made with tool items")
+        );
+    };
+    let t = build::pose(&app.world, e).unwrap_or_default();
+    let layer = layer_of(&app.world, e).unwrap_or(0);
+    let k = build::kind(&kind).ok_or_else(|| build::unknown_kind("editor.duplicate", &kind))?;
+    let near = [t.pos[0] + kind_room(k) * 2.0, t.pos[1]];
+    spawn_near(app, &kind, layer, Some(near), t.rot)
+}
+
+/// A new world (a project opened or started): no checkpoint, selection or drag of the old one.
+pub(crate) fn forget(app: &App) {
+    let mut ed = editor(app);
+    ed.checkpoint = None;
+    ed.paused_hash = None;
+    ed.selected = None;
+    ed.drag = None;
+    ed.blocked.clear();
+    ed.was_paused = Some(true);
+    ed.note.clear();
+}
+
+/// A new project's scene placeholders become parts at once in stasis (a tick would do it).
+pub(crate) fn expand_kits_in_stasis(app: &App) {
+    editor(app).expand_kits = true;
+}
+
+// ------------------------------------------------------------------------------------ the scene tool
+
+/// Frame system: the editor's mouse and keys on the scene (stasis), mode changes, new projects.
+fn tool(app: &mut App) {
+    let paused = stasis(app);
+    let was = editor(app).was_paused;
+    if paused && was == Some(false) {
+        let h = app.state_hash();
+        editor(app).paused_hash = Some(h);
+    }
+    if editor(app).expand_kits && paused && app.loading_total() == 0 {
+        build::expand_kits(app);
+        build::follow(app);
+        sync_world(&mut app.world);
+        editor(app).expand_kits = false;
+    }
+    {
+        let mut ed = editor(app);
+        ed.was_paused = Some(paused);
+        if ed.selected.is_some_and(|s| !app.world.is_alive(s)) {
+            ed.selected = None;
+        }
+        if !paused {
+            ed.drag = None;
+        }
+    }
+    claim_scene(app, paused);
+    let events = take_scene_events(app);
+    let mut dragged_to = None;
+    for ev in events {
+        match ev {
+            InputEvent::MouseMove { norm, .. } => {
+                editor(app).pointer = Some(norm);
+                dragged_to = Some(norm);
+            }
+            InputEvent::MouseLeave => editor(app).pointer = None,
+            InputEvent::MouseDown { button: MouseButton::Left, norm, .. } if paused => press(app, norm),
+            InputEvent::MouseUp { button: MouseButton::Left, norm, .. } if paused => {
+                drag_to(app, norm);
+                release(app);
+                dragged_to = None;
+            }
+            InputEvent::Touch { phase, touches } if paused => {
+                let Some(t) = touches.iter().find(|t| t.changed) else { continue };
+                match phase {
+                    TouchPhase::Began => press(app, t.norm),
+                    TouchPhase::Moved => dragged_to = Some(t.norm),
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        drag_to(app, t.norm);
+                        release(app);
+                        dragged_to = None;
+                    }
+                }
+            }
+            InputEvent::MouseWheel { delta, .. } if paused => {
+                let sel = editor(app).selected;
+                if let Some(e) = sel
+                    && delta[1] != 0.0
+                    && delta[1].is_finite()
+                {
+                    let by = TURN_STEP * delta[1].signum();
+                    let r = turn(app, e, by, true).map(|m| format!("turned {}", m.moved.len()));
+                    note_result(app, r);
+                }
+            }
+            InputEvent::KeyDown { key, repeat, mods } if !(mods.ctrl || mods.super_key) => key_down(app, key.name(), repeat, paused),
+            _ => {}
+        }
+    }
+    if let Some(n) = dragged_to {
+        drag_to(app, n);
+    }
+}
+
+fn note_result<T>(app: &App, r: Result<T, ApiError>) -> Option<T>
+where
+    T: Into<String> + Clone,
+{
+    match r {
+        Ok(v) => {
+            editor(app).note = v.clone().into();
+            Some(v)
+        }
+        Err(e) => {
+            let blocked: Vec<Entity> = e.data.get("blocked_by").and_then(|b| serde_json::from_value(b.clone()).ok()).unwrap_or_default();
+            let mut ed = editor(app);
+            ed.note = e.message.clone();
+            ed.blocked = blocked;
+            None
+        }
+    }
+}
+
+fn press(app: &mut App, screen: [f32; 2]) {
+    editor(app).pointer = Some(screen);
+    match pick_screen(app, screen) {
+        Some((e, layer, at)) => {
+            let root_pos = build::pose(&app.world, e).map_or(at, |t| t.pos);
+            let mut ed = editor(app);
+            ed.selected = Some(e);
+            ed.blocked.clear();
+            ed.drag = Some(Drag { root: e, layer, offset: [root_pos[0] - at[0], root_pos[1] - at[1]] });
+        }
+        None => {
+            let mut ed = editor(app);
+            ed.selected = None;
+            ed.drag = None;
+            ed.blocked.clear();
+        }
+    }
+}
+
+fn drag_to(app: &mut App, screen: [f32; 2]) {
+    let Some((root, layer, offset)) = editor(app).drag.as_ref().map(|d| (d.root, d.layer, d.offset)) else { return };
+    let aspect = aspect(app);
+    let Some(p) = screen_to_layer(&app.world, screen, aspect, layer) else { return };
+    let Some(t) = build::pose(&app.world, root) else { return };
+    let to = [p[0] + offset[0], p[1] + offset[1]];
+    if build::dist(to, t.pos) < 1e-6 {
+        return;
+    }
+    let to = [to[0].clamp(-BOUNDS, BOUNDS), to[1].clamp(-BOUNDS, BOUNDS)];
+    let check = editor(app).check;
+    match move_root(app, root, Transform2D { pos: to, rot: t.rot }, check, true) {
+        Ok(m) => {
+            let mut ed = editor(app);
+            ed.blocked = m.blocked_by.clone();
+            ed.note = if m.blocked_by.is_empty() {
+                format!("moved {}", m.moved.len())
+            } else {
+                format!("stopped by {}", names(&app.world, &m.blocked_by))
+            };
+        }
+        Err(e) => {
+            note_result::<String>(app, Err(e));
+            editor(app).drag = None;
+        }
+    }
+}
+
+fn release(app: &mut App) {
+    editor(app).drag = None;
+}
+
+fn key_down(app: &mut App, key: &str, repeat: bool, paused: bool) {
+    if !paused {
+        if key == "space" && !repeat {
+            pause(app);
+        }
+        return;
+    }
+    let sel = editor(app).selected;
+    let r: Result<String, ApiError> = match (key, sel) {
+        ("space", _) if !repeat => start(app).map(|_| "running".to_string()),
+        ("escape", _) => {
+            let mut ed = editor(app);
+            ed.selected = None;
+            ed.drag = None;
+            Ok("nothing selected".into())
+        }
+        ("delete" | "backspace", Some(e)) if !repeat => delete(app, e).map(|_| "deleted".to_string()),
+        ("r", Some(e)) => turn(app, e, -TURN_STEP, true).map(|m| format!("turned {}", m.moved.len())),
+        ("t", Some(e)) => turn(app, e, TURN_STEP, true).map(|m| format!("turned {}", m.moved.len())),
+        ("q", Some(e)) if !repeat => change_layer(app, e, -1).map(|_| "one layer back".to_string()),
+        ("e", Some(e)) if !repeat => change_layer(app, e, 1).map(|_| "one layer forward".to_string()),
+        ("d", Some(e)) if !repeat => duplicate(app, e).map(|v| format!("duplicated as {}", v["entity"].as_str().unwrap_or("?"))),
+        _ => return,
+    };
+    note_result(app, r);
+}
+
+// ------------------------------------------------------------------------------------ overlay
+
+/// Shapes (gv_ui `shapes` items, viewport points) outlining the selection and what blocked the
+/// last move, for a viewport of `viewport` points.
+pub fn overlay(app: &App, viewport: [f32; 2]) -> Vec<Value> {
+    let (vw, vh) = (viewport[0].max(1.0), viewport[1].max(1.0));
+    let Some((_, view)) = active_camera_view(&app.world) else { return Vec::new() };
+    let aspect = sane_aspect(vw / vh);
+    let pt = |p: [f32; 2], z: f32| view.plane_to_screen_z(p, aspect, z).map(|s| [s[0] * vw, s[1] * vh]);
+    let st = app.world.resource::<PhysicsState>();
+    let ed = editor(app);
+    let mut out = Vec::new();
+    let outline = |e: Entity, color: &str, thick: f32, out: &mut Vec<Value>| {
+        let z = layer_of(&app.world, e).map_or(0.0, layer_z);
+        if let Some(c) = layers::box_outline_at(&st, e, None) {
+            let pts: Vec<[f32; 2]> = c.iter().filter_map(|p| pt(*p, z)).collect();
+            if pts.len() == c.len() {
+                for i in 0..pts.len() {
+                    let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                    out.push(json!({"line": [a[0], a[1], b[0], b[1]], "color": color, "thickness": thick}));
+                }
+            }
+        } else if let Some(t) = build::pose(&app.world, e)
+            && let (Some(c), Some(r)) = (pt(t.pos, z), pt([t.pos[0] + PIN_RADIUS * 1.6, t.pos[1]], z))
+        {
+            let radius = ((r[0] - c[0]).powi(2) + (r[1] - c[1]).powi(2)).sqrt().max(4.0);
+            out.push(json!({"circle": [c[0], c[1], radius], "color": color, "thickness": thick}));
+        }
+    };
+    if let Some(sel) = ed.selected.filter(|e| app.world.is_alive(*e)) {
+        for e in rigid_set(&app.world, sel).into_iter().take(256) {
+            if e != sel && what(&app.world, e).is_some() {
+                outline(e, "accent", 1.0, &mut out);
+            }
+        }
+        outline(sel, "accent", 2.5, &mut out);
+    }
+    for e in ed.blocked.iter().filter(|e| app.world.is_alive(**e)).take(64) {
+        outline(*e, "danger", 2.0, &mut out);
+    }
+    out
+}
+
+// ------------------------------------------------------------------------------------ API
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+struct StateParams {
+    /// Viewport size in points (the UI's `[ui.width, ui.height]`): the reply then has `overlay`,
+    /// shapes outlining the selection for a gv_ui `shapes` node.
+    #[serde(default)]
+    viewport: Option<[f32; 2]>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+struct NoParams {}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+struct EntityParams {
+    /// The entity (default: the selection).
+    #[serde(default)]
+    entity: Option<Entity>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SelectParams {
+    /// A part, pin, screw or weld; null selects nothing.
+    entity: Option<Entity>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+struct MoveParams {
+    /// What to move (default: the selection). Everything joined to it moves along.
+    #[serde(default)]
+    entity: Option<Entity>,
+    /// New position [x, y] (m).
+    #[serde(default)]
+    to: Option<[f32; 2]>,
+    /// Or: move by [dx, dy] (m).
+    #[serde(default)]
+    by: Option<[f32; 2]>,
+    /// New angle (rad, CCW).
+    #[serde(default)]
+    rot: Option<f32>,
+    /// Or: turn by this much (rad, CCW).
+    #[serde(default)]
+    turn: Option<f32>,
+    /// What the move is checked against (default: the editor's setting, `boxes`).
+    #[serde(default)]
+    check: Option<Check>,
+    /// Go along the way and stop at the first thing in it, as a drag does (default false: put
+    /// it there if it fits there, whatever lies between, or refuse).
+    #[serde(default)]
+    slide: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SpawnParams {
+    /// Catalog kind (build.catalog).
+    kind: String,
+    /// Depth layer (default: the editor's layer).
+    #[serde(default)]
+    layer: Option<i32>,
+    /// Put it at a free spot near this point [x, y] (m); default: the middle of the view.
+    #[serde(default)]
+    near: Option<[f32; 2]>,
+    /// Angle (rad, CCW).
+    #[serde(default)]
+    rot: f32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LayerParams {
+    /// What to move (default: the selection); a pin moves its host (or the part on it).
+    #[serde(default)]
+    entity: Option<Entity>,
+    /// +1 = one layer toward the camera, -1 = one layer back.
+    delta: i32,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+struct PickParams {
+    /// A world point [x, y] (m), with `layer`.
+    #[serde(default)]
+    pos: Option<[f32; 2]>,
+    /// The layer of `pos` (pins: the layer they stick into).
+    #[serde(default)]
+    layer: Option<i32>,
+    /// Or: a normalized screen position [0..1, 0..1] (top-left origin): the topmost thing under it.
+    #[serde(default)]
+    screen: Option<[f32; 2]>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+struct SettingsParams {
+    /// What stasis moves are checked against.
+    #[serde(default)]
+    check: Option<Check>,
+    /// The layer editor.spawn uses by default.
+    #[serde(default)]
+    layer: Option<i32>,
+}
+
+fn state(app: &mut App, p: StateParams) -> Result<Value, ApiError> {
+    let ed = editor(app);
+    let sel = ed.selected.filter(|e| app.world.is_alive(*e));
+    let mut v = json!({
+        "mode": mode_name(app),
+        "paused": app.control.paused,
+        "tick": app.world.tick,
+        "time": app.world.tick as f64 * app.world.resource::<gv_core::Time>().dt as f64,
+        "timescale": app.control.timescale,
+        "selected": sel.map(|e| {
+            let mut d = describe(&app.world, e);
+            d["set"] = json!(rigid_set(&app.world, e).len());
+            d
+        }),
+        "checkpoint": ed.checkpoint.as_ref().map(|c| json!({"tick": c.tick})),
+        "check": ed.check,
+        "layer": ed.layer,
+        "layers": [MIN_LAYER, MAX_LAYER],
+        "layer_spacing": LAYER_SPACING,
+        "note": ed.note,
+        "blocked_by": ed.blocked,
+        "dragging": ed.drag.as_ref().map(|d| d.root),
+        "pointer": ed.pointer,
+    });
+    drop(ed);
+    if let Some(vp) = p.viewport {
+        v["overlay"] = json!(overlay(app, vp));
+    }
+    Ok(v)
+}
+
+fn register_api(app: &mut App) {
+    let api = &mut app.api;
+    api.add(
+        "editor.state",
+        spec("editor", "Mode (hand / stasis), tick, speed, the selection, the checkpoint, the move check, the last note").host(),
+        state,
+    );
+    api.add(
+        "editor.start",
+        spec("editor", "Hand mode: remember the world (unless unchanged since the last pause) and run it")
+            .mutates()
+            .no_rollback()
+            .control_only(),
+        |app, _: NoParams| start(app),
+    );
+    api.add(
+        "editor.pause",
+        spec("editor", "Stasis mode: stop the simulation; parts can then be moved freely").mutates().no_rollback().control_only(),
+        |app, _: NoParams| Ok(pause(app)),
+    );
+    api.add(
+        "editor.reset",
+        spec("editor", "Put back the world editor.start remembered, in stasis").mutates().no_rollback().control_only(),
+        |app, _: NoParams| reset(app),
+    );
+    api.add(
+        "editor.select",
+        spec("editor", "Select a part, pin, screw or weld (null: nothing)")
+            .mutates()
+            .no_rollback()
+            .host()
+            .example(json!({"entity": "9v0"})),
+        |app, p: SelectParams| {
+            if let Some(e) = p.entity {
+                if !app.world.is_alive(e) {
+                    return Err(ApiError::not_found("entity", e).hint("build.state lists parts and pins"));
+                }
+                if what(&app.world, e).is_none() {
+                    return Err(ApiError::bad_state(format!("{e} is not a part, pin, screw or weld"))
+                        .hint("build.state lists what the editor can select"));
+                }
+            }
+            let mut ed = editor(app);
+            ed.selected = p.entity;
+            ed.blocked.clear();
+            drop(ed);
+            Ok(json!({"selected": p.entity.map(|e| describe(&app.world, e))}))
+        },
+    );
+    api.add(
+        "editor.pick",
+        spec("editor", "What is at a world point of a layer, or the topmost thing under a screen position")
+            .host()
+            .example(json!({"pos": [0.15, 0.02], "layer": 1})),
+        |app, p: PickParams| {
+            let hit = match (p.pos, p.layer, p.screen) {
+                (Some(pos), Some(layer), None) => pick_at(app, pos, layer).map(|e| (e, layer)),
+                (None, None, Some(s)) => pick_screen(app, s).map(|(e, l, _)| (e, l)),
+                _ => {
+                    return Err(ApiError::invalid("editor.pick: pass pos and layer, or screen")
+                        .hint("{\"pos\": [0.1, 0.05], \"layer\": 0} or {\"screen\": [0.5, 0.5]}"));
+                }
+            };
+            Ok(json!({"hit": hit.map(|(e, l)| { let mut d = describe(&app.world, e); d["picked_on"] = json!(l); d })}))
+        },
+    );
+    api.add(
+        "editor.move",
+        spec("editor", "Stasis: move or turn a part or pin with everything joined to it, checked against bounding boxes")
+            .mutates()
+            .control_only()
+            .example(json!({"entity": "9v0", "by": [0.02, 0.0], "slide": true})),
+        |app, p: MoveParams| {
+            let e = target(app, p.entity, "editor.move")?;
+            if p.to.is_some() && p.by.is_some() || p.rot.is_some() && p.turn.is_some() {
+                return Err(ApiError::invalid("editor.move: give to or by, and rot or turn, not both")
+                    .hint("{\"by\": [0.01, 0]} or {\"to\": [0.1, 0.05], \"turn\": 0.26}"));
+            }
+            let t = build::pose(&app.world, e).unwrap_or_default();
+            let pos = p.to.or(p.by.map(|d| [t.pos[0] + d[0], t.pos[1] + d[1]])).unwrap_or(t.pos);
+            let rot = p.rot.or(p.turn.map(|d| t.rot + d)).unwrap_or(t.rot);
+            let check = p.check.unwrap_or(editor(app).check);
+            let m = move_root(app, e, Transform2D { pos, rot }, check, p.slide)?;
+            let mut ed = editor(app);
+            ed.blocked = m.blocked_by.clone();
+            ed.note = format!("moved {}", m.moved.len());
+            Ok(serde_json::to_value(m).unwrap_or(Value::Null))
+        },
+    );
+    api.add(
+        "editor.layer",
+        spec("editor", "Move a part (and what is fastened to it) one layer forward or back; pins lock and unlock as on build.snap")
+            .mutates()
+            .control_only()
+            .example(json!({"delta": 1})),
+        |app, p: LayerParams| {
+            let e = target(app, p.entity, "editor.layer")?;
+            change_layer(app, e, p.delta)
+        },
+    );
+    api.add(
+        "editor.spawn",
+        spec("editor", "Spawn a catalog part at a free spot near a point (default: the middle of the view) and select it")
+            .mutates()
+            .control_only()
+            .example(json!({"kind": "gear_20", "layer": 1})),
+        |app, p: SpawnParams| {
+            let layer = p.layer.unwrap_or(editor(app).layer);
+            spawn_near(app, &p.kind, layer, p.near, p.rot)
+        },
+    );
+    api.add(
+        "editor.duplicate",
+        spec("editor", "Spawn another of a part beside it, turned the same, and select it").mutates().control_only(),
+        |app, p: EntityParams| {
+            let e = target(app, p.entity, "editor.duplicate")?;
+            duplicate(app, e)
+        },
+    );
+    api.add(
+        "editor.delete",
+        spec("editor", "Delete a part (a whole rope), a pin, a screw or a weld, with what hung on it").mutates().control_only(),
+        |app, p: EntityParams| {
+            let e = target(app, p.entity, "editor.delete")?;
+            delete(app, e)
+        },
+    );
+    api.add(
+        "editor.settings",
+        spec("editor", "Read or set the editor's settings: what moves are checked against, the spawn layer")
+            .mutates()
+            .no_rollback()
+            .host()
+            .example(json!({"check": "shapes"})),
+        |app, p: SettingsParams| {
+            if let Some(l) = p.layer
+                && !(MIN_LAYER..=MAX_LAYER).contains(&l)
+            {
+                return Err(
+                    ApiError::invalid(format!("layer {l} is outside {MIN_LAYER}..={MAX_LAYER}")).hint("layer 0 is nearest the board")
+                );
+            }
+            let mut ed = editor(app);
+            if let Some(c) = p.check {
+                ed.check = c;
+            }
+            if let Some(l) = p.layer {
+                ed.layer = l;
+            }
+            Ok(json!({"check": ed.check, "layer": ed.layer}))
+        },
+    );
+}
+
+/// The editor plugin: modes, selection, moves, spawning, start / reset ([`crate::editor`]).
+pub struct EditorPlugin;
+
+/// The editor's scene tool runs in the `Frame` stage before the UI (gv_ui draws at 800).
+pub const TOOL_ORDER: i32 = 700;
+
+impl Plugin for EditorPlugin {
+    fn name(&self) -> &'static str {
+        "editor"
+    }
+    fn build(&self, app: &mut App) {
+        app.world.insert_runtime(Editor::default());
+        register_api(app);
+        app.add_system(Stage::Frame, "editor.tool", TOOL_ORDER, tool);
+    }
+}

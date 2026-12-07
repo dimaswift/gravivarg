@@ -1,7 +1,9 @@
 //! gravivarg game crate: the plugins the executable (`src/main.rs`) adds to the engine. A library
 //! so integration tests (`tests/`) can build the same app.
 pub mod build;
+pub mod editor;
 pub mod hand;
+pub mod project;
 pub mod sandbox;
 
 /// The scene the game boots when `--scene` is not given: the workshop (a bench, a starter kit
@@ -19,12 +21,27 @@ pub fn configure(cfg: &mut gv_engine::EngineConfig) {
     }
 }
 
-/// Every game plugin, in order: the sandbox extras, building (parts, tools, connectors) and the
-/// players' ghost hands. `scene` is the scene the engine will boot (`EngineConfig::scene`; None =
-/// the package's own start scene, the showcase): the showcase gets its player marker.
+/// Every game plugin, in order: the sandbox extras, building (parts, tools, connectors), the
+/// players' ghost hands, the editor (stasis / hand modes, selection, start / reset) and projects.
+/// `scene` is the scene the engine will boot (`EngineConfig::scene`; None = the package's own
+/// start scene, the showcase): the showcase gets its player marker.
 pub fn add_plugins_for(app: &mut gv_core::App, mode: &'static str, scene: Option<&str>) {
     let marker = scene.is_none_or(|s| s == SHOWCASE_SCENE);
-    app.add_plugin(sandbox::SandboxPlugin { mode, marker }).add_plugin(build::BuildPlugin).add_plugin(hand::HandPlugin);
+    app.add_plugin(sandbox::SandboxPlugin { mode, marker })
+        .add_plugin(build::BuildPlugin)
+        .add_plugin(hand::HandPlugin)
+        .add_plugin(editor::EditorPlugin)
+        .add_plugin(project::ProjectPlugin { scene: new_project_scene(scene) });
+}
+
+/// The scene `project.new` starts from: the one the engine boots (None: the package's start
+/// scene, the showcase; "none": nothing).
+fn new_project_scene(scene: Option<&str>) -> Option<String> {
+    match scene {
+        Some("none") => None,
+        Some(s) => Some(s.to_string()),
+        None => Some(SHOWCASE_SCENE.to_string()),
+    }
 }
 
 /// [`add_plugins_for`] the package's own start scene (the showcase).

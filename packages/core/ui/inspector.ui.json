@@ -1,0 +1,50 @@
+{
+  "format": "gv-ui/1",
+  "name": "inspector",
+  "data": {
+    "ed": { "call": "editor.state" }
+  },
+  "root": { "type": "window", "id": "inspector", "if": "{state.show.inspector}", "title": "Inspector", "title_bar": true,
+    "anchor": "top_right", "offset": [8, 30], "size": [280, 0], "children": [
+    { "type": "text", "id": "inspector.none", "if": "{ed.selected == null}", "style": "wrap",
+      "text": "{ed.mode == 'stasis' ? 'Nothing selected: click a part, or spawn one from Parts.' : 'Nothing selected. Pause (Space) to pick and move parts.'}" },
+    { "type": "group", "if": "{ed.selected != null}", "children": [
+      { "type": "heading", "label": "{default(ed.selected.kind, ed.selected.what)} {ed.selected.entity}" },
+      { "type": "text", "id": "inspector.set", "if": "{ed.selected.set > 1}", "style": "dim",
+        "text": "moves with {ed.selected.set - 1} joined {ed.selected.set == 2 ? 'thing' : 'things'}" },
+      { "type": "text", "id": "inspector.pin", "if": "{ed.selected.what == 'pin'}", "style": "dim",
+        "text": "{ed.selected.host == null ? 'fixed to the board' : 'on ' + ed.selected.host}{ed.selected.locked == null ? '' : ', holds ' + ed.selected.locked}{ed.selected.motor ? ', motor' : ''}" },
+      { "type": "group", "enabled": "{ed.mode == 'stasis'}", "children": [
+        { "type": "number", "id": "inspector.x", "label": "x", "value": "{ed.selected.pos[0] * 1000}", "format": "%.1f mm", "width": -40,
+          "on_commit": { "call": "editor.move", "params": { "to": ["{value / 1000}", "{ed.selected.pos[1]}"] },
+            "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } },
+        { "type": "number", "id": "inspector.y", "label": "y", "value": "{ed.selected.pos[1] * 1000}", "format": "%.1f mm", "width": -40,
+          "on_commit": { "call": "editor.move", "params": { "to": ["{ed.selected.pos[0]}", "{value / 1000}"] },
+            "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } },
+        { "type": "number", "id": "inspector.angle", "label": "angle", "value": "{round(ed.selected.deg, 1)}", "format": "%.1f°", "width": -40,
+          "on_commit": { "call": "editor.move", "params": { "rot": "{value * 0.017453292}" },
+            "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } },
+        { "type": "row", "children": [
+          { "type": "button", "id": "inspector.turn_left", "label": "-15°", "tooltip": "R or the wheel",
+            "on_click": { "call": "editor.move", "params": { "turn": -0.2617994, "slide": true }, "else": { "set": "state.error", "value": "{error.message}" } } },
+          { "type": "button", "id": "inspector.turn_right", "label": "+15°", "tooltip": "T or the wheel",
+            "on_click": { "call": "editor.move", "params": { "turn": 0.2617994, "slide": true }, "else": { "set": "state.error", "value": "{error.message}" } } },
+          { "type": "text", "text": "layer {ed.selected.layer}" },
+          { "type": "button", "id": "inspector.layer_down", "label": "-", "small": true, "tooltip": "Q: one layer back",
+            "on_click": { "call": "editor.layer", "params": { "delta": -1 }, "else": { "set": "state.error", "value": "{error.message}" } } },
+          { "type": "button", "id": "inspector.layer_up", "label": "+", "small": true, "tooltip": "E: one layer forward",
+            "on_click": { "call": "editor.layer", "params": { "delta": 1 }, "else": { "set": "state.error", "value": "{error.message}" } } }
+        ] }
+      ] },
+      { "type": "separator" },
+      { "type": "row", "children": [
+        { "type": "button", "id": "inspector.duplicate", "label": "Duplicate", "enabled": "{ed.selected.kind != null}", "tooltip": "D",
+          "on_click": { "call": "editor.duplicate", "else": { "set": "state.error", "value": "{error.message}" } } },
+        { "type": "button", "id": "inspector.delete", "label": "Delete", "style": "danger", "tooltip": "Delete or Backspace",
+          "on_click": { "call": "editor.delete", "else": { "set": "state.error", "value": "{error.message}" } } },
+        { "type": "button", "id": "inspector.deselect", "label": "Deselect", "style": "flat", "tooltip": "Escape",
+          "on_click": { "call": "editor.select", "params": { "entity": null } } }
+      ] }
+    ] }
+  ] }
+}

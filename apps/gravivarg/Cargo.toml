@@ -32,6 +32,10 @@ libm = "0.2.16"
 #   syn 3 extra-traits, full: darling_core, rmcp-macros, futures-macro (proc-macros)
 memchr = "2.8.3"
 
+[dev-dependencies]
+# Projects tests keep their saves in memory.
+gv_persist.workspace = true
+
 [build-dependencies]
 syn2 = { package = "syn", version = "2.0.119", features = ["extra-traits", "full", "visit-mut"] }
 syn3 = { package = "syn", version = "3.0.10", features = ["extra-traits", "full"] }

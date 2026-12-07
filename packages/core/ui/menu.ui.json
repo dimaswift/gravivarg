@@ -1,0 +1,76 @@
+{
+  "format": "gv-ui/1",
+  "name": "menu",
+  "order": 20,
+  "data": {
+    "ed": { "call": "editor.state" },
+    "projects": { "call": "project.list", "every": 0 }
+  },
+  "state": {
+    "error": "",
+    "show": { "parts": true, "inspector": true, "status": true }
+  },
+  "root": { "type": "menu_bar", "children": [
+    { "type": "menu", "label": "Project", "children": [
+      { "type": "menu_item", "id": "menu.new", "label": "New...",
+        "on_click": [ { "set": "state.dialog.name", "value": "" }, { "set": "state.dialog.error", "value": "" }, { "set": "state.dialog.kind", "value": "new" } ] },
+      { "type": "menu_item", "id": "menu.open", "label": "Open...",
+        "on_click": [ { "set": "state.dialog.target", "value": "{default(projects.current, '')}" }, { "set": "state.dialog.error", "value": "" }, { "set": "state.dialog.kind", "value": "open" } ] },
+      { "type": "menu_item", "id": "menu.save", "label": "Save", "enabled": "{projects.current != null}",
+        "tooltip": "{projects.current == null ? 'Save as... gives it a name first' : 'Save ' + projects.current}",
+        "on_click": { "call": "project.save", "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "menu_item", "id": "menu.save_as", "label": "Save as...",
+        "on_click": [ { "set": "state.dialog.name", "value": "{default(projects.current, '')}" }, { "set": "state.dialog.error", "value": "" }, { "set": "state.dialog.kind", "value": "save_as" } ] },
+      { "type": "separator" },
+      { "type": "menu_item", "id": "menu.rename", "label": "Rename...", "enabled": "{projects.current != null}",
+        "on_click": [ { "set": "state.dialog.target", "value": "{projects.current}" }, { "set": "state.dialog.name", "value": "{projects.current}" },
+                      { "set": "state.dialog.error", "value": "" }, { "set": "state.dialog.kind", "value": "rename" } ] },
+      { "type": "menu_item", "id": "menu.delete", "label": "Delete...", "enabled": "{projects.current != null}",
+        "on_click": [ { "set": "state.dialog.target", "value": "{projects.current}" }, { "set": "state.dialog.error", "value": "" }, { "set": "state.dialog.kind", "value": "delete" } ] }
+    ] },
+    { "type": "menu", "label": "Simulation", "children": [
+      { "type": "menu_item", "id": "menu.run", "label": "{ed.mode == 'stasis' ? 'Start' : 'Pause'}", "shortcut": "Space",
+        "on_click": { "call": "{ed.mode == 'stasis' ? 'editor.start' : 'editor.pause'}", "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "menu_item", "id": "menu.step", "label": "Step one tick", "enabled": "{ed.mode == 'stasis'}",
+        "on_click": { "call": "sim.step", "params": { "ticks": 1 }, "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "menu_item", "id": "menu.reset", "label": "Reset", "enabled": "{ed.checkpoint != null}",
+        "tooltip": "Back to the world as it was when Start was pressed",
+        "on_click": { "call": "editor.reset", "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "separator" },
+      { "type": "menu", "label": "Speed", "children": [
+        { "type": "menu_item", "id": "menu.speed.{s}", "each": [0.1, 0.25, 0.5, 1, 2, 4], "as": "s", "key": "{s}",
+          "label": "{s}x", "checked": "{ed.timescale == s}", "on_click": { "call": "sim.set", "params": { "timescale": "{s}" } } }
+      ] }
+    ] },
+    { "type": "menu", "label": "Edit", "children": [
+      { "type": "menu_item", "id": "menu.duplicate", "label": "Duplicate", "shortcut": "D", "enabled": "{ed.selected != null}",
+        "on_click": { "call": "editor.duplicate", "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "menu_item", "id": "menu.delete_part", "label": "Delete", "shortcut": "Del", "enabled": "{ed.selected != null}",
+        "on_click": { "call": "editor.delete", "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "menu_item", "id": "menu.deselect", "label": "Deselect", "shortcut": "Esc", "enabled": "{ed.selected != null}",
+        "on_click": { "call": "editor.select", "params": { "entity": null } } },
+      { "type": "separator" },
+      { "type": "menu", "label": "Moves check", "children": [
+        { "type": "menu_item", "id": "menu.check.{c.value}", "each": [
+            { "value": "boxes", "label": "Bounding boxes", "tip": "Parts stop at each other's bounding boxes" },
+            { "value": "shapes", "label": "Shapes", "tip": "Parts stop at each other's real shapes (gears can mesh)" },
+            { "value": "none", "label": "Nothing", "tip": "Parts go anywhere, through each other" } ],
+          "as": "c", "key": "{c.value}", "label": "{c.label}", "tooltip": "{c.tip}", "checked": "{ed.check == c.value}",
+          "on_click": { "call": "editor.settings", "params": { "check": "{c.value}" } } }
+      ] }
+    ] },
+    { "type": "menu", "label": "View", "children": [
+      { "type": "menu_item", "id": "menu.show_parts", "label": "Parts", "checked": "{state.show.parts}", "on_click": { "toggle": "state.show.parts" } },
+      { "type": "menu_item", "id": "menu.show_inspector", "label": "Inspector", "checked": "{state.show.inspector}", "on_click": { "toggle": "state.show.inspector" } },
+      { "type": "menu_item", "id": "menu.show_status", "label": "Status bar", "checked": "{state.show.status}", "on_click": { "toggle": "state.show.status" } },
+      { "type": "separator" },
+      { "type": "menu", "label": "Theme", "children": [
+        { "type": "menu_item", "id": "menu.theme.{t}", "each": ["dark", "light", "blueprint", "brass"], "as": "t", "key": "{t}",
+          "label": "{upper(slice(t, 0, 1)) + slice(t, 1)}", "checked": "{ui.theme == t}", "on_click": { "call": "ui.theme", "params": { "name": "{t}" } } }
+      ] }
+    ] },
+    { "type": "menu", "label": "Help", "children": [
+      { "type": "menu_item", "id": "menu.help", "label": "Keys and mouse", "on_click": { "set": "state.dialog.kind", "value": "help" } }
+    ] }
+  ] }
+}
