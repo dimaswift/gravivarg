@@ -419,7 +419,9 @@ def session(m, a, state):
         ps = m.call("call", method="physics.stats")
         assert ps["bodies"] >= 3 and ps["collider_errors"] == [], ps
         x, y = body["pos"]
-        hit = m.call("call", method="physics.raycast", params={"origin": [x, y + 20.0], "dir": [0.0, -1.0]})["hit"]
+        # From just above the ball: where it comes to rest depends on the scene's gravity (the
+        # workshop's scale), and the workshop's ceiling may be above it.
+        hit = m.call("call", method="physics.raycast", params={"origin": [x, y + 1.0], "dir": [0.0, -1.0]})["hit"]
         assert hit and hit["entity"] == ball and abs(hit["point"][1] - (y + 0.5)) < 0.05, (hit, body["pos"])
         qp = m.call("call", method="physics.query_point", params={"point": [9.5, -3.0]})
         assert [h["entity"] for h in qp["hits"]] == [ground], qp
