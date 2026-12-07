@@ -2738,7 +2738,6 @@ fn pins_screws_and_welds_are_limited() {
     assert_eq!(call(app, "build.catalog", json!({}))["max_connectors"], json!(MAX_CONNECTORS));
     // A hand's tool says the same and keeps its item.
     let item = spawn(app, "anchor", [0.3, 0.1], 0);
-    step(app, 1);
     pick(app, 1, item);
     call(app, "hand.use", json!({}));
     step(app, 1);
@@ -2751,4 +2750,54 @@ fn pins_screws_and_welds_are_limited() {
     step(app, 1);
     assert!(note(app, 1).starts_with("use: anchor "), "{}", note(app, 1));
     assert_eq!(count(app), (MAX_CONNECTORS - 2, 2));
+}
+
+/// A refused `build.spawn` changed the physics state for good. Its room check synced the parts
+/// still pending; a part made after it without that check (a forced spawn, the generic
+/// `entity.spawn`) that reused a lower entity index then entered the solver after them instead
+/// of before: other hashes from then on, and other poses once the bodies touched. A `build.*`
+/// call that succeeds now leaves nothing pending, and a forced spawn looks at the room like any
+/// other, so a refused call finds nothing to sync.
+#[test]
+fn a_refused_spawn_leaves_the_state_as_it_was() {
+    let run = |refused: bool, generic: bool, at: [f32; 2]| {
+        let mut e = engine(None);
+        let app = &mut e.app;
+        step(app, 30);
+        let x = ent(&call(app, "entity.spawn", json!({"name": "x"}))["entity"]);
+        let first = spawn(app, "wheel", [0.0, 0.2], 3);
+        // What a build call made is in the physics state when the call returns.
+        let seen = call(app, "physics.query_circle", json!({"center": [0.0, 0.2], "radius": 0.001, "depth_layer": 3}));
+        assert_eq!(seen["hits"][0]["entity"], json!(first), "{seen}");
+        call(app, "entity.despawn", json!({"entity": x}));
+        if refused {
+            let before = app.state_hash_hex();
+            let err = app.call("build.spawn", json!({"kind": "wheel", "pos": [0.0, 0.2], "layer": 3})).unwrap_err();
+            assert_eq!(err.data["blocked_by"], json!([first]), "{err}");
+            assert_eq!(app.state_hash_hex(), before, "the refused call changed the state");
+        }
+        // The next body reuses the freed index, below the first wheel's.
+        let second = if generic {
+            let c = json!({
+                "core.Transform2D": {"pos": at},
+                "physics.RigidBody": {},
+                "physics.Collider": {"shape": {"circle": {"radius": 0.02}}},
+                "physics.DepthLayer": {"index": 3},
+            });
+            ent(&call(app, "entity.spawn", json!({"name": "ball", "components": c}))["entity"])
+        } else {
+            ent(&call(app, "build.spawn", json!({"kind": "wheel", "pos": at, "layer": 3, "force": true}))["entity"])
+        };
+        assert!(second < first, "{second} reuses the freed index, below {first}");
+        step(app, 1);
+        let at_once = app.state_hash_hex();
+        step(app, 240);
+        (at_once, app.state_hash_hex(), pos(app, first), pos(app, second))
+    };
+    for generic in [false, true] {
+        // Apart, and where the two meet as they fall.
+        for at in [[0.05, 0.2], [0.015, 0.245]] {
+            assert_eq!(run(true, generic, at), run(false, generic, at), "generic {generic}, at {at:?}: with and without the refused call");
+        }
+    }
 }

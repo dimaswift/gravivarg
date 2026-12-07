@@ -592,7 +592,11 @@ compact import, every error with a hint.
   picked up automatically; failed ones once gv_assets retries them (file changed, `assets.reload`).
 - Queries are brute force (deterministic, always current) — no broad-phase acceleration yet.
 - Between ticks, queries and read-only methods do not see component edits until the next sync
-  (`sim.step` or a mutating `physics.*` call); inside a tick they sync first (see API).
+  (`sim.step` or a mutating `physics.*` call; the game's `build.*` calls sync what they
+  change); inside a tick they sync first (see API). A sync puts new bodies into rapier in
+  entity order, so when it happens matters once entity indices are reused: two runs that
+  differ only by a sync between two spawns can give the bodies their handles in another order
+  (other state hashes; agent-friction.md #37).
 - Only impulse joints (no multibody joints), no joint springs other than the motor's servo, no
   rope/distance joint, no one-way platforms or contact modification hooks, no character
   controller, no per-collider contact-force events.

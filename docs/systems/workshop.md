@@ -322,7 +322,10 @@ cursor set through `input.player` / `hand.move` stays where it was put.
 | `hand.spawn` | `kind` | |
 | `hand.state` | `player?` | every hand: layer, pos, solid, blocked, grip, note, cursor, held |
 
-`build.*` methods act at once (for agents, scripts and tests; players go through the hand):
+`build.*` methods act at once (for agents, scripts and tests; players go through the hand).
+One that succeeds syncs what it changed into the physics state before it returns: a part just
+spawned is found by `physics.query_circle` without a tick, and a later call that is refused
+has nothing left to sync and leaves the state hash as it was.
 
 | Method | Params | |
 |---|---|---|
@@ -402,6 +405,10 @@ cursor set through `input.player` / `hand.move` stays where it was put.
   a forced spawn goes into 8 bodies at most (nine gears on one spot, the tenth refused, the
   pile comes apart in ordinary ticks); pins, screws and welds up to 1024, then every tool is
   refused (API and hand) until one is deleted; no second screw through two bodies at one point.
+  A refused spawn leaves the state as it was (the hash right after it, and hashes and poses
+  240 ticks later, against a run without it; the next body made by a forced spawn or by
+  `entity.spawn` on a reused entity index); a part is in the physics state when `build.spawn`
+  returns.
 - `apps/gravivarg/src/build.rs` (unit, native and wasm): the seat search on made-up depths
   (nearest clear turn, a dip between whole degrees, the fallbacks, the bound on turns tried).
 - `tools/agent/engine_e2e.py` (`cargo xtask test mcp`): the session above over MCP.
@@ -442,11 +449,17 @@ cursor set through `input.player` / `hand.move` stays where it was put.
   mouse can hop one layer.
 - **A tool acts where the item is**, and a carried item hangs under the hand: aim with the item,
   not the cursor.
-- **A refused call can move the hash until the next tick.** Layer checks sync components into
-  the physics state first. A refused `build.snap` / `build.spawn` changes no component, but when
-  component changes were pending (parts spawned or moved since the last tick) the state hash
-  differs right after it; after the next tick it is the same as without the call (checked over
-  MCP). Compare hashes at tick boundaries.
+- **A refused call is a no-op only after `build.*` calls.** A room check syncs components
+  into the physics state first. After `build.*` calls nothing is pending, so a refused
+  `build.spawn` / `build.snap` / `build.use` changes nothing (tested: the same hashes and
+  poses with and without it). Bodies made or changed through the generic API (`entity.spawn`,
+  `scene.spawn`, `entity.set`) stay pending until the next sync, and a build call in between,
+  refused or not, syncs them early. When a later generic spawn reuses a lower entity index,
+  the two bodies then enter the solver in the other order, and the run differs from one
+  without the call for good (hashes at once, poses in the last digit after contacts; measured,
+  they do not converge). Runs that make the same calls, refused ones included, are identical:
+  do not drop refused calls from a replay, or make bodies through `build.*` only
+  (agent-friction.md #37).
 - **Gears mesh by their pins only.** The pin gives only for a gear seated by `snap`, and only
   beside gears on pins of the same host; a gear carried onto a pin by `hand.hop` beside a gear
   it would jam with is left unlocked without a note (snap it instead). Gears that are not on

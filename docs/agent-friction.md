@@ -127,6 +127,16 @@ Items 1–5 are fixed (see the Fixed table).
     assertion (caught; `snapshot.load` recovers). Proposal: a per-step budget in
     gv_physics (count the narrow-phase pairs of a step, and above a limit pause with a
     structured error naming the densest spot instead of running the solver).
+37. **Between ticks the physics state depends on which calls synced it** (gv_physics).
+    Component edits made through `entity.*` / `scene.*` wait for the next sync (a tick, a
+    mutating `physics.*` call, a `build.*` call). A sync puts new bodies into rapier in entity
+    order, so a sync between two spawns changes the handle order when the second one reuses a
+    lower entity index: a refused `build.spawn` between two `entity.spawn` bodies gives other
+    hashes for good (workshop.md Known limits), and a read-only `physics.query_circle` does
+    not find a body spawned since the last tick. The game's `build.*` calls now sync what they
+    change, which closes it for parts made by them. Proposal: sync after every mutating API
+    call made between ticks (a hook in gv_core's dispatch, so nothing is ever pending between
+    calls); it changes the hashes of sessions that reuse entity indices between ticks.
 
 ## Open: build and tooling (tools/xtask, tools/gv_cook)
 

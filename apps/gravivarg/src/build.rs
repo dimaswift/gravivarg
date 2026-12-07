@@ -1692,6 +1692,18 @@ fn state(app: &mut App, _: NoParams) -> Result<Value, ApiError> {
     Ok(json!({"parts": parts, "anchors": pins, "fasteners": fast, "layers": [MIN_LAYER, MAX_LAYER], "layer_spacing": LAYER_SPACING}))
 }
 
+/// A `build.*` method that changes the world: when it succeeds, what it changed is synced into
+/// the physics state before it returns. So nothing a `build.*` call made is ever pending, and a
+/// later call that only looks at the room and refuses finds nothing to sync: it leaves the
+/// state, and its hash, as they were.
+fn settled<P, R>(f: impl Fn(&mut App, P) -> Result<R, ApiError>) -> impl Fn(&mut App, P) -> Result<R, ApiError> {
+    move |app, p| {
+        let done = f(app, p)?;
+        sync_world(&mut app.world);
+        Ok(done)
+    }
+}
+
 fn register_api(app: &mut App) {
     let api = &mut app.api;
     api.add(
@@ -1720,22 +1732,22 @@ fn register_api(app: &mut App) {
         spec("build", "Spawn a catalog part or tool item on a depth layer, if there is room")
             .mutates()
             .example(json!({"kind": "gear_20", "pos": [0.0, 0.1], "layer": 1})),
-        |app, p: SpawnParams| {
+        settled(|app, p: SpawnParams| {
             let room = if p.force { Room::Forced } else { Room::Clear };
             let es = spawn(app, &p.kind, p.pos, p.rot, p.layer, p.name.as_deref(), room)?;
             Ok(json!({"entity": es[0], "entities": es, "kind": p.kind, "layer": p.layer}))
-        },
+        }),
     );
     api.add(
         "build.use",
         spec("build", "Apply a tool item where it is: screw / anchor / motor (used up) or welder").mutates().example(json!({"item": "9v0"})),
-        |app, p: UseParams| {
+        settled(|app, p: UseParams| {
             alive(app, "build.use", p.item)?;
             use_item(app, p.item).map_err(|why| {
                 ApiError::bad_state(format!("build.use: {why}"))
                     .hint("screw: hold it one layer in front of two stacked bodies; anchor / motor: one layer in front of the host (or over the bare board); welder: touching two bodies on its own layer")
             })
-        },
+        }),
     );
     api.add(
         "build.snap",
@@ -1745,7 +1757,7 @@ fn register_api(app: &mut App) {
         )
         .mutates()
         .example(json!({"entity": "9v0", "delta": -1})),
-        |app, p: SnapParams| {
+        settled(|app, p: SnapParams| {
             alive(app, "build.snap", p.entity)?;
             if app.world.has::<Hand>(p.entity) {
                 return Err(ApiError::bad_state(format!("build.snap: {} is a hand", p.entity))
@@ -1760,14 +1772,14 @@ fn register_api(app: &mut App) {
                     .hint("move what is in the way, or remove the fastener that holds it (build.delete)")
                     .with("blocked_by", json!(r.blocked_by))
             })
-        },
+        }),
     );
     api.add(
         "build.motor",
         spec("build", "Read or set a motor pin: on, speed (rad/s), max_torque (N·m)")
             .mutates()
             .example(json!({"anchor": "12v0", "speed": -2.0})),
-        |app, p: MotorParams| {
+        settled(|app, p: MotorParams| {
             alive(app, "build.motor", p.anchor)?;
             let Some(mut m) = app.world.get::<Anchor>(p.anchor).and_then(|a| a.motor) else {
                 return Err(ApiError::bad_state(format!("build.motor: {} is not a motor pin", p.anchor))
@@ -1785,14 +1797,14 @@ fn register_api(app: &mut App) {
             set_motor(app, p.anchor, m);
             let a = app.world.get_cloned::<Anchor>(p.anchor).ok_or_else(|| ApiError::internal("build.motor: pin vanished"))?;
             Ok(anchor_json(&app.world, p.anchor, &a))
-        },
+        }),
     );
     api.add(
         "build.delete",
         spec("build", "Remove a part (a whole rope), a pin or a screw / weld, with what hung on it")
             .mutates()
             .example(json!({"entity": "9v0"})),
-        |app, p: DeleteParams| {
+        settled(|app, p: DeleteParams| {
             alive(app, "build.delete", p.entity)?;
             let w = &app.world;
             if !(w.has::<Part>(p.entity) || w.has::<Anchor>(p.entity) || w.has::<Fastener>(p.entity)) {
@@ -1800,7 +1812,7 @@ fn register_api(app: &mut App) {
                     .hint("use entity.despawn for other entities"));
             }
             Ok(json!({"deleted": delete(app, p.entity)}))
-        },
+        }),
     );
     api.add("build.state", spec("build", "Parts, anchor pins (with locks and motors) and fasteners, with layers and positions"), state);
 }
