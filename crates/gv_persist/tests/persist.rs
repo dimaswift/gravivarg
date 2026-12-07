@@ -171,6 +171,24 @@ fn list_info_delete_and_errors() {
         assert_eq!(app.state_hash_hex(), before);
     }
 
+    // Rename: the save keeps its content under the new name; taken and reserved names refused.
+    let h = app.call("save.info", json!({"name": "beta"})).unwrap()["header"]["state_hash"].clone();
+    let r = app.call("save.rename", json!({"name": "beta", "to": "gamma"})).unwrap();
+    assert_eq!(r["renamed"], true);
+    assert_eq!(app.call("save.info", json!({"name": "gamma"})).unwrap()["header"]["state_hash"], h);
+    assert_eq!(app.call("save.info", json!({"name": "beta"})).unwrap_err().code, codes::NOT_FOUND);
+    let e = app.call("save.rename", json!({"name": "gamma", "to": "ALPHA"})).unwrap_err();
+    assert_eq!(e.code, codes::BAD_STATE, "{e:?}");
+    assert_eq!(e.data["taken"], "alpha");
+    let e = app.call("save.rename", json!({"name": "gamma", "to": "autosave-9"})).unwrap_err();
+    assert!(e.message.contains("reserved"), "{e:?}");
+    let e = app.call("save.rename", json!({"name": "gama", "to": "delta"})).unwrap_err();
+    assert_eq!(e.code, codes::NOT_FOUND);
+    assert!(e.data["similar"].as_array().unwrap().iter().any(|s| s == "gamma"), "{e:?}");
+    assert_eq!(app.call("save.rename", json!({"name": "gamma", "to": "a b"})).unwrap_err().code, codes::INVALID_PARAMS);
+    app.call("save.rename", json!({"name": "gamma", "to": "Gamma"})).unwrap();
+    assert!(app.call("save.info", json!({"name": "Gamma"})).is_ok(), "a change of letter case alone is a rename");
+
     let r = app.call("save.delete", json!({"name": "alpha"})).unwrap();
     assert_eq!(r["deleted"], true);
     let e = app.call("save.delete", json!({"name": "alpha"})).unwrap_err();

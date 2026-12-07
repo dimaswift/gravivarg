@@ -676,6 +676,35 @@ pub fn delete_save(app: &App, name: &str) -> Result<bool, ApiError> {
     Ok(existed)
 }
 
+/// Give a save another name. Refused when `to` is taken (also by a name that differs only in
+/// letter case), is reserved for autosaves, or `from` does not exist.
+pub fn rename_save(app: &App, from: &str, to: &str) -> Result<(), ApiError> {
+    validate_name(from)?;
+    validate_name(to)?;
+    if to.to_ascii_lowercase().starts_with("autosave") {
+        return Err(ApiError::invalid(format!("'{to}' is reserved for autosaves")).hint("pick another name"));
+    }
+    let mut p = persist(app)?;
+    p.ensure_ready()?;
+    let names = save_names(&p);
+    if !names.iter().any(|n| n == from) {
+        return Err(not_found(&p, from));
+    }
+    if from == to {
+        return Ok(());
+    }
+    if let Some(taken) = names.iter().find(|n| n.eq_ignore_ascii_case(to) && n.as_str() != from) {
+        return Err(ApiError::bad_state(format!("a save named '{taken}' exists"))
+            .hint("delete it first (save.delete), or pick another name")
+            .with("taken", json!(taken)));
+    }
+    if !p.storage.rename(&key(from), &key(to)).map_err(storage_err)? {
+        return Err(not_found(&p, from));
+    }
+    log::info!(target: "persist", "renamed save '{from}' to '{to}'");
+    Ok(())
+}
+
 // ------------------------------------------------------------------------------------ settings
 
 const SETTINGS_KEY: &str = "settings.json";

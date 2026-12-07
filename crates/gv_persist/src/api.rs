@@ -26,6 +26,15 @@ pub struct NameParams {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct RenameParams {
+    /// The save to rename (see save.list).
+    pub name: String,
+    /// Its new name: 1-64 chars of A-Z a-z 0-9 _ -, not taken (also not in another letter case).
+    pub to: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct InfoParams {
     /// Save slot name (see save.list).
     pub name: String,
@@ -160,6 +169,18 @@ pub(crate) fn register(app: &mut App) {
                 return Err(crate::not_found(&ps, &p.name));
             }
             Ok(json!({"name": p.name, "deleted": true}))
+        },
+    );
+    api.add(
+        "save.rename",
+        spec("save", "Give a save another name (refused when the name is taken)")
+            .mutates()
+            .no_rollback()
+            .host()
+            .example(json!({"name": "slot1", "to": "bridge-done"})),
+        |app, p: RenameParams| {
+            crate::rename_save(app, &p.name, &p.to)?;
+            Ok(json!({"name": p.to, "from": p.name, "renamed": true}))
         },
     );
     api.add(

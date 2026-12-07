@@ -337,6 +337,7 @@ fn script_callable_surface_is_an_explicit_allowlist() {
         "scene.list",
         "save.write",
         "save.delete",
+        "save.rename",
         "save.list",
         "save.autosave",
         "settings.set",

@@ -117,6 +117,7 @@ it asynchronously. To keep that window short and observable:
 | `save.list {}` | read, host | Saves, newest first (name, kind, label, tick, time, bytes, packages, entities, has_thumbnail), plus the backend, its location, `persistent`, `flushed`, queued saves, the autosave policy and stats. |
 | `save.info {name, thumbnail?}` | read, host | One save's header. `thumbnail: true` adds the PNG as base64. |
 | `save.delete {name}` | mutates, no_rollback, host | Delete a slot. `NOT_FOUND` lists the existing saves. |
+| `save.rename {name, to}` | mutates, no_rollback, host | Rename a slot (the file is renamed; the header does not hold the name). `NOT_FOUND` lists the saves; a target taken by another save, in any letter case, is `BAD_STATE` with `data.taken`; `autosave*` targets are reserved. The game's projects use it ([editor.md](editor.md)). |
 | `save.autosave {every_ticks?, keep?, now?}` | mutates, no_rollback, host | Get or set the autosave policy. `now: true` writes an autosave immediately, or at the end of the tick when called inside one. |
 | `settings.get {key?}` | read, host | The whole settings object, or one dotted key such as `audio.master_volume`. |
 | `settings.set {key, value}` | mutates, no_rollback, host | Set a dotted key (`null` removes it), write `settings.json` atomically, and return the old value. |
