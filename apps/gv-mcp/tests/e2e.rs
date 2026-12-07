@@ -583,11 +583,13 @@ fn mcp_drives_a_real_engine_end_to_end() {
     assert_eq!(list["engines"][0]["state"], "stopped");
     let e = mcp.err("call", json!({"method": "sim.status", "engine": "e1"}));
     assert_eq!(e["error"]["code"], -32012);
-    // The default is gone for good: untargeted calls move to the other engine, and say so.
+    // The default is gone for good: untargeted calls move to the other engine, and say so
+    // (that e1 is no longer running, not how to keep using it).
     let (is_err, st, content) = mcp.tool("call", json!({"method": "sim.status"}));
     assert!(!is_err && st["tick"] == 0, "the second engine: {st}");
     let note = content.iter().filter_map(|c| c["text"].as_str()).find(|t| t.contains("\"note\"")).unwrap_or_default();
-    assert!(note.contains("now go to e2") && note.contains("before: e1"), "{content:?}");
+    assert!(note.contains("now go to e2") && note.contains("e1, where they went before, is no longer running"), "{content:?}");
+    assert!(!note.contains("engine:"), "no advice to keep using a stopped engine: {content:?}");
 
     // --- step rides through content loads: a tick that starts one ends the engine's batch
     // (stopped:"loading"); the tool waits (engine.wait_ready) and runs the rest.

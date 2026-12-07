@@ -651,9 +651,21 @@ impl Bridge {
 
     /// Record the engine a call without `engine` went to; when it differs from the previous such
     /// call, a note for the tool result (the agent may be talking to a different engine now).
+    /// An engine that has stopped for good is named as such (it is not another session's).
     pub fn note_target(&self, id: &str) -> Option<String> {
-        let prev = self.lock().last_untargeted.replace(id.to_string())?;
-        (prev != id).then(|| {
+        let mut s = self.lock();
+        let prev = s.last_untargeted.replace(id.to_string())?;
+        if prev == id {
+            return None;
+        }
+        let gone = s
+            .engines
+            .iter()
+            .find(|e| e.id == prev)
+            .is_none_or(|e| matches!(e.state, EngineState::Exited | EngineState::Failed | EngineState::Stopped | EngineState::Crashed));
+        Some(if gone {
+            format!("calls without engine now go to {id}; {prev}, where they went before, is no longer running")
+        } else {
             format!("calls without engine now go to {id} (before: {prev}); pass engine:\"{prev}\" to keep using it; engine_list shows both")
         })
     }
@@ -1236,6 +1248,10 @@ mod tests {
         let (c, _, _r4) = conn(&b);
         let e3 = b.attach(None, json!({"instance": "C"}), c);
         assert_eq!(b.resolve(None).unwrap(), e3);
+        // Calls moving on from an engine that has exited: the note says so, and no more.
+        b.note_target(&e1);
+        let n = b.note_target(&e3).unwrap();
+        assert!(n.contains("no longer running") && !n.contains("engine:\""), "{n}");
     }
 
     #[tokio::test]
