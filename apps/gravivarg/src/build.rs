@@ -35,8 +35,11 @@ pub const BOUNDS: f32 = 10.0;
 /// Most `build.Part` entities a workshop holds (a rope is [`ROPE_SEGMENTS`] of them): spawns
 /// beyond it are refused, so no player can grow the world, and its snapshots, without end.
 pub const MAX_PARTS: usize = 1024;
-/// A socket locks onto a pin when they are at most this far apart (m).
-pub const LOCK_TOLERANCE: f32 = 0.003;
+/// A socket locks onto a pin when they are at most this far apart (m). More than the offset
+/// between adjacent layers as the camera shows them: layers are 8 mm apart in depth and seen in
+/// perspective, so a part lined up on screen over a pin of the next layer is up to 5.2 mm from
+/// it in world x/y (bottom corners of the board, top layers).
+pub const LOCK_TOLERANCE: f32 = 0.006;
 /// A part snapped onto a pin is turned at most [`SEAT_STEPS`] steps of [`SEAT_STEP`] (1°) either
 /// way to make it fit: [`SEAT_TURN`] (rad, 15°) is half a tooth of the smallest gear.
 pub const SEAT_STEPS: i32 = 15;
@@ -697,34 +700,49 @@ fn lock_fits(app: &App, host: Option<Entity>, pp: [f32; 2], part: Entity, socket
 }
 
 /// Lock the free sockets of `part` onto free pins of its layer that they are over and that can
-/// take them ([`lock_fits`]). Returns the pins.
+/// take them ([`lock_fits`]): the nearest pairs first, each socket and each pin once (two holes
+/// of a rod can both be within reach of one pin). Returns the pins.
 fn lock_part(app: &mut App, part: Entity) -> Vec<Entity> {
     let (Some(p), Some(t), Some(layer)) = (app.world.get_cloned::<Part>(part), pose(&app.world, part), layer_of(&app.world, part)) else {
         return Vec::new();
     };
-    let mut locked = Vec::new();
-    for socket in p.sockets {
-        let pins = anchors(&app.world);
-        if pins.iter().any(|(_, a)| a.lock.is_some_and(|l| l.part == part && l.socket == socket)) {
+    /// A free socket and a free pin within reach of each other.
+    struct Pair {
+        d: f32,
+        socket: usize,
+        pin: Entity,
+        host: Option<Entity>,
+        at: [f32; 2],
+    }
+    let pins = anchors(&app.world);
+    let mut pairs: Vec<Pair> = Vec::new();
+    for (i, socket) in p.sockets.iter().enumerate() {
+        if pins.iter().any(|(_, a)| a.lock.is_some_and(|l| l.part == part && l.socket == *socket)) {
             continue;
         }
-        let at = to_world(&t, socket);
-        let mut best: Option<(f32, Entity)> = None;
+        let at = to_world(&t, *socket);
         for (pe, a) in &pins {
             if a.layer != layer || a.lock.is_some() || a.host == Some(part) {
                 continue;
             }
             let Some(pp) = pin_pos(&app.world, a) else { continue };
             let d = dist(pp, at);
-            if d <= LOCK_TOLERANCE && best.is_none_or(|(bd, _)| d < bd) && lock_fits(app, a.host, pp, part, socket) {
-                best = Some((d, *pe));
+            if d <= LOCK_TOLERANCE {
+                pairs.push(Pair { d, socket: i, pin: *pe, host: a.host, at: pp });
             }
         }
-        if let Some((_, pe)) = best {
-            lock(app, pe, part, socket);
-            locked.push(pe);
-        }
     }
+    pairs.sort_by(|x, y| x.d.total_cmp(&y.d).then(x.socket.cmp(&y.socket)).then(x.pin.cmp(&y.pin)));
+    let (mut used, mut locked) = (Vec::new(), Vec::new());
+    for Pair { socket, pin, host, at, .. } in pairs {
+        if used.contains(&socket) || locked.contains(&pin) || !lock_fits(app, host, at, part, p.sockets[socket]) {
+            continue;
+        }
+        lock(app, pin, part, p.sockets[socket]);
+        used.push(socket);
+        locked.push(pin);
+    }
+    locked.sort();
     locked
 }
 
@@ -836,36 +854,42 @@ fn passing_joints(world: &World) -> Vec<(Entity, Entity)> {
     pairs
 }
 
-/// The free pin of `layer` that one free socket of `part` is over (within [`LOCK_TOLERANCE`]):
-/// the socket (part-local) and the pin's position. None when no socket or several are over pins.
+/// Where `part` is seated when it arrives on `layer`: the free socket (part-local) that goes on
+/// a free pin of that layer, and the pin's position. Each free socket looks for its nearest
+/// free pin within [`LOCK_TOLERANCE`]; when they all find the same pin, the socket nearest to it
+/// is the one (two holes of a rod can both be within reach of a pin between them). None when no
+/// socket is over a pin, or when sockets are over different pins: they cannot all be seated.
 fn seat_for(world: &World, part: Entity, layer: i32) -> Option<([f32; 2], [f32; 2])> {
     let (p, t) = (world.get::<Part>(part)?, pose(world, part)?);
     let pins = anchors(world);
-    let mut seats = Vec::new();
+    // (distance, socket, pin, the pin's position).
+    let mut seats: Vec<(f32, [f32; 2], Entity, [f32; 2])> = Vec::new();
     for socket in &p.sockets {
         if pins.iter().any(|(_, a)| a.lock.is_some_and(|l| l.part == part && l.socket == *socket)) {
             continue;
         }
         let at = to_world(&t, *socket);
-        let mut best: Option<(f32, [f32; 2])> = None;
-        for (_, a) in &pins {
+        let mut best: Option<(f32, Entity, [f32; 2])> = None;
+        for (pe, a) in &pins {
             if a.layer != layer || a.lock.is_some() || a.host == Some(part) {
                 continue;
             }
             let Some(pp) = pin_pos(world, a) else { continue };
             let d = dist(pp, at);
-            if d <= LOCK_TOLERANCE && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, pp));
+            if d <= LOCK_TOLERANCE && best.is_none_or(|(bd, _, _)| d < bd) {
+                best = Some((d, *pe, pp));
             }
         }
-        if let Some((_, pp)) = best {
-            seats.push((*socket, pp));
+        if let Some((d, pe, pp)) = best {
+            seats.push((d, *socket, pe, pp));
         }
     }
-    match seats.as_slice() {
-        [one] => Some(*one),
-        _ => None,
+    let one = seats.first()?.2;
+    if seats.iter().any(|s| s.2 != one) {
+        return None;
     }
+    // The first of equally near sockets (`min_by` keeps the first minimum).
+    seats.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, socket, _, pp)| (socket, pp))
 }
 
 /// What stops the group (and its rider) from arriving on its new layers. `st` is the synced

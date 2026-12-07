@@ -153,9 +153,15 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
 - **Using an anchor or motor item** (`build.use`, a hand's `use`) leaves a pin where the item
   is. With a body under it on the layer behind (`layer - 1`), the pin is hosted by that body and
   moves with it; over the bare board it is fixed to the world. Two pins cannot share a spot.
-- **Lock.** When a part arrives on a pin's layer with a free socket within 3 mm
+- **Lock.** When a part arrives on a pin's layer with a free socket within 6 mm
   (`LOCK_TOLERANCE`) of a free pin, a revolute joint locks it on (a motor pin drives it). A part
-  that leaves the pin's layer comes off. Deleting a pin frees its part.
+  that leaves the pin's layer comes off. Deleting a pin frees its part. 6 mm is more than the
+  offset between adjacent layers as the camera shows them: the layers are 8 mm apart in depth
+  and seen in perspective, so one spot on screen is up to 5.2 mm apart in world x/y on two
+  neighbouring layers (bottom corners of the board, top layers; 3.9 mm at the right end of the
+  bench). A part lined up on screen over a pin of the next layer therefore locks, and goes
+  straight down the line of sight. With several sockets or pins within reach the nearest pairs
+  lock first, each socket and pin once (a rod's holes are 10 mm apart).
 - **Seating.** A single part sent alone onto a pin (`hand.snap`, `build.snap`) is put with its
   socket exactly on the pin. If it does not fit like that, it is turned about the pin, one
   degree at a time up to ±15° (`SEAT_STEPS`), until it does: a gear's teeth find the gaps of the
@@ -166,7 +172,7 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   A part carried along by `hand.hop` is not seated; it locks where it is and the joint pulls it in.
 - **A pin never pulls a part into something.** A lock made on arrival (a carried part, a
   fastened group, a hosted pin arriving under a socket) pulls the socket onto the pin, up to
-  3 mm. It is made only if the part moved that far, or else the pin's host moved the other way,
+  6 mm. It is made only if the part moved that far, or else the pin's host moved the other way,
   is clear of the parts of its layer and of the bench; if neither is, the part arrives unlocked
   (`locked` does not list the pin).
 - **Motor pins.** `build.motor {anchor, on?, speed?, max_torque?}` reads or sets the drive; a
@@ -209,7 +215,10 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   4 mm) with a fixed joint, and a wrist spring (limited to 0.08 N·m) holds the grip angle. If it
   touches nothing, it takes the nearest free **anchor pin of its own layer** within 12 mm whose
   host can move: the hand jumps onto the pin and holds the host, a body of the layer behind, by
-  a revolute joint. That is how a hand drags a part of the adjacent layer.
+  a revolute joint. That is how a hand drags a part of the adjacent layer. Where the hand does
+  not fit on the pin (a rod lying on the bench has its holes 5 mm above it, a hand is 6 mm in
+  radius), it goes as near to the pin as it fits on the straight way from where it is, and
+  holds the pin from there, like a handle (1.5 mm off for that rod).
 - **Actions** (one tick each): `hop ±1` (the hand goes one layer with everything it holds, if it
   all fits), `snap ±1` (what it holds goes to the adjacent layer alone and the hand lets go),
   `turn n` (the grip angle turns n × 15°, a quarter turn at most per action), `use` (apply the
@@ -329,7 +338,10 @@ and emits only on device activity, so an idle device leaves the player to `input
   part pushed into the kit comes out again; a heap of parts settles on the bench and on the
   marbles; a heavy part rests on a light one and can change layer; a pressing hand stays out
   of what it presses; a held item pressed on the bench stays out of it; a hand slammed onto a
-  tool item leaves it on the bench; a part held by its pin rests against a wall.
+  tool item leaves it on the bench; a part held by its pin rests against a wall. Review
+  regressions: a hand takes a pin that is close to the bench (and drags, sets down, takes it
+  again); a part lined up on screen over a pin of the next layer locks (four screen spots, the
+  cursor taken from the mouse ray); the nearest hole of a rod goes on the pin.
 - `tools/agent/engine_e2e.py` (`cargo xtask test mcp`): the session above over MCP.
 
 ## Known limits
@@ -380,5 +392,8 @@ and emits only on device activity, so an idle device leaves the player to `input
   has no entity in the workshop, but it must move to `input.Players` before the showcase is
   played over a network.
 - A part cannot span two layers (one collider per body); build it from two bodies and a screw.
-- Seating applies to a single part sent alone with exactly one free socket over a pin.
+- Seating applies to a single part sent alone whose free sockets are over one pin (the nearest
+  socket is seated). With sockets over different pins they lock where they are.
+- A lock reaches 6 mm, so a hole cannot be put closer than that beside a free pin of its layer
+  without locking onto it.
 - Hands do not grab fixed bodies, and a pin grab needs a host that can move.

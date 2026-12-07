@@ -5,7 +5,8 @@
 //! toward the cursor by a force-limited spring, so it pushes, pulls and throws. It refuses to
 //! materialize inside a collider of its layer. A solid hand holding `grab` grips the nearest
 //! body it touches (fixed joint), or the host of the nearest anchor pin of its layer (revolute
-//! joint at the pin: the adjacent layer, dragged by the pin).
+//! joint at the pin: the adjacent layer, dragged by the pin; the hand goes onto the pin, or as
+//! near to it as it fits).
 //!
 //! Controls (held): `materialize`, `grab`. Actions (one tick): `hop` ±1 (change layer, taking
 //! the gripped group along), `snap` ±1 (send the gripped group to the adjacent layer and let
@@ -74,8 +75,9 @@ pub struct Grip {
     pub pin: Option<Entity>,
     /// Mass of the body (kg): the pull toward the cursor is scaled to carry it.
     pub mass: f32,
-    /// Inertia of the body about the hand (kg·m²; 0 when held by a pin, about which it swings
-    /// freely): the wrist is scaled to turn it.
+    /// Inertia of the body about the hand (kg·m²): the wrist is scaled to turn it. Held by a pin
+    /// the body swings freely about the pin, so this is only its mass at the hand's distance
+    /// from the pin (0 with the hand on the pin).
     pub inertia: f32,
 }
 
@@ -206,8 +208,25 @@ fn load_of(world: &World, t: Entity) -> (f32, f32, [f32; 2]) {
     world.get::<MassProps>(t).map_or((0.0, 0.0, [0.0; 2]), |m| (m.mass, m.inertia.unwrap_or(0.0), m.center.unwrap_or([0.0; 2])))
 }
 
+/// Where a hand at `from` goes to hold the pin at `pin`: onto the pin, or the spot nearest to it
+/// on the straight way from `from` where the hand fits (half-millimetre steps). A pin beside
+/// the bench or another part leaves no room on the pin itself: a rod lying flat has its holes
+/// 5 mm above the bench, a hand is 6 mm in radius. `from` itself always does: the hand is there.
+fn pin_spot(app: &mut App, e: Entity, layer: i32, from: [f32; 2], pin: [f32; 2]) -> [f32; 2] {
+    let steps = (dist(from, pin) / 0.0005).ceil().max(1.0) as usize;
+    for i in 0..steps {
+        let f = i as f32 / steps as f32;
+        let spot = [pin[0] + (from[0] - pin[0]) * f, pin[1] + (from[1] - pin[1]) * f];
+        if build::near(app, spot, HAND_RADIUS, layer, false, &[e]).is_empty() {
+            return spot;
+        }
+    }
+    from
+}
+
 /// Grip the nearest dynamic body the hand touches on its layer; else the host of the nearest
-/// free anchor pin of its layer within reach (the hand jumps onto the pin).
+/// free anchor pin of its layer within reach (the hand jumps onto the pin, or as near to it as
+/// it fits: [`pin_spot`]).
 fn try_grab(app: &mut App, e: Entity, h: &mut Hand) {
     let pos = pos_of(&app.world, e);
     let touching = build::near(app, pos, HAND_RADIUS + GRAB_REACH, h.layer, false, &[e]);
@@ -244,18 +263,17 @@ fn try_grab(app: &mut App, e: Entity, h: &mut Hand) {
     pins.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (_, pe, pp) in pins {
         let Some((host, local)) = app.world.get::<build::Anchor>(pe).and_then(|a| a.host.map(|h| (h, a.local))) else { continue };
-        // The hand must fit on the pin.
-        if !build::near(app, pp, HAND_RADIUS, h.layer, false, &[e]).is_empty() {
-            continue;
-        }
+        let spot = pin_spot(app, e, h.layer, pos, pp);
         let (mass, _, _) = load_of(&app.world, host);
         let rot = app.world.get::<Transform2D>(e).map(|t| t.rot).unwrap_or(0.0);
-        app.world.insert(e, Transform2D { pos: pp, rot });
+        app.world.insert(e, Transform2D { pos: spot, rot });
         app.world.insert(e, Velocity::default());
+        // The pin as the hand sees it: zero with the hand on the pin.
+        let reach = build::rotate([pp[0] - spot[0], pp[1] - spot[1]], -rot);
         let j = app.world.spawn_named("grip");
-        let kind = JointKind::Revolute { anchor_a: [0.0, 0.0], anchor_b: local, limits: None, motor: None };
+        let kind = JointKind::Revolute { anchor_a: reach, anchor_b: local, limits: None, motor: None };
         app.world.insert(j, Joint { a: e, b: host, kind, contacts_enabled: false });
-        h.grip = Some(Grip { target: host, joint: j, pin: Some(pe), mass, inertia: 0.0 });
+        h.grip = Some(Grip { target: host, joint: j, pin: Some(pe), mass, inertia: mass * dist(spot, pp) * dist(spot, pp) });
         h.angle = rot;
         h.note = format!("grab: {host} by pin {pe}");
         return;

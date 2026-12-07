@@ -2101,3 +2101,130 @@ fn a_rod_on_the_bench_is_not_seated_into_it() {
     let (worst, longest) = watch(app, 60);
     assert!(worst < STUCK && longest == 0, "nothing is in the bench: {worst} m, stuck for {longest} ticks");
 }
+
+/// A player's cursor as `hand.state` reports it.
+fn cursor(app: &mut App, player: u32) -> [f32; 2] {
+    let c = hand(app, player)["cursor"].clone();
+    [f(&c[0]), f(&c[1])]
+}
+
+/// A rod lying on the bench has its holes 5 mm above it and a hand is 6 mm in radius. The hand
+/// had to fit on the pin it takes, so a pin on such a rod could not be taken at all ("grab:
+/// nothing within reach", from 7.5 mm away). The hand goes as near to the pin as it fits and
+/// holds it from there.
+#[test]
+fn a_hand_takes_a_pin_that_is_close_to_the_bench() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 61);
+    let rod = spawn(app, "rod_5", [0.0, 0.0058], 2);
+    step(app, 40);
+    let item = spawn(app, "anchor", [0.0, 0.005], 3);
+    let used = call(app, "build.use", json!({"item": item}));
+    let peg = ent(&used["entity"]);
+    assert_eq!(used["bodies"], json!([rod]), "{used}");
+    let pin_at = |app: &mut App| [f(&pin(app, peg)["pos"][0]), f(&pin(app, peg)["pos"][1])];
+    ghost_to_layer(app, 1, 3);
+    appear(app, 1, [0.0, 0.0125]);
+    call(app, "hand.grab", json!({"player": 1}));
+    step(app, 1);
+    let h = hand(app, 1);
+    assert_eq!((h["grip"]["target"].clone(), h["grip"]["pin"].clone()), (json!(rod), json!(peg)), "{h}");
+    let (at, reach) = (hand_pos(app, 1), dist(hand_pos(app, 1), pin_at(app)));
+    assert!(
+        at[1] > gravivarg::hand::HAND_RADIUS - STUCK && reach < 0.0025,
+        "above the bench, as near the pin as it fits: {at:?}, {reach} m"
+    );
+    // Dragged by the pin: the rod comes along, the pin keeps its place under the hand, and
+    // nothing ends up in anything.
+    call(app, "hand.move", json!({"player": 1, "to": [0.05, 0.1]}));
+    let (worst, longest) = watch(app, 90);
+    let (hp, pp) = (hand_pos(app, 1), pin_at(app));
+    assert!(worst < 0.001 && longest <= 1, "deepest overlap {worst} m, stuck for {longest} ticks in a row");
+    assert!((dist(hp, pp) - reach).abs() < 0.001 && dist(hp, [0.05, 0.1]) < 0.003, "hand {hp:?}, pin {pp:?}");
+    assert!(pos(app, rod)[1] > 0.08, "the rod came along: {:?}", pos(app, rod));
+    // Set down and let go: where it lies it is taken by the same pin again.
+    go(app, 1, [0.0, 0.0125], 120);
+    call(app, "hand.grab", json!({"player": 1, "on": false}));
+    step(app, 90);
+    assert!(pin_at(app)[1] < gravivarg::hand::HAND_RADIUS, "the rod lies on the bench again, its pin at {:?}", pin_at(app));
+    call(app, "hand.grab", json!({"player": 1}));
+    step(app, 1);
+    assert_eq!(hand(app, 1)["grip"]["pin"], json!(peg), "{}", hand(app, 1));
+    let (worst, longest) = watch(app, 30);
+    assert!(worst < 0.001 && longest <= 1, "held again: {worst} m, stuck for {longest} ticks in a row");
+    // In the open the hand still goes onto the pin itself.
+    let mut e = space();
+    let app = &mut e.app;
+    let gear = spawn(app, "gear_32", [0.0, 0.1], 0);
+    let item = spawn(app, "anchor", [0.02, 0.1], 1);
+    let peg = ent(&call(app, "build.use", json!({"item": item}))["entity"]);
+    ghost_to_layer(app, 1, 1);
+    appear(app, 1, [0.027, 0.104]);
+    call(app, "hand.grab", json!({}));
+    step(app, 1);
+    assert_eq!(hand(app, 1)["grip"]["target"], json!(gear));
+    let pp = [f(&pin(app, peg)["pos"][0]), f(&pin(app, peg)["pos"][1])];
+    assert!(dist(hand_pos(app, 1), pp) < 0.0005, "on the pin: {:?} against {pp:?}", hand_pos(app, 1));
+}
+
+/// Adjacent layers are 8 mm apart in depth and the camera looks at them in perspective: one
+/// spot on the screen is up to 5 mm apart in world x/y on two neighbouring layers, more the
+/// further from the middle of the board. A gear lined up on screen over a pin of the layer
+/// below was further from it than the 3 mm a lock reached, went down without locking and fell.
+#[test]
+fn a_part_lined_up_on_screen_over_a_pin_locks_onto_it() {
+    let mut widest = 0.0f32;
+    for screen in [[0.8537f32, 0.7992f32], [0.14, 0.3], [0.88, 0.25], [0.5, 0.45]] {
+        let mut e = engine(None);
+        let app = &mut e.app;
+        step(app, 61);
+        // The mouse rests on one spot of the screen: the cursor is where its ray meets the plane
+        // of the hand's layer.
+        call(app, "input.set_mouse", json!({"screen": screen}));
+        step(app, 2);
+        ghost_to_layer(app, 1, 2);
+        step(app, 2);
+        let below = cursor(app, 1);
+        ghost_to_layer(app, 1, 3);
+        step(app, 2);
+        let above = cursor(app, 1);
+        let apart = dist(below, above);
+        widest = widest.max(apart);
+        assert!(apart < gravivarg::build::LOCK_TOLERANCE - 0.0005, "screen {screen:?}: the layers are {apart} m apart on this ray");
+        let peg = world_pin(app, "anchor", below, 2);
+        let gear = spawn(app, "gear_12", above, 3);
+        let moved = call(app, "build.snap", json!({"entity": gear, "delta": -1}));
+        assert_eq!(moved["locked"], json!([peg]), "screen {screen:?}, {apart} m apart: {moved}");
+        assert!(dist(pos(app, gear), below) < 1e-5, "seated on the pin: {:?} against {below:?}", pos(app, gear));
+    }
+    assert!(widest > 0.0035, "the test covers an offset wider than the old 3 mm: {widest}");
+}
+
+/// With a lock reaching 6 mm and holes 10 mm apart, two holes of a rod can both be within
+/// reach of one pin: the nearer one goes on it.
+#[test]
+fn the_nearest_hole_goes_on_the_pin() {
+    for (pin_x, hole) in [(0.0045f32, 0.0f32), (0.0055, 0.01), (-0.0145, -0.01), (0.0241, 0.02)] {
+        let mut e = space();
+        let app = &mut e.app;
+        let peg = world_pin(app, "anchor", [pin_x, 0.1], 0);
+        let rod = spawn(app, "rod_5", [0.0, 0.1], 1);
+        let moved = call(app, "build.snap", json!({"entity": rod, "delta": -1}));
+        assert_eq!(moved["locked"], json!([peg]), "pin at {pin_x}: {moved}");
+        assert_eq!(pin(app, peg)["lock"]["socket"], json!([hole, 0.0]), "pin at {pin_x}");
+        assert!(dist(pos(app, rod), [pin_x - hole, 0.1]) < 1e-5, "pin at {pin_x}: seated at {:?}", pos(app, rod));
+    }
+    // Two holes over two pins: both lock where they are, nothing is seated.
+    let mut e = space();
+    let app = &mut e.app;
+    let (a, b) = (world_pin(app, "anchor", [-0.019, 0.1], 0), world_pin(app, "anchor", [0.021, 0.1], 0));
+    let rod = spawn(app, "rod_5", [0.0, 0.1], 1);
+    let moved = call(app, "build.snap", json!({"entity": rod, "delta": -1}));
+    assert_eq!(moved["locked"], json!([a, b]), "{moved}");
+    assert_eq!(
+        (pin(app, a)["lock"]["socket"].clone(), pin(app, b)["lock"]["socket"].clone()),
+        (json!([-0.02f32, 0.0]), json!([0.02f32, 0.0]))
+    );
+    assert_eq!(pos(app, rod), [0.0, 0.1]);
+}
