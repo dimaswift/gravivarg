@@ -143,7 +143,9 @@ the hash, then shuts down the GPU and the audio device.
 | Name | Kind | Content |
 |---|---|---|
 | `input.State` | **resource** (serialized, hashed) | `keys` (held, sorted), `pressed` / `released` this tick, `mouse {pos (world m), screen (0..1, top-left), buttons, pressed, released, wheel, inside}`, `text`, `touches [{id, pos, screen}]`, `hold` (key → ticks left for timed presses; relative, so a recorded state means the same at any tick), `viewport [w, h]` (pixels, as of this tick) |
-| `InputQueue` | runtime | Pending events in arrival order. Consecutive mouse moves coalesce (last wins) and consecutive wheel events add up. At most 4096 (`MAX_PENDING`) events wait; when full, new events are dropped and counted in `dropped`, except releases (`KeyUp`, `MouseUp`, release-all, mouse leave, touch end), which evict the oldest non-release event so a key or button is never left stuck. |
+| `input.Players` | **resource** (serialized, hashed) | `players`: player id → `{cursor [x, y] (world m), held (sorted control names), pressed / released this tick, actions [{name, value, text}] of this tick}`. What multiplayer-ready game code reads (below). |
+| `PlayerBinding` | runtime | Which player the local devices drive (`local`, default 1), the game's binder and the control / action names it declared. |
+| `InputQueue` | runtime | Pending events in arrival order. Consecutive mouse moves (and cursor moves of one player) coalesce (last wins) and consecutive wheel events add up. At most 4096 (`MAX_PENDING`) events wait; when full, new events are dropped and counted in `dropped`, except releases (`KeyUp`, `MouseUp`, release-all, mouse leave, touch end, a player's control release or leave), which evict the oldest non-release event so a key or button is never left stuck. |
 | `InputView` | runtime | `ViewMap` (screen ↔ world) plus the current viewport (window framebuffer, offscreen or `--width`/`--height` size; `Resized` events update it). The default map is `CameraView` (below); `input::set_view_map` installs another. |
 | `Recorder` | runtime | Recordings by name, the active recording and the active replay. |
 | `input.restore` | PostRestore system | Keeps the active recording / replay in step with `world.tick` after `snapshot.load`, `save.load`, `snapshot.import` or a rolled-back atomic batch (below). |
@@ -160,14 +162,20 @@ system of the tick:
    and `released` but not in `keys`.
 3. It copies the viewport into `input.State.viewport` and recomputes world positions from the
    screen positions through the view map, because the camera may have moved.
-4. It appends the state to the active recording unless it equals `advance(previous)`.
+4. It folds `input.Players` the same way: the previous tick's edges and actions are cleared,
+   the queued player changes apply in order, then the changes the game's binder derives from
+   this tick's device state (below).
+5. It appends each of the two states to the active recording unless it equals what replay
+   would reconstruct (`advance(previous)`, `players::advance(previous)`).
 
 **Recording format.** `advance(st)` is what a tick with no input looks like: `st` with its edges
 (`pressed`, `released`, mouse `pressed`/`released`, `wheel`, `text`) cleared and every `hold`
 counted down by one. A recording stores `(offset, state)` for exactly the ticks that differ from
 it, so a wheel notch or the same text on two consecutive ticks is stored twice, and a timed hold
-needs no frames until it releases. `Recording.version` is 1; recordings without it (version 0)
-stored absolute release ticks in `hold` and are converted when replayed.
+needs no frames until it releases. `player_frames` holds `(offset, players)` under the same rule
+(`players::advance` clears `pressed`, `released` and `actions`). `Recording.version` is 2;
+version 1 has no `player_frames` (players keep what they hold while it replays); recordings
+without a version (0) stored absolute release ticks in `hold` and are converted when replayed.
 
 **Restores.** Recordings and replays are runtime data, but a restore moves `world.tick`.
 `input.restore` (PostRestore) therefore rewinds an active recording to the restored tick (later
@@ -207,6 +215,44 @@ the cursor, as the active camera shows it:
 Simulation code reads only `input.State`, with helpers `held(k)`, `just_pressed(k)` and
 `axis(neg, pos)`.
 
+`PlaneView::screen_to_plane_z` / `plane_to_screen_z` do the same for the plane at height `z`
+(a depth layer drawn in front of or behind z = 0); a binder uses them to put a player's cursor
+on the plane the player works in.
+
+### Per-player input (`input.Players`, `gv_engine::players`)
+
+`input.State` is one machine's devices. A game with several players reads `input.Players`:
+for each player id a **cursor** in world metres, the named **controls** it holds (with this
+tick's press / release edges; a press and release before one tick is a tap) and this tick's
+one-shot **actions** (`{name, value, text}`, in arrival order, gone the next tick). A player
+appears with its first change and stays until it leaves. Names are `[a-z][a-z0-9_]*`, at most
+32 characters; at most 64 players, 32 held controls and 32 actions per player and tick, text
+at most 64 characters. Helpers: `Players::get(id)`, `PlayerInput::is_held / just_pressed /
+just_released / actions_named`.
+
+Two sources feed it, both at the tick boundary inside `input.apply`:
+
+- **Queued changes** (`PlayerChange::{Cursor, Down, Up, Action, Leave}`): the `input.player`
+  API (agents, tests) and `players::queue_player` (game code, a network layer feeding remote
+  players). `PlayerChange` is `Serialize`: a tick's change list is what an input-sync netcode
+  sends.
+- **The local devices**, through the game's binder (`players::set_player_binder`): a function
+  `(world, this tick's input.State, local player id) -> Vec<PlayerChange>`. It decides which
+  key is which control and where the cursor is. It runs inside `input.apply`, so its result is
+  simulation state: it must be a deterministic function of its arguments (the world still holds
+  the previous tick's `input.State` and `input.Players`, which is how a binder sees what
+  changed). Emit `Down` / `Up` on the device's press / release **edges** and a `Cursor` only
+  when the mouse is in the window and its point moved: idle or absent devices then leave a
+  player to `input.player`, so an agent can drive the local player of a windowed game.
+  `players::set_local_player` picks the player the devices drive.
+
+`players::declare_player_controls(app, controls, actions)` registers the game's names with one
+line of help each: `input.player` then refuses unknown names (with `similar` and the full
+list) and `input.state` lists them. Malformed or over-limit changes from a binder or a peer
+are skipped (and logged), so the state stays bounded.
+
+During a replay neither source runs: the recorded players are installed verbatim.
+
 Key names follow `gv_platform::Key`: `"a"`, `"space"`, `"left"`, `"left_shift"`. Aliases and
 web codes such as `KeyA` are accepted. Mouse buttons are `"left" | "right" | "middle"`, and as
 keys they are written `"mouse_left"` and so on.
@@ -214,16 +260,18 @@ keys they are written `"mouse_left"` and so on.
 ## API
 
 All of these are `host` (the platform, live input queues, recordings): Lua hooks cannot call
-them. Scripts read the input the tick sees with `world.resource {name: "input.State"}`.
+them. Scripts read the input the tick sees with `world.resource {name: "input.State"}` (or
+`"input.Players"`).
 
 | Method | Flags | Params | Notes |
 |---|---|---|---|
-| `input.state` | host | – | `{state, pending, dropped, camera, recording {name, start_tick, ticks}, replaying {name, start_tick, ticks}, saved}`; `dropped` = events the full queue dropped since start; `camera` = the entity whose view maps the mouse (null: the 10 m ortho fallback) |
+| `input.state` | host | – | `{state, players, local_player, controls [{name, help}], actions [{name, help}], pending, dropped, camera, recording {name, start_tick, ticks}, replaying {name, start_tick, ticks}, saved}`; `dropped` = events the full queue dropped since start; `camera` = the entity whose view maps the mouse (null: the 10 m ortho fallback) |
 | `input.press` | mutates, no_rollback, host | `key`, `ticks?` (1..100000) | Applied at the next tick. With `ticks`, the key releases itself after exactly N ticks. BAD_STATE when the input queue is full (step between batches). |
 | `input.release` | mutates, no_rollback, host | `key` or `all: true` | Always accepted, even when the queue is full. |
 | `input.set_mouse` | mutates, no_rollback, host | at most one of `screen [0..1]` / `world [m]`, plus `buttons?` and `wheel?` | At least one field is required. `buttons` replaces the set of held buttons as they will be once the already-queued input applies, so `{buttons:["left"]}` then `{buttons:[]}` before one tick is a click (pressed and released that tick, not held); a button held by a timed `input.press` stays held. `world` is converted through the active camera now; behind the camera / far off-screen is an error. BAD_STATE when the input queue is full. |
-| `input.record` | no_rollback, host | `action: start\|stop`, `name?` (default `last`), `include?` | `stop` saves the recording under its name and returns `{saved: {name, start_tick, ticks, frames}, recording}`. `recording` is the full object if `include` is set, else null. Recordings are runtime data: they outlive `restore` but are not part of snapshots. |
-| `input.replay` | mutates, no_rollback, host | `name` or `recording` (inline object), or `stop: true` | Starts at the next tick and returns `end_tick`. Live input is refused while a replay runs. An inline recording must have `ticks` ≤ 32768, increasing frame offsets below `ticks` and `version` ≤ 1. |
+| `input.player` | mutates, no_rollback, host | `player` (default 1), `cursor? [x, y]` (world m), `press` / `release` / `tap` (control names), `actions [{name, value?, text?}]`, `leave` | At least one change. Applied at the next tick in this order: cursor, press, release, tap (down + up: the game sees the press edge), actions, leave. `{player, queued, from_tick}`. Unknown names are refused once the game declared its vocabulary. BAD_STATE during a replay, and when the queue is full unless the call only releases or leaves. |
+| `input.record` | no_rollback, host | `action: start\|stop`, `name?` (default `last`), `include?` | `stop` saves the recording under its name and returns `{saved: {name, start_tick, ticks, frames, player_frames}, recording}`. `recording` is the full object if `include` is set, else null. Recordings are runtime data: they outlive `restore` but are not part of snapshots. |
+| `input.replay` | mutates, no_rollback, host | `name` or `recording` (inline object), or `stop: true` | Starts at the next tick and returns `end_tick`. Live input is refused while a replay runs. An inline recording must have `ticks` ≤ 32768, increasing `frames` and `player_frames` offsets below `ticks` and `version` ≤ 2. |
 | `engine.mode` | host | – | `{mode, platform, gpu, fast, ticks_target, tick, paused, timescale, loading, loading_gates, hot_reload, window, audio, page_visible, panic, args}`; `loading` = total pending over all gates, `loading_gates` = `{gate: n}` for the gates that hold; `page_visible` = false in a hidden browser tab; `panic` = `"unwind"` (panics are caught: `last_panic`, PANIC 1005) or `"abort"` (release web builds, `web-size` profile: a panic kills the instance); `args` = the command-line (or page query) arguments with the bridge token replaced by `<redacted>` (`--control-token=T`, `--control-token T` in any spelling, `token=` in a `--control` URL), so Lua, logs and agents never see it |
 | `engine.wait_ready` | control-only, deferred | `timeout_s` (default 60, (0, 3600]) | Runs the prefetchers, then replies `{ready: true, tick, paused, entities, waited_ms}` once the content is booted and every loading gate is open (at once if nothing loads); after `timeout_s`, BAD_STATE with `data.loading`. gv-mcp's `engine_launch` calls it, so a launched engine is ready to step. Failed loads (a corrupt collider, a missing script) are not "loading": they show up as errors on what uses them. |
 | `engine.quit` | control-only, no_rollback | `code` (default 0, 0..=125) | The process exits after this frame with `code`. |
@@ -257,16 +305,19 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
   states verbatim (world positions included).
   - `golden_input_record_and_replay` checks that an API-driven session gives the same hash
     when re-run from a snapshot, when replayed by name, and when replayed inline in a fresh
-    engine. Golden `GOLDEN_INPUT_HASH = fc2841a2130cc1d2`.
+    engine. Golden `GOLDEN_INPUT_HASH = 7c97ac9e11c88646`.
   - `golden_camera_follow_input_record_and_replay` does the same with the mouse mapped through a
     perspective camera that follows the entity the mouse drives (a feedback loop through the
     mapping), a touch, a timed key, a viewport change mid-session and `set_mouse {world}`; the
     named replay runs with a different viewport and still matches. Golden
-    `GOLDEN_CAMERA_INPUT_HASH = 460aa0b6df8b22e9`.
+    `GOLDEN_CAMERA_INPUT_HASH = c59aeb1a9fae8417`.
 - **Fast mode** ticks with the fixed `dt` only. The batch size and the control pump between
   batches do not change results.
-  - Golden `GOLDEN_RUN_HASH = 62eaf2e4d9f3086d` (nogpu, 300 ticks, seed 42).
-  - All three golden hashes are identical natively and under wasm/node
+  - Golden `GOLDEN_RUN_HASH = 42d8717b53136e4f` (nogpu, 300 ticks, seed 42).
+  - `golden_player_input_record_and_replay` (`tests/players.rs`): three players driven through
+    `input.player` plus the local devices through a binder, re-run from a snapshot, replayed by
+    name and inline in a fresh engine. Golden `GOLDEN_PLAYER_INPUT_HASH = 542ba1943601ad85`.
+  - All golden hashes are identical natively and under wasm/node
     (`cargo wtest -p gv_engine`).
 - **Real-time mode** turns `real_dt` into a whole number of fixed ticks through the accumulator.
   Wall time changes *when* ticks happen, never what a tick computes.
@@ -302,7 +353,7 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
     boot), and asynchronous IO; plus the `[scripts] main` mod's `on_load` at tick 0 and a
     corrupt collider that opens the gate with collider status `error`. Natively and under node.
 - **Sandbox:** `gravivarg --mode=nogpu --ticks=600 --print-hash` gives
-  `{"tick":600,"hash":"f41be5cafcf6cbb3"}` natively, under node, and in Chrome (packages
+  `{"tick":600,"hash":"558f511d71a8196d"}` natively, under node, and in Chrome (packages
   fetched over HTTP). 1200 ticks and the showcase's physical checks: physics.md "Showcase".
 
 ## Web shell (`web/`)
@@ -362,7 +413,7 @@ that cooked meshes load over HTTP and render with WebGL2. `cargo xtask web` does
 cargo xtask web                                                          # build + dist/web
 node web/smoke.mjs                                                       # windowed: start scene loaded
 node web/smoke.mjs --scene=web/smoke/parts.scene.json                    # cooked parts (screenshot)
-node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"f41be5cafcf6cbb3"'
+node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"558f511d71a8196d"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
 node web/smoke.mjs --regress                                             # DPR change, save after reload
@@ -386,7 +437,7 @@ All measurements are on an Apple Silicon Mac with debug builds.
 ## Tests
 
 ```
-cargo test  -p gv_engine     # unit (config, input folding/queue/advance, camera projection) + e2e (tests/e2e.rs, tests/input_regressions.rs) + loading (tests/loading.rs) + driver (tests/driver.rs) + layouts (tests/layouts.rs)
+cargo test  -p gv_engine     # unit (config, input folding/queue/advance, player changes, camera projection) + e2e (tests/e2e.rs, tests/input_regressions.rs, tests/players.rs) + loading (tests/loading.rs) + driver (tests/driver.rs) + layouts (tests/layouts.rs)
 cargo wtest -p gv_engine     # same under node; same golden hashes
 ```
 
@@ -404,6 +455,11 @@ The e2e tests cover:
   is converted); a restore while recording keeps the surviving timeline and a restore during a
   replay re-seeks it; `set_mouse` buttons against queued input (click before one tick); absurd
   recordings refused; a full queue keeps releases and reports `dropped`;
+- `tests/players.rs`: players are independent (cursor, holds, taps, actions, leave); the local
+  devices drive the local player through the binder and leave it alone while idle; the golden
+  three-player session; players in snapshots; a restore while recording and during a replay;
+  version 1 recordings; every `input.player` error with a hint (unknown names with `similar`);
+  cursor coalescing per player and releases through a full queue;
 - structured input errors;
 - `engine.quit` and `engine.mode`, including that `engine.quit` is control-only and refuses
   codes outside 0..=125;

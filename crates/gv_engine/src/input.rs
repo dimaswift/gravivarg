@@ -18,10 +18,15 @@
 //!   installs a custom mapping.
 //! - Timed holds (`input.press {ticks}`) count down in `input.State.hold` (ticks left), so a
 //!   recorded state means the same thing at any tick.
+//! - Per-player input ([`crate::players`], resource `input.Players`) is folded by the same
+//!   system at the same tick boundary: changes queued with `input.player`, then the local
+//!   devices through the game's binder. Multiplayer-ready game code reads it instead of
+//!   `input.State`.
 //! - Recordings store a frame for every tick whose state differs from what replay would
 //!   reconstruct for it ([`advance`]: the previous state with this tick's edges cleared and the
 //!   holds counted down). Restores (`snapshot.load`, `save.load`, …) rewind an active recording
 //!   and re-seek an active replay (`input.restore`, PostRestore).
+use crate::players::{self, PlayerBinding, PlayerChange, PlayerParams, Players};
 use crate::view;
 use gv_core::{ApiError, App, Deserialize, JsonSchema, Plugin, Resource, Serialize, Stage, World, json, spec};
 use gv_platform::{InputEvent, Key, MouseButton, TouchPhase};
@@ -133,6 +138,8 @@ pub enum PendingInput {
     Touches(Vec<(u64, [f32; 2], bool)>),
     /// Release every key, button and touch (focus lost, `input.release {all}`).
     ReleaseAll,
+    /// A change to one player's `input.Players` entry (player id, change).
+    Player(u32, PlayerChange),
 }
 
 impl PendingInput {
@@ -142,6 +149,7 @@ impl PendingInput {
         match self {
             PendingInput::KeyUp(_) | PendingInput::MouseUp(_) | PendingInput::ReleaseAll | PendingInput::Inside(false) => true,
             PendingInput::Touches(list) => list.iter().any(|t| t.2),
+            PendingInput::Player(_, c) => c.is_release(),
             _ => false,
         }
     }
@@ -156,8 +164,8 @@ pub struct InputQueue {
 }
 
 impl InputQueue {
-    /// Queue `ev`; returns false if it was dropped. Consecutive mouse moves coalesce (the last
-    /// position wins), consecutive wheel events add up. When [`MAX_PENDING`] events wait, a
+    /// Queue `ev`; returns false if it was dropped. Consecutive mouse moves (and cursor moves of
+    /// one player) coalesce (the last position wins), consecutive wheel events add up. When [`MAX_PENDING`] events wait, a
     /// release evicts the oldest event that is not a release; anything else is dropped.
     pub fn push(&mut self, ev: PendingInput) -> bool {
         match (&ev, self.events.last_mut()) {
@@ -168,6 +176,12 @@ impl InputQueue {
             (PendingInput::Wheel(d), Some(PendingInput::Wheel(w))) => {
                 w[0] += d[0];
                 w[1] += d[1];
+                return true;
+            }
+            (PendingInput::Player(id, PlayerChange::Cursor(c)), Some(PendingInput::Player(last_id, PlayerChange::Cursor(last))))
+                if id == last_id =>
+            {
+                *last = *c;
                 return true;
             }
             _ => {}
@@ -278,16 +292,18 @@ impl Default for InputView {
     }
 }
 
-/// Format of recordings made by this build: 1 = `hold` holds ticks left. 0 (field absent) =
-/// older recordings whose `hold` values are absolute release ticks; replay converts them.
-pub const RECORDING_VERSION: u32 = 1;
+/// Format of recordings made by this build: 2 = with `player_frames`. 1 = device frames only
+/// (`hold` holds ticks left). 0 (field absent) = older recordings whose `hold` values are
+/// absolute release ticks; replay converts them.
+pub const RECORDING_VERSION: u32 = 2;
 
-/// A recorded input sequence: the `input.State` of every tick that replay cannot reconstruct
-/// from the tick before ([`advance`]).
+/// A recorded input sequence: the `input.State` and `input.Players` of every tick that replay
+/// cannot reconstruct from the tick before ([`advance`], [`players::advance`]).
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Recording {
-    /// Format version (1 today; absent = 0, absolute `hold` ticks, converted on replay).
+    /// Format version (2 today; 1 = no `player_frames`; absent = 0, absolute `hold` ticks,
+    /// converted on replay).
     #[serde(default)]
     pub version: u32,
     /// Tick at which recording started (informational; replay is relative).
@@ -299,6 +315,12 @@ pub struct Recording {
     /// pressed/released, wheel, text) cleared and timed holds counted down. Offsets increase
     /// and are below `ticks`.
     pub frames: Vec<(u64, InputState)>,
+    /// (tick offset, players) for every tick whose `input.Players` differs from what replay
+    /// would reconstruct: the previous tick's players with their edges and actions cleared.
+    /// Same rules as `frames`. Empty in recordings older than version 2: players then keep
+    /// what they hold during the replay.
+    #[serde(default)]
+    pub player_frames: Vec<(u64, Players)>,
 }
 
 struct ActiveRecording {
@@ -307,6 +329,8 @@ struct ActiveRecording {
     /// What replay reconstructs for the next tick if no frame is stored for it (None: store
     /// the next tick whatever it is).
     expect: Option<InputState>,
+    /// The same for `input.Players`.
+    expect_players: Option<Players>,
 }
 
 struct ActiveReplay {
@@ -316,6 +340,8 @@ struct ActiveReplay {
     start: u64,
     /// Next frame index to look at.
     next: usize,
+    /// Next player frame index to look at.
+    next_player: usize,
 }
 
 #[derive(Default)]
@@ -505,6 +531,8 @@ pub fn apply_events(st: &mut InputState, events: Vec<PendingInput>) {
                 }
                 st.touches.sort_by_key(|t| t.id);
             }
+            // folded into input.Players by the apply system
+            PendingInput::Player(..) => {}
             PendingInput::ReleaseAll => {
                 for k in std::mem::take(&mut st.keys) {
                     insert_sorted(&mut st.released, &k);
@@ -519,28 +547,33 @@ pub fn apply_events(st: &mut InputState, events: Vec<PendingInput>) {
     }
 }
 
-/// PreTick -1000: pending input (or the replay) → `input.State`; feed the recorder.
+/// The frame a recording stores for offset `off`, if any; moves `next` past it.
+fn frame_at<T: Clone>(frames: &[(u64, T)], next: &mut usize, off: u64) -> Option<T> {
+    let mut found = None;
+    while *next < frames.len() && frames[*next].0 <= off {
+        if frames[*next].0 == off {
+            found = Some(frames[*next].1.clone());
+        }
+        *next += 1;
+    }
+    found
+}
+
+/// PreTick -1000: pending input (or the replay) → `input.State` and `input.Players`; feed the
+/// recorder.
 fn apply_system(app: &mut App) {
     let tick = app.world.tick;
     let events = std::mem::take(&mut app.world.runtime_or_default::<InputQueue>().events);
     let mut rec = app.world.take_runtime::<Recorder>().unwrap_or_default();
     let mut st = app.world.resource::<InputState>().clone();
+    let mut pl = app.world.resource::<Players>().clone();
     let mut replaying = false;
     if let Some(rp) = rec.replay.as_mut() {
         match tick.checked_sub(rp.start) {
             Some(off) if off < rp.rec.ticks => {
-                let mut installed = false;
-                while rp.next < rp.rec.frames.len() && rp.rec.frames[rp.next].0 <= off {
-                    if rp.rec.frames[rp.next].0 == off {
-                        st = rp.rec.frames[rp.next].1.clone();
-                        installed = true;
-                    }
-                    rp.next += 1;
-                }
-                if !installed {
-                    // a tick the recording did not store: replay reconstructs it like the recorder did
-                    st = advance(&st);
-                }
+                // a tick the recording did not store: replay reconstructs it like the recorder did
+                st = frame_at(&rp.rec.frames, &mut rp.next, off).unwrap_or_else(|| advance(&st));
+                pl = frame_at(&rp.rec.player_frames, &mut rp.next_player, off).unwrap_or_else(|| players::advance(&pl));
                 replaying = true;
             }
             _ => {
@@ -558,6 +591,8 @@ fn apply_system(app: &mut App) {
         rec.replay = None;
     }
     if !replaying {
+        let (changes, events): (Vec<PendingInput>, Vec<PendingInput>) =
+            events.into_iter().partition(|e| matches!(e, PendingInput::Player(..)));
         apply_events(&mut st, events);
         // world positions from the view mapping (the camera may have moved): simulation state
         // only — camera components and transforms as the previous tick left them
@@ -567,6 +602,19 @@ fn apply_system(app: &mut App) {
             for t in st.touches.iter_mut() {
                 t.pos = view.map.to_world(&app.world, t.screen, st.viewport);
             }
+        }
+        // players: queued changes in arrival order, then the local devices through the game's
+        // binder (it sees this tick's device state; the world still holds the previous tick's)
+        pl = players::advance(&pl);
+        let queued = changes.into_iter().filter_map(|e| match e {
+            PendingInput::Player(id, c) => Some((id, c)),
+            _ => None,
+        });
+        let mut skipped = players::apply_changes(&mut pl, queued);
+        let bound = players::bound_changes(&app.world, &st);
+        skipped += players::apply_changes(&mut pl, bound);
+        if skipped > 0 {
+            log::warn!(target: "input", "tick {tick}: {skipped} player input changes were malformed or over a limit and were skipped");
         }
     }
     if let Some(ar) = rec.recording.as_mut() {
@@ -578,10 +626,15 @@ fn apply_system(app: &mut App) {
                 ar.rec.frames.push((off, st.clone()));
             }
             ar.expect = Some(advance(&st));
+            if ar.expect_players.as_ref() != Some(&pl) {
+                ar.rec.player_frames.push((off, pl.clone()));
+            }
+            ar.expect_players = Some(players::advance(&pl));
             ar.rec.ticks = off + 1;
         }
     }
     *app.world.resource_mut::<InputState>() = st;
+    *app.world.resource_mut::<Players>() = pl;
     app.world.insert_runtime(rec);
 }
 
@@ -600,10 +653,12 @@ fn restore_system(app: &mut App) {
                 ar.rec.start_tick = tick;
                 ar.rec.ticks = 0;
                 ar.rec.frames.clear();
+                ar.rec.player_frames.clear();
             }
             Some(off) if off < ar.rec.ticks => {
                 let before = ar.rec.frames.len();
                 ar.rec.frames.retain(|f| f.0 < off);
+                ar.rec.player_frames.retain(|f| f.0 < off);
                 ar.rec.ticks = off;
                 log::info!(target: "input", "recording '{}' rewound to tick {tick} (offset {off}) by a restore; {} later frames dropped", ar.name, before - ar.rec.frames.len());
             }
@@ -613,11 +668,13 @@ fn restore_system(app: &mut App) {
             Some(_) => {}
         }
         ar.expect = None;
+        ar.expect_players = None;
     }
     if let Some(rp) = rec.replay.as_mut() {
         match tick.checked_sub(rp.start) {
             Some(off) if off < rp.rec.ticks => {
                 rp.next = rp.rec.frames.partition_point(|f| f.0 < off);
+                rp.next_player = rp.rec.player_frames.partition_point(|f| f.0 < off);
                 log::info!(target: "input", "replay '{}' continues at offset {off} after a restore to tick {tick}", rp.name);
             }
             _ => {
@@ -763,14 +820,21 @@ fn buttons_after_queue(st: &InputState, queued: &[PendingInput]) -> Vec<(MouseBu
 fn register_api(app: &mut App) {
     app.api.add(
         "input.state",
-        spec("input", "Current input.State (keys, mouse, touches) plus recording/replay status").host(),
+        spec("input", "Current input.State (keys, mouse, touches), per-player input and controls, recording/replay status").host(),
         |app, _: NoParams| {
             let st = app.world.resource::<InputState>().clone();
             let rec = app.world.runtime::<Recorder>();
             let (pending, dropped) = app.world.runtime::<InputQueue>().map_or((0, 0), |q| (q.events.len(), q.dropped));
             let camera = view::active_camera_view(&app.world).map(|(e, _)| e);
+            let pl = app.world.resource::<Players>().clone();
+            let binding = app.world.runtime::<PlayerBinding>();
+            let help = |list: &[(String, String)]| list.iter().map(|(n, h)| json!({"name": n, "help": h})).collect::<Vec<_>>();
             Ok(json!({
                 "state": st,
+                "players": pl.players,
+                "local_player": binding.as_ref().map_or(1, |b| b.local),
+                "controls": binding.as_ref().map(|b| help(&b.controls)).unwrap_or_default(),
+                "actions": binding.as_ref().map(|b| help(&b.actions)).unwrap_or_default(),
                 "pending": pending,
                 "dropped": dropped,
                 "camera": camera,
@@ -915,8 +979,28 @@ fn register_api(app: &mut App) {
         },
     );
     app.api.add(
+        "input.player",
+        spec("input", "Per-player input at the next tick: cursor (world), controls to press/release/tap, one-shot actions")
+            .host()
+            .mutates()
+            .no_rollback()
+            .example(json!({"player": 1, "cursor": [0.05, 0.1], "press": ["grab"]})),
+        |app, p: PlayerParams| {
+            not_while_replaying(app)?;
+            let changes = players::changes_of(app, &p)?;
+            if changes.iter().any(|c| !c.is_release()) {
+                queue_has_room(app, changes.len())?;
+            }
+            let n = changes.len();
+            for c in changes {
+                queue(app, PendingInput::Player(p.player, c));
+            }
+            Ok(json!({"player": p.player, "queued": n, "from_tick": app.world.tick}))
+        },
+    );
+    app.api.add(
         "input.record",
-        spec("input", "Start/stop recording per-tick input states (replay with input.replay)")
+        spec("input", "Start/stop recording per-tick input (devices and players); replay with input.replay")
             .no_rollback()
             .host()
             .example(json!({"action": "start", "name": "jump"})),
@@ -930,15 +1014,15 @@ fn register_api(app: &mut App) {
                         return Err(ApiError::bad_state(format!("already recording '{}'", a.name))
                             .hint("input.record {\"action\": \"stop\"} first"));
                     }
-                    let r = Recording { version: RECORDING_VERSION, start_tick: tick, ticks: 0, frames: Vec::new() };
-                    rec.recording = Some(ActiveRecording { name: name.clone(), rec: r, expect: None });
+                    let r = Recording { version: RECORDING_VERSION, start_tick: tick, ticks: 0, frames: Vec::new(), player_frames: Vec::new() };
+                    rec.recording = Some(ActiveRecording { name: name.clone(), rec: r, expect: None, expect_players: None });
                     Ok(json!({"recording": name, "start_tick": tick}))
                 }
                 "stop" => {
                     let Some(ActiveRecording { name: n, rec: r, .. }) = rec.recording.take() else {
                         return Err(ApiError::bad_state("not recording").hint("input.record {\"action\": \"start\"} first"));
                     };
-                    let summary = json!({"name": n, "start_tick": r.start_tick, "ticks": r.ticks, "frames": r.frames.len()});
+                    let summary = json!({"name": n, "start_tick": r.start_tick, "ticks": r.ticks, "frames": r.frames.len(), "player_frames": r.player_frames.len()});
                     let include = p.include.then(|| serde_json::to_value(&r).unwrap_or(Value::Null));
                     rec.saved.insert(n, r);
                     Ok(json!({"saved": summary, "recording": include}))
@@ -989,8 +1073,9 @@ fn register_api(app: &mut App) {
                 return Err(ApiError::invalid(format!("recording ticks = {} exceeds the maximum of {MAX_RECORDING_TICKS}", r.ticks))
                     .hint("use a recording produced by input.record (at most 32768 ticks)"));
             }
-            if r.frames.windows(2).any(|w| w[0].0 >= w[1].0) || r.frames.last().is_some_and(|f| f.0 >= r.ticks) {
-                return Err(ApiError::invalid("recording frames must have increasing offsets below ticks")
+            let in_order = |offs: Vec<u64>| offs.windows(2).all(|w| w[0] < w[1]) && offs.last().is_none_or(|o| *o < r.ticks);
+            if !in_order(r.frames.iter().map(|f| f.0).collect()) || !in_order(r.player_frames.iter().map(|f| f.0).collect()) {
+                return Err(ApiError::invalid("recording frames and player_frames must have increasing offsets below ticks")
                     .hint("use a recording produced by input.record, unedited"));
             }
             if r.version > RECORDING_VERSION {
@@ -1012,7 +1097,7 @@ fn register_api(app: &mut App) {
                 r.version = RECORDING_VERSION;
             }
             let summary = json!({"replaying": name, "start_tick": tick, "ticks": r.ticks, "end_tick": tick.saturating_add(r.ticks)});
-            rec.replay = Some(ActiveReplay { name, rec: r, start: tick, next: 0 });
+            rec.replay = Some(ActiveReplay { name, rec: r, start: tick, next: 0, next_player: 0 });
             drop(rec);
             app.world.runtime_or_default::<InputQueue>().events.clear();
             Ok(summary)
@@ -1032,7 +1117,11 @@ impl Plugin for InputPlugin {
         app.world.register_resource::<InputState>(
             "Input this tick: keys held/pressed/released (sorted names), mouse (world pos, screen 0..1, buttons, wheel), text, touches, timed holds. Written only by input.apply (PreTick -1000).",
         );
+        app.world.register_resource::<Players>(
+            "Per-player input this tick, by player id: cursor (world m), controls held/pressed/released (sorted names), one-shot actions. Fed by input.player and by the local devices through the game's binder; written only by input.apply (PreTick -1000).",
+        );
         app.world.insert_runtime(InputQueue::default());
+        app.world.insert_runtime(PlayerBinding::default());
         app.world.insert_runtime(InputView::default());
         app.world.insert_runtime(Recorder::default());
         app.add_system(Stage::PreTick, "input.apply", -1000, apply_system);

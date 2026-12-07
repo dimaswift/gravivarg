@@ -131,6 +131,12 @@ impl PlaneView {
     /// plane in front of the eye (cursor above the horizon) is cut off at `far` metres and
     /// dropped onto the plane; an ortho ray parallel to the plane uses the target's depth.
     pub fn screen_to_plane(&self, screen: [f32; 2], aspect: f32) -> [f32; 2] {
+        self.screen_to_plane_z(screen, aspect, 0.0)
+    }
+
+    /// Like [`Self::screen_to_plane`] for the plane at height `z` (a depth layer drawn in front
+    /// of or behind z = 0): the point of that plane under the screen position.
+    pub fn screen_to_plane_z(&self, screen: [f32; 2], aspect: f32, z: f32) -> [f32; 2] {
         let b = self.basis();
         let (hw, hh) = self.half_extents(aspect);
         let nx = screen[0] * 2.0 - 1.0;
@@ -142,7 +148,7 @@ impl PlaneView {
             }
             Lens::Ortho { .. } => (add(add(b.eye, scale(b.right, nx * hw)), scale(b.up, ny * hh)), scale(b.back, -1.0)),
         };
-        let t = if dir[2].abs() > 1e-9 { -origin[2] / dir[2] } else { f32::NAN };
+        let t = if dir[2].abs() > 1e-9 { (z - origin[2]) / dir[2] } else { f32::NAN };
         let t = match self.lens {
             Lens::Perspective { .. } if !(t.is_finite() && t > 0.0) => {
                 if self.far.is_finite() && self.far > 0.0 {
@@ -160,9 +166,14 @@ impl PlaneView {
     /// Where plane point `pos` (z = 0) appears: normalized screen position (0..1 inside the
     /// view, origin top-left), or None if it is behind a perspective eye.
     pub fn plane_to_screen(&self, pos: [f32; 2], aspect: f32) -> Option<[f32; 2]> {
+        self.plane_to_screen_z(pos, aspect, 0.0)
+    }
+
+    /// Like [`Self::plane_to_screen`] for a point of the plane at height `z`.
+    pub fn plane_to_screen_z(&self, pos: [f32; 2], aspect: f32, z: f32) -> Option<[f32; 2]> {
         let b = self.basis();
         let (hw, hh) = self.half_extents(aspect);
-        let v = sub([pos[0], pos[1], 0.0], b.eye);
+        let v = sub([pos[0], pos[1], z], b.eye);
         let (x, y, depth) = (dot(v, b.right), dot(v, b.up), -dot(v, b.back));
         let (nx, ny) = match self.lens {
             Lens::Perspective { .. } => {
@@ -270,6 +281,42 @@ mod tests {
                 assert!(close(s, [px.x / w, px.y / h], 1e-4), "{c:?}: {p:?} renderer {px:?} vs {s:?}");
             }
         }
+    }
+
+    /// Planes in front of and behind z = 0 (depth layers): round trip, agreement with the
+    /// renderer, and z = 0 is exactly the plain mapping.
+    #[test]
+    fn other_depth_planes_round_trip_and_match_the_renderer() {
+        for (c, follow) in cameras() {
+            let v = PlaneView::from_camera(&c, follow);
+            let projection = match v.lens {
+                Lens::Perspective { fov_y } => Projection::Perspective { fov_y },
+                Lens::Ortho { height } => Projection::Ortho { height },
+            };
+            let frame =
+                CameraFrame { eye: v.eye.into(), target: v.target.into(), projection, near: c.near, far: c.far, ..CameraFrame::default() };
+            let (w, h) = (1600.0, 900.0);
+            for z in [-0.4, -0.016, 0.008, 0.3] {
+                for s in [[0.5, 0.5], [0.1, 0.2], [0.8, 0.9]] {
+                    let p = v.screen_to_plane_z(s, w / h, z);
+                    let back = v.plane_to_screen_z(p, w / h, z).unwrap();
+                    assert!(close(back, s, 1e-4), "{c:?} z {z}: {s:?} → {p:?} → {back:?}");
+                    let (px, _) = frame.project([p[0], p[1], z].into(), w, h).unwrap();
+                    assert!(close(s, [px.x / w, px.y / h], 1e-4), "{c:?} z {z}: renderer {px:?} vs {s:?}");
+                }
+            }
+            for s in [[0.5, 0.5], [0.0, 1.0], [0.3, 0.7]] {
+                assert_eq!(v.screen_to_plane_z(s, 1.5, 0.0), v.screen_to_plane(s, 1.5));
+                let p = v.screen_to_plane(s, 1.5);
+                assert_eq!(v.plane_to_screen_z(p, 1.5, 0.0), v.plane_to_screen(p, 1.5));
+            }
+        }
+        // a perspective camera straight above the origin: a nearer plane is hit closer to the axis
+        let c = cam(Projection::Perspective { fov_y: 0.6 }, [0.0, 0.0, 1.0], [0.0; 3], 1.0);
+        let v = PlaneView::from_camera(&c, None);
+        let far = v.screen_to_plane_z([1.0, 0.5], 1.0, 0.0)[0];
+        let near = v.screen_to_plane_z([1.0, 0.5], 1.0, 0.5)[0];
+        assert!((near - far * 0.5).abs() < 1e-5, "{near} vs {far}");
     }
 
     #[test]

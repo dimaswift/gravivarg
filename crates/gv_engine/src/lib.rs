@@ -21,11 +21,13 @@ pub mod config;
 mod debug_overlay;
 pub mod engine;
 pub mod input;
+pub mod players;
 pub mod view;
 
 pub use config::{AudioMode, ConfigError, EngineConfig, RunMode, usage};
 pub use engine::{Engine, EngineCtl, EnginePlugin, Step, exit, run};
 pub use input::{InputPlugin, InputState};
+pub use players::{PlayerAction, PlayerChange, PlayerInput, Players};
 
 use gv_core::App;
 

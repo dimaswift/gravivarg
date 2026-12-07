@@ -64,7 +64,7 @@ fn timed_hold_replayed_at_another_tick_releases_on_time() {
     call(app, "input.press", json!({"key": "right", "ticks": 30}));
     app.step(10); // stop while the hold is still running
     let rec = call(app, "input.record", json!({"action": "stop", "include": true}))["recording"].clone();
-    assert_eq!(rec["version"], 1);
+    assert_eq!(rec["version"], 2, "recordings carry player frames since version 2");
     let live_release = (0..40).find(|_| {
         app.tick();
         !state(app).held("right")

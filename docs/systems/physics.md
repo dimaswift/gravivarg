@@ -443,8 +443,8 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 
 | command | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
-| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `f41be5cafcf6cbb3` | `c60957a412e8c675` |
-| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `f41be5cafcf6cbb3` | `c60957a412e8c675` |
+| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `558f511d71a8196d` | `55a6410fa2b081d7` |
+| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `558f511d71a8196d` | `55a6410fa2b081d7` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change. They
 are recorded here, not asserted by a test; the engine e2e goldens use no packages.
