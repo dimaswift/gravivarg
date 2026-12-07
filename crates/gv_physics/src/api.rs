@@ -9,8 +9,9 @@
 //!   ECS → rapier sync, so they also work on entities spawned earlier in the same tick / control
 //!   batch.
 use crate::{
-    components::{BodyKind, Collider, Joint, JointKind, MotorModel, RigidBody, Shape, Velocity, check},
+    components::{BodyKind, Collider, DepthLayer, Joint, JointKind, MotorModel, RigidBody, Shape, Velocity, check},
     debug::{self, Outline},
+    layers,
     settings::Settings,
     shapes::{unit_dir, v2},
     state::{BodyEntry, ColState, PhysicsRuntime, PhysicsState},
@@ -134,6 +135,8 @@ struct Filter<'a> {
     mask: Option<u32>,
     exclude: &'a [Entity],
     sensors: bool,
+    /// Only colliders a body on this depth layer could touch: that layer and those on every layer.
+    depth: Option<i32>,
 }
 
 impl Filter<'_> {
@@ -141,6 +144,7 @@ impl Filter<'_> {
         co.is_enabled()
             && (self.sensors || !co.is_sensor())
             && self.mask.is_none_or(|m| co.collision_groups().memberships.bits() & m != 0)
+            && self.depth.is_none_or(|l| layers::layers_meet(Some(l), layers::layer_of(co.user_data)))
             && !self.exclude.contains(&e)
     }
 }
@@ -197,8 +201,8 @@ fn asset_build_info(world: &World, e: Entity, entry: &BodyEntry) -> Option<serde
 
 fn check_mask(method: &str, mask: Option<u32>) -> Result<(), ApiError> {
     if mask == Some(0) {
-        return Err(ApiError::invalid(format!("{method}: mask 0 matches no layer"))
-            .hint("omit mask to test all layers, or give the layer bits to hit (e.g. 1 = layer 0)"));
+        return Err(ApiError::invalid(format!("{method}: mask 0 matches no category"))
+            .hint("omit mask to test every category, or give the physics.Collider `layer` bits to hit (e.g. 1 = bit 0); for depth layers use depth_layer"));
     }
     Ok(())
 }
@@ -218,9 +222,13 @@ pub struct RaycastParams {
     /// Maximum distance along the ray in metres (default 1000).
     #[serde(default = "default_max_dist", deserialize_with = "check::positive")]
     pub max_dist: f32,
-    /// Only hit colliders whose `layer` bits intersect this mask (default: every layer).
+    /// Only hit colliders whose category (`layer`) bits intersect this mask (default: all).
     #[serde(default)]
     pub mask: Option<u32>,
+    /// Only colliders a body on this depth layer (physics.DepthLayer index) could touch: the ones
+    /// on that layer and the ones on every layer (default: all depth layers).
+    #[serde(default)]
+    pub depth_layer: Option<i32>,
     /// Entities to ignore (e.g. the shooter itself).
     #[serde(default)]
     pub exclude: Vec<Entity>,
@@ -243,9 +251,13 @@ pub struct QueryPointParams {
     /// World point [x, y] metres.
     #[serde(deserialize_with = "check::vec2")]
     pub point: [f32; 2],
-    /// Only colliders whose `layer` bits intersect this mask (default: every layer).
+    /// Only colliders whose category (`layer`) bits intersect this mask (default: all).
     #[serde(default)]
     pub mask: Option<u32>,
+    /// Only colliders a body on this depth layer (physics.DepthLayer index) could touch: the ones
+    /// on that layer and the ones on every layer (default: all depth layers).
+    #[serde(default)]
+    pub depth_layer: Option<i32>,
     /// Entities to ignore.
     #[serde(default)]
     pub exclude: Vec<Entity>,
@@ -264,9 +276,13 @@ pub struct QueryAabbParams {
     /// Upper-right world corner [x, y] (each component >= min's).
     #[serde(deserialize_with = "check::vec2")]
     pub max: [f32; 2],
-    /// Only colliders whose `layer` bits intersect this mask (default: every layer).
+    /// Only colliders whose category (`layer`) bits intersect this mask (default: all).
     #[serde(default)]
     pub mask: Option<u32>,
+    /// Only colliders a body on this depth layer (physics.DepthLayer index) could touch: the ones
+    /// on that layer and the ones on every layer (default: all depth layers).
+    #[serde(default)]
+    pub depth_layer: Option<i32>,
     /// Entities to ignore.
     #[serde(default)]
     pub exclude: Vec<Entity>,
@@ -276,6 +292,59 @@ pub struct QueryAabbParams {
     /// true (default): exact shape-vs-box overlap. false: bounding boxes only (faster, conservative).
     #[serde(default = "yes")]
     pub exact: bool,
+}
+
+/// physics.query_circle params.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryCircleParams {
+    /// Circle centre, world [x, y] metres.
+    #[serde(deserialize_with = "check::vec2")]
+    pub center: [f32; 2],
+    /// Circle radius in metres (0 = a point).
+    #[serde(deserialize_with = "check::non_negative")]
+    pub radius: f32,
+    /// Only colliders whose category (`layer`) bits intersect this mask (default: all).
+    #[serde(default)]
+    pub mask: Option<u32>,
+    /// Only colliders a body on this depth layer (physics.DepthLayer index) could touch: the ones
+    /// on that layer and the ones on every layer (default: all depth layers).
+    #[serde(default)]
+    pub depth_layer: Option<i32>,
+    /// With depth_layer: leave out colliders that are on every layer (default false).
+    #[serde(default)]
+    pub layered_only: bool,
+    /// Entities to ignore.
+    #[serde(default)]
+    pub exclude: Vec<Entity>,
+    /// Include sensor colliders (default true).
+    #[serde(default = "yes")]
+    pub include_sensors: bool,
+}
+
+/// physics.snap_layer params.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SnapLayerParams {
+    /// Entity with a physics body.
+    pub entity: Entity,
+    /// Depth layer to move to. Give `to` or `delta`.
+    #[serde(default)]
+    pub to: Option<i32>,
+    /// Layers to move from the current one (1 = the next layer, -1 = the previous one).
+    #[serde(default)]
+    pub delta: Option<i32>,
+    /// Move even when a body on the target layer overlaps this one (default false); the solver
+    /// then pushes them apart.
+    #[serde(default)]
+    pub force: bool,
+    /// Overlap in metres that still counts as free (default: twice the solver's allowed
+    /// penetration, so touching bodies never block).
+    #[serde(default, deserialize_with = "check::opt_non_negative")]
+    pub tolerance: Option<f32>,
+    /// Only test whether the move is possible; change nothing (default false).
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// physics.apply_impulse params.
@@ -462,6 +531,45 @@ struct RaycastResult {
 struct QueryHit {
     entity: Entity,
     sensor: bool,
+    /// The collider's depth layer (absent: on every layer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    depth_layer: Option<i32>,
+}
+
+impl QueryHit {
+    fn of(e: Entity, co: &rp::Collider) -> Self {
+        QueryHit { entity: e, sensor: co.is_sensor(), depth_layer: layers::layer_of(co.user_data) }
+    }
+}
+
+#[derive(Serialize)]
+struct CircleHitInfo {
+    entity: Entity,
+    /// Distance from the centre to the collider in metres (0 = the centre is inside it).
+    distance: f32,
+    sensor: bool,
+    /// The collider's depth layer (absent: on every layer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    depth_layer: Option<i32>,
+}
+
+#[derive(Serialize)]
+struct CircleResult {
+    /// Nearest first (ties by entity).
+    hits: Vec<CircleHitInfo>,
+    count: usize,
+}
+
+#[derive(Serialize)]
+struct SnapLayerResult {
+    entity: Entity,
+    /// Depth layer before the call (null: the body was on every layer).
+    from: Option<i32>,
+    to: i32,
+    /// The body is on `to` now (false: blocked, or dry_run).
+    moved: bool,
+    /// Bodies on `to` that overlap this one (empty = the layer is free there).
+    blocked_by: Vec<Entity>,
 }
 
 #[derive(Serialize)]
@@ -496,7 +604,7 @@ fn raycast(app: &mut App, p: RaycastParams) -> Result<RaycastResult, ApiError> {
     let ray = rp::Ray::new(v2(p.origin), dir);
     sync_if_in_tick(app);
     let st = app.world.resource::<PhysicsState>();
-    let f = Filter { mask: p.mask, exclude: &p.exclude, sensors: p.include_sensors };
+    let f = Filter { mask: p.mask, exclude: &p.exclude, sensors: p.include_sensors, depth: p.depth_layer };
     let mut hits: Vec<RayHit> = Vec::new();
     let mut best: Option<RayHit> = None;
     for (e, co, pose) in colliders(&st, &f) {
@@ -523,12 +631,10 @@ fn query_point(app: &mut App, p: QueryPointParams) -> Result<QueryResult, ApiErr
     check_mask("physics.query_point", p.mask)?;
     sync_if_in_tick(app);
     let st = app.world.resource::<PhysicsState>();
-    let f = Filter { mask: p.mask, exclude: &p.exclude, sensors: p.include_sensors };
+    let f = Filter { mask: p.mask, exclude: &p.exclude, sensors: p.include_sensors, depth: p.depth_layer };
     let pt = v2(p.point);
-    let hits: Vec<QueryHit> = colliders(&st, &f)
-        .filter(|(_, co, pose)| co.shape().contains_point(pose, pt))
-        .map(|(e, co, _)| QueryHit { entity: e, sensor: co.is_sensor() })
-        .collect();
+    let hits: Vec<QueryHit> =
+        colliders(&st, &f).filter(|(_, co, pose)| co.shape().contains_point(pose, pt)).map(|(e, co, _)| QueryHit::of(e, co)).collect();
     Ok(QueryResult { count: hits.len(), hits })
 }
 
@@ -540,7 +646,7 @@ fn query_aabb(app: &mut App, p: QueryAabbParams) -> Result<QueryResult, ApiError
     }
     sync_if_in_tick(app);
     let st = app.world.resource::<PhysicsState>();
-    let f = Filter { mask: p.mask, exclude: &p.exclude, sensors: p.include_sensors };
+    let f = Filter { mask: p.mask, exclude: &p.exclude, sensors: p.include_sensors, depth: p.depth_layer };
     let qbox = rp::Aabb::new(v2(p.min), v2(p.max));
     let half = (qbox.maxs - qbox.mins) * 0.5;
     let qshape = rp::Cuboid::new(half);
@@ -556,9 +662,72 @@ fn query_aabb(app: &mut App, p: QueryAabbParams) -> Result<QueryResult, ApiError
             // Unsupported shape pairs fall back to the (already passed) bounding-box test.
             rapier2d::parry::query::intersection_test(&qpose, &qshape, pose, co.shape()).map(|r| r.intersecting).unwrap_or(true)
         })
-        .map(|(e, co, _)| QueryHit { entity: e, sensor: co.is_sensor() })
+        .map(|(e, co, _)| QueryHit::of(e, co))
         .collect();
     Ok(QueryResult { count: hits.len(), hits })
+}
+
+fn query_circle(app: &mut App, p: QueryCircleParams) -> Result<CircleResult, ApiError> {
+    check_mask("physics.query_circle", p.mask)?;
+    if p.layered_only && p.depth_layer.is_none() {
+        return Err(ApiError::invalid("physics.query_circle: layered_only needs depth_layer").hint(
+            "give the depth layer to look at, e.g. {\"center\": [0, 1], \"radius\": 0.1, \"depth_layer\": 0, \"layered_only\": true}",
+        ));
+    }
+    sync_if_in_tick(app);
+    let st = app.world.resource::<PhysicsState>();
+    let q = layers::CircleQuery {
+        layer: p.depth_layer,
+        layered_only: p.layered_only,
+        mask: p.mask,
+        exclude: &p.exclude,
+        sensors: p.include_sensors,
+    };
+    let mut hits = layers::circle_hits(&st, p.center, p.radius, &q);
+    hits.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.entity.cmp(&b.entity)));
+    let hits: Vec<CircleHitInfo> = hits
+        .into_iter()
+        .map(|h| CircleHitInfo { entity: h.entity, distance: h.distance, sensor: h.sensor, depth_layer: h.layer })
+        .collect();
+    Ok(CircleResult { count: hits.len(), hits })
+}
+
+fn snap_layer(app: &mut App, p: SnapLayerParams) -> Result<SnapLayerResult, ApiError> {
+    const EXAMPLE: &str =
+        "e.g. {\"entity\": \"3v0\", \"delta\": 1} moves it one layer up, {\"entity\": \"3v0\", \"to\": 0} puts it on layer 0";
+    if p.to.is_some() == p.delta.is_some() {
+        return Err(ApiError::invalid("physics.snap_layer: give exactly one of `to` and `delta`").hint(EXAMPLE));
+    }
+    synced_body(app, p.entity)?;
+    let from = app.world.get::<DepthLayer>(p.entity).map(|l| l.index);
+    let to = match (p.to, p.delta, from) {
+        (Some(to), _, _) => to,
+        (None, Some(d), Some(f)) => f.checked_add(d).ok_or_else(|| {
+            ApiError::invalid(format!("physics.snap_layer: layer {f} + delta {d} is out of range")).hint("depth layers are 32-bit integers")
+        })?,
+        _ => {
+            return Err(ApiError::bad_state(format!(
+                "physics.snap_layer: entity {} has no physics.DepthLayer (it is on every layer), so `delta` has nothing to start from",
+                p.entity
+            ))
+            .hint("give the layer with `to`, e.g. {\"to\": 0}"));
+        }
+    };
+    if from == Some(to) {
+        return Ok(SnapLayerResult { entity: p.entity, from, to, moved: false, blocked_by: Vec::new() });
+    }
+    let blocked_by = {
+        let st = app.world.resource::<PhysicsState>();
+        let tolerance = p.tolerance.unwrap_or_else(|| layers::default_tolerance(&st));
+        layers::blockers(&st, p.entity, to, tolerance)
+    };
+    let moved = !p.dry_run && (p.force || blocked_by.is_empty());
+    if moved {
+        app.world.insert(p.entity, DepthLayer { index: to });
+        // Applied now, so queries later in this tick or batch already see the body on `to`.
+        sync::sync_world(&mut app.world);
+    }
+    Ok(SnapLayerResult { entity: p.entity, from, to, moved, blocked_by })
 }
 
 fn apply_impulse(app: &mut App, p: ApplyImpulseParams) -> Result<serde_json::Value, ApiError> {
@@ -918,6 +1087,7 @@ fn body(app: &mut App, p: BodyParams) -> Result<serde_json::Value, ApiError> {
         "ccd": rb.ccd,
         "can_sleep": rb.can_sleep,
         "lock_rotation": rb.lock_rotation,
+        "depth_layer": entry.layer,
         "collider": col,
         "mass_props": entry.mass,
         "joints": joints,
@@ -1016,7 +1186,7 @@ fn debug_shapes(app: &mut App, p: DebugShapesParams) -> Result<serde_json::Value
     }
     sync_if_in_tick(app);
     let st = app.world.resource::<PhysicsState>();
-    let f = Filter { mask: None, exclude: &[], sensors: true };
+    let f = Filter { mask: None, exclude: &[], sensors: true, depth: None };
     let mut shapes = Vec::new();
     let mut truncated = false;
     for (e, co, pose) in colliders(&st, &f) {
@@ -1087,6 +1257,19 @@ pub(crate) fn register(app: &mut App) {
         "physics.query_aabb",
         spec("physics", "Entities whose collider overlaps a world box").example(json!({"min": [-2.0, 0.0], "max": [2.0, 3.0]})),
         query_aabb,
+    );
+    api.add(
+        "physics.query_circle",
+        spec("physics", "Colliders within a radius of a point, nearest first, with distance and depth layer")
+            .example(json!({"center": [0.0, 1.0], "radius": 0.05, "depth_layer": 0})),
+        query_circle,
+    );
+    api.add(
+        "physics.snap_layer",
+        spec("physics", "Move a body to another depth layer (to | delta) if nothing overlaps it there; reports what blocks it")
+            .mutates()
+            .example(json!({"entity": "3v0", "delta": 1})),
+        snap_layer,
     );
     api.add(
         "physics.apply_impulse",

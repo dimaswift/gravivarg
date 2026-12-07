@@ -4,7 +4,9 @@
 //! resource (docs/systems/physics.md has the full reference):
 //!
 //! - Components (by NAME): `physics.RigidBody`, `physics.Velocity`, `physics.Collider`,
-//!   `physics.MassProps`, `physics.Joint` (on its own entity). See [`components`].
+//!   `physics.MassProps`, `physics.Joint` (on its own entity), `physics.DepthLayer` (the plane of
+//!   interaction: bodies touch only within a layer, joints connect across). See [`components`]
+//!   and [`layers`].
 //! - Resource `physics.World` (opaque, INSPECT=false): rapier sets + pipeline state + entity maps,
 //!   serialized with snapshots (postcard), so restore → continuation is byte-exact.
 //! - Resource `physics.Settings` ([`Settings`]): rapier integration parameters (`length_unit`,
@@ -14,12 +16,12 @@
 //!   writes), `physics.step` (Tick 500, `core.Time.dt`, contact/sensor `core::Signal`s to both
 //!   entities), `physics.writeback` (Tick 510, `core.Transform2D` + `physics.Velocity`),
 //!   `physics.post_restore` (PostRestore); the "physics" prefetcher requests collider assets.
-//! - API (`physics.*`): raycast, query_point, query_aabb, apply_impulse, set_velocity,
-//!   set_gravity, settings, joint_motor, joint, contacts, body, stats, debug_shapes.
+//! - API (`physics.*`): raycast, query_point, query_aabb, query_circle, snap_layer, apply_impulse,
+//!   set_velocity, set_gravity, settings, joint_motor, joint, contacts, body, stats, debug_shapes.
 //!
 //! CONTRACT: [`PhysicsPlugin`]; component NAMEs `physics.RigidBody`, `physics.Velocity`,
-//! `physics.Collider`, `physics.MassProps`, `physics.Joint`; resources `physics.World`,
-//! `physics.Settings`.
+//! `physics.Collider`, `physics.MassProps`, `physics.Joint`, `physics.DepthLayer`; resources
+//! `physics.World`, `physics.Settings`.
 //!
 //! Determinism: every iteration is over sorted entity lists / BTreeMaps; rapier is built with
 //! `enhanced-determinism` (libm math, no SIMD/parallelism); events are sorted canonically; the
@@ -27,13 +29,15 @@
 pub mod api;
 pub mod components;
 mod debug;
+pub mod layers;
 pub mod settings;
 mod shapes;
 pub mod state;
 mod sync;
 
 pub use components::{
-    BodyKind, Collider, DEFAULT_MOTOR_DAMPING, Joint, JointKind, MassMode, MassProps, Motor, MotorModel, RigidBody, Shape, Velocity,
+    BodyKind, Collider, DEFAULT_MOTOR_DAMPING, DepthLayer, Joint, JointKind, MassMode, MassProps, Motor, MotorModel, RigidBody, Shape,
+    Velocity,
 };
 pub use settings::Settings;
 pub use state::{PhysicsRuntime, PhysicsState, STATE_FORMAT};

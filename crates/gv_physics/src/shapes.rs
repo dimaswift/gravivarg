@@ -162,7 +162,13 @@ pub(crate) fn collider_pose(c: &Collider) -> Pose {
 }
 
 /// A complete rapier collider for a component value and a built shape.
-pub(crate) fn collider_builder(c: &Collider, shape: SharedShape, mass: Option<&MassProps>, entity_bits: u64) -> ColliderBuilder {
+pub(crate) fn collider_builder(
+    c: &Collider,
+    shape: SharedShape,
+    mass: Option<&MassProps>,
+    entity_bits: u64,
+    layer: Option<i32>,
+) -> ColliderBuilder {
     ColliderBuilder::new(shape)
         .position(collider_pose(c))
         .density(effective_density(c, mass))
@@ -172,7 +178,8 @@ pub(crate) fn collider_builder(c: &Collider, shape: SharedShape, mass: Option<&M
         .collision_groups(groups(c))
         .active_events(if c.signals { ActiveEvents::COLLISION_EVENTS } else { ActiveEvents::empty() })
         .active_collision_types(collision_types(c))
-        .user_data(entity_bits as u128)
+        .active_hooks(crate::layers::hooks_for(layer))
+        .user_data(crate::layers::user_data(entity_bits, layer))
 }
 
 /// Apply every material/placement field of `c` to an existing rapier collider (shape untouched).

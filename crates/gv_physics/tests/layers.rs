@@ -1,0 +1,694 @@
+//! Depth layers (`physics.DepthLayer`): bodies touch only within a layer, bodies without the
+//! component are on every layer, joints connect across layers, and `physics.snap_layer` moves a
+//! body between layers unless something blocks it there. Native and `cargo wtest -p gv_physics`.
+mod common;
+use common::*;
+use gv_core::{ApiError, App, Entity, Value, codes, json};
+
+/// Fixed slab on every layer, top surface at y = 0.
+fn ground(app: &mut App) -> Entity {
+    spawn(
+        app,
+        "ground",
+        json!({"core.Transform2D": {"pos": [0.0, -0.5]}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [50.0, 0.5]}}}}),
+    )
+}
+
+/// Fixed shelf (2 wide, 0.2 thick) centred at (x, y) on `layer`.
+fn shelf(app: &mut App, name: &str, x: f32, y: f32, layer: i32) -> Entity {
+    spawn(
+        app,
+        name,
+        json!({"core.Transform2D": {"pos": [x, y]}, "physics.DepthLayer": {"index": layer},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [1.0, 0.1]}}}}),
+    )
+}
+
+/// Dynamic ball (r = 0.25) on `layer` (None: no component, on every layer).
+fn ball(app: &mut App, name: &str, x: f32, y: f32, layer: Option<i32>) -> Entity {
+    let mut comps = json!({"core.Transform2D": {"pos": [x, y]}, "physics.RigidBody": {},
+        "physics.Collider": {"shape": {"circle": {"radius": 0.25}}}});
+    if let Some(l) = layer {
+        comps["physics.DepthLayer"] = json!({"index": l});
+    }
+    spawn(app, name, comps)
+}
+
+fn body(app: &mut App, e: Entity) -> Value {
+    app.call("physics.body", json!({"entity": e})).unwrap_or_else(|err| panic!("physics.body {e}: {err}"))
+}
+
+fn f(v: &Value) -> f32 {
+    v.as_f64().unwrap_or_else(|| panic!("not a number: {v}")) as f32
+}
+
+fn ents(v: &Value) -> Vec<Entity> {
+    v.as_array().unwrap_or_else(|| panic!("not a list: {v}")).iter().map(ent).collect()
+}
+
+fn hit_ents(r: &Value) -> Vec<Entity> {
+    r["hits"].as_array().unwrap_or_else(|| panic!("no hits: {r}")).iter().map(|h| ent(&h["entity"])).collect()
+}
+
+fn snap(app: &mut App, params: Value) -> Value {
+    app.call("physics.snap_layer", params.clone()).unwrap_or_else(|e| panic!("physics.snap_layer {params}: {e}"))
+}
+
+/// The call must fail with `code` and carry a non-empty hint.
+fn fails(app: &mut App, method: &str, params: Value, code: i32) -> ApiError {
+    let e = app.call(method, params.clone()).expect_err(&format!("{method} {params} should fail"));
+    assert_eq!(e.code, code, "{method} {params}: {e}");
+    let hint = e.data.get("hint").and_then(Value::as_str).unwrap_or("");
+    assert!(!hint.is_empty(), "{method} {params}: error without hint: {e}");
+    e
+}
+
+// ------------------------------------------------------------------------------------ collisions
+
+#[test]
+fn bodies_collide_only_within_their_depth_layer() {
+    let mut app = app();
+    let g = ground(&mut app);
+    let s0 = shelf(&mut app, "shelf0", 0.0, 2.0, 0);
+    let same = ball(&mut app, "same", -0.5, 3.0, Some(0));
+    let other = ball(&mut app, "other", 0.5, 3.0, Some(1));
+    let far = ball(&mut app, "far", 0.0, 4.0, Some(-7));
+    run(&mut app, 180);
+    assert!((pos(&app, same)[1] - 2.35).abs() < 0.02, "layer 0 ball rests on the layer 0 shelf: {:?}", pos(&app, same));
+    assert!((pos(&app, other)[1] - 0.25).abs() < 0.02, "layer 1 ball fell through to the ground: {:?}", pos(&app, other));
+    assert!((pos(&app, far)[1] - 0.25).abs() < 0.02, "layer -7 ball fell through both: {:?}", pos(&app, far));
+    // `other` and `far` share x-range near the ground but are on different layers: no contact.
+    let log = signals(&app);
+    assert_eq!(log.count(s0, "contact_begin"), 1, "the shelf only ever touched `same`: {:?}", log.by_entity);
+    assert_eq!(log.count(g, "contact_begin"), 2, "{:?}", log.by_entity);
+    let r = app.call("physics.contacts", json!({"entity": other})).unwrap();
+    let touching: Vec<Entity> = r["contacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| ent(&c["b"]))
+        .chain(r["contacts"].as_array().unwrap().iter().map(|c| ent(&c["a"])))
+        .collect();
+    assert!(touching.contains(&g) && !touching.contains(&far) && !touching.contains(&s0), "{r}");
+}
+
+#[test]
+fn two_dynamic_bodies_on_different_layers_pass_through_each_other() {
+    let mut app = app();
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();
+    let mk = |app: &mut App, name: &str, x: f32, vx: f32, layer: i32| {
+        spawn(
+            app,
+            name,
+            json!({"core.Transform2D": {"pos": [x, 0.0]}, "physics.RigidBody": {"can_sleep": false}, "physics.Velocity": {"linvel": [vx, 0.0]},
+                   "physics.DepthLayer": {"index": layer}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.3, 0.3]}}}}),
+        )
+    };
+    let a = mk(&mut app, "a", -2.0, 2.0, 0);
+    let b = mk(&mut app, "b", 2.0, -2.0, 1);
+    let c = mk(&mut app, "c", -2.0, 2.0, 5);
+    let d = mk(&mut app, "d", 2.0, -2.0, 5);
+    run(&mut app, 120);
+    // 2 s at 2 m/s: a and b swapped sides untouched; c and d (same layer) collided head-on.
+    assert!((pos(&app, a)[0] - 2.0).abs() < 0.01 && (pos(&app, b)[0] + 2.0).abs() < 0.01, "{:?} {:?}", pos(&app, a), pos(&app, b));
+    assert!(
+        pos(&app, c)[0] < -0.2 && pos(&app, d)[0] > 0.2,
+        "same layer: they hit and stopped or bounced: {:?} {:?}",
+        pos(&app, c),
+        pos(&app, d)
+    );
+    let log = signals(&app);
+    assert_eq!(log.count(a, "contact_begin"), 0, "{:?}", log.by_entity);
+    assert_eq!(log.count(c, "contact_begin"), 1, "{:?}", log.by_entity);
+}
+
+#[test]
+fn bodies_without_a_layer_touch_every_layer() {
+    let mut app = app();
+    ground(&mut app);
+    shelf(&mut app, "low", 0.0, 1.0, 3);
+    shelf(&mut app, "high", 4.0, 2.0, -2);
+    let a = ball(&mut app, "a", 0.0, 2.0, None);
+    let b = ball(&mut app, "b", 4.0, 3.0, None);
+    // An omnipresent dynamic body also carries layered bodies.
+    let plank = spawn(
+        &mut app,
+        "plank",
+        json!({"core.Transform2D": {"pos": [8.0, 0.2]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"cuboid": {"half_extents": [1.0, 0.2]}}}}),
+    );
+    let rider = ball(&mut app, "rider", 8.0, 1.0, Some(4));
+    run(&mut app, 180);
+    assert!((pos(&app, a)[1] - 1.35).abs() < 0.02, "{:?}", pos(&app, a));
+    assert!((pos(&app, b)[1] - 2.35).abs() < 0.02, "{:?}", pos(&app, b));
+    assert!(
+        (pos(&app, plank)[1] - 0.2).abs() < 0.02 && (pos(&app, rider)[1] - 0.65).abs() < 0.02,
+        "{:?} {:?}",
+        pos(&app, plank),
+        pos(&app, rider)
+    );
+    assert_eq!(body(&mut app, a)["depth_layer"], Value::Null);
+    assert_eq!(body(&mut app, rider)["depth_layer"], json!(4));
+}
+
+#[test]
+fn fast_bodies_with_ccd_respect_layers() {
+    let mut app = app();
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();
+    let wall = |app: &mut App, name: &str, layer: i32| {
+        spawn(
+            app,
+            name,
+            json!({"core.Transform2D": {"pos": [5.0, 0.0]}, "physics.DepthLayer": {"index": layer},
+                   "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.02, 3.0]}}}}),
+        )
+    };
+    wall(&mut app, "wall1", 1);
+    let bullet = |app: &mut App, name: &str, y: f32, layer: i32| {
+        spawn(
+            app,
+            name,
+            json!({"core.Transform2D": {"pos": [0.0, y]}, "physics.RigidBody": {"ccd": true, "can_sleep": false},
+                   "physics.Velocity": {"linvel": [200.0, 0.0]}, "physics.DepthLayer": {"index": layer},
+                   "physics.Collider": {"shape": {"circle": {"radius": 0.05}}}}),
+        )
+    };
+    let through = bullet(&mut app, "through", 1.0, 0);
+    let stopped = bullet(&mut app, "stopped", -1.0, 1);
+    run(&mut app, 30);
+    assert!(pos(&app, through)[0] > 90.0, "layer 0 bullet ignores the layer 1 wall: {:?}", pos(&app, through));
+    assert!(pos(&app, stopped)[0] < 5.0, "layer 1 bullet is stopped by it (CCD): {:?}", pos(&app, stopped));
+}
+
+// ------------------------------------------------------------------------------------ joints
+
+#[test]
+fn joints_connect_bodies_across_layers() {
+    let mut app = app();
+    ground(&mut app);
+    // Pin (revolute): a fixed post on layer 0 carries an arm on layer 1.
+    let post = spawn(
+        &mut app,
+        "post",
+        json!({"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.DepthLayer": {"index": 0}, "physics.Collider": {"shape": {"circle": {"radius": 0.2}}}}),
+    );
+    let arm = spawn(
+        &mut app,
+        "arm",
+        json!({"core.Transform2D": {"pos": [1.0, 3.0]}, "physics.RigidBody": {"can_sleep": false}, "physics.DepthLayer": {"index": 1},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [1.0, 0.1]}}}}),
+    );
+    let pin = spawn(
+        &mut app,
+        "pin",
+        json!({"physics.Joint": {"a": post, "b": arm, "kind": {"revolute": {"anchor_a": [0.0, 0.0], "anchor_b": [-1.0, 0.0]}}}}),
+    );
+    // Weld (fixed): a part on layer 2 hangs on a part on layer 3 that stands on a layer 3 shelf.
+    shelf(&mut app, "shelf3", 6.0, 2.0, 3);
+    let base = spawn(
+        &mut app,
+        "base",
+        json!({"core.Transform2D": {"pos": [6.0, 2.4]}, "physics.RigidBody": {}, "physics.DepthLayer": {"index": 3},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.9, 0.3]}}}}),
+    );
+    let hanger = spawn(
+        &mut app,
+        "hanger",
+        json!({"core.Transform2D": {"pos": [6.0, 2.4]}, "physics.RigidBody": {}, "physics.DepthLayer": {"index": 2},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.2, 0.2]}}}}),
+    );
+    let weld = spawn(&mut app, "weld", json!({"physics.Joint": {"a": base, "b": hanger, "kind": {"fixed": {}}}}));
+    // Control: the same hanger without a weld falls through the layer 3 shelf.
+    let loose = spawn(
+        &mut app,
+        "loose",
+        json!({"core.Transform2D": {"pos": [6.5, 2.4]}, "physics.RigidBody": {}, "physics.DepthLayer": {"index": 2},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.2, 0.2]}}}}),
+    );
+    let mut lowest = f32::MAX;
+    for _ in 0..240 {
+        run(&mut app, 1);
+        let tip = pos(&app, arm);
+        assert!((dist(tip, [0.0, 3.0]) - 1.0).abs() < 0.01, "the arm stays pinned to the post: {tip:?}");
+        lowest = lowest.min(tip[1]);
+    }
+    assert!(lowest < 2.1, "and it swings under the post: {lowest}");
+    assert!(dist(pos(&app, hanger), pos(&app, base)) < 0.01, "welded across layers: {:?} {:?}", pos(&app, hanger), pos(&app, base));
+    assert!((pos(&app, base)[1] - 2.4).abs() < 0.02, "{:?}", pos(&app, base));
+    assert!((pos(&app, loose)[1] - 0.2).abs() < 0.02, "no weld: fell to the ground: {:?}", pos(&app, loose));
+    for j in [pin, weld] {
+        let r = app.call("physics.joint", json!({"joint": j})).unwrap();
+        assert_eq!(r["active"], json!(true), "{r}");
+    }
+    // Break the weld: the hanger drops.
+    app.call("entity.despawn", json!({"entity": weld})).unwrap();
+    run(&mut app, 120);
+    assert!((pos(&app, hanger)[1] - 0.2).abs() < 0.02, "{:?}", pos(&app, hanger));
+}
+
+// ------------------------------------------------------------------------------------ snapping
+
+#[test]
+fn snap_layer_moves_a_body_between_layers() {
+    let mut app = app();
+    ground(&mut app);
+    shelf(&mut app, "shelf1", 0.0, 2.0, 1);
+    let b = ball(&mut app, "b", 0.0, 3.0, Some(0));
+    run(&mut app, 10);
+    // Above the shelf, on layer 0: snap to layer 1 (free there), land on the shelf.
+    let y = pos(&app, b)[1];
+    assert!(y > 2.5, "still above the shelf: {y}");
+    let r = snap(&mut app, json!({"entity": b, "delta": 1}));
+    assert_eq!(r, json!({"entity": b, "from": 0, "to": 1, "moved": true, "blocked_by": []}));
+    assert_eq!(body(&mut app, b)["depth_layer"], json!(1));
+    assert_eq!(app.call("entity.get", json!({"entity": b})).unwrap()["components"]["physics.DepthLayer"], json!({"index": 1}));
+    assert_eq!(pos(&app, b)[1], y, "a snap moves the body between layers only");
+    run(&mut app, 120);
+    assert!((pos(&app, b)[1] - 2.35).abs() < 0.02, "rests on the layer 1 shelf: {:?}", pos(&app, b));
+    // Snap back by absolute layer: it falls from the shelf to the ground.
+    let r = snap(&mut app, json!({"entity": b, "to": 0}));
+    assert_eq!(r["moved"], json!(true), "{r}");
+    run(&mut app, 120);
+    assert!((pos(&app, b)[1] - 0.25).abs() < 0.02, "{:?}", pos(&app, b));
+    // Already there: nothing to do.
+    let r = snap(&mut app, json!({"entity": b, "to": 0}));
+    assert_eq!(r, json!({"entity": b, "from": 0, "to": 0, "moved": false, "blocked_by": []}));
+    // A body on every layer gets a layer with `to`.
+    let g = ball(&mut app, "g", 5.0, 0.25, None);
+    run(&mut app, 1);
+    let r = snap(&mut app, json!({"entity": g, "to": -3}));
+    assert_eq!(r, json!({"entity": g, "from": null, "to": -3, "moved": true, "blocked_by": []}));
+}
+
+#[test]
+fn snap_layer_is_blocked_by_bodies_on_the_target_layer() {
+    let mut app = app();
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();
+    let wall = shelf(&mut app, "wall", 0.0, 0.0, 1);
+    let crate1 = spawn(
+        &mut app,
+        "crate1",
+        json!({"core.Transform2D": {"pos": [0.5, 0.2]}, "physics.RigidBody": {}, "physics.DepthLayer": {"index": 1},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.1, 0.1]}}}}),
+    );
+    let b = ball(&mut app, "b", 0.4, 0.1, Some(0));
+    run(&mut app, 2);
+    let before = app.state_hash();
+    let r = snap(&mut app, json!({"entity": b, "delta": 1}));
+    assert_eq!(r["moved"], json!(false), "{r}");
+    assert_eq!(ents(&r["blocked_by"]), vec![wall, crate1], "entity order: {r}");
+    assert_eq!(body(&mut app, b)["depth_layer"], json!(0));
+    assert_eq!(app.state_hash(), before, "a blocked snap changes nothing");
+    // dry_run answers the same without moving, also when it would succeed.
+    let r = snap(&mut app, json!({"entity": b, "delta": -1, "dry_run": true}));
+    assert_eq!(r, json!({"entity": b, "from": 0, "to": -1, "moved": false, "blocked_by": []}));
+    assert_eq!(app.state_hash(), before);
+    // Touching is not blocking: a ball resting exactly on the wall's top face may snap.
+    let t = ball(&mut app, "t", -0.6, 0.35, Some(0));
+    run(&mut app, 1);
+    let r = snap(&mut app, json!({"entity": t, "to": 1, "dry_run": true}));
+    assert_eq!(r["blocked_by"], json!([]), "{r}");
+    // ... but a tolerance of 0 with a real overlap blocks, and a large tolerance lets it pass.
+    let r = snap(&mut app, json!({"entity": b, "to": 1, "dry_run": true, "tolerance": 10.0}));
+    assert_eq!(r["blocked_by"], json!([]), "{r}");
+    // force: moved anyway; the solver separates them.
+    let r = snap(&mut app, json!({"entity": b, "delta": 1, "force": true}));
+    assert_eq!(r["moved"], json!(true), "{r}");
+    assert_eq!(ents(&r["blocked_by"]), vec![wall, crate1]);
+    run(&mut app, 60);
+    let r = snap(&mut app, json!({"entity": b, "to": 1}));
+    assert_eq!(r["moved"], json!(false), "already on 1");
+    let p = pos(&app, b);
+    assert!(p[1] > 0.3 || p[0].abs() > 1.2, "pushed out of the wall: {p:?}");
+}
+
+#[test]
+fn snap_layer_ignores_what_cannot_collide_with_the_body() {
+    let mut app = app();
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();
+    // Overlapping the ball on layer 1: a sensor, a collider of another category, a body on every
+    // layer (it already overlaps there), and a body joined to it with contacts disabled.
+    spawn(
+        &mut app,
+        "zone",
+        json!({"physics.DepthLayer": {"index": 1}, "physics.Collider": {"shape": {"circle": {"radius": 1.0}}, "sensor": true}}),
+    );
+    spawn(
+        &mut app,
+        "other_category",
+        json!({"physics.DepthLayer": {"index": 1}, "physics.Collider": {"shape": {"circle": {"radius": 1.0}}, "layer": 2, "mask": 2}}),
+    );
+    spawn(&mut app, "everywhere", json!({"physics.Collider": {"shape": {"circle": {"radius": 0.1}}, "layer": 4, "mask": 4}}));
+    let hub = spawn(
+        &mut app,
+        "hub",
+        json!({"physics.RigidBody": {}, "physics.DepthLayer": {"index": 1}, "physics.Collider": {"shape": {"circle": {"radius": 0.4}}}}),
+    );
+    let b = ball(&mut app, "b", 0.0, 0.0, Some(0));
+    let j = spawn(&mut app, "axle", json!({"physics.Joint": {"a": hub, "b": b, "kind": {"revolute": {}}}}));
+    run(&mut app, 1);
+    let r = snap(&mut app, json!({"entity": b, "to": 1, "dry_run": true}));
+    assert_eq!(r["blocked_by"], json!([]), "{r}");
+    // With contacts enabled on the joint the hub blocks.
+    app.call("entity.despawn", json!({"entity": j})).unwrap();
+    spawn(&mut app, "axle2", json!({"physics.Joint": {"a": hub, "b": b, "contacts_enabled": true, "kind": {"revolute": {}}}}));
+    run(&mut app, 1);
+    let r = snap(&mut app, json!({"entity": b, "to": 1, "dry_run": true}));
+    assert_eq!(ents(&r["blocked_by"]), vec![hub], "{r}");
+}
+
+#[test]
+fn snap_layer_tests_compound_shapes_part_by_part() {
+    let mut app = app();
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();
+    // A ring on layer 1: a small ball inside its hole is free to snap in, one on its rim is not.
+    let ring = spawn(
+        &mut app,
+        "ring",
+        json!({"physics.DepthLayer": {"index": 1}, "physics.Collider": {"shape": {"convex_parts": {"parts": ring_parts(1.0, 1.5)}}}}),
+    );
+    let inside = ball(&mut app, "inside", 0.0, 0.0, Some(0));
+    let on_rim = ball(&mut app, "on_rim", 1.25, 0.0, Some(0));
+    run(&mut app, 1);
+    let r = snap(&mut app, json!({"entity": inside, "to": 1, "dry_run": true}));
+    assert_eq!(r["blocked_by"], json!([]), "the hole is empty: {r}");
+    let r = snap(&mut app, json!({"entity": on_rim, "to": 1, "dry_run": true}));
+    assert_eq!(ents(&r["blocked_by"]), vec![ring], "{r}");
+    // And the other way round: the ring snapping onto the balls' layer.
+    let r = snap(&mut app, json!({"entity": ring, "to": 0, "dry_run": true}));
+    assert_eq!(ents(&r["blocked_by"]), vec![on_rim], "{r}");
+}
+
+#[test]
+fn snap_layer_errors_have_hints() {
+    let mut app = app();
+    let b = ball(&mut app, "b", 0.0, 0.0, Some(0));
+    let free = ball(&mut app, "free", 3.0, 0.0, None);
+    let bare = spawn(&mut app, "bare", json!({}));
+    run(&mut app, 1);
+    fails(&mut app, "physics.snap_layer", json!({"entity": b}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.snap_layer", json!({"entity": b, "to": 1, "delta": 1}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.snap_layer", json!({"entity": free, "delta": 1}), codes::BAD_STATE);
+    fails(&mut app, "physics.snap_layer", json!({"entity": bare, "to": 1}), codes::BAD_STATE);
+    fails(&mut app, "physics.snap_layer", json!({"entity": "999v0", "to": 1}), codes::NOT_FOUND);
+    snap(&mut app, json!({"entity": b, "to": i32::MAX}));
+    fails(&mut app, "physics.snap_layer", json!({"entity": b, "delta": 1}), codes::INVALID_PARAMS);
+    assert!(app.call("physics.snap_layer", json!({"entity": b, "to": 1, "tolerance": -1.0})).is_err());
+    assert!(app.call("physics.snap_layer", json!({"entity": b, "to": 1.5})).is_err());
+    fails(&mut app, "physics.query_circle", json!({"center": [0.0, 0.0], "radius": 1.0, "layered_only": true}), codes::INVALID_PARAMS);
+    fails(&mut app, "physics.query_circle", json!({"center": [0.0, 0.0], "radius": 1.0, "mask": 0}), codes::INVALID_PARAMS);
+}
+
+// ------------------------------------------------------------------------------------ waking
+
+#[test]
+fn bodies_wake_when_their_support_leaves_the_layer() {
+    let mut app = app();
+    ground(&mut app);
+    let s = shelf(&mut app, "shelf", 0.0, 2.0, 0);
+    let b = ball(&mut app, "b", 0.0, 2.5, Some(0));
+    run(&mut app, 300);
+    assert_eq!(body(&mut app, b)["sleeping"], json!(true), "asleep on the shelf");
+    // The shelf leaves layer 0: the sleeping ball must wake and fall.
+    let r = snap(&mut app, json!({"entity": s, "to": 1}));
+    assert_eq!(r["moved"], json!(true), "{r}");
+    run(&mut app, 120);
+    assert!((pos(&app, b)[1] - 0.25).abs() < 0.02, "fell to the ground: {:?}", pos(&app, b));
+    let log = signals(&app);
+    assert_eq!(log.count(b, "contact_end"), 1, "left the shelf: {:?}", log.by_entity);
+    assert_eq!(log.count(s, "contact_end"), 1, "{:?}", log.by_entity);
+}
+
+#[test]
+fn a_sleeping_body_wakes_when_its_own_layer_changes() {
+    let mut app = app();
+    ground(&mut app);
+    shelf(&mut app, "shelf", 0.0, 2.0, 0);
+    let b = ball(&mut app, "b", 0.0, 2.5, Some(0));
+    run(&mut app, 300);
+    assert_eq!(body(&mut app, b)["sleeping"], json!(true));
+    // Through the component this time (what scenes, scripts and entity.set do).
+    app.call("entity.set", json!({"entity": b, "components": {"physics.DepthLayer": {"index": 9}}})).unwrap();
+    run(&mut app, 120);
+    assert!((pos(&app, b)[1] - 0.25).abs() < 0.02, "{:?}", pos(&app, b));
+    assert_eq!(body(&mut app, b)["depth_layer"], json!(9));
+}
+
+#[test]
+fn a_body_snapped_onto_a_sleeping_body_lands_on_it() {
+    let mut app = app();
+    ground(&mut app);
+    let base = spawn(
+        &mut app,
+        "base",
+        json!({"core.Transform2D": {"pos": [0.0, 0.5]}, "physics.RigidBody": {}, "physics.DepthLayer": {"index": 0},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [1.0, 0.5]}}}}),
+    );
+    // Held above the base on layer 1 by a layer 1 shelf. The pair (ball, base) has overlapping
+    // bounding boxes the whole time, so rapier already tracks it: the filter must be re-run.
+    shelf(&mut app, "shelf1", 0.0, 1.15, 1);
+    let b = ball(&mut app, "b", 0.0, 1.6, Some(1));
+    run(&mut app, 300);
+    assert_eq!(body(&mut app, base)["sleeping"], json!(true));
+    assert_eq!(body(&mut app, b)["sleeping"], json!(true));
+    assert!((pos(&app, b)[1] - 1.5).abs() < 0.02, "{:?}", pos(&app, b));
+    let r = snap(&mut app, json!({"entity": b, "to": 0}));
+    assert_eq!(r["moved"], json!(true), "{r}");
+    run(&mut app, 120);
+    assert!((pos(&app, b)[1] - 1.25).abs() < 0.02, "rests on the base now: {:?}", pos(&app, b));
+    let log = signals(&app);
+    assert_eq!(log.count(base, "contact_begin"), 2, "ground, then the ball: {:?}", log.by_entity);
+}
+
+// ------------------------------------------------------------------------------------ component
+
+#[test]
+fn the_component_can_be_added_changed_and_removed() {
+    let mut app = app();
+    ground(&mut app);
+    shelf(&mut app, "shelf", 0.0, 2.0, 0);
+    // No layer: lands on the shelf. Given layer 1: falls through. Layer removed again while
+    // on the ground: back on every layer.
+    let b = ball(&mut app, "b", 0.0, 3.0, None);
+    run(&mut app, 120);
+    assert!((pos(&app, b)[1] - 2.35).abs() < 0.02);
+    app.call("entity.set", json!({"entity": b, "components": {"physics.DepthLayer": {"index": 1}}})).unwrap();
+    run(&mut app, 120);
+    assert!((pos(&app, b)[1] - 0.25).abs() < 0.02, "{:?}", pos(&app, b));
+    app.call("entity.remove", json!({"entity": b, "components": ["physics.DepthLayer"]})).unwrap();
+    app.call("entity.set", json!({"entity": b, "components": {"core.Transform2D": {"pos": [0.0, 3.0]}}})).unwrap();
+    run(&mut app, 120);
+    assert!((pos(&app, b)[1] - 2.35).abs() < 0.02, "on every layer again: {:?}", pos(&app, b));
+    assert_eq!(body(&mut app, b)["depth_layer"], Value::Null);
+    // Validation: the index is an integer; unknown fields are refused.
+    assert!(app.call("entity.set", json!({"entity": b, "components": {"physics.DepthLayer": {"index": 0.5}}})).is_err());
+    assert!(app.call("entity.set", json!({"entity": b, "components": {"physics.DepthLayer": {"index": 0, "z": 1}}})).is_err());
+    // A rebuilt collider keeps the layer.
+    app.call("entity.set", json!({"entity": b, "components": {"physics.DepthLayer": {"index": 1}}})).unwrap();
+    app.call("entity.set", json!({"entity": b, "components": {"physics.Collider": {"shape": {"circle": {"radius": 0.3}}}}})).unwrap();
+    run(&mut app, 120);
+    assert!((pos(&app, b)[1] - 0.3).abs() < 0.02, "new collider is on layer 1 too: {:?}", pos(&app, b));
+}
+
+#[test]
+fn asset_colliders_are_built_on_their_layer() {
+    let mut app = app();
+    ground(&mut app);
+    shelf(&mut app, "shelf", 0.0, 2.0, 0);
+    // The collider asset arrives after the entity: the collider must be created on layer 1.
+    let late = spawn(
+        &mut app,
+        "late",
+        json!({"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.RigidBody": {}, "physics.DepthLayer": {"index": 1},
+               "physics.MassProps": {"mass": 1.0, "inertia": 0.1},
+               "physics.Collider": {"shape": {"asset": {"path": "test:/late.gvcol"}}}}),
+    );
+    run(&mut app, 5);
+    assert_ne!(body(&mut app, late)["collider"]["status"], json!("ready"));
+    // Meanwhile its layer changes (no collider yet: only recorded).
+    app.call("entity.set", json!({"entity": late, "components": {"physics.DepthLayer": {"index": 2}}})).unwrap();
+    run(&mut app, 1);
+    {
+        let mut assets = app.world.runtime_mut::<gv_assets::Assets>().expect("Assets runtime");
+        let square = vec![vec![[-0.25, -0.25], [0.25, -0.25], [0.25, 0.25], [-0.25, 0.25]]];
+        assets.insert_collider("test:/late.gvcol", gv_assets::Collider2D { convex_parts: square, ..Default::default() }).unwrap();
+    }
+    app.call("entity.set", json!({"entity": late, "components": {"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.Velocity": {}}}))
+        .unwrap();
+    run(&mut app, 180);
+    assert_eq!(body(&mut app, late)["collider"]["status"], json!("ready"));
+    assert_eq!(body(&mut app, late)["depth_layer"], json!(2));
+    assert!((pos(&app, late)[1] - 0.25).abs() < 0.03, "fell through the layer 0 shelf: {:?}", pos(&app, late));
+}
+
+// ------------------------------------------------------------------------------------ sensors
+
+#[test]
+fn sensors_respect_depth_layers() {
+    let mut app = app();
+    ground(&mut app);
+    let zone = spawn(
+        &mut app,
+        "zone",
+        json!({"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.DepthLayer": {"index": 0},
+               "physics.Collider": {"shape": {"cuboid": {"half_extents": [2.0, 0.5]}}, "sensor": true}}),
+    );
+    let seen = ball(&mut app, "seen", -1.0, 5.0, Some(0));
+    let unseen = ball(&mut app, "unseen", 1.0, 5.0, Some(1));
+    let any = ball(&mut app, "any", 0.0, 5.0, None);
+    run(&mut app, 150);
+    let log = signals(&app);
+    assert_eq!(log.count(seen, "sensor_enter"), 1, "{:?}", log.by_entity);
+    assert_eq!(log.count(any, "sensor_enter"), 1, "{:?}", log.by_entity);
+    assert_eq!(log.count(unseen, "sensor_enter"), 0, "{:?}", log.by_entity);
+    assert_eq!(log.count(zone, "sensor_enter"), 2, "{:?}", log.by_entity);
+    assert_eq!(log.count(zone, "sensor_exit"), 2, "{:?}", log.by_entity);
+    // A body snapped into a sensor's layer while inside it enters; snapped out, it exits.
+    let inside = spawn(
+        &mut app,
+        "inside",
+        json!({"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.RigidBody": {"gravity_scale": 0.0, "can_sleep": false},
+               "physics.DepthLayer": {"index": 1}, "physics.Collider": {"shape": {"circle": {"radius": 0.1}}}}),
+    );
+    run(&mut app, 5);
+    assert_eq!(signals(&app).count(inside, "sensor_enter"), 0);
+    snap(&mut app, json!({"entity": inside, "to": 0}));
+    run(&mut app, 2);
+    assert_eq!(signals(&app).count(inside, "sensor_enter"), 1, "{:?}", signals(&app).by_entity);
+    snap(&mut app, json!({"entity": inside, "to": 1}));
+    run(&mut app, 2);
+    assert_eq!(signals(&app).count(inside, "sensor_exit"), 1, "{:?}", signals(&app).by_entity);
+}
+
+// ------------------------------------------------------------------------------------ queries
+
+#[test]
+fn queries_filter_by_depth_layer() {
+    let mut app = app();
+    let g = ground(&mut app);
+    let s0 = shelf(&mut app, "s0", 0.0, 2.0, 0);
+    let s1 = shelf(&mut app, "s1", 0.0, 4.0, 1);
+    run(&mut app, 1);
+    let down = |app: &mut App, extra: Value| {
+        let mut p = json!({"origin": [0.0, 10.0], "dir": [0.0, -1.0], "all": true});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let r = app.call("physics.raycast", p).unwrap();
+        ents(&Value::Array(r["hits"].as_array().unwrap().iter().map(|h| h["entity"].clone()).collect()))
+    };
+    assert_eq!(down(&mut app, json!({})), vec![s1, s0, g], "no depth filter: everything");
+    assert_eq!(down(&mut app, json!({"depth_layer": 0})), vec![s0, g]);
+    assert_eq!(down(&mut app, json!({"depth_layer": 1})), vec![s1, g]);
+    assert_eq!(down(&mut app, json!({"depth_layer": 2})), vec![g], "only what is on every layer");
+
+    let r = app.call("physics.query_point", json!({"point": [0.0, 2.0]})).unwrap();
+    assert_eq!(r["hits"], json!([{"entity": s0, "sensor": false, "depth_layer": 0}]));
+    let r = app.call("physics.query_point", json!({"point": [0.0, 2.0], "depth_layer": 1})).unwrap();
+    assert_eq!(r["count"], json!(0));
+    let r = app.call("physics.query_point", json!({"point": [0.0, -0.2], "depth_layer": 1})).unwrap();
+    assert_eq!(r["hits"], json!([{"entity": g, "sensor": false}]), "no depth_layer field for bodies on every layer");
+
+    let r = app.call("physics.query_aabb", json!({"min": [-0.1, -0.1], "max": [0.1, 5.0]})).unwrap();
+    assert_eq!(hit_ents(&r), vec![g, s0, s1]);
+    let r = app.call("physics.query_aabb", json!({"min": [-0.1, -0.1], "max": [0.1, 5.0], "depth_layer": 1})).unwrap();
+    assert_eq!(hit_ents(&r), vec![g, s1]);
+
+    // query_circle: nearest first, with distances.
+    let r = app.call("physics.query_circle", json!({"center": [0.0, 2.6], "radius": 3.0})).unwrap();
+    assert_eq!(hit_ents(&r), vec![s0, s1, g], "{r}");
+    assert!((f(&r["hits"][0]["distance"]) - 0.5).abs() < 1e-4 && (f(&r["hits"][1]["distance"]) - 1.3).abs() < 1e-4, "{r}");
+    assert!((f(&r["hits"][2]["distance"]) - 2.6).abs() < 1e-4, "{r}");
+    assert_eq!(r["hits"][0]["depth_layer"], json!(0));
+    assert!(r["hits"][2].get("depth_layer").is_none(), "{r}");
+    let r = app.call("physics.query_circle", json!({"center": [0.0, 2.6], "radius": 3.0, "depth_layer": 1})).unwrap();
+    assert_eq!(hit_ents(&r), vec![s1, g]);
+    let r = app.call("physics.query_circle", json!({"center": [0.0, 2.6], "radius": 3.0, "depth_layer": 1, "layered_only": true})).unwrap();
+    assert_eq!(hit_ents(&r), vec![s1]);
+    let r = app.call("physics.query_circle", json!({"center": [0.0, 2.6], "radius": 3.0, "exclude": [s0, g]})).unwrap();
+    assert_eq!(hit_ents(&r), vec![s1]);
+    // Inside a shape: distance 0. Radius 0: a point test. Just out of reach: nothing.
+    let r = app.call("physics.query_circle", json!({"center": [0.5, 2.05], "radius": 0.0})).unwrap();
+    assert_eq!(r["hits"], json!([{"entity": s0, "distance": 0.0, "sensor": false, "depth_layer": 0}]));
+    let r = app.call("physics.query_circle", json!({"center": [0.0, 2.6], "radius": 0.49})).unwrap();
+    assert_eq!(r["count"], json!(0), "{r}");
+    // Corner distance (not the bounding-box one): shelf corner at (1, 2.1).
+    let r =
+        app.call("physics.query_circle", json!({"center": [1.3, 2.5], "radius": 0.51, "depth_layer": 0, "layered_only": true})).unwrap();
+    assert_eq!(hit_ents(&r), vec![s0]);
+    assert!((f(&r["hits"][0]["distance"]) - 0.5).abs() < 1e-4, "{r}");
+    let r =
+        app.call("physics.query_circle", json!({"center": [1.3, 2.5], "radius": 0.49, "depth_layer": 0, "layered_only": true})).unwrap();
+    assert_eq!(r["count"], json!(0), "{r}");
+}
+
+// ------------------------------------------------------------------------------------ determinism
+
+fn layered_scene(app: &mut App) {
+    ground(app);
+    for l in 0..3 {
+        shelf(app, &format!("shelf{l}"), l as f32 * 0.5, 1.5 + l as f32, l);
+        for i in 0..4 {
+            ball(app, &format!("ball{l}_{i}"), l as f32 * 0.5 - 0.6 + i as f32 * 0.4, 5.0 + i as f32 * 0.6, Some(i % 3));
+        }
+    }
+    ball(app, "free", 0.3, 9.0, None);
+}
+
+/// Scripted layer changes (through the API, like a game would) on fixed ticks.
+fn drive(app: &mut App, ticks: u64) {
+    for _ in 0..ticks {
+        let t = app.world.tick;
+        if t % 40 == 20 {
+            let name = format!("ball{}_{}", (t / 40) % 3, (t / 120) % 4);
+            let e = named(app, &name);
+            let cur = body(app, e)["depth_layer"].as_i64().unwrap();
+            snap(app, json!({"entity": e, "to": (cur + 1) % 3}));
+        }
+        run(app, 1);
+    }
+}
+
+#[test]
+fn layers_survive_snapshot_restore_and_replay_identically() {
+    let mut app = app();
+    layered_scene(&mut app);
+    drive(&mut app, 150);
+    let snap_bytes = app.snapshot().expect("snapshot");
+    let at_snap = app.state_hash();
+    drive(&mut app, 300);
+    let straight = app.state_hash();
+
+    app.restore(&snap_bytes).expect("restore");
+    assert_eq!(app.state_hash(), at_snap);
+    drive(&mut app, 300);
+    assert_eq!(app.state_hash(), straight, "continuation after restore diverged");
+
+    let mut fresh = common::app();
+    fresh.restore(&snap_bytes).expect("restore into a fresh app");
+    assert_eq!(fresh.state_hash(), at_snap);
+    drive(&mut fresh, 300);
+    assert_eq!(fresh.state_hash(), straight, "fresh-app continuation diverged");
+
+    // A second run from scratch gives the same hash (no hidden state).
+    let mut again = common::app();
+    layered_scene(&mut again);
+    drive(&mut again, 450);
+    assert_eq!(again.state_hash(), straight);
+}
+
+/// A compact export has no rapier world: the importer rebuilds it from the components, so the
+/// layers must come back from `physics.DepthLayer` alone.
+#[test]
+fn layers_are_rebuilt_from_components_on_compact_import() {
+    let mut src = app();
+    ground(&mut src);
+    shelf(&mut src, "shelf", 0.0, 2.0, 0);
+    let b = ball(&mut src, "b", 0.0, 3.0, Some(1));
+    run(&mut src, 10);
+    let compact = src.call("snapshot.export", json!({"format": "json"})).unwrap();
+    let mut dst = app();
+    dst.call("snapshot.import", json!({"format": "json", "data": compact})).unwrap();
+    run(&mut dst, 180);
+    let b2 = named(&dst, "b");
+    assert_eq!(b2, b);
+    assert_eq!(body(&mut dst, b2)["depth_layer"], json!(1));
+    assert!((pos(&dst, b2)[1] - 0.25).abs() < 0.02, "still falls through the layer 0 shelf: {:?}", pos(&dst, b2));
+}

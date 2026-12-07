@@ -81,8 +81,8 @@ applies the kind before the velocity).
 | `friction` | 0.5 | Coulomb coefficient (pairs average) |
 | `restitution` | 0 | bounciness 0..=1 (pairs average) |
 | `sensor` | false | trigger: `sensor_enter`/`sensor_exit` signals, never pushes. Sensors also detect kinematic bodies against fixed ones |
-| `layer` | 1 | membership bits |
-| `mask` | all bits | filter bits; two colliders interact iff each one's `layer` intersects the other's `mask` |
+| `layer` | 1 | category (membership) bits. Not the depth layer: that is `physics.DepthLayer` |
+| `mask` | all bits | filter bits; two colliders interact iff each one's `layer` intersects the other's `mask` (and their depth layers meet) |
 | `signals` | true | send contact/sensor signals to this entity |
 
 Shapes (externally tagged):
@@ -157,6 +157,31 @@ A joint whose body is missing (entity without physics, despawned body, `a == b`,
 axis) is kept with an error (`physics.joint` → `active: false, error`; `physics.stats.joint_errors`)
 and becomes active as soon as the problem is fixed.
 
+### `physics.DepthLayer` — `{"index": 0}`
+
+The plane of interaction of the entity's body: an integer index (…, -1, 0, 1, …; adjacent
+layers differ by 1).
+
+- Two bodies that both have a depth layer touch only when the indices are equal. This holds for
+  contacts, sensors, CCD and contact/sensor signals.
+- A body **without** the component is on every layer (ground, walls, a scene that does not use
+  layers at all).
+- Joints ignore layers: a `physics.Joint` connects bodies on different layers (a pin or a weld
+  between planes). That is the only way bodies on different layers act on each other.
+- Category bits (`physics.Collider.layer` / `mask`) are tested as well: both filters must pass.
+- Changing the index (component write or `physics.snap_layer`) is instant and keeps the pose and
+  velocity. The body and everything it touched are woken, so a part resting on it falls and a
+  part it lands on carries it. Contacts with the old layer end (`contact_end`), overlaps on the
+  new one begin at the next step.
+- `physics.snap_layer` is the checked way to change it: it refuses when a solid body on the
+  target layer overlaps this one by more than a tolerance and names the blockers.
+
+Implementation: the layer rides in the high bits of the rapier collider's `user_data` (the low
+64 bits stay the entity), colliders with a layer enable rapier's pair-filter hooks, and the
+filter (`layers::LayerHooks`) is a pure function of the two `user_data` values. Colliders
+without a layer do not enable the hooks, so a scene without `physics.DepthLayer` runs exactly as
+before (contact recycling included; pairs with a layered collider are re-filtered every step).
+
 ## `physics.Settings` (resource) — rapier integration parameters
 
 A serialized resource (snapshots, state hash) with rapier's names and defaults; `{}` = rapier
@@ -193,7 +218,8 @@ rapier steps with, plus the derived tolerances in metres).
   another rapier version / format is not decoded: the world is rebuilt from the components at
   the next sync. The payload's layout is not part of the snapshot fingerprint, so a change to
   what it holds besides the rapier world (body/joint entries, removed colliders) must bump
-  `STATE_FORMAT`. A test in `state.rs` pins that layout to the format number (the trace of
+  `STATE_FORMAT` (now 2: body entries carry the depth layer last applied; a format 1 world is
+  rebuilt from components like any foreign one). A test in `state.rs` pins that layout to the format number (the trace of
   `Payload<()>`, the payload with the rapier world left out), and a payload with bytes left over
   is refused as corrupt. Bodies keep their pose; only bodies with `physics.Velocity` keep their velocity
   (the others restart at rest); contacts, sleeping state and joint warm-start are reset. It is
@@ -280,8 +306,8 @@ the threshold lies above the resting height (the shapes are not touching yet). T
 ## API (`physics.*`)
 
 All params are flat JSON objects with `deny_unknown_fields`; every error carries `data.hint`.
-Queries (`raycast`, `query_point`, `query_aabb`, `contacts`, `body`, `joint`, `stats`,
-`debug_shapes`) test bodies at their current poses (each collider is tested in entity order; ties
+Queries (`raycast`, `query_point`, `query_aabb`, `query_circle`, `contacts`, `body`, `joint`,
+`stats`, `debug_shapes`) test bodies at their current poses (each collider is tested in entity order; ties
 go to the smaller entity). Between ticks (agents, tools) they never sync or change state: they see
 bodies as of the last sync/step. Inside a tick (scripts, game systems) they first apply pending
 component edits, exactly like the mutating methods do, so what a script's query sees never
@@ -291,9 +317,11 @@ script's top-level chunk code has no world access at all, see scripting.md.)
 
 | method | mutates | params (defaults) | result |
 |---|---|---|---|
-| `physics.raycast` | no | `origin`, `dir` (any non-zero finite length), `max_dist` (1000), `mask?`, `exclude` ([]), `include_sensors` (false), `all` (false), `solid` (true) | `{hit: {entity, point, normal, distance, sensor} \| null, hits?: [...] by distance}` |
-| `physics.query_point` | no | `point`, `mask?`, `exclude`, `include_sensors` (true) | `{hits: [{entity, sensor}], count}` |
-| `physics.query_aabb` | no | `min`, `max`, `mask?`, `exclude`, `include_sensors` (true), `exact` (true; false = bounding boxes only) | `{hits, count}` |
+| `physics.raycast` | no | `origin`, `dir` (any non-zero finite length), `max_dist` (1000), `mask?` (category bits), `depth_layer?`, `exclude` ([]), `include_sensors` (false), `all` (false), `solid` (true) | `{hit: {entity, point, normal, distance, sensor} \| null, hits?: [...] by distance}` |
+| `physics.query_point` | no | `point`, `mask?`, `depth_layer?`, `exclude`, `include_sensors` (true) | `{hits: [{entity, sensor, depth_layer?}], count}` |
+| `physics.query_aabb` | no | `min`, `max`, `mask?`, `depth_layer?`, `exclude`, `include_sensors` (true), `exact` (true; false = bounding boxes only) | `{hits, count}` |
+| `physics.query_circle` | no | `center`, `radius` (≥ 0), `mask?`, `depth_layer?`, `layered_only` (false; needs `depth_layer`: leave out colliders on every layer), `exclude`, `include_sensors` (true) | `{hits: [{entity, distance (0 = centre inside), sensor, depth_layer?}] nearest first, count}` |
+| `physics.snap_layer` | yes | `entity`, `to` \| `delta` (exactly one), `force` (false), `tolerance?` (m; default 2 × the solver's allowed penetration), `dry_run` (false) | `{entity, from (null = was on every layer), to, moved, blocked_by: [entity]}`; not moved when blocked (unless `force`), already there, or `dry_run` |
 | `physics.apply_impulse` | yes | `entity`, `impulse` ([0,0], N·s world), `point?` (world; default COM), `angular_impulse?` | `{entity, linvel, angvel}` |
 | `physics.set_velocity` | yes | `entity`, `linvel?`, `angvel?` (at least one; every component ≤ 1e6 in magnitude) | `{entity, linvel, angvel}` |
 | `physics.set_gravity` | yes | `gravity` (default world `[0, -9.81]`; components ≤ 1e6 in magnitude); wakes sleeping bodies | `{gravity, previous}` |
@@ -301,14 +329,24 @@ script's top-level chunk code has no world access at all, see scripting.md.)
 | `physics.joint_motor` | yes | `joint`, `target_vel?`, `target_pos?`, `stiffness?`, `damping?`, `max_force?`, `model?`, `remove` (false) — edits the motor inside the `physics.Joint` component (creating one with defaults) and applies it immediately | same as `physics.joint` |
 | `physics.joint` | no | `joint` | `{joint, kind, a, b, active, error, position, velocity, limits, motor, impulse {motor, limit}, anchors_world, contacts_enabled}`; position = relative angle (revolute) or translation along the axis (prismatic) |
 | `physics.contacts` | no | `entity?` (then it is always `a`), `include_sensors` (true), `limit` (256) | `{contacts: [{a, b, sensor, point, normal (a→b), impulse, points}], count, truncated}` |
-| `physics.body` | no | `entity` | kind, implicit, pos, angle, rot, linvel, angvel, sleeping, enabled, quarantined, quarantine_hint, mass, inertia, center_of_mass (world), local_center_of_mass, gravity_scale, damping, ccd, can_sleep, lock_rotation, collider {status ready\|pending\|error\|none, message, handle, sensor, aabb, mass, asset {path, built_generation, current_generation, stale, hint} \| null}, mass_props, joints, handles |
+| `physics.body` | no | `entity` | kind, implicit, pos, angle, rot, linvel, angvel, sleeping, enabled, quarantined, quarantine_hint, mass, inertia, center_of_mass (world), local_center_of_mass, gravity_scale, damping, ccd, can_sleep, lock_rotation, depth_layer (null = every layer), collider {status ready\|pending\|error\|none, message, handle, sensor, aabb, mass, asset {path, built_generation, current_generation, stale, hint} \| null}, mass_props, joints, handles |
 | `physics.stats` | no (host) | — | rapier version, steps, dt, gravity, bodies (+ by kind), awake, sleeping, colliders, joints, contact_pairs, pending_colliders, collider_errors, joint_errors, quarantined [{entity, body, collider}], stale_colliders [{entity, asset}], rebuilt_from_components, rebuild {format, rapier, pending} \| null, settings, settings_pending, integration {applied, derived}, timing {step_ms {last, avg, max}, sync_ms, writeback_ms, signals} |
 | `physics.debug_shapes` | no | `min?` + `max?` (region), `limit` (4096), `joints` (true) | `{shapes: [{entity, body, sleeping, sensor, outlines: [{type: "circle", center, radius, angle} \| {type: "polyline", points, closed}]}], joints: [{joint, kind, a, b, anchor_a, anchor_b, body_a, body_b}], count, truncated}` (world space; for the render debug overlay) |
 
+`depth_layer` on a query keeps the colliders a body on that layer could touch: the ones on it
+and the ones on every layer. Hits carry `depth_layer` only for colliders that have one.
+
+`physics.snap_layer` counts as blockers the solid colliders **on the target layer** that the
+body's collider penetrates by more than `tolerance` (compound shapes part by part, so a ball
+inside a ring's hole is free). Not counted: sensors, colliders of a category that does not
+interact with it, colliders on every layer (the body meets them where it is), and bodies joined
+to it by a joint with `contacts_enabled: false`. `blocked_by` is in entity order. A blocked
+snap changes nothing (the state hash is unchanged).
+
 Error codes: `INVALID_PARAMS` (bad/unknown fields, zero `dir`, `min > max`, `mask: 0`, nothing to
-change, gravity or velocity above 1e6, invalid settings: `data.field` names the field, `data.current` shows the current settings), `NOT_FOUND` (dead entity), `BAD_STATE` (entity without a body, body not created yet,
+change, `to` and `delta` both or neither, a layer out of the i32 range, `layered_only` without `depth_layer`, gravity or velocity above 1e6, invalid settings: `data.field` names the field, `data.current` shows the current settings), `NOT_FOUND` (dead entity), `BAD_STATE` (entity without a body, body not created yet,
 impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity without
-`physics.Joint`), `UNSUPPORTED` (motor on a fixed joint).
+`physics.Joint`, `snap_layer {delta}` on a body without a depth layer), `UNSUPPORTED` (motor on a fixed joint).
 
 ## Determinism
 
@@ -332,8 +370,11 @@ impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity with
   limit, a convex_parts washer with a hole that one ball falls THROUGH while another rests on it,
   a captive ball inside a falling closed ring, a sensor, a kinematic pusher, plus scripted
   despawns, a teleport, a joint break, a gravity change, an impulse and a motor reversal) for 360
-  ticks; the state hash (components + rapier world + folded signal log) is `e2551cd66564381e`
+  ticks; the state hash (components + rapier world + folded signal log) is `d4128777ae5e9d59`
   natively and under wasm/node.
+- Depth layers: the pair filter reads only the two colliders' `user_data`; `snap_layer` tests
+  blockers in entity order with parry's exact contact query. `tests/layers.rs` replays a scene
+  with scripted layer changes from scratch, from a snapshot and in a fresh app to the same hash.
 
 ## Showcase
 
@@ -402,8 +443,8 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 
 | command | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
-| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `11c94aefdbc0b7a0` | `295e62e426213918` |
-| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `11c94aefdbc0b7a0` | `295e62e426213918` |
+| `cargo run -p gravivarg -- --mode=nogpu --ticks=N --print-hash` | `f41be5cafcf6cbb3` | `c60957a412e8c675` |
+| `node target/wasm32-unknown-emscripten/debug/gravivarg.js --mode=nogpu --ticks=N --print-hash` | `f41be5cafcf6cbb3` | `c60957a412e8c675` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change. They
 are recorded here, not asserted by a test; the engine e2e goldens use no packages.
@@ -432,7 +473,7 @@ per tick, not for thousands. Snapshots are ≈ 1.3 KiB per body.
 
 | command | what |
 |---|---|
-| `cargo test -p gv_physics` | 39 API/behaviour tests (`tests/api.rs`) + 8 determinism tests (`tests/determinism.rs`) + 2 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting) + 1 unit test (decode cache) |
+| `cargo test -p gv_physics` | 41 API/behaviour tests (`tests/api.rs`) + 19 depth-layer tests (`tests/layers.rs`) + 8 determinism tests (`tests/determinism.rs`) + 2 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting) + 3 unit tests (decode cache, payload pin, layer bits) |
 | `cargo wtest -p gv_physics` | the same under wasm32/node; the golden hash must match |
 | `cargo test -p gv_physics --test perf --release -- --ignored --nocapture` | perf numbers above |
 | `cargo test -p gravivarg --test showcase` | the start scene as a machine over 1200 ticks (see Showcase); native only |
@@ -453,12 +494,24 @@ before the rebuild keeps the foreign envelope). Robustness: degenerate polygons 
 extreme values rejected, quarantine reported and recovered, every suggested `sim.step` call is
 valid, `signals: false` on collider rebuild/removal, Velocity zeroed for fixed bodies, huge
 direction vectors, stale asset colliders after a reload, in-tick queries independent of
-unrelated calls, one decoded copy per asset.
+unrelated calls, one decoded copy per asset. Depth layers (`tests/layers.rs`): contacts only
+within a layer (resting, head-on, CCD), bodies without a layer touching every layer, pins and
+welds across layers (and falling once the weld is removed), snapping by `to`/`delta`, blocked
+snaps with their blockers, `dry_run`/`force`/`tolerance`, what never blocks (sensors, other
+categories, omnipresent bodies, contact-free joints), compound shapes with holes, sleeping
+bodies waking when their support or they themselves change layer, landing on a sleeping body,
+component add/change/remove and collider rebuilds, asset colliders built late, sensors per
+layer, every query's `depth_layer` filter and `query_circle` distances, snapshot restore and
+compact import, every error with a hint.
 
 ## Known limits
 
-- No z-slab filtering: `Collider2D.z_range` is ignored; use `layer`/`mask` to keep parts on
-  different depth planes apart.
+- No z-slab filtering: `Collider2D.z_range` is ignored; put parts on different depth planes with
+  `physics.DepthLayer`.
+- A depth layer belongs to the whole body (one collider per entity): a part cannot span two
+  layers. Build it from two entities welded by a fixed joint.
+- `physics.snap_layer` tests the pose at the time of the call. Shape pairs without an exact
+  contact query (polylines) block on any intersection, whatever the tolerance.
 - Asset hot reload: a replaced asset (new generation) does not rebuild existing colliders; they
   are reported stale (`physics.body.collider.asset.stale`, `physics.stats.stale_colliders`).
   Remove the collider, step a tick and set it again (or respawn) to pick it up. Pending assets are

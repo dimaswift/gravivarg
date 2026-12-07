@@ -257,15 +257,15 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
   states verbatim (world positions included).
   - `golden_input_record_and_replay` checks that an API-driven session gives the same hash
     when re-run from a snapshot, when replayed by name, and when replayed inline in a fresh
-    engine. Golden `GOLDEN_INPUT_HASH = 71804336031e7287`.
+    engine. Golden `GOLDEN_INPUT_HASH = fc2841a2130cc1d2`.
   - `golden_camera_follow_input_record_and_replay` does the same with the mouse mapped through a
     perspective camera that follows the entity the mouse drives (a feedback loop through the
     mapping), a touch, a timed key, a viewport change mid-session and `set_mouse {world}`; the
     named replay runs with a different viewport and still matches. Golden
-    `GOLDEN_CAMERA_INPUT_HASH = af5c69a604cf7358`.
+    `GOLDEN_CAMERA_INPUT_HASH = 460aa0b6df8b22e9`.
 - **Fast mode** ticks with the fixed `dt` only. The batch size and the control pump between
   batches do not change results.
-  - Golden `GOLDEN_RUN_HASH = f6f8000a76cf7404` (nogpu, 300 ticks, seed 42).
+  - Golden `GOLDEN_RUN_HASH = 62eaf2e4d9f3086d` (nogpu, 300 ticks, seed 42).
   - All three golden hashes are identical natively and under wasm/node
     (`cargo wtest -p gv_engine`).
 - **Real-time mode** turns `real_dt` into a whole number of fixed ticks through the accumulator.
@@ -302,7 +302,7 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
     boot), and asynchronous IO; plus the `[scripts] main` mod's `on_load` at tick 0 and a
     corrupt collider that opens the gate with collider status `error`. Natively and under node.
 - **Sandbox:** `gravivarg --mode=nogpu --ticks=600 --print-hash` gives
-  `{"tick":600,"hash":"11c94aefdbc0b7a0"}` natively, under node, and in Chrome (packages
+  `{"tick":600,"hash":"f41be5cafcf6cbb3"}` natively, under node, and in Chrome (packages
   fetched over HTTP). 1200 ticks and the showcase's physical checks: physics.md "Showcase".
 
 ## Web shell (`web/`)
@@ -362,7 +362,7 @@ that cooked meshes load over HTTP and render with WebGL2. `cargo xtask web` does
 cargo xtask web                                                          # build + dist/web
 node web/smoke.mjs                                                       # windowed: start scene loaded
 node web/smoke.mjs --scene=web/smoke/parts.scene.json                    # cooked parts (screenshot)
-node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"11c94aefdbc0b7a0"'
+node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"f41be5cafcf6cbb3"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
 node web/smoke.mjs --regress                                             # DPR change, save after reload

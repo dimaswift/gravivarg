@@ -363,11 +363,12 @@ pub struct Collider {
     /// Sensor (trigger): detects overlaps (sensor_enter/sensor_exit signals) but never pushes.
     #[serde(default)]
     pub sensor: bool,
-    /// Membership bits: which layers this collider is on (default 1 = layer 0).
+    /// Membership (category) bits: which collision categories this collider is in (default 1).
+    /// Not the depth layer: that is `physics.DepthLayer`.
     #[serde(default = "default_layer")]
     pub layer: u32,
-    /// Filter bits: which layers it collides with (default all). Two colliders interact only if
-    /// each one's layer intersects the other's mask.
+    /// Filter bits: which categories it collides with (default all). Two colliders interact only
+    /// if each one's `layer` bits intersect the other's `mask` (and their depth layers match).
     #[serde(default = "default_mask")]
     pub mask: u32,
     /// Send contact_begin/contact_end/sensor_enter/sensor_exit signals to this entity (default true).
@@ -572,6 +573,24 @@ impl Component for Joint {
     const NAME: &'static str = "physics.Joint";
 }
 
+// ------------------------------------------------------------------------------------ DepthLayer
+
+/// `physics.DepthLayer`: the depth layer (plane of interaction) of the entity's body. Colliders
+/// touch only colliders on the same layer, and colliders of entities without this component,
+/// which are on every layer (ground, walls). Bodies on different layers interact only through a
+/// `physics.Joint`. Changing `index` moves the body to that layer at the next sync, whatever is
+/// there (`physics.snap_layer` checks first). Independent of `physics.Collider.layer` / `mask`
+/// (category bits), which must also match.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct DepthLayer {
+    /// Layer index (..., -1, 0, 1, ...); adjacent layers differ by 1.
+    pub index: i32,
+}
+impl Component for DepthLayer {
+    const NAME: &'static str = "physics.DepthLayer";
+}
+
 pub(crate) fn register(world: &mut gv_core::World) {
     world
         .register::<RigidBody>(
@@ -588,5 +607,8 @@ pub(crate) fn register(world: &mut gv_core::World) {
         )
         .register::<Joint>(
             "Joint on its own entity between bodies a and b: revolute{anchor_a, anchor_b, limits?, motor?} | prismatic{axis, ...} | fixed{...}.",
+        )
+        .register::<DepthLayer>(
+            "Depth layer {index}: the body touches only bodies on the same layer and bodies without this component (on every layer). Joints connect across layers. physics.snap_layer moves a body to another layer if nothing blocks it there.",
         );
 }

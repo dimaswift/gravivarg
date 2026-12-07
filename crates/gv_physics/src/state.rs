@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 /// Envelope format of the serialized resource. Bump on layout changes of [`Payload`]: the
 /// payload is postcard inside the resource's bytes, so the snapshot fingerprint does not see its
 /// layout (a test pins it to this number; the rapier world is guarded by the rapier version).
-pub const STATE_FORMAT: u32 = 1;
+pub const STATE_FORMAT: u32 = 2;
 
 /// Collider build status of a body entry.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -53,6 +53,8 @@ pub(crate) struct BodyEntry {
     pub angle: f32,
     /// physics.Velocity last applied or written back (None = entity has no Velocity component).
     pub vel: Option<Velocity>,
+    /// physics.DepthLayer index last applied (None = no component: the body is on every layer).
+    pub layer: Option<i32>,
 }
 
 /// Per-joint-entity bookkeeping.
@@ -358,7 +360,7 @@ mod tests {
         let pin = (STATE_FORMAT, format!("{:016x}", gv_core::snapshot::fnv1a(t.text.as_bytes())));
         assert_eq!(
             pin,
-            (1, "1f0d6f005243492a".to_string()),
+            (2, "c452d072ce27deba".to_string()),
             "physics.World payload layout changed: bump STATE_FORMAT and update this pin\n{}",
             t.text
         );

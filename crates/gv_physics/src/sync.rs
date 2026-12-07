@@ -2,7 +2,8 @@
 //! write-back (Tick 510), plus contact/sensor signals. All iteration is over sorted entity lists
 //! or BTreeMaps, so rapier objects are created/updated in the same order on every platform.
 use crate::{
-    components::{BodyKind, Collider, Joint, JointKind, MassProps, Motor, MotorModel, RigidBody, Shape, Velocity},
+    components::{BodyKind, Collider, DepthLayer, Joint, JointKind, MassProps, Motor, MotorModel, RigidBody, Shape, Velocity},
+    layers,
     settings::Settings,
     shapes::{self, Built, v2},
     state::{BodyEntry, ColState, JointEntry, PhysicsRuntime, PhysicsState, RemovedCollider},
@@ -86,6 +87,7 @@ pub fn sync_world(world: &mut World) {
         let rbs = world.store::<RigidBody>();
         let cols = world.store::<Collider>();
         let masses = world.store::<MassProps>();
+        let layers = world.store::<DepthLayer>();
         let mut vels = world.store_mut::<Velocity>();
         let mut tfs = world.store_mut::<Transform2D>();
         // Entity order. A new body's entry is recorded right after its rapier body exists (before
@@ -94,16 +96,17 @@ pub fn sync_world(world: &mut World) {
             let rb = rbs.get(e);
             let col = cols.get(e);
             let mass = masses.get(e);
+            let layer = layers.get(e).map(|l| l.index);
             let Some(tf) = tfs.get_mut(e) else { continue };
             let vel = vels.get_mut(e);
             match bodies.get_mut(&e) {
-                Some(entry) => update_body(&mut cx, world, e, entry, rb, col, mass, tf, vel),
+                Some(entry) => update_body(&mut cx, world, e, entry, rb, col, mass, layer, tf, vel),
                 None => {
                     if !finite_tf(tf) {
                         log::error!(target: "physics", "entity {e}: core.Transform2D is not finite ({tf:?}); reset to the origin");
                         *tf = Transform2D::default();
                     }
-                    let entry = new_body(&mut cx, e, rb, *tf, vel);
+                    let entry = new_body(&mut cx, e, rb, *tf, vel, layer);
                     let entry = bodies.entry(e).or_insert(entry);
                     build_new_body(&mut cx, world, e, entry, col, mass);
                 }
@@ -186,7 +189,7 @@ fn remove_body(cx: &mut Ctx, e: Entity, entry: &BodyEntry) {
 
 /// Insert the rapier body of a new entry (no collider yet; see [`build_new_body`]). A fixed body
 /// does not move, so its `physics.Velocity` (if any) is zeroed like rapier's.
-fn new_body(cx: &mut Ctx, e: Entity, rb: Option<&RigidBody>, tf: Transform2D, vel: Option<&mut Velocity>) -> BodyEntry {
+fn new_body(cx: &mut Ctx, e: Entity, rb: Option<&RigidBody>, tf: Transform2D, vel: Option<&mut Velocity>, layer: Option<i32>) -> BodyEntry {
     let spec = rb_or_fixed(rb);
     let mut b = rp::RigidBodyBuilder::new(body_type(spec.kind))
         .pose(pose_of(&tf))
@@ -212,7 +215,7 @@ fn new_body(cx: &mut Ctx, e: Entity, rb: Option<&RigidBody>, tf: Transform2D, ve
     };
     let h = cx.pw.insert_body(b);
     let angle = cx.pw.bodies[h].rotation().angle();
-    BodyEntry { body: h, collider: None, rb: rb.cloned(), col: None, col_state: ColState::None, mass: None, pose: tf, angle, vel }
+    BodyEntry { body: h, collider: None, rb: rb.cloned(), col: None, col_state: ColState::None, mass: None, pose: tf, angle, vel, layer }
 }
 
 /// Collider and mass of a body just inserted by [`new_body`].
@@ -232,11 +235,15 @@ fn update_body(
     rb: Option<&RigidBody>,
     col: Option<&Collider>,
     mass: Option<&MassProps>,
+    layer: Option<i32>,
     tf: &mut Transform2D,
     mut vel: Option<&mut Velocity>,
 ) {
     // Any external edit of the entity's physics components (re-enables a quarantined body).
     let mut edited = false;
+    // Depth layer: recorded first, so a collider (re)built below is created on it.
+    let layer_changed = entry.layer != layer;
+    entry.layer = layer;
     // RigidBody fields.
     if entry.rb.as_ref() != rb {
         let (old, new) = (rb_or_fixed(entry.rb.as_ref()), rb_or_fixed(rb));
@@ -270,6 +277,11 @@ fn update_body(
         if com(cx.pw) != before {
             refresh_contacts(cx, entry);
         }
+    }
+    if layer_changed {
+        // A collider built just above already carries the layer; an existing one moves now.
+        layers::apply_layer(cx.pw, entry, e.to_bits(), layer);
+        edited = true;
     }
     // External write of core.Transform2D = teleport.
     if *tf != entry.pose {
@@ -425,7 +437,7 @@ fn sync_collider(cx: &mut Ctx, world: &World, e: Entity, entry: &mut BodyEntry, 
             if let Some(ch) = entry.collider.take() {
                 remove_collider(cx, ch, e);
             }
-            let b = shapes::collider_builder(c, shape, mass, e.to_bits());
+            let b = shapes::collider_builder(c, shape, mass, e.to_bits(), entry.layer);
             let ch = cx.pw.insert_collider(b, Some(entry.body));
             entry.collider = Some(ch);
             entry.col_state = ColState::Ready;
@@ -764,7 +776,7 @@ pub fn step(app: &mut App) {
     let (signals, quarantined, counts) = {
         let mut st = app.world.resource_mut::<PhysicsState>();
         st.world.integration_parameters.dt = dt;
-        st.world.step_with_events(&(), &collector);
+        st.world.step_with_events(&layers::LayerHooks, &collector);
         st.steps += 1;
         let raw = collector.0.into_inner().unwrap_or_else(|p| p.into_inner());
         let sigs = make_signals(&st, raw, |e| app.world.is_alive(e));
