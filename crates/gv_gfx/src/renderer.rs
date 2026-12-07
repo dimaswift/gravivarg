@@ -8,6 +8,7 @@ use gv_render::{
     color::srgb3_to_linear,
     frame::{Aabb, CameraFrame, INSTANCE_FLOATS, MAX_POINT_LIGHTS},
 };
+use gv_ui::UiDraw;
 use sokol::{debugtext as sdtx, gfx as sg};
 use std::collections::HashMap;
 
@@ -33,6 +34,7 @@ enum PipKind {
     Backdrop,
     Lines,
     Shadow,
+    Ui,
 }
 
 struct GpuMesh {
@@ -47,12 +49,13 @@ struct GpuMesh {
 const STREAM_MIN_BYTES: usize = 64 * 1024;
 const STREAM_SHRINK_FRAMES: u32 = 600;
 
-/// A `write_transient` vertex buffer that grows on demand and shrinks again after
+/// A `write_transient` vertex (or index) buffer that grows on demand and shrinks again after
 /// [`STREAM_SHRINK_FRAMES`] frames of using less than a quarter of it.
 struct Stream {
     buf: sg::Buffer,
     cap: usize,
     label: &'static std::ffi::CStr,
+    index: bool,
     /// Largest write in the current window, and frames in it.
     peak: usize,
     window: u32,
@@ -60,7 +63,10 @@ struct Stream {
 
 impl Stream {
     fn new(label: &'static std::ffi::CStr) -> Stream {
-        Stream { buf: sg::Buffer::new(), cap: 0, label, peak: 0, window: 0 }
+        Stream { buf: sg::Buffer::new(), cap: 0, label, index: false, peak: 0, window: 0 }
+    }
+    fn index(label: &'static std::ffi::CStr) -> Stream {
+        Stream { index: true, ..Stream::new(label) }
     }
     /// Write this frame's data (must happen before the buffer is first bound this frame). Called
     /// once per frame, also with no data, so an oversized buffer is released eventually.
@@ -88,7 +94,12 @@ impl Stream {
             let cap = bytes.next_power_of_two().max(STREAM_MIN_BYTES);
             self.buf = sg::make_buffer(&sg::BufferDesc {
                 size: cap,
-                usage: sg::BufferUsage { vertex_buffer: true, write_transient: true, ..Default::default() },
+                usage: sg::BufferUsage {
+                    vertex_buffer: !self.index,
+                    index_buffer: self.index,
+                    write_transient: true,
+                    ..Default::default()
+                },
                 label: self.label.as_ptr(),
                 ..Default::default()
             });
@@ -109,7 +120,7 @@ impl Stream {
         if self.buf.id != 0 {
             sg::destroy_buffer(self.buf);
         }
-        *self = Stream::new(self.label);
+        *self = Stream { index: self.index, ..Stream::new(self.label) };
     }
 }
 
@@ -258,6 +269,24 @@ pub struct DrawStats {
     pub width: i32,
     pub height: i32,
     pub shadow: bool,
+    /// Draw calls of the UI (also counted in `draw_calls`).
+    pub ui_draw_calls: u32,
+}
+
+/// A UI texture on the GPU (the font atlas), replaced when its version changes.
+struct UiTex {
+    img: sg::Image,
+    view: sg::View,
+    version: u64,
+}
+
+/// Point-to-clip transform and pixels per point of a UI frame drawn into a `width` x
+/// `height` target: the UI keeps its layout and is scaled uniformly to fit, from the top-left.
+fn ui_fit(ui: &UiDraw, width: i32, height: i32) -> ([f32; 4], f32) {
+    let dw = ui.size[0].max(1.0);
+    let dh = ui.size[1].max(1.0);
+    let k = (width as f32 / dw).min(height as f32 / dh).max(1e-3);
+    ([2.0 * k / width as f32, -2.0 * k / height as f32, -1.0, 1.0], k)
 }
 
 struct ShadowSetup {
@@ -283,11 +312,18 @@ pub struct Renderer {
     shd_shadow: sg::Shader,
     shd_backdrop: sg::Shader,
     shd_lines: sg::Shader,
+    shd_ui: sg::Shader,
     pips: HashMap<(PipKind, TargetFormat), sg::Pipeline>,
     meshes: HashMap<(AssetId, u64), GpuMesh>,
     failed_meshes: HashMap<(AssetId, u64), FailedMesh>,
     inst: Stream,
     lines: Stream,
+    ui_vtx: Stream,
+    ui_idx: Stream,
+    ui_tex: HashMap<u64, UiTex>,
+    /// Sampled by UI commands whose texture is missing (a 1x1 white pixel).
+    ui_white: UiTex,
+    ui_smp: sg::Sampler,
     shadow: Option<ShadowMap>,
     shadow_smp: sg::Sampler,
     text: HashMap<TargetFormat, sdtx::Context>,
@@ -326,6 +362,16 @@ impl Renderer {
         let shd_shadow = mk(shd::shadow_shader_desc(backend), "shadow")?;
         let shd_backdrop = mk(shd::backdrop_shader_desc(backend), "backdrop")?;
         let shd_lines = mk(shd::lines_shader_desc(backend), "lines")?;
+        let shd_ui = mk(shd::ui_shader_desc(backend), "ui")?;
+        let ui_smp = sg::make_sampler(&sg::SamplerDesc {
+            min_filter: sg::Filter::Linear,
+            mag_filter: sg::Filter::Linear,
+            wrap_u: sg::Wrap::ClampToEdge,
+            wrap_v: sg::Wrap::ClampToEdge,
+            label: c"gv.ui.smp".as_ptr(),
+            ..Default::default()
+        });
+        let ui_white = make_ui_tex(1, 1, &[255; 4], 0).ok_or("could not create the UI's white texture")?;
         let shadow_smp = sg::make_sampler(&sg::SamplerDesc {
             min_filter: sg::Filter::Linear,
             mag_filter: sg::Filter::Linear,
@@ -351,11 +397,17 @@ impl Renderer {
             shd_shadow,
             shd_backdrop,
             shd_lines,
+            shd_ui,
             pips: HashMap::new(),
             meshes: HashMap::new(),
             failed_meshes: HashMap::new(),
             inst: Stream::new(c"gv.instances"),
             lines: Stream::new(c"gv.lines"),
+            ui_vtx: Stream::new(c"gv.ui.vertices"),
+            ui_idx: Stream::index(c"gv.ui.indices"),
+            ui_tex: HashMap::new(),
+            ui_white,
+            ui_smp,
             shadow: None,
             shadow_smp,
             text: HashMap::new(),
@@ -378,7 +430,7 @@ impl Renderer {
             mesh_bytes,
             failed: self.failed_meshes.len(),
             failed_transient: self.failed_meshes.values().filter(|f| f.transient).count(),
-            stream_bytes: self.inst.cap + self.lines.cap,
+            stream_bytes: self.inst.cap + self.lines.cap + self.ui_vtx.cap + self.ui_idx.cap,
         }
     }
 
@@ -398,13 +450,22 @@ impl Renderer {
         }
         self.inst.destroy();
         self.lines.destroy();
+        self.ui_vtx.destroy();
+        self.ui_idx.destroy();
+        for (_, t) in self.ui_tex.drain() {
+            sg::destroy_view(t.view);
+            sg::destroy_image(t.img);
+        }
+        sg::destroy_view(self.ui_white.view);
+        sg::destroy_image(self.ui_white.img);
+        sg::destroy_sampler(self.ui_smp);
         if let Some(s) = self.shadow.take() {
             sg::destroy_view(s.att);
             sg::destroy_view(s.tex);
             sg::destroy_image(s.img);
         }
         sg::destroy_sampler(self.shadow_smp);
-        for s in [self.shd_lit, self.shd_shadow, self.shd_backdrop, self.shd_lines] {
+        for s in [self.shd_lit, self.shd_shadow, self.shd_backdrop, self.shd_lines, self.shd_ui] {
             sg::destroy_shader(s);
         }
     }
@@ -500,6 +561,25 @@ impl Renderer {
                     ..Default::default()
                 };
                 d.label = c"gv.pip.lines".as_ptr();
+            }
+            PipKind::Ui => {
+                d.shader = self.shd_ui;
+                d.layout.buffers[0].stride = std::mem::size_of::<gv_ui::UiVertex>() as i32;
+                d.layout.attrs[shd::ATTR_UI_UPOS] = sg::VertexAttrState { buffer_index: 0, offset: 0, format: sg::VertexFormat::Float2 };
+                d.layout.attrs[shd::ATTR_UI_UUV] = sg::VertexAttrState { buffer_index: 0, offset: 8, format: sg::VertexFormat::Float2 };
+                d.layout.attrs[shd::ATTR_UI_UCOLOR] =
+                    sg::VertexAttrState { buffer_index: 0, offset: 16, format: sg::VertexFormat::Ubyte4n };
+                d.depth.compare = sg::CompareFunc::Always;
+                d.depth.write_enabled = false;
+                d.colors[0].blend = sg::BlendState {
+                    enabled: true,
+                    src_factor_rgb: sg::BlendFactor::SrcAlpha,
+                    dst_factor_rgb: sg::BlendFactor::OneMinusSrcAlpha,
+                    src_factor_alpha: sg::BlendFactor::One,
+                    dst_factor_alpha: sg::BlendFactor::OneMinusSrcAlpha,
+                    ..Default::default()
+                };
+                d.label = c"gv.pip.ui".as_ptr();
             }
         }
         let p = sg::make_pipeline(&d);
@@ -627,8 +707,71 @@ impl Renderer {
         })
     }
 
-    /// Render `frame` into `target` and commit. `overlay`: stats text lines (top-left).
-    pub fn draw(&mut self, frame: &RenderFrame, target: Target, overlay: &[String]) -> DrawStats {
+    /// Bring the UI textures in line with `ui`'s list: new and changed ones are uploaded,
+    /// ones no longer listed are freed.
+    fn sync_ui_textures(&mut self, ui: &UiDraw) {
+        self.ui_tex.retain(|id, t| {
+            let keep = ui.textures.iter().any(|u| u.id == *id && u.version == t.version);
+            if !keep {
+                sg::destroy_view(t.view);
+                sg::destroy_image(t.img);
+            }
+            keep
+        });
+        for u in &ui.textures {
+            if self.ui_tex.contains_key(&u.id) {
+                continue;
+            }
+            if u.rgba.len() != u.width as usize * u.height as usize * 4 {
+                log::error!("gv_gfx: UI texture {} is {}x{} but has {} bytes", u.id, u.width, u.height, u.rgba.len());
+                continue;
+            }
+            match make_ui_tex(u.width as i32, u.height as i32, &u.rgba, u.version) {
+                Some(t) => {
+                    self.ui_tex.insert(u.id, t);
+                }
+                None => log::error!("gv_gfx: could not create UI texture {} ({}x{})", u.id, u.width, u.height),
+            }
+        }
+    }
+
+    /// Draw the UI over everything (inside the main pass).
+    fn draw_ui(&mut self, ui: &UiDraw, bufs: (sg::Buffer, sg::Buffer), fmt: TargetFormat, width: i32, height: i32, stats: &mut DrawStats) {
+        let (xform, k) = ui_fit(ui, width, height);
+        let pip = self.pipeline(PipKind::Ui, fmt);
+        sg::apply_pipeline(pip);
+        sg::apply_uniforms(shd::UB_VS_UI_PARAMS, &sg::value_as_range(&shd::VsUiParams { ui_xform: xform }));
+        let mut bound = None;
+        for c in &ui.cmds {
+            let x0 = (c.clip[0] * k).floor().clamp(0.0, width as f32) as i32;
+            let y0 = (c.clip[1] * k).floor().clamp(0.0, height as f32) as i32;
+            let x1 = (c.clip[2] * k).ceil().clamp(0.0, width as f32) as i32;
+            let y1 = (c.clip[3] * k).ceil().clamp(0.0, height as f32) as i32;
+            if x1 <= x0 || y1 <= y0 || c.index_count == 0 {
+                continue;
+            }
+            sg::apply_scissor_rect(x0, y0, x1 - x0, y1 - y0, true);
+            if bound != Some(c.texture) {
+                let view = self.ui_tex.get(&c.texture).map_or(self.ui_white.view, |t| t.view);
+                let mut bind = sg::Bindings::new();
+                bind.vertex_buffers[0] = bufs.0;
+                bind.index_buffer = bufs.1;
+                bind.views[shd::VIEW_UI_TEX] = view;
+                bind.samplers[shd::SMP_UI_SMP] = self.ui_smp;
+                sg::apply_bindings(&bind);
+                bound = Some(c.texture);
+            }
+            sg::draw(c.first_index as usize, c.index_count as usize, 1);
+            stats.draw_calls += 1;
+            stats.ui_draw_calls += 1;
+            stats.triangles += (c.index_count / 3) as u64;
+        }
+        sg::apply_scissor_rect(0, 0, width, height, true);
+    }
+
+    /// Render `frame` (and the UI over it) into `target` and commit. `overlay`: stats text
+    /// lines (top-left).
+    pub fn draw(&mut self, frame: &RenderFrame, ui: Option<&UiDraw>, target: Target, overlay: &[String]) -> DrawStats {
         self.frame_no += 1;
         let (width, height, fmt) = match &target {
             Target::Swapchain(sc) => {
@@ -665,6 +808,16 @@ impl Renderer {
             }
         }
         let line_buf = self.lines.write(&line_data);
+        // the UI's buffers and textures are written before any pass begins, like the others
+        let ui = ui.filter(|u| !u.cmds.is_empty() && !u.indices.is_empty());
+        if let Some(u) = ui {
+            self.sync_ui_textures(u);
+        }
+        let ui_bufs = match (self.ui_vtx.write(ui.map_or(&[][..], |u| &u.vertices)), self.ui_idx.write(ui.map_or(&[][..], |u| &u.indices)))
+        {
+            (Some(v), Some(i)) => Some((v, i)),
+            _ => None,
+        };
 
         // ---- shadow pass
         let key = frame.lights.key;
@@ -840,6 +993,9 @@ impl Renderer {
             }
             sdtx::context_draw(ctx);
             stats.draw_calls += 1;
+        }
+        if let (Some(u), Some(bufs)) = (ui, ui_bufs) {
+            self.draw_ui(u, bufs, fmt, width, height, &mut stats);
         }
         sg::end_pass();
         sg::commit();
@@ -1019,4 +1175,22 @@ fn fs_frame(frame: &RenderFrame, shadows: bool, shadow_size: i32, width: i32, he
         point_pos,
         point_color,
     }
+}
+
+/// An immutable RGBA8 texture for the UI.
+fn make_ui_tex(width: i32, height: i32, rgba: &[u8], version: u64) -> Option<UiTex> {
+    let img = sg::make_image(&sg::ImageDesc {
+        width,
+        height,
+        pixel_format: sg::PixelFormat::Rgba8,
+        data: sg::slice_as_range(rgba),
+        label: c"gv.ui.texture".as_ptr(),
+        ..Default::default()
+    });
+    if sg::query_image_state(img) != sg::ResourceState::Valid {
+        sg::destroy_image(img);
+        return None;
+    }
+    let view = sg::make_view(&sg::ViewDesc { texture: sg::TextureViewDesc { image: img, ..Default::default() }, ..Default::default() });
+    Some(UiTex { img, view, version })
 }

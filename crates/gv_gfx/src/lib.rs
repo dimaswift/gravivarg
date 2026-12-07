@@ -232,7 +232,8 @@ impl Gfx {
             let empty = RenderFrame::default();
             let f = frame.as_deref().unwrap_or(&empty);
             let overlay = overlay_lines(app, f, r, swapchain.width, swapchain.height);
-            readback::with_pool(|| r.draw(f, Target::Swapchain(swapchain), &overlay))
+            let ui = app.world.runtime::<gv_ui::UiDraw>();
+            readback::with_pool(|| r.draw(f, ui.as_deref(), Target::Swapchain(swapchain), &overlay))
         };
         self.after_frame(app, &stats, gv_core::perf::now() - t0, true);
         if let Some(mut s) = app.world.runtime_mut::<RendererStatus>() {
@@ -290,8 +291,9 @@ impl Gfx {
             let empty = RenderFrame::default();
             let f = frame.as_deref().unwrap_or(&empty);
             let overlay = overlay_lines(app, f, r, w, h);
+            let ui = app.world.runtime::<gv_ui::UiDraw>();
             readback::with_pool(|| {
-                let stats = r.draw(f, Target::Offscreen(target), &overlay);
+                let stats = r.draw(f, ui.as_deref(), Target::Offscreen(target), &overlay);
                 (stats, readback::read_rgba8(target.output()))
             })
         };

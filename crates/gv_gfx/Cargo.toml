@@ -1,6 +1,6 @@
 [package]
 name = "gv_gfx"
-description = "GPU renderer on sokol_gfx (Metal native, WebGL2 web): meshes, procedural materials, shadows, debug overlay, offscreen render + readback (screenshots, golden tests)."
+description = "GPU renderer on sokol_gfx (Metal native, WebGL2 web): meshes, procedural materials, shadows, debug overlay, the UI draw list, offscreen render + readback (screenshots, golden tests)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,7 @@ build = "build.rs"
 gv_core.workspace = true
 gv_render.workspace = true
 gv_assets.workspace = true
+gv_ui.workspace = true
 sokol.workspace = true
 glam.workspace = true
 png.workspace = true

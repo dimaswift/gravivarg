@@ -430,6 +430,7 @@ impl Engine {
         let shots = self.app.world.runtime::<gv_render::ScreenshotQueue>().is_some_and(|q| !q.pending.is_empty());
         if shots && let Some(g) = self.gfx.as_mut() {
             self.app.run_stage(Stage::Frame); // extract the current state for the renderer
+            self.app.flush_deferred();
             g.fulfil_screenshots(&mut self.app);
             self.hub.pump(&mut self.app); // send the replies now
         }
@@ -544,6 +545,21 @@ impl Engine {
         self.cfg.fast() || self.cfg.exit_after.is_some()
     }
 
+    /// The UI's viewport for this frame, in points: the window (framebuffer ÷ dpi scale), or the
+    /// configured size without one.
+    fn set_ui_host(&self, real_dt: f64) {
+        let (size, scale) = match self.cfg.mode {
+            RunMode::Windowed => {
+                let fb = gv_platform::framebuffer_size();
+                let s = gv_platform::dpi_scale();
+                let s = if s.is_finite() && s > 0.05 { s } else { 1.0 };
+                ([fb[0] as f32 / s, fb[1] as f32 / s], s)
+            }
+            _ => ([self.cfg.width as f32, self.cfg.height as f32], 1.0),
+        };
+        gv_ui::set_host(&self.app, gv_ui::Host { size, scale, dt: real_dt as f32 });
+    }
+
     /// One frame: control → (startup, scene) → loading gate → update (or a fast batch) → exits.
     pub fn frame(&mut self, real_dt: f64) -> Step {
         if let Some(code) = self.finished {
@@ -575,6 +591,7 @@ impl Engine {
         {
             self.boot_scene = None; // loaded (or dropped by a restore)
         }
+        self.set_ui_host(real_dt);
         // Whatever the control plane changed this frame (spawns, restores, scene loads) is
         // requested before the gate is read, so it is covered before the next tick.
         self.app.prefetch();
@@ -601,6 +618,7 @@ impl Engine {
             }
             self.app.control.accumulator = 0.0;
             self.app.run_stage(Stage::Frame);
+            self.app.flush_deferred(); // what the UI did this frame (app.update does the same)
         } else {
             self.gate_since = None;
             self.gate_warned = false;
@@ -611,6 +629,7 @@ impl Engine {
                     self.app.step_checked(FAST_BATCH.min(target.saturating_sub(self.app.world.tick)));
                 }
                 self.app.run_stage(Stage::Frame);
+                self.app.flush_deferred();
             } else {
                 self.app.update(real_dt);
             }
@@ -794,6 +813,9 @@ impl FrameHandler for WindowedHandler {
             gv_platform::set_exit_code(code);
             gv_platform::request_quit();
         }
+        if let Some(text) = gv_ui::take_clipboard(&e.app) {
+            gv_platform::set_clipboard(&text);
+        }
         if let Some(g) = e.gfx.as_mut() {
             g.render_to_swapchain(&mut e.app, gv_platform::swapchain());
         }
@@ -807,7 +829,7 @@ impl FrameHandler for WindowedHandler {
     }
 
     fn event(&mut self, ev: &InputEvent) {
-        input::queue_platform_event(&mut self.engine.borrow_mut().app, ev);
+        crate::ui_input::platform_event(&mut self.engine.borrow_mut().app, ev, gv_platform::dpi_scale());
         if matches!(ev, InputEvent::QuitRequested) && self.exit.is_none() {
             self.exit = Some(gv_platform::exit_code());
         }

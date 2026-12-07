@@ -15,6 +15,8 @@
 //! into the serialized `input.State` resource at the start of each tick (PreTick -1000); the
 //! mouse world position is the z = 0 point under the cursor through the active `render.Camera`
 //! ([`view`]).
+//! The UI (gv_ui) sees every platform event first; the game does not see what it takes
+//! ([`ui_input`]).
 //!
 //! CONTRACT: [`EngineConfig`] (`package_roots`, `seed`, …; `Default`), [`build_app`], [`run`].
 pub mod config;
@@ -22,6 +24,7 @@ mod debug_overlay;
 pub mod engine;
 pub mod input;
 pub mod players;
+pub mod ui_input;
 pub mod view;
 
 pub use config::{AudioMode, ConfigError, EngineConfig, RunMode, usage};
@@ -58,6 +61,10 @@ pub fn build_app(cfg: &EngineConfig) -> App {
         .add_plugin(gv_script::ScriptPlugin::default())
         .add_plugin(gv_audio::AudioPlugin::default())
         .add_plugin(gv_render::RenderPlugin::default())
+        // drawn wherever there may be a GPU; `nogpu` keeps ui.tree / ui.act (agents)
+        .add_plugin(gv_ui::UiPlugin {
+            backend: if cfg.mode == RunMode::NoGpu { gv_ui::BackendKind::None } else { gv_ui::BackendKind::Imgui },
+        })
         .add_plugin(EnginePlugin { mode: cfg.mode, fast: cfg.fast(), ticks_target: cfg.ticks, args: cfg.args.clone() });
     app.seed(cfg.seed);
     app

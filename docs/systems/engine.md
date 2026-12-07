@@ -140,6 +140,25 @@ There are three drivers:
 At exit, `finish(code)` takes the `--screenshot` (PNG through `gv_gfx::render_offscreen`), prints
 the hash, then shuts down the GPU and the audio device.
 
+## The UI sees input first (`ui_input` module)
+
+Every platform event goes to the UI (gv_ui, [ui.md](ui.md)) before the game:
+`ui_input::platform_event` hands it to the UI (positions in points), then passes it to the
+game's input queue unless the UI's last frame claimed it — mouse presses and the wheel over a
+window, keys and text while a field is edited or a modal is open. Releases, moves, leave and
+focus changes always pass, so nothing stays held; a touch that began on a window stays the UI's
+until it ends. The engine sets the UI's host size and scale each frame and moves copied text to
+the system clipboard (pastes reach the UI).
+
+Host tools (the game's editor) read the scene's events the UI did not take from `SceneInput`
+(`take_scene_events`, at most 256 kept). A tool can **claim** the scene (`claim_scene(app,
+true)`): then presses (buttons, wheel, keys, text, new touches) go only to the tool, not to the
+game's input; releases and moves still reach the game. The editor claims it in stasis.
+
+The UI runs in the `Frame` stage (order 800) and is drawn by gv_gfx over the scene; `--mode=nogpu`
+has no UI backend (the tree is built when `ui.tree` / `ui.act` ask). The loading gate and idle
+frames flush deferred UI actions too, so a button works while content loads.
+
 ## Deterministic input (`input` module)
 
 | Name | Kind | Content |

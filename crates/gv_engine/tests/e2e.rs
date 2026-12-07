@@ -422,6 +422,53 @@ fn failing_scene_is_an_error_exit() {
     assert!(tail.to_string().contains("broken.scene.json"), "{tail}");
 }
 
+/// `ui.load` reads panel files again: an edited panel shows up without a file watcher (a
+/// headless engine has none), and a new file is found.
+#[test]
+fn ui_load_reads_edited_and_new_panel_files() {
+    let dir = scratch_dir("ui_load");
+    std::fs::create_dir_all(dir.join("testpkg/ui")).unwrap();
+    std::fs::write(dir.join("testpkg/package.toml"), "[package]\nid = \"testpkg\"\nversion = \"0.1.0\"\n").unwrap();
+    let panel = |text: &str| {
+        json!({"format": "gv-ui/1", "name": "hello", "root": {"type": "window", "children": [{"type": "text", "id": "hello.text", "text": text}]}}).to_string()
+    };
+    std::fs::write(dir.join("testpkg/ui/hello.ui.json"), panel("one")).unwrap();
+    let mut e = engine(&[&format!("--packages={}", dir.display())]);
+    let text = |e: &mut Engine, id: &str| {
+        let t = call(&mut e.app, "ui.tree", json!({}));
+        let views = t["views"].to_string();
+        let i = views.find(&format!("\"id\":\"{id}\""));
+        i.map(|_| {
+            t["views"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|v| v["children"].as_array().cloned().unwrap_or_default())
+                .find(|c| c["id"] == id)
+                .map(|c| c["text"].clone())
+        })
+    };
+    for _ in 0..5 {
+        e.frame(1.0 / 60.0);
+        call(&mut e.app, "ui.tree", json!({}));
+    }
+    assert_eq!(text(&mut e, "hello.text"), Some(Some(json!("one"))));
+    std::fs::write(dir.join("testpkg/ui/hello.ui.json"), panel("two")).unwrap();
+    std::fs::write(
+        dir.join("testpkg/ui/more.ui.json"),
+        json!({"name": "more", "root": {"type": "window", "children": [{"type": "text", "id": "more.text", "text": "new"}]}}).to_string(),
+    )
+    .unwrap();
+    call(&mut e.app, "ui.load", json!({}));
+    for _ in 0..5 {
+        e.frame(1.0 / 60.0);
+        call(&mut e.app, "ui.tree", json!({}));
+    }
+    assert_eq!(text(&mut e, "hello.text"), Some(Some(json!("two"))), "the edited file was read again");
+    assert_eq!(text(&mut e, "more.text"), Some(Some(json!("new"))), "the new file was found");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A package root that cannot be read exits 4 instead of running an empty world with a
 /// valid-looking hash (engine_tools-12). `--packages=` (no roots) stays valid.
 #[test]

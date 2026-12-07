@@ -515,3 +515,37 @@ void main() {
 @end
 
 @program lines vs_lines fs_lines
+
+// ---------------------------------------------------------------------------------------- ui
+// gv_ui draw lists: 2D triangles in points (top-left origin), straight-alpha colours as
+// authored (the framebuffer holds sRGB-encoded values, as fs_lit writes them).
+@vs vs_ui
+layout(binding=0) uniform vs_ui_params {
+    vec4 ui_xform; // clip.xy = upos * ui_xform.xy + ui_xform.zw
+};
+in vec2 upos;
+in vec2 uuv;
+in vec4 ucolor;
+out vec2 v_uv;
+out vec4 v_ucolor;
+
+void main() {
+    v_uv = uuv;
+    v_ucolor = ucolor;
+    gl_Position = vec4(upos * ui_xform.xy + ui_xform.zw, 0.0, 1.0);
+}
+@end
+
+@fs fs_ui
+layout(binding=0) uniform texture2D ui_tex;
+layout(binding=0) uniform sampler ui_smp;
+in vec2 v_uv;
+in vec4 v_ucolor;
+out vec4 frag_color;
+
+void main() {
+    frag_color = v_ucolor * texture(sampler2D(ui_tex, ui_smp), v_uv);
+}
+@end
+
+@program ui vs_ui fs_ui

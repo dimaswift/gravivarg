@@ -15,6 +15,7 @@ gv_physics.workspace = true
 gv_script.workspace = true
 gv_audio.workspace = true
 gv_render.workspace = true
+gv_ui.workspace = true
 gv_gfx.workspace = true
 gv_platform.workspace = true
 gv_control.workspace = true

@@ -27,6 +27,8 @@ server in `.mcp.json`), Lua (`gv.call`) and Rust tests (`app.call("sim.step", js
 - Experiment safely: `snapshot.save {slot}` → try things → `snapshot.diff` → `snapshot.load`.
 - Run the sim deterministically: `sim.pause`, `sim.step {ticks}`, `sim.step_until {until}`.
 - See it: `render.screenshot` (headless, windowed or web; MCP `screenshot` returns the image).
+- UI: panels are JSON (`packages/*/ui/*.ui.json`, docs/systems/ui.md); `ui.tree` lists views,
+  `ui.act {id}` presses them, `ui.theme {name}` restyles, `ui.load` re-reads edited files.
 - Errors carry `data.hint` / `data.similar` / `data.params_schema` — read them, they say what to do.
 - Something got in your way? Add it to `docs/agent-friction.md` (fix it, or propose a fix).
 

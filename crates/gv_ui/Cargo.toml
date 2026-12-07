@@ -1,0 +1,20 @@
+[package]
+name = "gv_ui"
+description = "UI layer (sokol-free): panels and themes as data, expanded each frame into a view tree; a Dear ImGui backend that draws the tree into a neutral draw list for gv_gfx; ui.* API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+gv_core.workspace = true
+gv_assets.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+log.workspace = true
+
+[build-dependencies]
+# Dear ImGui (third_party/imgui) and the shim in cpp/ are C++.
+cc = { version = "1.2.56", features = ["parallel"] }

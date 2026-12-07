@@ -184,6 +184,96 @@ fn golden_debug_overlay() {
     });
 }
 
+/// An app that draws a UI with ImGui, laid out for a `w` x `h` viewport.
+fn ui_app(w: f32, h: f32) -> App {
+    let mut app = app();
+    app.add_plugin(gv_ui::UiPlugin { backend: gv_ui::BackendKind::Imgui });
+    gv_ui::set_host(&app, gv_ui::Host { size: [w, h], scale: 1.0, dt: 1.0 / 60.0 });
+    app.call("render.settings", json!({"backdrop": false, "clear_color": [0.0, 0.0, 1.0], "shadows": false})).unwrap();
+    app
+}
+
+/// The UI is drawn over the scene in points, scaled to the target and clipped per command.
+#[test]
+fn ui_is_drawn_over_the_scene_and_scales_with_the_target() {
+    with_gfx(|gfx| {
+        let mut app = ui_app(W as f32, H as f32);
+        app.call(
+            "ui.define",
+            json!({"doc": {"name": "marks", "root": {"type": "shapes", "items": [
+                {"rect": [10, 10, 60, 60], "fill": true, "color": "#ff0000"},
+                {"rect": [100, 10, 140, 50], "fill": true, "color": "#00ff0080"}
+            ]}}}),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            app.update(1.0 / 60.0);
+        }
+        let img = gfx.render_offscreen(&mut app, W, H).unwrap();
+        assert_eq!(img.pixel(30, 30), Some([255, 0, 0, 255]), "the red box");
+        assert_eq!(img.pixel(70, 30), Some([0, 0, 255, 255]), "the scene's clear colour beside it");
+        let half = img.pixel(120, 30).unwrap();
+        assert!(half[1].abs_diff(128) <= 2 && half[2].abs_diff(127) <= 2 && half[0] == 0, "half-transparent green over blue: {half:?}");
+        let stats = app.call("render.stats", json!({})).unwrap();
+        assert!(stats.to_string().contains("draw_calls"), "{stats}");
+        // twice the size: the same layout, twice as large
+        let big = gfx.render_offscreen(&mut app, W * 2, H * 2).unwrap();
+        assert_eq!(big.pixel(60, 60), Some([255, 0, 0, 255]));
+        assert_eq!(big.pixel(110, 110), Some([255, 0, 0, 255]));
+        assert_eq!(big.pixel(130, 130), Some([0, 0, 255, 255]));
+        // hiding the panel leaves only the scene
+        app.call("ui.show", json!({"name": "marks", "shown": false})).unwrap();
+        app.update(1.0 / 60.0);
+        let img = gfx.render_offscreen(&mut app, W, H).unwrap();
+        assert_eq!(img.pixel(30, 30), Some([0, 0, 255, 255]));
+    });
+}
+
+/// A panel with the common widgets in the dark theme: text, buttons, a slider, a field, a
+/// table and a menu bar, drawn with ImGui's font atlas (golden `ui`).
+#[test]
+fn golden_ui() {
+    with_gfx(|gfx| {
+        let mut app = ui_app(W as f32, H as f32);
+        app.call("render.settings", json!({"clear_color": [0.18, 0.2, 0.24]})).unwrap();
+        app.call(
+            "ui.define",
+            json!({"doc": {"name": "bar", "order": -1, "root": {"type": "menu_bar", "children": [
+                {"type": "menu", "label": "Project"}, {"type": "menu", "label": "Edit"}, {"type": "menu", "label": "View"}
+            ]}}}),
+        )
+        .unwrap();
+        app.call(
+            "ui.define",
+            json!({"doc": {"name": "demo", "state": {"name": "gearbox", "speed": 1.5, "on": true}, "root": {
+            "type": "window", "title": "Workshop", "anchor": "top_left", "size": [230, 0], "title_bar": true, "children": [
+                {"type": "row", "children": [
+                    {"type": "button", "label": "Start", "style": "primary"},
+                    {"type": "button", "label": "Reset"},
+                    {"type": "button", "label": "Delete", "style": "danger"}
+                ]},
+                {"type": "slider", "label": "Speed", "bind": "state.speed", "min": 0, "max": 4, "format": "%.1fx"},
+                {"type": "input", "label": "Name", "bind": "state.name"},
+                {"type": "toggle", "label": "Stasis", "bind": "state.on"},
+                {"type": "heading", "label": "Parts"},
+                {"type": "table", "columns": [{"label": "Part"}, {"label": "Mass", "width": 50}], "striped": true, "children": [
+                    {"type": "text", "text": "gear_14"}, {"type": "text", "text": "0.12 kg"},
+                    {"type": "text", "text": "plate_3x2"}, {"type": "text", "text": "0.40 kg"}
+                ]},
+                {"type": "progress", "value": 0.6}
+            ]}}}),
+        )
+        .unwrap();
+        for _ in 0..4 {
+            app.update(1.0 / 60.0);
+        }
+        let img = gfx.render_offscreen(&mut app, W, H).unwrap();
+        let again = gfx.render_offscreen(&mut app, W, H).unwrap();
+        assert_eq!(img, again, "two renders of the same UI frame differ");
+        check_golden("ui", &img);
+    });
+}
+
 #[test]
 fn readback_is_top_left_and_clear_is_exact() {
     with_gfx(|gfx| {

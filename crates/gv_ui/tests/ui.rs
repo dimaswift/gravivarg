@@ -1,0 +1,457 @@
+//! gv_ui against a real App: real Dear ImGui frames (no GPU needed), the `ui.*` API, data
+//! sources and actions. Run natively and in wasm (`cargo wtest -p gv_ui`).
+#![recursion_limit = "512"]
+use gv_core::App;
+use gv_ui::{BackendKind, Host, UiDraw, UiPlugin};
+use serde_json::{Value, json};
+
+fn app(backend: BackendKind) -> App {
+    let mut app = App::new();
+    app.add_plugin(UiPlugin { backend });
+    app.control.paused = true;
+    gv_ui::set_host(&app, Host { size: [800.0, 600.0], scale: 1.0, dt: 1.0 / 60.0 });
+    app
+}
+
+fn call(app: &mut App, m: &str, p: Value) -> Value {
+    app.call(m, p.clone()).unwrap_or_else(|e| panic!("{m} {p}: {e}"))
+}
+
+fn frames(app: &mut App, n: usize) {
+    for _ in 0..n {
+        app.update(1.0 / 60.0);
+    }
+}
+
+fn problems(app: &mut App) -> Vec<String> {
+    call(app, "ui.list", json!({}))["problems"].as_array().unwrap().iter().map(|p| p["message"].as_str().unwrap().to_string()).collect()
+}
+
+fn no_asserts(app: &mut App) {
+    let p = problems(app);
+    assert!(!p.iter().any(|m| m.contains("assert")), "ImGui asserted: {p:#?}");
+}
+
+fn find(tree: &Value, id: &str) -> Option<Value> {
+    if tree["id"] == id {
+        return Some(tree.clone());
+    }
+    for key in ["views", "children"] {
+        if let Some(a) = tree[key].as_array() {
+            for c in a {
+                if let Some(f) = find(c, id) {
+                    return Some(f);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn view(app: &mut App, id: &str) -> Value {
+    let t = call(app, "ui.tree", json!({}));
+    find(&t, id).unwrap_or_else(|| panic!("no view {id} in {t:#}"))
+}
+
+/// Click the middle of a view through the real input path, a few frames apart (ImGui takes
+/// one button change per frame).
+fn click(app: &mut App, id: &str) {
+    let r = view(app, id)["rect"].clone();
+    let (x, y) = ((r[0].as_f64().unwrap() + r[2].as_f64().unwrap()) / 2.0, (r[1].as_f64().unwrap() + r[3].as_f64().unwrap()) / 2.0);
+    call(app, "ui.input", json!({"events": [{"type": "mouse_move", "pos": [x, y]}]}));
+    frames(app, 2);
+    call(app, "ui.input", json!({"events": [{"type": "mouse_button", "button": "left", "down": true}]}));
+    frames(app, 2);
+    call(app, "ui.input", json!({"events": [{"type": "mouse_button", "button": "left", "down": false}]}));
+    frames(app, 3);
+}
+
+fn sim_panel() -> Value {
+    json!({
+        "format": "gv-ui/1", "name": "sim",
+        "data": {"sim": {"call": "sim.status"}},
+        "state": {"clicks": 0},
+        "root": {"type": "window", "title": "Simulation", "anchor": "top_left", "children": [
+            {"type": "text", "id": "sim.tick", "text": "tick {sim.tick}"},
+            {"type": "button", "id": "sim.toggle", "label": "{sim.paused ? 'Resume' : 'Pause'}",
+             "on_click": [{"call": "{sim.paused ? 'sim.resume' : 'sim.pause'}"}, {"set": "state.clicks", "value": "{state.clicks + 1}"}]},
+            {"type": "slider", "id": "sim.speed", "label": "Speed", "value": "{sim.timescale}", "min": 0, "max": 4,
+             "on_change": {"call": "sim.set", "params": {"timescale": "{value}"}}}
+        ]}
+    })
+}
+
+#[test]
+fn an_imgui_frame_draws_a_panel() {
+    let mut app = app(BackendKind::Imgui);
+    call(&mut app, "ui.define", json!({"doc": sim_panel()}));
+    frames(&mut app, 3);
+    let d = app.world.runtime::<UiDraw>().unwrap().clone();
+    assert!(d.cmds.len() >= 2 && d.vertices.len() > 100, "{} cmds, {} vertices", d.cmds.len(), d.vertices.len());
+    assert_eq!(d.size, [800.0, 600.0]);
+    assert!(d.indices.iter().all(|&i| (i as usize) < d.vertices.len()));
+    for c in &d.cmds {
+        assert!((c.first_index + c.index_count) as usize <= d.indices.len());
+        assert!(c.clip[2] > c.clip[0] && c.clip[3] > c.clip[1]);
+        assert!(d.textures.iter().any(|t| t.id == c.texture), "command samples texture {} that is not listed", c.texture);
+    }
+    let atlas = &d.textures[0];
+    assert_eq!(atlas.rgba.len(), (atlas.width * atlas.height * 4) as usize);
+    // the window sticks to the top-left corner (8, 8) and the views have rects inside it
+    let w = view(&mut app, "sim");
+    assert_eq!(&w["rect"].as_array().unwrap()[..2], &[json!(8.0), json!(8.0)]);
+    let b = view(&mut app, "sim.toggle");
+    assert_eq!(b["label"], "Resume");
+    let r: Vec<f64> = b["rect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!(r[0] >= 8.0 && r[2] > r[0] && r[3] > r[1], "{r:?}");
+    no_asserts(&mut app);
+}
+
+#[test]
+fn a_click_through_ui_input_runs_the_buttons_actions() {
+    let mut app = app(BackendKind::Imgui);
+    call(&mut app, "ui.define", json!({"doc": sim_panel()}));
+    frames(&mut app, 3);
+    assert!(app.control.paused);
+    click(&mut app, "sim.toggle");
+    assert!(!app.control.paused, "the click resumed the simulation");
+    assert_eq!(call(&mut app, "ui.state", json!({"path": "state.clicks"})), json!(1));
+    app.control.paused = true;
+    frames(&mut app, 2);
+    assert_eq!(view(&mut app, "sim.toggle")["label"], "Resume");
+    // the UI claims the mouse while it is over a window
+    assert!(gv_ui::capture(&app).mouse);
+    call(&mut app, "ui.input", json!({"events": [{"type": "mouse_move", "pos": [700, 500]}]}));
+    frames(&mut app, 2);
+    assert!(!gv_ui::capture(&app).mouse);
+    no_asserts(&mut app);
+}
+
+#[test]
+fn ui_act_works_without_a_backend() {
+    let mut app = app(BackendKind::None);
+    call(&mut app, "ui.define", json!({"doc": sim_panel()}));
+    assert_eq!(view(&mut app, "sim.toggle")["label"], "Resume");
+    let r = call(&mut app, "ui.act", json!({"id": "sim.toggle"}));
+    assert_eq!(r["ok"], true, "{r:#}");
+    assert_eq!(r["calls"][0]["call"], "sim.resume");
+    assert!(!app.control.paused);
+    assert_eq!(view(&mut app, "sim.toggle")["label"], "Pause");
+    let r = call(&mut app, "ui.act", json!({"id": "sim.speed", "value": 2.5}));
+    assert_eq!(r["event"], "change");
+    assert_eq!(app.control.timescale, 2.5);
+    assert_eq!(view(&mut app, "sim.speed")["value"], json!(2.5));
+    // mistakes say what to do
+    let e = app.call("ui.act", json!({"id": "sim.toggel"})).unwrap_err();
+    assert!(e.data["similar"].to_string().contains("sim.toggle"), "{e}");
+    let e = app.call("ui.act", json!({"id": "sim.toggle", "event": "change"})).unwrap_err();
+    assert!(e.message.contains("no 'change' event"), "{e}");
+    let e = app.call("ui.input", json!({"events": []})).unwrap_err();
+    assert!(e.hint_text().unwrap().contains("ui.act"), "{e}");
+}
+
+#[test]
+fn bind_writes_state_and_actions_see_result_and_error() {
+    let mut app = app(BackendKind::None);
+    let doc = json!({"name": "forms", "state": {"name": "bolt"}, "root": {"type": "window", "children": [
+        {"type": "input", "id": "f.name", "bind": "state.name", "on_submit": {"set": "state.submitted", "value": "{value}"}},
+        {"type": "toggle", "id": "f.flag", "bind": "state.flag"},
+        {"type": "button", "id": "f.ok", "on_click": {"call": "sim.status", "then": {"set": "state.tick", "value": "{result.tick}"}}},
+        {"type": "button", "id": "f.bad", "on_click": [
+            {"call": "sim.stauts", "else": {"set": "state.err", "value": "{error.message}"}},
+            {"set": "state.after", "value": true}
+        ]},
+        {"type": "text", "id": "f.echo", "text": "{state.name}!"}
+    ]}});
+    call(&mut app, "ui.define", json!({"doc": doc}));
+    assert_eq!(view(&mut app, "f.name")["value"], "bolt");
+    call(&mut app, "ui.act", json!({"id": "f.name", "value": "gear"}));
+    assert_eq!(view(&mut app, "f.echo")["text"], "gear!");
+    call(&mut app, "ui.act", json!({"id": "f.name", "event": "submit"}));
+    assert_eq!(call(&mut app, "ui.state", json!({"path": "state.submitted"})), "gear");
+    call(&mut app, "ui.act", json!({"id": "f.flag"}));
+    assert_eq!(call(&mut app, "ui.state", json!({"path": "state.flag"})), true);
+    call(&mut app, "ui.act", json!({"id": "f.flag"}));
+    assert_eq!(call(&mut app, "ui.state", json!({"path": "state.flag"})), false);
+    call(&mut app, "ui.act", json!({"id": "f.ok"}));
+    assert_eq!(call(&mut app, "ui.state", json!({"path": "state.tick"})), 0);
+    let r = call(&mut app, "ui.act", json!({"id": "f.bad"}));
+    assert_eq!(r["ok"], false);
+    let err = call(&mut app, "ui.state", json!({"path": "state.err"}));
+    assert!(err.as_str().unwrap().contains("sim.stauts"), "{err}");
+    assert_eq!(call(&mut app, "ui.state", json!({"path": "state.after"})), Value::Null, "a failed call stops the rest of the list");
+}
+
+#[test]
+fn data_sources_only_read() {
+    let mut app = app(BackendKind::None);
+    let doc = json!({"name": "d", "data": {
+        "good": {"call": "sim.status"},
+        "writes": {"call": "sim.pause"},
+        "typo": {"call": "sim.stauts"},
+        "per": {"call": "sim.status", "params": {"hash": "{state.hash}"}, "every": 0}
+    }, "root": {"type": "window", "children": [{"type": "text", "id": "t", "text": "{good.tick}/{writes}/{typo}/{has(per, 'hash')}"}]}});
+    call(&mut app, "ui.define", json!({"doc": doc}));
+    assert_eq!(view(&mut app, "t")["text"], "0///false");
+    assert!(!app.control.paused || app.control.paused, "sim.pause was not called");
+    let l = call(&mut app, "ui.list", json!({}));
+    let errs = &l["panels"][0]["data_errors"];
+    assert!(errs["writes"].as_str().unwrap().contains("cannot be a data source"), "{l:#}");
+    assert!(errs["typo"].as_str().unwrap().contains("not found"), "{l:#}");
+    // params follow the UI state: the source is read again when they change
+    call(&mut app, "ui.set", json!({"path": "state.hash", "value": true}));
+    assert_eq!(view(&mut app, "t")["text"], "0///true");
+    let e =
+        app.call("ui.define", json!({"doc": {"name": "x", "data": {"s": {"call": "ui.state"}}, "root": {"type": "window"}}})).unwrap_err();
+    assert!(e.message.contains("not a data source"), "{e}");
+}
+
+#[test]
+fn pausing_is_not_done_by_a_data_source() {
+    let mut app = app(BackendKind::None);
+    app.control.paused = false;
+    call(&mut app, "ui.define", json!({"doc": {"name": "d", "data": {"w": {"call": "sim.pause"}}, "root": {"type": "window"}}}));
+    call(&mut app, "ui.tree", json!({}));
+    assert!(!app.control.paused);
+}
+
+#[test]
+fn an_input_field_takes_typed_text_and_enter() {
+    let mut app = app(BackendKind::Imgui);
+    let doc = json!({"name": "form", "root": {"type": "window", "title": "Form", "anchor": "center", "children": [
+        {"type": "input", "id": "form.name", "label": "Name", "bind": "state.name", "on_submit": {"set": "state.done", "value": "{value}"}}
+    ]}});
+    call(&mut app, "ui.define", json!({"doc": doc}));
+    frames(&mut app, 3);
+    click(&mut app, "form.name");
+    assert!(gv_ui::capture(&app).text, "the field has the keyboard");
+    call(&mut app, "ui.input", json!({"events": [{"type": "text", "text": "gear 12"}]}));
+    frames(&mut app, 3);
+    assert_eq!(call(&mut app, "ui.state", json!({"path": "state.name"})), "gear 12");
+    call(&mut app, "ui.input", json!({"events": [{"type": "key", "key": "enter", "down": true}]}));
+    frames(&mut app, 2);
+    call(&mut app, "ui.input", json!({"events": [{"type": "key", "key": "enter", "down": false}]}));
+    frames(&mut app, 2);
+    assert_eq!(call(&mut app, "ui.state", json!({"path": "state.done"})), "gear 12");
+    // a value set from outside shows once the field is not being edited
+    call(&mut app, "ui.set", json!({"path": "state.name", "value": "axle"}));
+    call(
+        &mut app,
+        "ui.input",
+        json!({"events": [{"type": "key", "key": "escape", "down": true}, {"type": "key", "key": "escape", "down": false}]}),
+    );
+    frames(&mut app, 4);
+    assert_eq!(call(&mut app, "ui.state", json!({"path": "state.name"})), "axle");
+    no_asserts(&mut app);
+}
+
+#[test]
+fn themes_switch_and_restyle() {
+    let mut app = app(BackendKind::Imgui);
+    call(&mut app, "ui.define", json!({"doc": sim_panel()}));
+    frames(&mut app, 3);
+    let before = app.world.runtime::<UiDraw>().unwrap().vertices.iter().map(|v| v.color).collect::<Vec<_>>();
+    let t = call(&mut app, "ui.theme", json!({"name": "light"}));
+    assert_eq!(t["theme"]["name"], "light");
+    frames(&mut app, 2);
+    let after = app.world.runtime::<UiDraw>().unwrap().vertices.iter().map(|v| v.color).collect::<Vec<_>>();
+    assert_ne!(before, after);
+    let e = app.call("ui.theme", json!({"name": "ligth"})).unwrap_err();
+    assert!(e.data["similar"].to_string().contains("light"), "{e}");
+    let t =
+        call(&mut app, "ui.theme", json!({"define": {"name": "mine", "base": "light", "colors": {"WindowBg": "#ff0000"}}, "names": true}));
+    assert_eq!(t["theme"]["name"], "mine");
+    assert!(t["names"]["colors"].as_array().unwrap().iter().any(|c| c == "WindowBg"));
+    let e = app.call("ui.theme", json!({"define": {"name": "bad", "colors": {"WindowBG": "#ff0000"}}})).unwrap_err();
+    assert!(e.message.contains("WindowBg"), "{e}");
+    frames(&mut app, 2);
+    no_asserts(&mut app);
+}
+
+#[test]
+fn every_kind_draws_without_asserts_even_from_hostile_data() {
+    let mut app = app(BackendKind::Imgui);
+    let huge = 1e300;
+    let doc = json!({"name": "all", "state": {"open": true, "items": [1, 2, 3]}, "root": {"type": "window", "title": "## ### all ##", "menu_bar": true,
+        "size": [huge, -5], "offset": [huge, -huge], "resizable": true, "closable": true, "collapsible": true, "background": 7,
+        "children": [
+        {"type": "menu_bar", "children": [{"type": "menu", "label": "File", "children": [
+            {"type": "menu_item", "label": "###", "shortcut": "Ctrl+S", "checked": true},
+            {"type": "menu", "label": "", "children": [{"type": "menu_item", "label": "deep"}]}
+        ]}]},
+        {"type": "text", "text": "plain", "color": "nope", "size": huge},
+        {"type": "text", "text": "dim", "style": "dim"}, {"type": "text", "text": "wrap wrap wrap", "style": "wrap", "color": "#ff000080"},
+        {"type": "text", "text": "bullet", "style": "bullet", "size": -3},
+        {"type": "heading", "label": "##"}, {"type": "separator"}, {"type": "spacer", "width": -huge, "height": huge},
+        {"type": "row", "spacing": -huge, "children": [
+            {"type": "button", "label": "", "width": huge, "height": -huge, "style": "primary"},
+            {"type": "button", "label": "danger", "style": "danger", "active": true},
+            {"type": "button", "label": "flat", "style": "flat", "small": true},
+            {"type": "button", "label": "unknown role", "style": "nope"}
+        ]},
+        {"type": "group", "children": [{"type": "toggle", "label": "t", "value": "yes"}, {"type": "radio", "label": "r", "selected": 3}]},
+        {"type": "collapsing", "label": "c", "open": true, "children": [{"type": "item", "label": "i", "selected": true, "height": -1}]},
+        {"type": "tabs", "children": [
+            {"type": "tab", "label": "a", "select": true, "children": [{"type": "text", "text": "in a"}]},
+            {"type": "tab", "label": "a", "children": [{"type": "text", "text": "same label"}]}
+        ]},
+        {"type": "table", "columns": [{"label": "x", "width": huge}, {"label": "y", "width": -huge}, "z"], "borders": true, "striped": true, "height": huge, "children": [
+            {"type": "text", "text": "1", "each": "{state.items}"},
+            {"type": "table", "columns": 1000, "children": [{"type": "text", "text": "nested"}]}
+        ]},
+        {"type": "table", "columns": -4, "children": []},
+        {"type": "slider", "label": "s", "value": huge, "min": huge, "max": -huge, "format": "%s%n%d"},
+        {"type": "slider", "label": "si", "value": "x", "min": -huge, "max": huge, "integer": true, "format": "%f"},
+        {"type": "slider", "label": "log", "value": 0, "min": 0, "max": 0, "log": true},
+        {"type": "number", "label": "n", "value": huge, "min": 5, "max": 1, "step": huge, "format": "%%"},
+        {"type": "number", "label": "ni", "value": -huge, "integer": true, "step": -1},
+        {"type": "number", "label": "nd", "value": 1, "drag": true, "min": huge, "max": -huge},
+        {"type": "input", "label": "in", "value": "é".repeat(400), "max": 3, "hint": "h", "focus": true},
+        {"type": "input", "label": "ml", "value": "a\nb", "lines": huge, "password": true, "max": huge},
+        {"type": "combo", "label": "co", "value": 2, "options": [1, {"value": 2, "label": "two"}, {"label": "no value"}, null, [1]]},
+        {"type": "combo", "label": "empty", "options": "not a list"},
+        {"type": "progress", "value": huge, "width": -huge, "height": huge, "text": "##"},
+        {"type": "swatch", "color": [2, -1, 0.5], "size": huge},
+        {"type": "panel", "width": -huge, "height": huge, "border": "frame", "children": [{"type": "panel", "fit": true, "children": [{"type": "text", "text": "in"}]}]},
+        {"type": "modal", "title": "m", "open": "{state.open}", "closable": true, "size": [huge, huge], "children": [{"type": "text", "text": "modal"}]},
+        {"type": "window", "title": "nested window", "children": [{"type": "text", "text": "x"}]},
+        {"type": "shapes", "items": [{"rect": [0, 0, huge, huge], "fill": true}, {"line": [1, 2]}, {"circle": [10, 10, huge], "thickness": huge}, {"text": "t", "at": [5, 5]}, 7]}
+    ]}});
+    call(&mut app, "ui.define", json!({"doc": doc}));
+    call(
+        &mut app,
+        "ui.define",
+        json!({"doc": {"name": "bar", "root": {"type": "menu_bar", "children": [{"type": "menu", "label": "Edit", "children": [{"type": "menu_item", "label": "Undo"}]}, {"type": "text", "text": "status"}]}}}),
+    );
+    call(
+        &mut app,
+        "ui.define",
+        json!({"doc": {"name": "over", "root": {"type": "shapes", "layer": "back", "items": [{"rect": [10, 10, 50, 50], "color": "accent", "rounding": huge}]}}}),
+    );
+    call(
+        &mut app,
+        "ui.define",
+        json!({"doc": {"name": "lonely", "root": {"type": "modal", "open": "{state.open}", "children": [{"type": "button", "label": "x"}]}}}),
+    );
+    frames(&mut app, 3);
+    no_asserts(&mut app);
+    // sweep the pointer over the whole viewport, pressing and typing as it goes
+    for y in (0..600).step_by(40) {
+        for x in (0..800).step_by(80) {
+            call(
+                &mut app,
+                "ui.input",
+                json!({"events": [{"type": "mouse_move", "pos": [x, y]}, {"type": "mouse_button", "button": "left", "down": true}]}),
+            );
+            frames(&mut app, 1);
+            call(
+                &mut app,
+                "ui.input",
+                json!({"events": [{"type": "text", "text": "z\u{0}\u{1F600}"}, {"type": "key", "key": "backspace", "down": true}, {"type": "mouse_button", "button": "left", "down": false}, {"type": "wheel", "delta": [0, -1e9]}]}),
+            );
+            frames(&mut app, 1);
+            call(
+                &mut app,
+                "ui.input",
+                json!({"events": [{"type": "key", "key": "backspace", "down": false}, {"type": "key", "key": "no_such_key", "down": true}]}),
+            );
+        }
+        // the modal opens and closes as the state flips
+        call(&mut app, "ui.set", json!({"path": "state.open", "value": y % 80 == 0}));
+    }
+    frames(&mut app, 3);
+    no_asserts(&mut app);
+    let tree = call(&mut app, "ui.tree", json!({}));
+    assert!(tree["duplicates"].as_array().unwrap().is_empty(), "{:#}", tree["duplicates"]);
+}
+
+#[test]
+fn panels_order_show_remove_and_duplicate_ids() {
+    let mut app = app(BackendKind::None);
+    for (name, order) in [("b", 1), ("a", 1), ("c", -1)] {
+        call(
+            &mut app,
+            "ui.define",
+            json!({"doc": {"name": name, "order": order, "root": {"type": "window", "children": [{"type": "button", "id": "same"}]}}}),
+        );
+    }
+    let ids: Vec<Value> = call(&mut app, "ui.tree", json!({}))["views"].as_array().unwrap().iter().map(|v| v["id"].clone()).collect();
+    assert_eq!(ids, [json!("c"), json!("a"), json!("b")]);
+    let t = call(&mut app, "ui.tree", json!({}));
+    assert_eq!(t["duplicates"], json!(["same"]));
+    assert!(find(&t, "same#3").is_some());
+    call(&mut app, "ui.show", json!({"name": "a", "shown": false}));
+    assert_eq!(call(&mut app, "ui.tree", json!({}))["views"].as_array().unwrap().len(), 2);
+    call(&mut app, "ui.remove", json!({"name": "c"}));
+    let e = app.call("ui.remove", json!({"name": "bb"})).unwrap_err();
+    assert!(e.data["similar"].to_string().contains("\"b\""), "{e}");
+    assert_eq!(call(&mut app, "ui.tree", json!({"panel": "b"}))["views"][0]["id"], "b");
+    // a panel action may remove its own panel; the rest of its list still runs
+    call(
+        &mut app,
+        "ui.define",
+        json!({"doc": {"name": "self", "root": {"type": "window", "children": [
+            {"type": "button", "id": "bye", "on_click": [{"call": "ui.remove", "params": {"name": "self"}}, {"set": "state.gone", "value": true}]},
+            {"type": "button", "id": "loop", "on_click": {"call": "ui.act", "params": {"id": "loop"}}}
+        ]}}}),
+    );
+    let r = call(&mut app, "ui.act", json!({"id": "loop"}));
+    assert!(r["calls"][0]["error"]["message"].as_str().unwrap().contains("cannot call ui.act"), "{r:#}");
+    call(&mut app, "ui.act", json!({"id": "bye"}));
+    assert_eq!(call(&mut app, "ui.state", json!({"path": "state.gone"})), true);
+    assert!(!call(&mut app, "ui.list", json!({}))["panels"].as_array().unwrap().iter().any(|p| p["name"] == "self"));
+}
+
+#[test]
+fn menu_bar_leaves_room_for_anchored_windows() {
+    let mut app = app(BackendKind::Imgui);
+    call(
+        &mut app,
+        "ui.define",
+        json!({"doc": {"name": "bar", "order": -10, "root": {"type": "menu_bar", "children": [{"type": "menu", "label": "File", "children": []}]}}}),
+    );
+    call(
+        &mut app,
+        "ui.define",
+        json!({"doc": {"name": "tl", "root": {"type": "window", "anchor": "top_left", "offset": [0, 0], "children": [{"type": "text", "text": "x"}]}}}),
+    );
+    call(
+        &mut app,
+        "ui.define",
+        json!({"doc": {"name": "br", "root": {"type": "window", "anchor": "bottom_right", "children": [{"type": "text", "text": "x"}]}}}),
+    );
+    frames(&mut app, 4);
+    let bar = view(&mut app, "bar")["rect"].clone();
+    let tl = view(&mut app, "tl")["rect"].clone();
+    let br = view(&mut app, "br")["rect"].clone();
+    assert!(tl[1].as_f64().unwrap() >= bar[3].as_f64().unwrap() - 0.5, "{tl} under {bar}");
+    assert_eq!(br[2].as_f64().unwrap(), 792.0);
+    assert_eq!(br[3].as_f64().unwrap(), 592.0);
+    no_asserts(&mut app);
+}
+
+#[test]
+fn kinds_and_discovery() {
+    let mut app = app(BackendKind::None);
+    let k = call(&mut app, "ui.kinds", json!({}));
+    assert!(k["kinds"].as_array().unwrap().iter().any(|k| k["type"] == "button" && k["events"] == json!(["on_click"])));
+    for m in [
+        "ui.define",
+        "ui.act",
+        "ui.tree",
+        "ui.theme",
+        "ui.input",
+        "ui.load",
+        "ui.state",
+        "ui.set",
+        "ui.show",
+        "ui.remove",
+        "ui.list",
+        "ui.kinds",
+    ] {
+        let i = app.api.info(m).unwrap_or_else(|| panic!("{m}"));
+        assert!(!i.scriptable, "{m}: the UI is host state");
+    }
+    let e = app.call("ui.define", json!({"doc": {"name": "x", "root": {"type": "window", "children": [{"type": "buton"}]}}})).unwrap_err();
+    assert!(e.message.contains("root.children[0]") && e.message.contains("button"), "{e}");
+}

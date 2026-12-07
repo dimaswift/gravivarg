@@ -267,6 +267,15 @@ with a hint.
   `Renderer`. Meshes are uploaded again on use.
 - Natively contexts are never lost. The test override drives the same path on Metal.
 
+### The UI layer
+
+After the scene (and the debug overlay), gv_gfx draws the UI that gv_ui laid out this frame
+(`gv_ui::UiDraw`: textured triangles in points with clip rects, and the textures they use — the
+font atlas, uploaded only when it changes). The UI keeps its layout in points and is scaled
+uniformly from the top-left to fit the target (`ui_fit`), so a screenshot at another size shows
+the same UI, scaled. Its own shader (`ui` in `shaders/scene.glsl`), alpha blended, no depth.
+The golden `tests/golden/ui.png` covers it. See [ui.md](ui.md).
+
 ## The start scene (mechanical showcase)
 
 `core:/scenes/sandbox.scene.json` is the `core` package's start scene and the reference for what

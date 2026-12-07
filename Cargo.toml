@@ -17,6 +17,7 @@ gv_audio = { path = "crates/gv_audio" }
 gv_physics = { path = "crates/gv_physics" }
 gv_script = { path = "crates/gv_script" }
 gv_render = { path = "crates/gv_render" }
+gv_ui = { path = "crates/gv_ui" }
 gv_gfx = { path = "crates/gv_gfx" }
 gv_control = { path = "crates/gv_control" }
 gv_engine = { path = "crates/gv_engine" }
