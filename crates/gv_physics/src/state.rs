@@ -192,6 +192,27 @@ impl PhysicsState {
     pub fn body_entities(&self) -> impl Iterator<Item = Entity> + '_ {
         self.bodies.keys().copied()
     }
+    /// Slow the dynamic body of `e` down to `max` m/s when it moves faster, keeping its
+    /// direction and its spin; returns whether it did. For a game's top speed: run it between
+    /// `physics.sync` (Tick 490) and `physics.step` (500), so that it also catches a velocity
+    /// written this tick (`physics.set_velocity`, `physics.Velocity`). Deterministic (a square
+    /// root is exact in IEEE arithmetic).
+    pub fn cap_linear_speed(&mut self, e: Entity, max: f32) -> bool {
+        let Some(h) = self.body_handle(e) else { return false };
+        let Some(b) = self.world.bodies.get_mut(h) else { return false };
+        if !b.is_dynamic() || !b.is_enabled() {
+            return false;
+        }
+        let v = b.linvel();
+        let speed = (v.x * v.x + v.y * v.y).sqrt();
+        // A NaN limit caps nothing (`speed <= NaN` is false, hence the explicit check).
+        if !speed.is_finite() || max.is_nan() || max < 0.0 || speed <= max {
+            return false;
+        }
+        let k = max / speed;
+        b.set_linvel(Vector::new(v.x * k, v.y * k), true);
+        true
+    }
 }
 
 // ------------------------------------------------------------------------------------ serde

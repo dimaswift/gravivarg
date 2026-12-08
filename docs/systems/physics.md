@@ -299,7 +299,11 @@ what it pushes); a gear dropped from 30 cm still rolls a few centimetres.
 | – | – | `"physics"` prefetcher | not a system: `App::add_prefetch` runs `prefetch_collider_assets` (every asset collider, `Priority::Critical`, no sim state touched) before every gate check |
 
 Scripts and game logic run before 490 (writes they make are applied the same tick); consumers
-of contact signals run after 500 (e.g. the script plugin in PostTick).
+of contact signals run after 500 (e.g. the script plugin in PostTick). A game's own top speed
+goes between 490 and 500: `PhysicsState::cap_linear_speed(entity, max)` slows a dynamic body
+that moves faster than `max` m/s down to it, keeping its direction and spin (fixed, kinematic,
+disabled and slower bodies are left alone), and catches a velocity written that same tick by
+`physics.set_velocity` or `physics.Velocity` (the workshop's `build.top_speed` at 495).
 
 Write-back keeps `core.Transform2D.rot` continuous: a wheel that turned 3 times reports ≈ 18.85,
 not a value wrapped to ±π (`physics.body.angle` is the wrapped rapier angle).
@@ -561,7 +565,7 @@ per tick, not for thousands. Snapshots are ≈ 1.3 KiB per body.
 
 | command | what |
 |---|---|
-| `cargo test -p gv_physics` | 42 API/behaviour tests (`tests/api.rs`) + 24 depth-layer tests (`tests/layers.rs`) + 10 stability tests (`tests/stability.rs`: soft CCD stops a fast body at a moving one and ignores what the body does not touch, substeps run that many steps and move kinematic bodies evenly, signals of every substep, contact frequency against sag, solid asset colliders, `physics.overlaps`, validation, snapshot continuation with substeps) + 8 determinism tests (`tests/determinism.rs`) + 2 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting) + 3 unit tests (decode cache, payload pin, layer bits) |
+| `cargo test -p gv_physics` | 42 API/behaviour tests (`tests/api.rs`) + 24 depth-layer tests (`tests/layers.rs`) + 11 stability tests (`tests/stability.rs`: soft CCD stops a fast body at a moving one and ignores what the body does not touch, substeps run that many steps and move kinematic bodies evenly, signals of every substep, contact frequency against sag, solid asset colliders, `physics.overlaps`, validation, snapshot continuation with substeps, a top speed slows only what is faster and keeps direction and spin) + 8 determinism tests (`tests/determinism.rs`) + 2 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting) + 3 unit tests (decode cache, payload pin, layer bits) |
 | `cargo wtest -p gv_physics` | the same under wasm32/node; the golden hash must match |
 | `cargo test -p gv_physics --test perf --release -- --ignored --nocapture` | perf numbers above |
 | `cargo test -p gravivarg --test showcase` | the start scene as a machine over 1200 ticks (see Showcase); native only |

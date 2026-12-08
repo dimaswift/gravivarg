@@ -334,3 +334,45 @@ fn a_snapshot_continues_the_same_with_substeps() {
     assert_eq!(app.state_hash(), straight, "continuation after restore diverged");
     assert!(deepest(&mut app) < 0.0005, "and the stack rests without overlaps: {}", deepest(&mut app));
 }
+
+/// `PhysicsState::cap_linear_speed`, a game's top speed (the workshop's `build.top_speed`):
+/// a dynamic body faster than the cap is slowed to it, keeping its direction and its spin;
+/// slower, fixed and unknown bodies are left alone. Run between `physics.sync` and
+/// `physics.step`, it also caps a velocity written as a component this tick.
+#[test]
+fn a_top_speed_slows_only_what_is_faster() {
+    use gv_physics::PhysicsState;
+    let mut app = app();
+    call(&mut app, "physics.set_gravity", json!({"gravity": [0.0, 0.0]}));
+    let ball = |x: f32, body: Value| json!({"core.Transform2D": {"pos": [x, 0.0]}, "physics.RigidBody": body, "physics.Collider": {"shape": {"circle": {"radius": 0.01}}}});
+    let fast = spawn(&mut app, "fast", ball(0.0, json!({})));
+    let slow = spawn(&mut app, "slow", ball(1.0, json!({})));
+    let wall = spawn(&mut app, "wall", ball(2.0, json!({"kind": "fixed"})));
+    let ghost = spawn(&mut app, "ghost", json!({}));
+    run(&mut app, 1);
+    call(&mut app, "physics.set_velocity", json!({"entity": fast, "linvel": [30.0, -40.0], "angvel": 3.0}));
+    call(&mut app, "physics.set_velocity", json!({"entity": slow, "linvel": [3.0, 4.0]}));
+    {
+        let mut st = app.world.resource_mut::<PhysicsState>();
+        assert!(st.cap_linear_speed(fast, 10.0));
+        assert!(!st.cap_linear_speed(fast, 10.0), "already at the cap");
+        assert!(!st.cap_linear_speed(slow, 10.0));
+        assert!(!st.cap_linear_speed(wall, 10.0));
+        assert!(!st.cap_linear_speed(ghost, 10.0), "no body");
+    }
+    let body = |app: &mut App, e: Entity| call(app, "physics.body", json!({"entity": e}));
+    let b = body(&mut app, fast);
+    let v = [f(&b["linvel"][0]), f(&b["linvel"][1])];
+    assert!(dist(v, [6.0, -8.0]) < 1e-5 && (f(&b["angvel"]) - 3.0).abs() < 1e-6, "{b}");
+    assert_eq!(body(&mut app, slow)["linvel"], json!([3.0, 4.0]));
+    // As a system at Tick 495: a velocity component written before the tick is capped before
+    // the body moves.
+    app.add_system(gv_core::Stage::Tick, "test.top_speed", 495, move |app: &mut App| {
+        app.world.resource_mut::<PhysicsState>().cap_linear_speed(slow, 2.0);
+    });
+    call(&mut app, "entity.set", json!({"entity": slow, "components": {"physics.Velocity": {"linvel": [0.0, 50.0], "angvel": 0.0}}}));
+    let y0 = pos(&app, slow)[1];
+    run(&mut app, 1);
+    let moved = pos(&app, slow)[1] - y0;
+    assert!((moved - 2.0 / 60.0).abs() < 1e-4, "moved {moved} m in the tick: at 2 m/s, not 50");
+}
