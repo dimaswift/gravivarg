@@ -63,6 +63,7 @@ a rope from a drum over the boom to a block; hoist, drive, lower, both ways):
 | #51 (code mode): an error in a helper defined by an earlier program named `run#1:3` but not the text there. | `data.source_lines` quotes every line the error points at (the VM keeps the latest 256 programs' sources). Tests `errors_in_programs_point_to_help_...`, `errors_quote_only_the_sources_still_kept`. |
 | #52 (code mode): no way to time anything in a program (`os` is gone). | `os.clock()`: wall seconds since the program started (timing only; agent.md says it breaks determinism if used to decide). Test `os_clock_times_a_program_and_the_rest_of_os_is_not_there`. |
 | #53 (code mode): `help("render.screenshot")` said 16..8192 a side and offered `path`, which programs may not use. | Its declaration adds what programs may ask (16..=1280, at most 16, no `path`). Test `help_for_screenshots_states_what_programs_may_ask`. |
+| #56: a parked motor did not hold in the code-mode crane retest: the wheels crept at ~0.195 rad/s under the load, the same whatever `max_torque`, and the crane slid 18.7 mm in 300 ticks. | `build.motor` re-parked the motor on every call: a read (`build.motor {anchor}`), a new `max_torque` or speed 0 again moved the hold to the angle the load had pulled the part to, so calls every tick let the solver's small slip each tick add up (reproduced: 0.086 rad in 300 ticks at scale 10, 0.83 rad at scale 1; the motor never neared its limit, hence bit-identical runs). A motor that stays parked now keeps its hold; one that becomes parked holds where its part is (workshop.md "How to park"). Test `reading_or_reparking_a_parked_motor_keeps_its_hold` (same hash as a crane left alone). Left: at scale 1 a parked crane skids on held wheels (#47). |
 
 ## Open: engine API (gv_core and plugins)
 
@@ -165,10 +166,16 @@ Items 1–5 are fixed (see the Fixed table).
 46. **The Motors panel still covers the scene's lower left** once there are several motors
     (one row each, anchored bottom left). Proposal: dock it beside the scene, or let the camera
     keep the scene clear of docked panels.
-47. **A parked machine still slides a little under a swinging load** (workshop, one solver
-    iteration): a crane on parked wheels moves about 1 mm while it hoists, 0.3 mm with four
-    iterations; at rest it sleeps. Proposal: more solver iterations for joints only, measured
-    against the stability tests and the goldens.
+47. **One solver iteration: motors lag under load and, at scale 1, a parked machine slides**
+    (workshop). At scale 10 a crane on parked wheels moves about 1 mm while it hoists (0.3 mm with
+    four iterations); at rest it sleeps. Rows solved after a motor (screws, axles) still pull
+    the bodies back into place, so a motor's turn falls short of its speed far below its torque
+    limit: the crane's drum at 3 rad/s turns 3.9 of 4.5 rad in 90 ticks at scale 10, 1.0 rad at
+    scale 1, where the 40 g load stays on the bench and the crane, every motor parked, skids
+    22 mm in 300 ticks on held wheels (#56's retest may have met this too). Eight sweeps
+    (`num_internal_pgs_iterations`): 2.7 rad, load up 17 mm, 3.5 mm of skid; four iterations:
+    3.4 rad, 25 mm, 6 mm (workshop.md Known limits). Proposal: more sweeps or iterations for
+    joints only, measured against the stability tests and the goldens.
 48. **The default engine moves to the one launched last** (gv-mcp): an agent saw "calls without
     engine now go to e16 (before: e15)" for an engine another session had left running, and
     passed `engine` on every call. The note now says when the engine calls went to before is no
@@ -182,14 +189,6 @@ Items 1–5 are fixed (see the Fixed table).
     RopePoint"** (gv_core `parse_params`), with the whole schema: the crane agent could not tell
     which of the variants it was close to. Proposal: for an untagged enum field, try each
     variant and report the error of the one that got furthest (and its declaration).
-56. **A parked motor did not hold wheels under a hanging load in the code-mode crane retest**
-    (workshop): speed 0 let them creep at ~0.195 rad/s, changing `max_torque` gave bit-identical
-    motion, a non-zero speed braked, and the crane slid 18.7 mm in 300 ticks. That contradicts
-    #40's fix (a parked motor holds its angle), so either the agent's motors were not "parked"
-    as the hold expects (made through `build.axle` with `speed = 0` vs the Motors panel?) or the
-    hold misses a case. Proposal: reproduce with the agent's program
-    (`build.axle` motors at speed 0 on a two-wheel cart, a rope hoist), then fix the hold or
-    say in workshop.md how to park.
 57. **`build.state` reports `fasteners: 0` while the world has 11 `build.Fastener`
     entities** (workshop, crane retest). Proposal: count what `build.Fastener` holds, and test it
     against `world.query`.

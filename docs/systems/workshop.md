@@ -77,9 +77,20 @@ hint when it cannot do what it says.
   speed is counter-clockwise. A motor at speed 0 that is on is **parked**: it holds its part at
   the angle where it stopped (a spring, `HOLD_GAIN`, up to `max_torque`), so a hanging load does
   not creep a winch round and a parked wheel does not turn. Off, the part turns freely. New
-  motors made by pointing (`build.axle`, the Motor tool) start parked. The workshop's one
-  solver iteration still lets a vehicle on parked wheels slide a millimetre or two on the bench
-  while it hoists or its load swings; at rest it sleeps.
+  motors made by pointing (`build.axle`, the Motor tool) start parked.
+- **How to park** a motor: `build.motor {anchor, speed: 0}` once (or the Motors panel's Stop).
+  It holds the angle its part was at when it became parked (from running, or from free with
+  `on: true`). While it stays parked nothing moves that angle: reading it
+  (`build.motor {anchor}`), parking it again or a new `max_torque` keeps it, so a program may
+  read or re-park its motors every tick. The hold is a spring on the joint's angle, not a
+  brake on the wheel's speed: the part sits a little off the held angle under a load
+  (about 0.002 rad for a wheel of the crane below) and comes back when the load goes.
+- **How still a parked machine is**: the crane below (scale 10) slides about 1 mm on the bench
+  while it hoists, less than 0.5 mm in the 5 s its load swings after, and nothing once it
+  sleeps; its parked wheels turn less than 0.001 rad. At scale 1 the workshop's one solver
+  iteration is not enough for it: the drum winds only a fifth of what it should, the load
+  stays on the bench, and with every motor parked the crane skids about 2 cm in 5 s (its
+  wheels held). Known limits has the figures.
 - **Ropes hold their length.** A rope is a rapier rope joint from the last point it runs over to
   where it ends (`build.Cable` on the joint's entity): slack when the ends are closer, a hard
   limit when they would be further apart. Its length is rewritten only when it changes by more
@@ -426,7 +437,7 @@ has nothing left to sync and leaves the state hash as it was.
 | `build.spawn` | `kind`, `pos`, `layer` 0, `rot` 0, `name?`, `force` false | refuses when something is in the way (`blocked_by`, and the hint says the room the kind needs; with `force` only when more than 8 bodies are), outside the workshop, or when it is full. A block or weight may touch what it rests on (0.2 mm) |
 | `build.use` | `item` | apply a tool item where it is → `{made, entity, bodies, consumed}`; refused when the workshop is full of connectors or the two bodies are already screwed together there |
 | `build.snap` | `entity`, `delta: ±1` | move a body and its group one layer (seats and locks) → `{moved, locked, released, nudged}` (`nudged`: pins that moved to let gears mesh); not a hand (`hand.hop`) |
-| `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?` | sets what is given and returns the pin; with no field it only reads (`build.state` lists motors too) |
+| `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?` | sets what is given and returns the pin; with no field it only reads (`build.state` lists motors too). A parked motor that stays parked keeps the angle it holds |
 | `build.delete` | `entity` | part, pin, fastener or rope → `{deleted}`, with the ropes, pins and fixings that went with a part |
 | `build.state` | | parts, anchors (lock, motor), fasteners, cables, scale, layer range |
 | `build.axle`, `build.fix`, `build.rope`, `build.cable`, `build.motors`, `build.workshop` | | Building by pointing (above) |
@@ -513,7 +524,8 @@ has nothing left to sync and leaves the state hash as it was.
   snapshot keeps it; a block spawns resting on the bench and is refused 1 mm into it; screws
   that land just off a rod's edge go where they pass through both; a wheel cannot be fixed to
   the rod it turns on; deleting a load deletes its rope; a parked motor holds its wheels and drum
-  still under a hanging load; the crane on wheels (golden).
+  still under a hanging load, and reading, re-parking or a new torque limit leaves its hold
+  (the same hash as a crane left alone); the crane on wheels (golden).
 - `apps/gravivarg/src/build.rs` (unit, native and wasm): the seat search on made-up depths
   (nearest clear turn, a dip between whole degrees, the fallbacks, the bound on turns tried).
 - `tools/agent/engine_e2e.py` (`cargo xtask test mcp`): the session above over MCP.
@@ -541,6 +553,16 @@ has nothing left to sync and leaves the state hash as it was.
 - **A wheel driven into a side board wedges** between the board and what it stands on (the
   rover on marbles stalls there until its motors are reversed). That is traction, not parts
   inside each other.
+- **Under load a motor turns slower than its speed, and at scale 1 a parked machine slides.**
+  The workshop solves its constraints with one solver iteration (four sweeps): a motor gets the
+  speed it asks for against the bodies as the sweep leaves them, and the screws and axles solved
+  after it still pull those bodies back into place, so part of every turn is lost. Measured on
+  the crane above (`build.motor` at 3 rad/s for 90 ticks, 4.5 rad): at scale 10 the hoisting
+  drum turns 3.9 rad (with no rope, 2.97 of 3.0 rad in 60 ticks); at scale 1 it turns 1.0 rad, the 40 g load
+  stays on the bench, and with every motor parked the crane then skids 22 mm in 300 ticks while
+  its wheels stay at their held angle. Eight sweeps: 2.7 rad, the load comes up 17 mm, 3.5 mm
+  of skid; four solver iterations: 3.4 rad, 25 mm, 6 mm. More iterations change every golden
+  (agent-friction.md #47).
 - **`substeps` is at its maximum (8).** The physics of a tick costs about 0.5 ms on average
   (1.1 ms at most) for the rover scene's 120 bodies in a dev build.
 - **Chain ropes stretch.** The `rope` part is a chain of revolute joints; under a load much

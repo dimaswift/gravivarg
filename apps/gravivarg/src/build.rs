@@ -1568,17 +1568,26 @@ pub fn set_motor(app: &mut App, pin_e: Entity, m: PinMotor) {
     set_drive(app, pin_e, Some(m));
 }
 
+/// A drive that holds its part still: on at speed 0 (either sign).
+fn parked(m: &Option<PinMotor>) -> bool {
+    m.is_some_and(|m| m.on && m.speed == 0.0)
+}
+
 /// Give pin `pin_e` a drive, or take it away (`None`: a free axle), with its look and name.
+/// A motor that is parked and stays parked keeps the angle it holds (a read through
+/// `build.motor`, a new torque limit or another park would otherwise move the hold to wherever
+/// the load has pulled the part, and done every tick that lets the part creep round); one that
+/// becomes parked holds the angle its part is at now.
 pub fn set_drive(app: &mut App, pin_e: Entity, m: Option<PinMotor>) {
-    let lock = match app.world.get_mut::<Anchor>(pin_e) {
-        Some(mut a) => {
-            a.motor = m;
-            a.lock
-        }
+    let (was, lock) = match app.world.get_mut::<Anchor>(pin_e) {
+        Some(mut a) => (std::mem::replace(&mut a.motor, m), a.lock),
         None => return,
     };
     if let Some(l) = lock
-        && let Some(hold) = app.world.get::<Joint>(l.joint).map(|j| joint_angle(&app.world, j.a, j.b))
+        && let Some(hold) = app.world.get::<Joint>(l.joint).map(|j| match j.motor() {
+            Some(held) if parked(&was) && parked(&m) => held.target_pos,
+            _ => joint_angle(&app.world, j.a, j.b),
+        })
         && let Some(mut j) = app.world.get_mut::<Joint>(l.joint)
         && let Some(slot) = j.motor_mut()
     {

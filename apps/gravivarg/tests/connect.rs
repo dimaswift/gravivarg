@@ -527,6 +527,75 @@ fn a_parked_motor_holds_its_part_still_under_a_load() {
     assert_eq!(stuck(app), 0);
 }
 
+/// Reading a parked motor (`build.motor {anchor}`), parking it again or changing its torque
+/// limit leaves its hold where it was parked: an agent that reads its parked wheels every tick
+/// sees the same world as one that leaves them alone (#56). Each call used to take the angle the
+/// part was at as the new hold, so the little the solver lets a held part slip in a tick added
+/// up: the wheels crept round under the hanging load, the same whatever `max_torque` was.
+#[test]
+fn reading_or_reparking_a_parked_motor_keeps_its_hold() {
+    let part_on = |app: &App, pin: Entity| app.world.get::<gravivarg::build::Anchor>(pin).unwrap().lock.unwrap().part;
+    let hold = |app: &mut App, pin: Entity| {
+        let joint = app.world.get::<gravivarg::build::Anchor>(pin).unwrap().lock.unwrap().joint;
+        f(&call(app, "physics.joint", json!({"joint": joint}))["motor"]["target_pos"])
+    };
+    // The crane hoists, parks its drum, then stands 300 ticks; `touch` runs before every tick.
+    let run = |touch: &dyn Fn(&mut App, [Entity; 2])| {
+        let mut e = floor(10.0);
+        let app = &mut e.app;
+        let (chassis, drive, hoist, _) = build_crane(app);
+        step(app, 60);
+        call(app, "build.motor", json!({"anchor": hoist, "speed": 3.0}));
+        step(app, 90);
+        call(app, "build.motor", json!({"anchor": hoist, "speed": 0.0}));
+        let wheel = part_on(app, drive[0]);
+        let (c0, w0) = (pos(app, chassis)[0], tf(app, wheel).rot);
+        for _ in 0..300 {
+            touch(app, drive);
+            step(app, 1);
+        }
+        (app.state_hash_hex(), (tf(app, wheel).rot - w0).abs(), (pos(app, chassis)[0] - c0).abs())
+    };
+    let (alone, turned, slid) = run(&|_, _| {});
+    assert!(turned < 0.002 && slid < 0.001, "left alone the parked wheels turned {turned} rad, it slid {slid} m");
+    let read = run(&|app, drive| {
+        for p in drive {
+            call(app, "build.motor", json!({"anchor": p}));
+        }
+    });
+    assert_eq!(read, (alone.clone(), turned, slid), "reading the motors every tick changed the run");
+    let reparked = run(&|app, drive| {
+        for p in drive {
+            call(app, "build.motor", json!({"anchor": p, "on": true, "speed": 0.0}));
+        }
+    });
+    assert_eq!(reparked, (alone, turned, slid), "parking the parked motors again every tick changed the run");
+    // A new torque limit keeps the hold too (and is used), while the hoisting crane has pulled
+    // the wheel a little off it.
+    let mut e = floor(10.0);
+    let app = &mut e.app;
+    let (_, drive, hoist, _) = build_crane(app);
+    let angle = |app: &mut App, pin: Entity| {
+        let joint = app.world.get::<gravivarg::build::Anchor>(pin).unwrap().lock.unwrap().joint;
+        f(&call(app, "physics.joint", json!({"joint": joint}))["position"])
+    };
+    step(app, 60);
+    let h0 = hold(app, drive[0]);
+    call(app, "build.motor", json!({"anchor": hoist, "speed": 3.0}));
+    step(app, 60);
+    let off = angle(app, drive[0]) - h0;
+    assert!(off.abs() > 1e-5, "the load pulls the wheel off its hold a little: {off}");
+    let m = call(app, "build.motor", json!({"anchor": drive[0], "max_torque": 0.5}));
+    assert_eq!(f(&m["motor"]["max_torque"]), 0.5);
+    assert_eq!(hold(app, drive[0]), h0, "a new torque limit moved the hold");
+    // Parked from free (or from running), a motor holds the angle the part is at then.
+    call(app, "build.motor", json!({"anchor": drive[0], "on": false}));
+    step(app, 20);
+    call(app, "build.motor", json!({"anchor": drive[0], "on": true}));
+    let (h1, now) = (hold(app, drive[0]), angle(app, drive[0]));
+    assert!((h1 - now).abs() < 1e-5, "parked from free it holds where it is: hold {h1}, at {now}");
+}
+
 /// The crane after its run (native and wasm must agree).
 const GOLDEN_CRANE_HASH: &str = "5777d247e7b4803c";
 
