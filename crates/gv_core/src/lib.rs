@@ -34,6 +34,7 @@ pub mod api;
 pub mod app;
 mod builtin;
 pub mod components;
+pub mod conform;
 pub mod diff;
 pub mod entity;
 pub mod events;

@@ -576,11 +576,15 @@ fn to_lua(lua: &Lua, host: &AgentHost, method: &str, out: Out) -> mlua::Result<(
 }
 
 /// An API error as a program should read it: hints name `help()` rather than the control plane's
-/// `rpc.discover`, and the method's Luau declaration (`data.declaration`) replaces its JSON schema.
+/// `rpc.discover`, the method's Luau declaration (`data.declaration`) replaces its JSON schema,
+/// and the closest form of a value that fits none (`data.closest`) is a Luau type.
 pub(crate) fn for_programs(app: &App, method: &str, mut e: ApiError) -> ApiError {
     if let Some(h) = e.hint_text().filter(|h| h.contains("rpc.discover")) {
         let h = help_hint(h);
         e = e.hint(h);
+    }
+    if let Some(c) = e.data.get_mut("closest").filter(|c| c.is_object()) {
+        *c = Json::String(super::luau::type_of(c));
     }
     if let Some(o) = e.data.as_object_mut()
         && o.remove("params_schema").is_some()

@@ -56,6 +56,8 @@ The simple way to connect parts, for agents and for the editor's stasis tools
 ([editor.md](editor.md#tools)): point at a part and say what to do. No tool item to carry or
 aim, no snapping between layers. Every call is refused, changing nothing, with the reason and a
 hint when it cannot do what it says.
+Every `build.*` method declares what it returns: `rpc.discover {"method": "build.rope"}` shows
+it as `result`, `help("build")` in a program as Luau return types (the shapes after → below).
 
 | Method | Params | What it does |
 |---|---|---|

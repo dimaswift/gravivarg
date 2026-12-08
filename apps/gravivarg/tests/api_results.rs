@@ -1,0 +1,149 @@
+//! Every method of the groups agents use most (entity, physics, build, sim, snapshot, scene)
+//! declares its result type (`MethodSpec::returns`: `rpc.discover` shows it as `result`, agent
+//! programs as the Luau return type), and returns exactly that: each method is called with its
+//! example on a small workshop, and the reply must fit the declared schema with every field
+//! declared (`gv_core::conform`, strict). Runs natively and as wasm under node
+//! (`cargo wtest -p gravivarg`).
+use gv_core::{App, Entity, Value, json};
+use gv_engine::{Engine, EngineConfig, Step};
+
+const DT: f64 = 1.0 / 60.0;
+const GROUPS: [&str; 6] = ["build", "entity", "physics", "scene", "sim", "snapshot"];
+
+fn packages() -> String {
+    format!("{}/../../packages", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// A paused nogpu engine like the game's, with an empty world, loaded.
+fn engine() -> Engine {
+    let args: Vec<String> =
+        ["--mode=nogpu", "--audio=off", "--paused", "--log=warn", "--scene=none", &format!("--packages={}", packages())]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    let mut cfg = EngineConfig::from_args_and_env(&args, &|_| None).unwrap();
+    gravivarg::configure(&mut cfg);
+    let boots = cfg.scene.clone();
+    let mut e = Engine::new(cfg, move |app| gravivarg::add_plugins_for(app, "test", boots.as_deref()));
+    for i in 0..500 {
+        assert_eq!(e.frame(DT), Step::Continue);
+        if i > 2 && call(&mut e.app, "assets.stats", json!({}))["sim_pending"].as_u64() == Some(0) {
+            break;
+        }
+    }
+    e
+}
+
+fn call(app: &mut App, m: &str, p: Value) -> Value {
+    app.call(m, p).unwrap_or_else(|e| panic!("{m}: {e}"))
+}
+
+fn ent(v: &Value) -> Entity {
+    serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("not an entity: {v} ({e})"))
+}
+
+fn spawn(app: &mut App, kind: &str, at: [f32; 2], layer: i32, rot: f32) -> Entity {
+    ent(&call(app, "build.spawn", json!({"kind": kind, "pos": at, "layer": layer, "rot": rot}))["entity"])
+}
+
+/// The world the examples run in, and what their placeholder ids stand for: two rods crossed
+/// at the examples' point (0.1, 0.05) on layers 0 and 1, a wheel on a parked motor (its pin and
+/// lock joint), a weight on a rope, a gear alone on layer 2, a screw one layer in front of the
+/// rods, and a snapshot slot "before".
+struct Fixture {
+    ids: Vec<(&'static str, Entity)>,
+    item: Entity,
+}
+
+fn fixture(app: &mut App) -> Fixture {
+    call(app, "physics.settings", json!({"length_unit": 0.05, "substeps": 8, "num_solver_iterations": 1, "contact_frequency": 480.0}));
+    call(app, "physics.set_gravity", json!({"gravity": [0.0, 0.0]}));
+    let rod = spawn(app, "rod_7", [0.1, 0.05], 0, 0.0);
+    spawn(app, "rod_7", [0.1, 0.05], 1, std::f32::consts::FRAC_PI_2);
+    spawn(app, "wheel", [-0.1, 0.15], 0, 0.0);
+    let pin = ent(&call(app, "build.axle", json!({"at": [-0.1, 0.15], "motor": true}))["pin"]);
+    let weight = spawn(app, "weight", [-0.25, 0.1], 1, 0.0);
+    let rope = ent(&call(app, "build.rope", json!({"from": [-0.25, 0.2], "to": [-0.25, 0.106]}))["cable"]);
+    let gear = spawn(app, "gear_20", [0.3, 0.3], 2, 0.0);
+    let item = spawn(app, "screw", [0.1, 0.05], 2, 0.0);
+    call(app, "sim.step", json!({"ticks": 2}));
+    let lock = call(app, "build.state", json!({}))["anchors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| ent(&a["entity"]) == pin)
+        .map(|a| ent(&a["lock"]["joint"]))
+        .expect("the wheel locks onto its pin");
+    call(app, "snapshot.save", json!({"slot": "before"}));
+    let _ = weight;
+    Fixture { ids: vec![("0v0", rod), ("3v0", rod), ("5v0", lock), ("9v0", gear), ("12v0", pin), ("40v0", rope)], item }
+}
+
+/// The example with its placeholder entity ids replaced by the fixture's (build.use's item is the
+/// screw).
+fn params(f: &Fixture, method: &str, v: &Value) -> Value {
+    match v {
+        Value::String(s) => match f.ids.iter().find(|(k, _)| k == s) {
+            Some(_) if method == "build.use" => json!(f.item),
+            Some((_, e)) => json!(e),
+            None => v.clone(),
+        },
+        Value::Array(a) => Value::Array(a.iter().map(|x| params(f, method, x)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), params(f, method, x))).collect()),
+        _ => v.clone(),
+    }
+}
+
+#[test]
+fn every_method_returns_what_it_declares() {
+    let mut e = engine();
+    let app = &mut e.app;
+    let f = fixture(app);
+    let image = app.snapshot().unwrap();
+    let infos: Vec<_> = app.api.infos().filter(|i| GROUPS.contains(&i.group)).cloned().collect();
+    let undeclared: Vec<&str> = infos.iter().filter(|i| i.result.is_null()).map(|i| i.name).collect();
+    assert!(undeclared.is_empty(), "these methods declare no result type (MethodSpec::returns): {undeclared:?}");
+    let mut checked = 0;
+    for i in &infos {
+        // snapshot.import takes an image: the one snapshot.export makes, into the current state
+        // and into a slot.
+        let calls: Vec<Value> = if i.name == "snapshot.import" {
+            let data = call(app, "snapshot.export", json!({"format": "postcard"}))["data"].clone();
+            vec![json!({"format": "postcard", "data": data}), json!({"format": "postcard", "data": data, "slot": "copy"})]
+        } else {
+            assert!(!i.example.is_null(), "{} needs an example", i.name);
+            vec![params(&f, i.name, &i.example)]
+        };
+        for p in calls {
+            let reply = app.call(i.name, p.clone()).unwrap_or_else(|err| panic!("{} {p}: {err}", i.name));
+            let wrong = gv_core::conform::mismatches(&i.result, &reply, true);
+            assert!(
+                wrong.is_empty(),
+                "{} {p} returned what its result type does not say:\n  {}\nreply: {reply}",
+                i.name,
+                wrong.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n  ")
+            );
+            checked += 1;
+            // Back to the fixture (slots are not simulation state: snapshot.delete took one).
+            app.restore(&image).unwrap();
+            call(app, "snapshot.save", json!({"slot": "before"}));
+        }
+    }
+    assert_eq!(checked, infos.len() + 1, "every method once, snapshot.import twice");
+    assert!(infos.len() >= 55, "{}", infos.len());
+    // The union replies come in each of their forms: snapshot.export as JSON too.
+    let reply = call(app, "snapshot.export", json!({"format": "json"}));
+    assert!(gv_core::conform::mismatches(&app.api.info("snapshot.export").unwrap().result, &reply, true).is_empty());
+}
+
+#[test]
+fn discover_shows_the_result_type() {
+    let mut e = engine();
+    let r = call(&mut e.app, "rpc.discover", json!({"method": "entity.spawn"}));
+    let m = &r["methods"][0];
+    assert_eq!(m["result"]["properties"]["entity"]["$ref"], "#/$defs/Entity", "{m}");
+    assert_eq!(m["result"]["required"], json!(["entity", "components"]), "{m}");
+    // A method without a declared result has no `result` key.
+    let r = call(&mut e.app, "rpc.discover", json!({"method": "rpc.batch"}));
+    assert!(r["methods"][0].get("result").is_none(), "{r}");
+}

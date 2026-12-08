@@ -571,6 +571,37 @@ fn help_declares_every_method_from_its_schema() {
 // ------------------------------------------------------------------- reading results and errors
 // (what the crane-building agent ran into: docs/agent-friction.md)
 
+fn help(app: &mut App, name: &str) -> String {
+    ok(app, &format!("return help('{name}')"))["result"].as_str().unwrap().to_string()
+}
+
+/// Friction #54: the declarations said what a method takes but not what it returns, so programs
+/// guessed result shapes (`entity.spawn{...}.entity`). A method that declares its result type
+/// (`MethodSpec::returns`) is declared with it as the Luau return type, field docs included.
+#[test]
+fn help_declares_what_methods_return() {
+    let mut app = app();
+    let t = help(&mut app, "entity.spawn");
+    assert!(
+        t.contains("}): {\n    components: {string},  -- Names of all its components, sorted.\n    entity: Entity,  -- The entity.\n}\n"),
+        "{t}"
+    );
+    assert!(t.contains("type Entity = string"), "{t}");
+    // Results that extend another (sim.step: the status plus its own fields), optional fields,
+    // and a method without parameters.
+    let t = help(&mut app, "sim.step");
+    assert!(t.contains("    tick: number,") && t.contains("    ticks_run: number,") && t.contains("    hash: string?,"), "{t}");
+    assert!(t.contains("    stopped: Stopped?,") && t.contains("type Stopped = \"loading\" | \"panic\""), "{t}");
+    assert!(help(&mut app, "snapshot.hash").contains("function snapshot.hash(p: {}?): {\n    hash: string,"), "programs see it");
+    // A method that declares nothing returns nothing in its declaration.
+    let t = help(&mut app, "log.mark");
+    assert!(t.contains("function log.mark(p: {\n    text: string,\n})\n"), "{t}");
+    // What the declaration says is what the program gets.
+    let r = ok(&mut app, "local s = entity.spawn{name = 'x'}\nreturn {s.entity, s.components[1], entity.find{name = 'x'}.entities[1]}");
+    assert_eq!(r["result"][0], r["result"][2], "{r}");
+    assert_eq!(r["result"][1], json!("core.Name"), "{r}");
+}
+
 #[test]
 fn print_shows_tables_as_json_and_gv_json_encodes_values() {
     let mut app = app();

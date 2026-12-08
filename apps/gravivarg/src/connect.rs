@@ -949,6 +949,7 @@ pub(crate) fn register(app: &mut App) {
         "build.workshop",
         spec("build", "Read or set how big the parts feel: scale 1..=100 (gravity 9.81 / scale; the workshop runs at 10)")
             .mutates()
+            .returns::<crate::results::Workshop>()
             .example(json!({"scale": 10})),
         settled(|app, p: WorkshopParams| {
             if let Some(s) = p.scale {
@@ -968,6 +969,7 @@ pub(crate) fn register(app: &mut App) {
         "build.axle",
         spec("build", "Put an axle through the part at a point: it turns on what is right behind it (or the board); motor: true drives it")
             .mutates()
+            .returns::<crate::results::Axle>()
             .example(json!({"at": [0.1, 0.05], "motor": true, "speed": 2.0})),
         settled(|app, p: AxleParams| {
             let m = motor_from("build.axle", p.motor, p.speed, p.max_torque)?;
@@ -978,6 +980,7 @@ pub(crate) fn register(app: &mut App) {
         "build.fix",
         spec("build", "Fix the part at a point to what is behind it there (screw) or what it touches on its layer (weld)")
             .mutates()
+            .returns::<crate::results::Fixed>()
             .example(json!({"at": [0.1, 0.05]})),
         settled(|app, p: FixParams| fix(app, p.at, p.part)),
     );
@@ -985,17 +988,23 @@ pub(crate) fn register(app: &mut App) {
         "build.rope",
         spec("build", "Tie a rope from a point to a point over points between; started on a drum it winds as the drum turns")
             .mutates()
+            .returns::<crate::results::Tied>()
             .example(json!({"from": [0.0, 0.1], "via": [[0.1, 0.2]], "to": [0.1, 0.05]})),
         settled(|app, p: RopeParams| rope(app, p.from, p.to, &p.via, p.slack)),
     );
     api.add(
         "build.motors",
-        spec("build", "List the motors: the part each drives, its speed and whether it runs, the ropes a drum winds").example(json!({})),
+        spec("build", "List the motors: the part each drives, its speed and whether it runs, the ropes a drum winds")
+            .returns::<crate::results::Motors>()
+            .example(json!({})),
         |app, _: NoParams| Ok(json!({"motors": motors(&app.world)})),
     );
     api.add(
         "build.cable",
-        spec("build", "Read a rope, or wind it in or out: length (m) or by (m)").mutates().example(json!({"cable": "40v0", "by": -0.02})),
+        spec("build", "Read a rope, or wind it in or out: length (m) or by (m)")
+            .mutates()
+            .returns::<crate::results::Rope>()
+            .example(json!({"cable": "40v0", "by": -0.02})),
         settled(|app, p: CableParams| {
             let Some(c) = app.world.get_cloned::<Cable>(p.cable) else {
                 return Err(refused("build.cable", format!("{} is not a rope", p.cable), "build.state lists ropes under `cables`"));

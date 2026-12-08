@@ -146,6 +146,12 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 - Discovery is summary-first (one line per method); `rpc.discover {group}` / `{method}` gives
   full schemas (`{group:"rpc"}`: the built-ins); unknown names and keys are errors with
   `similar`; `world.schemas` gives component schemas.
+- Results are typed too: `MethodSpec::returns::<R>()` (R: `JsonSchema`, serialize-mode schema)
+  puts `result` beside `params` in `rpc.discover {method}`, and code mode turns it into the Luau
+  return type. A typed handler must return that R (checked at registration); one that builds
+  JSON is checked against it in debug builds (`gv_core::conform`, an error in the log). The
+  entity, sim, snapshot, physics, scene and build groups declare theirs; `apps/gravivarg/tests/
+  api_results.rs` calls each with its example and checks the reply fits, field for field.
 
 Built-in groups (gv_core): `engine.info`, `app.systems`, `sim.status|pause|resume|step|
 step_until|set|seed`, `world.stats|schemas|resource|set_resource|query`, `entity.spawn|despawn|

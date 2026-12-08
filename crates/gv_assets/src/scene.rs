@@ -413,9 +413,12 @@ fn resolve_refs(v: &mut Value, lookup: &mut dyn FnMut(&str) -> Result<Entity, St
 pub struct Spawned {
     pub entities: Vec<SpawnedEntity>,
 }
-#[derive(Clone, Debug, Serialize)]
+/// An entity a scene or prefab made.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct SpawnedEntity {
+    /// Its id.
     pub entity: Entity,
+    /// Its name in the file (`core.Name`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
@@ -695,10 +698,13 @@ pub(crate) fn pending_count(app: &App) -> usize {
 }
 
 /// A pending scene load that failed when its files arrived (or could not be read).
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, JsonSchema)]
 pub struct SceneLoadError {
+    /// The scene.
     pub path: String,
+    /// What went wrong.
     pub error: String,
+    /// What to do about it.
     pub hint: Option<String>,
 }
 
@@ -777,7 +783,7 @@ pub fn capture_scene(app: &App, with: &[String], exclude: &[String], resources: 
 /// A reference that `scene.save` could not turn into `"@name"`: it points at an entity outside
 /// the saved set (or a dead one), so the file keeps the raw id, which binds to whatever entity
 /// has that id when the scene is loaded.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct DanglingRef {
     /// Saved entity (its id in the live world) holding the reference; absent for resources.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1054,7 +1060,7 @@ pub struct PrefabInfoParams {
 /// declared vars (defaults; `null` = required), anchors, contents, and (outside ticks) for a
 /// cooked part the design parameters it was cooked with (`<package>:/parts/<stem>.part.json`,
 /// e.g. gear module, tooth count and pitch radius).
-fn prefab_info(app: &App, path: &str) -> Result<Value, ApiError> {
+fn prefab_info(app: &App, path: &str) -> Result<PrefabInfo, ApiError> {
     let tick = in_tick(app);
     let Some(bytes) = fetch(app, path, tick)? else {
         return Err(ApiError::bad_state(format!("prefab {path} is still loading"))
@@ -1063,22 +1069,23 @@ fn prefab_info(app: &App, path: &str) -> Result<Value, ApiError> {
     let pf: PrefabFile = serde_json::from_slice(&bytes).map_err(|e| file_err(path, "not a valid prefab", e))?;
     let mut a = assets_mut(app)?;
     let canon = canonical(&a, path).unwrap_or_else(|| path.to_string());
-    let required: Vec<&String> = pf.vars.iter().filter(|(_, v)| v.is_null()).map(|(k, _)| k).collect();
-    let children: Vec<Value> = pf
+    let required: Vec<String> = pf.vars.iter().filter(|(_, v)| v.is_null()).map(|(k, _)| k.clone()).collect();
+    let children: Vec<PrefabChild> = pf
         .entities
         .iter()
-        .map(|e| json!({"name": e.name, "prefab": e.prefab, "components": e.components.keys().collect::<Vec<_>>()}))
+        .map(|e| PrefabChild { name: e.name.clone(), prefab: e.prefab.clone(), components: e.components.keys().cloned().collect() })
         .collect();
-    let mut out = json!({
-        "prefab": canon,
-        "doc": pf.doc,
-        "vars": pf.vars,
-        "required_vars": required,
-        "name": pf.name,
-        "anchors": pf.anchors,
-        "components": pf.components.keys().collect::<Vec<_>>(),
-        "entities": children,
-    });
+    let mut out = PrefabInfo {
+        prefab: canon.clone(),
+        doc: pf.doc,
+        vars: pf.vars,
+        required_vars: required,
+        name: pf.name,
+        anchors: pf.anchors,
+        components: pf.components.keys().cloned().collect(),
+        entities: children,
+        part: None,
+    };
     // The cooked part next to it: "<pkg>:/prefabs/.../<stem>.prefab.json" -> "<pkg>:/parts/<stem>.part.json".
     // Control plane only: part files are not preloaded, so inside a tick their presence would
     // depend on IO history (not deterministic).
@@ -1097,7 +1104,7 @@ fn prefab_info(app: &App, path: &str) -> Result<Value, ApiError> {
     if a.part(id).is_none() && a.load_now(&part_path).is_err() {
         let _ = a.request(&part_path, crate::Priority::Normal);
     }
-    out["part"] = match a.part(id) {
+    out.part = Some(match a.part(id) {
         Some(d) => json!({
             "path": part_path,
             "name": d.name,
@@ -1109,7 +1116,7 @@ fn prefab_info(app: &App, path: &str) -> Result<Value, ApiError> {
             "parameters": d.source.get("parameters"),
         }),
         None => json!({"path": part_path, "pending": true, "hint": "loading; call scene.prefab_info again after the next frame"}),
-    };
+    });
     Ok(out)
 }
 
@@ -1121,13 +1128,153 @@ pub struct ListParams {
     pub prefix: String,
 }
 
-fn spawned_json(s: &Spawned) -> Value {
-    let max = 200;
-    json!({
-        "count": s.entities.len(),
-        "entities": s.entities.iter().take(max).collect::<Vec<_>>(),
-        "truncated": s.entities.len() > max,
-    })
+/// The first entities listed in a reply.
+const LISTED: usize = 200;
+
+/// `scene.load` once the scene is in the world.
+#[derive(Serialize, JsonSchema)]
+struct Loaded {
+    /// The scene.
+    path: String,
+    /// Entities it made.
+    count: usize,
+    /// They, in spawn order (the first 200).
+    entities: Vec<SpawnedEntity>,
+    /// More than 200 were made.
+    truncated: bool,
+    /// Entities removed first (clear: true).
+    cleared: usize,
+    /// Resources the scene set (sorted).
+    resources: Vec<String>,
+}
+
+/// `scene.load` while its files load (the browser): it is instantiated before the next tick.
+#[derive(Serialize, JsonSchema)]
+struct LoadPending {
+    /// The scene.
+    path: String,
+    /// Always true.
+    pending: bool,
+    /// The files it waits for.
+    waiting_for: Vec<String>,
+    /// What happens next.
+    note: String,
+}
+
+/// `scene.load`: loaded, or pending.
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+enum LoadResult {
+    Loaded(Loaded),
+    Pending(LoadPending),
+}
+
+/// `scene.spawn`.
+#[derive(Serialize, JsonSchema)]
+struct PrefabSpawned {
+    /// The root entity (the prefab's own components; null: the prefab made nothing).
+    root: Option<Entity>,
+    /// Entities it made.
+    count: usize,
+    /// They, in spawn order, root first (the first 200).
+    entities: Vec<SpawnedEntity>,
+    /// More than 200 were made.
+    truncated: bool,
+}
+
+/// `scene.save`.
+#[derive(Serialize, JsonSchema)]
+struct Saved {
+    /// The scene path.
+    path: String,
+    /// Entities in the scene.
+    entities: usize,
+    /// It was written (false: dry_run).
+    written: bool,
+    /// The scene itself (dry_run).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scene: Option<SceneFile>,
+    /// Where it was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    /// Size of the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<usize>,
+    /// References to entities outside the saved set, written as raw ids.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dangling: Option<Vec<DanglingRef>>,
+    /// What to look at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warnings: Option<Vec<String>>,
+}
+
+/// An entity of a prefab (`scene.prefab_info`).
+#[derive(Serialize, JsonSchema)]
+struct PrefabChild {
+    /// Its name.
+    name: Option<String>,
+    /// A nested prefab it instantiates.
+    prefab: Option<String>,
+    /// Its component names.
+    components: Vec<String>,
+}
+
+/// `scene.prefab_info`.
+#[derive(Serialize, JsonSchema)]
+struct PrefabInfo {
+    /// The prefab, package-qualified.
+    prefab: String,
+    /// What it is.
+    doc: Option<String>,
+    /// Its variables with their defaults (null = required).
+    vars: Map<String, Value>,
+    /// The variables it requires.
+    required_vars: Vec<String>,
+    /// The root's name.
+    name: Option<String>,
+    /// Named points in the root's frame, [x, y] m (e.g. a part's holes).
+    anchors: BTreeMap<String, [f64; 2]>,
+    /// The root's component names.
+    components: Vec<String>,
+    /// Its other entities.
+    entities: Vec<PrefabChild>,
+    /// The cooked part next to it (outside ticks): {path, name, mass, inertia, center_of_mass,
+    /// anchors, design, parameters}, or {path, pending, hint} while it loads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    part: Option<Value>,
+}
+
+/// A scene or prefab file (`scene.list`).
+#[derive(Serialize, JsonSchema)]
+struct ListedFile {
+    /// Its path.
+    path: String,
+    /// The package that serves it.
+    package: String,
+    /// Packages below it with the same path.
+    overrides: Vec<String>,
+    /// The file actually served when an `[overrides]` rule redirects it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redirected_to: Option<String>,
+}
+
+/// `scene.list`.
+#[derive(Serialize, JsonSchema)]
+struct SceneList {
+    /// *.scene.json files.
+    scenes: Vec<ListedFile>,
+    /// *.prefab.json files.
+    prefabs: Vec<ListedFile>,
+    /// The scene the engine boots.
+    start_scene: Option<String>,
+    /// Scenes waiting for their files.
+    pending_loads: Vec<String>,
+    /// Recent loads that failed when their files arrived.
+    failed_loads: Vec<SceneLoadError>,
+}
+
+fn listed(s: &Spawned) -> Vec<SpawnedEntity> {
+    s.entities.iter().take(LISTED).cloned().collect()
 }
 
 pub(crate) fn register(app: &mut App) {
@@ -1139,19 +1286,25 @@ pub(crate) fn register(app: &mut App) {
         "scene.load",
         spec("scene", "Instantiate a *.scene.json (\"@name\" refs, prefab instances, resource patches); clear=true replaces all entities")
             .mutates()
+            .returns::<LoadResult>()
             .example(json!({"path": "/scenes/sandbox.scene.json", "clear": true})),
         |app, p: LoadParams| match load_scene(app, &p.path, p.clear)? {
-            SceneLoad::Done { spawned, cleared, resources } => {
-                let mut v = spawned_json(&spawned);
-                v["path"] = json!(p.path);
-                v["cleared"] = json!(cleared);
-                v["resources"] = json!(resources);
-                Ok(v)
-            }
+            SceneLoad::Done { spawned, cleared, resources } => Ok(LoadResult::Loaded(Loaded {
+                path: p.path,
+                count: spawned.entities.len(),
+                entities: listed(&spawned),
+                truncated: spawned.entities.len() > LISTED,
+                cleared,
+                resources,
+            })),
             SceneLoad::Pending(files) => {
                 app.world.runtime_mut::<PendingScenes>().expect("registered").0.push((p.path.clone(), p.clear));
-                Ok(json!({"path": p.path, "pending": true, "waiting_for": files,
-                    "note": "files are loading (Critical); the scene is instantiated before the next tick"}))
+                Ok(LoadResult::Pending(LoadPending {
+                    path: p.path,
+                    pending: true,
+                    waiting_for: files,
+                    note: "files are loading (Critical); the scene is instantiated before the next tick".into(),
+                }))
             }
         },
     );
@@ -1159,13 +1312,15 @@ pub(crate) fn register(app: &mut App) {
         "scene.spawn",
         spec("scene", "Instantiate a *.prefab.json with {{vars}}, optional root pose and name")
             .mutates()
+            .returns::<PrefabSpawned>()
             .example(json!({"prefab": "/prefabs/marker.prefab.json", "at": {"pos": [1.0, 2.0], "rot": 0.0}, "name": "m1", "vars": {"label": "hello"}})),
         |app, p: SpawnParams| match spawn_prefab(app, &p.prefab, p.at, p.name, &p.vars)? {
-            Some(s) => {
-                let mut v = spawned_json(&s);
-                v["root"] = json!(s.entities.first().map(|e| e.entity));
-                Ok(v)
-            }
+            Some(s) => Ok(PrefabSpawned {
+                root: s.entities.first().map(|e| e.entity),
+                count: s.entities.len(),
+                entities: listed(&s),
+                truncated: s.entities.len() > LISTED,
+            }),
             None => Err(ApiError::bad_state(format!("prefab {} is still loading", p.prefab))
                 .hint("it was requested with priority critical; call scene.spawn again after the next frame")),
         },
@@ -1179,6 +1334,7 @@ pub(crate) fn register(app: &mut App) {
         .mutates()
         .no_rollback()
         .host()
+        .returns::<Saved>()
         .example(json!({"path": "core:/scenes/my_level.scene.json", "resources": ["physics.Settings"], "dry_run": true})),
         |app, p: SaveParams| {
             let ap = parse_path(&p.path)?;
@@ -1191,12 +1347,22 @@ pub(crate) fn register(app: &mut App) {
             let (scene, dangling) = capture_scene_checked(app, &p.with, &p.exclude, &p.resources, include)?;
             let text = serde_json::to_string_pretty(&scene).map_err(|e| ApiError::internal(e.to_string()))? + "\n";
             let count = scene.entities.len();
-            let mut out = if p.dry_run {
-                json!({"path": p.path, "entities": count, "written": false, "scene": scene})
-            } else {
-                let loc = assets_mut(app)?.write_file(&p.path, text.as_bytes()).map_err(asset_err)?;
-                json!({"path": p.path, "entities": count, "written": true, "file": loc, "bytes": text.len()})
+            let mut out = Saved {
+                path: p.path.clone(),
+                entities: count,
+                written: !p.dry_run,
+                scene: None,
+                file: None,
+                bytes: None,
+                dangling: None,
+                warnings: None,
             };
+            if p.dry_run {
+                out.scene = Some(scene);
+            } else {
+                out.file = Some(assets_mut(app)?.write_file(&p.path, text.as_bytes()).map_err(asset_err)?);
+                out.bytes = Some(text.len());
+            }
             if !dangling.is_empty() {
                 let dead = dangling.iter().filter(|d| !d.alive).count();
                 let mut w = format!(
@@ -1209,8 +1375,8 @@ pub(crate) fn register(app: &mut App) {
                 if !include {
                     w.push_str("; pass include_referenced: true to save the referenced entities too");
                 }
-                out["dangling"] = json!(dangling);
-                out["warnings"] = json!([w]);
+                out.dangling = Some(dangling);
+                out.warnings = Some(vec![w]);
             }
             Ok(out)
         },
@@ -1221,25 +1387,28 @@ pub(crate) fn register(app: &mut App) {
             "scene",
             "A prefab's doc, vars (defaults; null = required), anchors and contents, plus a cooked part's design parameters (gear module, teeth, pitch radius...)",
         )
+        .returns::<PrefabInfo>()
         .example(json!({"prefab": "/prefabs/parts/spur_gear_z12.prefab.json"})),
         |app, p: PrefabInfoParams| prefab_info(app, &p.prefab),
     );
     api.add(
         "scene.list",
-        spec("scene", "Scenes and prefabs available through the VFS (+ start scene, pending and recently failed loads)").host(),
+        spec("scene", "Scenes and prefabs available through the VFS (+ start scene, pending and recently failed loads)")
+            .host()
+            .returns::<SceneList>()
+            .example(json!({"prefix": "/scenes/"})),
         |app, p: ListParams| {
             let a = assets_mut(app)?;
             let files = a.vfs().list(&p.prefix);
-            let pick = |suffix: &str| -> Vec<Value> {
+            let pick = |suffix: &str| -> Vec<ListedFile> {
                 files
                     .iter()
                     .filter(|f| f.path.ends_with(suffix))
-                    .map(|f| {
-                        let mut row = json!({"path": f.path, "package": f.package, "overrides": f.shadows});
-                        if let Some(to) = &f.redirected_to {
-                            row["redirected_to"] = json!(to);
-                        }
-                        row
+                    .map(|f| ListedFile {
+                        path: f.path.clone(),
+                        package: f.package.clone(),
+                        overrides: f.shadows.clone(),
+                        redirected_to: f.redirected_to.clone(),
                     })
                     .collect()
             };
@@ -1250,7 +1419,7 @@ pub(crate) fn register(app: &mut App) {
             let pending: Vec<String> =
                 app.world.runtime::<PendingScenes>().map(|p| p.0.iter().map(|x| x.0.clone()).collect()).unwrap_or_default();
             let failed: Vec<SceneLoadError> = app.world.runtime::<SceneErrors>().map(|e| e.recent.clone()).unwrap_or_default();
-            Ok(json!({"scenes": scenes, "prefabs": prefabs, "start_scene": start, "pending_loads": pending, "failed_loads": failed}))
+            Ok(SceneList { scenes, prefabs, start_scene: start, pending_loads: pending, failed_loads: failed })
         },
     );
 }

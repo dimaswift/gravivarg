@@ -97,8 +97,10 @@ named `run#N` (N counts programs since the VM was made), so errors and traceback
 - **Declarations**:
   - `help()` gives an overview (the `gv` helpers and the groups with method counts).
   - `help("build")` declares a group's methods as typed Luau functions, generated from their JSON
-    schemas: `type`s for `$defs`, `field: T?` for optional fields, the field docs as comments, and
-    `[mutates]`.
+    schemas: `type`s for `$defs`, `field: T?` for optional fields, the field docs as comments,
+    `[mutates]`, and what the method returns where it declares that (`MethodSpec::returns`, see
+    ARCHITECTURE §4): `function entity.spawn(p: {...}): {entity: Entity, components: {string}}`,
+    one field a line with its doc. Methods that declare nothing get no return annotation.
   - `help("build.axle")` declares one method, with its example. `help("render.screenshot")` adds
     what programs may ask (16..=1280 a side, at most 16, no `path`).
 - **State**:

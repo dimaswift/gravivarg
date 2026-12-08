@@ -1130,8 +1130,8 @@ impl Refused {
     }
 }
 
-/// Result of [`shift`].
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// Result of [`shift`] (`build.snap`).
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Shift {
     /// Bodies that changed layer (the fastened group), sorted.
     pub moved: Vec<Entity>,
@@ -1397,8 +1397,8 @@ pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> 
 
 // ------------------------------------------------------------------------------------ tools
 
-/// What using a tool did.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// What using a tool did (`build.use`).
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Used {
     /// "screw" | "weld" | "anchor" | "motor".
     pub made: &'static str,
@@ -1870,7 +1870,9 @@ fn register_api(app: &mut App) {
     let api = &mut app.api;
     api.add(
         "build.catalog",
-        spec("build", "Kinds build.spawn makes: parts and tool items, with sockets and the room they need (radius, bar, box, rope); the limits"),
+        spec("build", "Kinds build.spawn makes: parts and tool items, with sockets and the room they need (radius, bar, box, rope); the limits")
+            .returns::<crate::results::Catalog>()
+            .example(json!({})),
         |_, _: NoParams| {
             let kinds: Vec<Value> = CATALOG
                 .iter()
@@ -1893,6 +1895,7 @@ fn register_api(app: &mut App) {
         "build.spawn",
         spec("build", "Spawn a catalog part or tool item on a depth layer, if there is room")
             .mutates()
+            .returns::<crate::results::Spawned>()
             .example(json!({"kind": "gear_20", "pos": [0.0, 0.1], "layer": 1})),
         settled(|app, p: SpawnParams| {
             let room = if p.force { Room::Forced } else { Room::Clear };
@@ -1902,7 +1905,10 @@ fn register_api(app: &mut App) {
     );
     api.add(
         "build.use",
-        spec("build", "Apply a tool item where it is: screw / anchor / motor (used up) or welder").mutates().example(json!({"item": "9v0"})),
+        spec("build", "Apply a tool item where it is: screw / anchor / motor (used up) or welder")
+            .mutates()
+            .returns::<Used>()
+            .example(json!({"item": "9v0"})),
         settled(|app, p: UseParams| {
             alive(app, "build.use", p.item)?;
             use_item(app, p.item).map_err(|why| {
@@ -1918,6 +1924,7 @@ fn register_api(app: &mut App) {
             "Move a part and everything fastened to it one layer; parts come off pins they leave and lock onto pins they land on",
         )
         .mutates()
+        .returns::<Shift>()
         .example(json!({"entity": "9v0", "delta": -1})),
         settled(|app, p: SnapParams| {
             alive(app, "build.snap", p.entity)?;
@@ -1940,6 +1947,7 @@ fn register_api(app: &mut App) {
         "build.motor",
         spec("build", "Read or set a motor pin: on, speed (rad/s), max_torque (N·m)")
             .mutates()
+            .returns::<crate::results::Pin>()
             .example(json!({"anchor": "12v0", "speed": -2.0})),
         settled(|app, mut p: MotorParams| {
             alive(app, "build.motor", p.anchor)?;
@@ -1976,6 +1984,7 @@ fn register_api(app: &mut App) {
         "build.delete",
         spec("build", "Remove a part (a whole chain rope), a pin, a screw / weld or a rope, with what hung on it")
             .mutates()
+            .returns::<crate::results::Deleted>()
             .example(json!({"entity": "9v0"})),
         settled(|app, p: DeleteParams| {
             alive(app, "build.delete", p.entity)?;
@@ -1991,7 +2000,13 @@ fn register_api(app: &mut App) {
             Ok(json!({"deleted": delete(app, p.entity)}))
         }),
     );
-    api.add("build.state", spec("build", "Parts, anchor pins (with locks and motors) and fasteners, with layers and positions"), state);
+    api.add(
+        "build.state",
+        spec("build", "Parts, anchor pins (with locks and motors) and fasteners, with layers and positions")
+            .returns::<crate::results::State>()
+            .example(json!({})),
+        state,
+    );
 }
 
 /// Parts, tools and connectors. Needs the physics and assets plugins (the engine adds them).

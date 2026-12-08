@@ -100,29 +100,52 @@ fn declare(info: &MethodInfo, types: &mut Types) -> String {
     }
     let flags = if flags.is_empty() { String::new() } else { format!(" [{}]", flags.join(", ")) };
     let mut out = format!("-- {}{flags}\n", info.summary);
-    let defs = info.params.get("$defs").cloned().unwrap_or(Json::Null);
-    let props = info.params.get("properties").and_then(Json::as_object);
-    match props {
-        Some(props) if !props.is_empty() => {
-            let required: Vec<&str> = info
-                .params
-                .get("required")
-                .and_then(Json::as_array)
-                .map(|a| a.iter().filter_map(Json::as_str).collect())
-                .unwrap_or_default();
-            out.push_str(&format!("function {}(p: {{\n", info.name));
-            for (k, s) in props {
-                let opt = if required.contains(&k.as_str()) { "" } else { "?" };
-                let ty = luau_type(s, &defs, types, 0);
-                let ty = optional(ty, opt == "?");
-                let doc = field_doc(s);
-                out.push_str(&format!("    {}: {ty},{doc}\n", key(k)));
-            }
-            out.push_str("})\n");
-        }
-        _ => out.push_str(&format!("function {}(p: {{}}?)\n", info.name)),
+    match fields(&info.params, types) {
+        Some(fields) => out.push_str(&format!("function {}(p: {{\n{fields}}})", info.name)),
+        None => out.push_str(&format!("function {}(p: {{}}?)", info.name)),
     }
+    out.push_str(&returns(&info.result, types));
+    out.push('\n');
     out
+}
+
+/// An object schema's fields, one per line with their docs (`    name: T?,  -- doc`); None when
+/// it has none.
+fn fields(schema: &Json, types: &mut Types) -> Option<String> {
+    let defs = schema.get("$defs").cloned().unwrap_or(Json::Null);
+    let props = schema.get("properties").and_then(Json::as_object).filter(|p| !p.is_empty())?;
+    let required: Vec<&str> =
+        schema.get("required").and_then(Json::as_array).map(|a| a.iter().filter_map(Json::as_str).collect()).unwrap_or_default();
+    let mut out = String::new();
+    for (k, s) in props {
+        let ty = optional(luau_type(s, &defs, types, 0), !required.contains(&k.as_str()));
+        out.push_str(&format!("    {}: {ty},{}\n", key(k), field_doc(s)));
+    }
+    Some(out)
+}
+
+/// The declaration's return type (`: {...}` with a field per line, or `: T`); nothing when the
+/// method declares no result type.
+fn returns(result: &Json, types: &mut Types) -> String {
+    if result.is_null() {
+        return String::new();
+    }
+    match fields(result, types) {
+        Some(f) => format!(": {{\n{f}}}"),
+        None => {
+            let defs = result.get("$defs").cloned().unwrap_or(Json::Null);
+            format!(": {}", luau_type(result, &defs, types, 0))
+        }
+    }
+}
+
+/// A schema as a Luau type, with the named types it uses declared first (`type V = {number}`),
+/// e.g. for a value an error describes.
+pub(crate) fn type_of(schema: &Json) -> String {
+    let mut types = Types::default();
+    let defs = schema.get("$defs").cloned().unwrap_or(Json::Null);
+    let ty = luau_type(schema, &defs, &mut types, 0);
+    format!("{}{ty}", types.emit())
 }
 
 /// `T?` for an optional field (`(A | B)?` for a union; already optional types stay as they are).
@@ -298,5 +321,27 @@ mod tests {
         assert_eq!(ty, r#"{m: Mode?, o: string?, ["until"]: number, xs: {number}?}"#);
         assert_eq!(t.emit(), "-- How.\ntype Mode = \"a\" | \"b\"\n\n");
         assert_eq!(lua_fields(&json!({"until": {"a": [1, null]}, "x": "s"})), r#"["until"] = {a = {1, nil}}, x = "s""#);
+    }
+
+    #[test]
+    fn results_become_return_types() {
+        let mut t = Types::default();
+        // An object: one field per line, with its doc; named types declared once.
+        let r = json!({"type": "object", "properties": {"entity": {"$ref": "#/$defs/Entity", "description": "The new entity."},
+            "names": {"type": "array", "items": {"type": "string"}}, "hash": {"type": "string"}}, "required": ["entity", "names"],
+            "$defs": {"Entity": {"type": "string", "description": "Entity handle"}}});
+        assert_eq!(returns(&r, &mut t), ": {\n    entity: Entity,  -- The new entity.\n    hash: string?,\n    names: {string},\n}");
+        assert_eq!(t.emit(), "-- Entity handle\ntype Entity = string\n\n");
+        // Anything else is one type; no declared result, no return type.
+        assert_eq!(returns(&json!({"type": "array", "items": {"type": "number"}}), &mut t), ": {number}");
+        assert_eq!(
+            returns(&json!({"anyOf": [{"type": "object", "properties": {"a": {"type": "number"}}}, true]}), &mut t),
+            ": {a: number?} | any"
+        );
+        assert_eq!(returns(&Json::Null, &mut t), "");
+        assert_eq!(
+            type_of(&json!({"$ref": "#/$defs/V", "$defs": {"V": {"type": "array", "items": {"type": "number"}}}})),
+            "type V = {number}\n\nV"
+        );
     }
 }

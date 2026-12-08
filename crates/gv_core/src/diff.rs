@@ -2,16 +2,20 @@
 //! and for desync/regression debugging. Works on the JSON image, so it sees exactly what
 //! `entity.get` shows. Opaque resources are compared by hash only.
 use crate::{Entity, World, world::ReflectError};
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-#[derive(Serialize, Debug, Clone, PartialEq)]
+/// One changed field.
+#[derive(Serialize, JsonSchema, Debug, Clone, PartialEq)]
 pub struct Change {
     /// RFC 6901 pointer inside the compared value (`/pos/0`).
     pub path: String,
+    /// The value in a (absent: not there).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<Value>,
+    /// The value in b (absent: not there).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub b: Option<Value>,
 }
@@ -86,7 +90,8 @@ fn push(out: &mut Vec<Change>, path: &str, a: Option<Value>, b: Option<Value>, m
     out.len() < max
 }
 
-#[derive(Serialize, Debug, Default)]
+/// What changed between two states (`snapshot.diff`).
+#[derive(Serialize, JsonSchema, Debug, Default)]
 pub struct WorldDiff {
     pub tick_a: u64,
     pub tick_b: u64,
@@ -122,7 +127,7 @@ pub struct WorldDiff {
 }
 
 /// How two entity allocators differ.
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, JsonSchema, Debug, PartialEq)]
 pub struct AllocDiff {
     /// The id the next entity.spawn gets in a / in b.
     pub next_spawn_a: Entity,

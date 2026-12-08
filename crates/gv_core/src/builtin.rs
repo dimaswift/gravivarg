@@ -305,12 +305,211 @@ pub struct MarkParams {
 #[derive(Default, Clone)]
 pub struct SnapshotSlots(pub BTreeMap<String, Rc<Vec<u8>>>);
 
-#[derive(Serialize)]
+/// An in-memory snapshot slot.
+#[derive(Serialize, JsonSchema)]
 struct SlotInfo {
+    /// Its name.
     slot: String,
+    /// The tick it holds.
     tick: u64,
+    /// Size of the image.
     bytes: usize,
+    /// Hash of the image (not the state hash).
     hash: String,
+}
+
+// ------------------------------------------------------------------------------------------ results
+
+/// Where the simulation is (`sim.status`, and the start of every `sim.*` reply).
+#[derive(Serialize, JsonSchema)]
+pub struct SimStatus {
+    /// Ticks run since the world began (part of the state: restores bring it back).
+    pub tick: u64,
+    /// Real-time ticking is paused (sim.step still works).
+    pub paused: bool,
+    /// Real-time speed (1 = real time).
+    pub timescale: f64,
+    /// Seconds per tick.
+    pub dt: f32,
+    /// Live entities.
+    pub entities: usize,
+    /// The last system panic (sim.resume clears it).
+    pub last_panic: Option<String>,
+    /// Simulation-critical loads still pending, by loading gate (empty: none; no tick runs
+    /// until they are done).
+    pub loading: BTreeMap<String, usize>,
+    /// Who holds the simulation right now (`agent.run`): nobody else may change it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
+    /// State hash (equal hashes = identical state), when asked for (and after a restore).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+}
+
+/// `sim.step`: the status after the ticks, and how many ran.
+#[derive(Serialize, JsonSchema)]
+pub struct StepResult {
+    #[serde(flatten)]
+    pub status: SimStatus,
+    /// Ticks run by this call.
+    pub ticks_run: u64,
+    /// Wall time of the call, ms.
+    pub wall_ms: f64,
+    /// Why it stopped before running every tick: "loading" or "panic" (null: it ran them all).
+    pub stopped: Option<crate::Stopped>,
+    /// What to do after stopping early.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// `sim.step_until`: whether the condition was met, after how many ticks.
+#[derive(Serialize, JsonSchema)]
+pub struct StepUntilResult {
+    #[serde(flatten)]
+    pub status: SimStatus,
+    /// The condition held (before the first tick or after the last one).
+    pub met: bool,
+    /// Ticks run by this call.
+    pub ticks_run: u64,
+    /// Why it stopped early: "loading" or "panic" (null: met, or max_ticks ran).
+    pub stopped: Option<crate::Stopped>,
+    /// What to do after stopping early.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// The watched value, when met.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    /// The watched value at the last tick, when not met (null: entity, component or field gone).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_value: Option<Value>,
+}
+
+/// A restore (`snapshot.load`, `snapshot.import`): the status with the hash, and what the
+/// restore had to do beyond a plain load.
+#[derive(Serialize, JsonSchema)]
+pub struct Restored {
+    #[serde(flatten)]
+    pub status: SimStatus,
+    /// Rows dropped, data kept as orphans, resources reset, plugin rebuilds (empty: none).
+    pub notes: Vec<String>,
+}
+
+/// `snapshot.import` into a slot.
+#[derive(Serialize, JsonSchema)]
+struct SlotImported {
+    #[serde(flatten)]
+    slot: SlotInfo,
+    /// What decoding the image had to do (dropped rows, orphan data...).
+    notes: Vec<String>,
+}
+
+/// `snapshot.import`: into a slot, or into the current state.
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+enum Imported {
+    Slot(SlotImported),
+    Current(Restored),
+}
+
+/// `snapshot.export` as postcard.
+#[derive(Serialize, JsonSchema)]
+struct PostcardExport {
+    /// "postcard".
+    format: String,
+    /// Size of the image.
+    bytes: usize,
+    /// Hash of the image.
+    hash: String,
+    /// The image, base64.
+    data: String,
+}
+
+/// `snapshot.export`: the JSON image (`{format, tick, alloc, components, resources, ...}`), or
+/// the postcard one.
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+enum Exported {
+    Postcard(PostcardExport),
+    Json(Value),
+}
+
+/// `snapshot.hash`.
+#[derive(Serialize, JsonSchema)]
+struct HashResult {
+    /// The current tick.
+    tick: u64,
+    /// State hash (equal hashes = identical state).
+    hash: String,
+}
+
+/// `snapshot.delete`.
+#[derive(Serialize, JsonSchema)]
+struct Deleted {
+    /// There was such a slot.
+    deleted: bool,
+}
+
+/// `sim.seed`.
+#[derive(Serialize, JsonSchema)]
+struct Seeded {
+    /// The new seed.
+    seed: u64,
+}
+
+/// `entity.spawn`, `entity.set`: the entity and the components it has now.
+#[derive(Serialize, JsonSchema)]
+struct EntityComponents {
+    /// The entity.
+    entity: Entity,
+    /// Names of all its components, sorted.
+    components: Vec<String>,
+}
+
+/// `entity.get`.
+#[derive(Serialize, JsonSchema)]
+struct EntityValues {
+    /// The entity.
+    entity: Entity,
+    /// Component name → value (all of them, or the ones asked for).
+    components: BTreeMap<String, Value>,
+}
+
+/// `entity.patch`.
+#[derive(Serialize, JsonSchema)]
+struct Patched {
+    /// The entity.
+    entity: Entity,
+    /// The component.
+    component: String,
+    /// The whole component after the change.
+    value: Value,
+}
+
+/// `entity.remove`.
+#[derive(Serialize, JsonSchema)]
+struct Removed {
+    /// The entity.
+    entity: Entity,
+    /// The components it had and lost (names it did not have are not listed).
+    removed: Vec<String>,
+}
+
+/// `entity.despawn`.
+#[derive(Serialize, JsonSchema)]
+struct Despawned {
+    /// The entity, now gone.
+    despawned: Entity,
+}
+
+/// `entity.find`.
+#[derive(Serialize, JsonSchema)]
+struct Found {
+    /// Entities with that name, in store order.
+    entities: Vec<Entity>,
+}
+
+fn entity_components(app: &App, e: Entity) -> EntityComponents {
+    EntityComponents { entity: e, components: app.world.components_of(e).into_iter().map(String::from).collect() }
 }
 
 fn slot_info(app: &App, slot: &str, bytes: &[u8]) -> SlotInfo {
@@ -415,11 +614,21 @@ pub fn step_for(app: &mut App, ticks: u64, deadline: f64) -> Result<Value, ApiEr
     }
     let t0 = crate::perf::now();
     let (ran, stopped) = app.step_checked_until(ticks, deadline);
-    let mut v = status(app, false);
-    v["ticks_run"] = json!(ran);
-    v["wall_ms"] = json!(((crate::perf::now() - t0) * 1e5).round() / 100.0);
-    stopped_fields(&mut v, stopped);
-    Ok(v)
+    Ok(to_json(step_result(app, false, ran, t0, stopped)))
+}
+
+fn step_result(app: &App, hash: bool, ran: u64, t0: f64, stopped: Option<crate::Stopped>) -> StepResult {
+    StepResult {
+        status: status(app, hash),
+        ticks_run: ran,
+        wall_ms: ((crate::perf::now() - t0) * 1e5).round() / 100.0,
+        stopped,
+        hint: stopped_hint(stopped),
+    }
+}
+
+fn to_json<T: Serialize>(v: T) -> Value {
+    serde_json::to_value(v).unwrap_or_default()
 }
 
 /// `sim.step_until`, also for callers that continue in later frames: stops once the wall clock
@@ -427,6 +636,10 @@ pub fn step_for(app: &mut App, ticks: u64, deadline: f64) -> Result<Value, ApiEr
 /// `check: false` the condition is not checked up front (a continuation: its entity may have
 /// gone since, which only makes it unmet), so a run cut into parts equals one call.
 pub fn step_until_for(app: &mut App, until: &Condition, max_ticks: u64, deadline: f64, check: bool) -> Result<Value, ApiError> {
+    step_until(app, until, max_ticks, deadline, check).map(to_json)
+}
+
+fn step_until(app: &mut App, until: &Condition, max_ticks: u64, deadline: f64, check: bool) -> Result<StepUntilResult, ApiError> {
     not_in_stage(app, "sim.step_until")?;
     gate_open(app, "sim.step_until")?;
     if check {
@@ -453,18 +666,10 @@ pub fn step_until_for(app: &mut App, until: &Condition, max_ticks: u64, deadline
             break;
         }
     }
-    let mut v = status(app, false);
-    v["met"] = json!(met);
-    v["ticks_run"] = json!(ran_total);
-    stopped_fields(&mut v, stopped);
     let field = condition_field(app, until)?.unwrap_or(Value::Null);
-    if met {
-        v["value"] = field;
-    } else {
-        // Why it was not met: the watched value at the last tick.
-        v["last_value"] = field;
-    }
-    Ok(v)
+    // Why it was not met: the watched value at the last tick.
+    let (value, last_value) = if met { (Some(field), None) } else { (None, Some(field)) };
+    Ok(StepUntilResult { status: status(app, false), met, ticks_run: ran_total, stopped, hint: stopped_hint(stopped), value, last_value })
 }
 
 fn loading_json(app: &App) -> Value {
@@ -489,49 +694,32 @@ fn gate_open(app: &App, method: &str) -> Result<(), ApiError> {
     .with("loading", loading_json(app)))
 }
 
-/// `stopped` (null, "loading" or "panic") plus, for "loading", a hint on how to continue.
-fn stopped_fields(v: &mut Value, stopped: Option<crate::Stopped>) {
-    v["stopped"] = json!(stopped);
-    match stopped {
-        Some(crate::Stopped::Loading) => {
-            v["hint"] = json!(
-                "a tick started a simulation-critical load (see `loading`); the batch stopped there so the result does not depend on IO timing. Call engine.wait_ready, then step again for the remaining ticks"
-            )
-        }
-        Some(crate::Stopped::Panic) => {
-            v["hint"] = json!(
-                "a system panicked during this call (see last_panic and log.tail); the sim is paused. Fix the cause, then sim.resume, or go back with snapshot.load"
-            )
-        }
-        None => {}
-    }
+/// After stopping early ("loading" or "panic"): how to continue.
+fn stopped_hint(stopped: Option<crate::Stopped>) -> Option<String> {
+    Some(match stopped? {
+        crate::Stopped::Loading => "a tick started a simulation-critical load (see `loading`); the batch stopped there so the result does not depend on IO timing. Call engine.wait_ready, then step again for the remaining ticks",
+        crate::Stopped::Panic => "a system panicked during this call (see last_panic and log.tail); the sim is paused. Fix the cause, then sim.resume, or go back with snapshot.load",
+    }.to_string())
 }
 
 /// Reply of a restore: status with hash, plus `notes` (what the restore had to do beyond a plain
 /// load: dropped rows, orphan data, resources reset and rebuilt...).
-fn restored(app: &App) -> Value {
-    let mut v = status(app, true);
-    v["notes"] = json!(app.world.restore_notes());
-    v
+fn restored(app: &App) -> Restored {
+    Restored { status: status(app, true), notes: app.world.restore_notes().to_vec() }
 }
 
-fn status(app: &App, hash: bool) -> Value {
-    let mut v = json!({
-        "tick": app.world.tick,
-        "paused": app.control.paused,
-        "timescale": app.control.timescale,
-        "dt": app.world.resource::<Time>().dt,
-        "entities": app.world.entity_count(),
-        "last_panic": app.last_panic,
-        "loading": loading_json(app),
-    });
-    if let Some(h) = &app.control.hold {
-        v["held_by"] = json!(h.owner);
+fn status(app: &App, hash: bool) -> SimStatus {
+    SimStatus {
+        tick: app.world.tick,
+        paused: app.control.paused,
+        timescale: app.control.timescale,
+        dt: app.world.resource::<Time>().dt,
+        entities: app.world.entity_count(),
+        last_panic: app.last_panic.clone(),
+        loading: app.loading().into_iter().map(|(name, n)| (name.to_string(), n)).collect(),
+        held_by: app.control.hold.map(|h| h.owner.to_string()),
+        hash: hash.then(|| app.state_hash_hex()),
     }
-    if hash {
-        v["hash"] = json!(app.state_hash_hex());
-    }
-    v
 }
 
 // ------------------------------------------------------------------------------------------ registration
@@ -557,19 +745,30 @@ pub(crate) fn register(app: &mut App) {
     // ---------------------------------------------------------------- sim
     api.add(
         "sim.status",
-        spec("sim", "Tick, paused, timescale, dt, entity count, last system panic, loading gates").host(),
+        spec("sim", "Tick, paused, timescale, dt, entity count, last system panic, loading gates")
+            .host()
+            .returns::<SimStatus>()
+            .example(json!({"hash": true})),
         |app, p: StatusParams| Ok(status(app, p.hash)),
     );
-    api.add("sim.pause", spec("sim", "Pause real-time ticking (sim.step still works)").mutates().control_only(), |app, _: NoParams| {
-        app.control.paused = true;
-        Ok(status(app, false))
-    });
-    api.add("sim.resume", spec("sim", "Resume real-time ticking; clears last_panic").mutates().control_only(), |app, _: NoParams| {
-        app.control.paused = false;
-        app.control.accumulator = 0.0;
-        app.last_panic = None;
-        Ok(status(app, false))
-    });
+    api.add(
+        "sim.pause",
+        spec("sim", "Pause real-time ticking (sim.step still works)").mutates().control_only().returns::<SimStatus>().example(json!({})),
+        |app, _: NoParams| {
+            app.control.paused = true;
+            Ok(status(app, false))
+        },
+    );
+    api.add(
+        "sim.resume",
+        spec("sim", "Resume real-time ticking; clears last_panic").mutates().control_only().returns::<SimStatus>().example(json!({})),
+        |app, _: NoParams| {
+            app.control.paused = false;
+            app.control.accumulator = 0.0;
+            app.last_panic = None;
+            Ok(status(app, false))
+        },
+    );
     api.add(
         "sim.step",
         spec(
@@ -578,6 +777,7 @@ pub(crate) fn register(app: &mut App) {
         )
         .mutates()
         .control_only()
+        .returns::<StepResult>()
         .example(json!({"ticks": 60, "hash": true})),
         |app, p: StepParams| {
             not_in_stage(app, "sim.step")?;
@@ -587,11 +787,7 @@ pub(crate) fn register(app: &mut App) {
             }
             let t0 = crate::perf::now();
             let (ran, stopped) = app.step_checked(p.ticks);
-            let mut v = status(app, p.hash);
-            v["ticks_run"] = json!(ran);
-            v["wall_ms"] = json!(((crate::perf::now() - t0) * 1e5).round() / 100.0);
-            stopped_fields(&mut v, stopped);
-            Ok(v)
+            Ok(step_result(app, p.hash, ran, t0, stopped))
         },
     );
     api.add(
@@ -599,6 +795,7 @@ pub(crate) fn register(app: &mut App) {
         spec("sim", "Step until a component field meets a condition, or max_ticks")
             .mutates()
             .control_only()
+            .returns::<StepUntilResult>()
             .example(json!({"until": {"entity": "3v0", "component": "core.Transform2D", "pointer": "/pos/1", "op": "lt", "value": 0.5}, "max_ticks": 600})),
         |app, p: StepUntilParams| {
             if p.max_ticks > 100_000 {
@@ -607,12 +804,16 @@ pub(crate) fn register(app: &mut App) {
                     .with("field", json!("max_ticks"))
                     .hint("the engine cannot answer anything else while it steps; call sim.step_until again to continue"));
             }
-            step_until_for(app, &p.until, p.max_ticks, f64::INFINITY, true)
+            step_until(app, &p.until, p.max_ticks, f64::INFINITY, true)
         },
     );
     api.add(
         "sim.set",
-        spec("sim", "Set timescale / dt / max_ticks_per_update").mutates().control_only().example(json!({"timescale": 0.25})),
+        spec("sim", "Set timescale / dt / max_ticks_per_update")
+            .mutates()
+            .control_only()
+            .returns::<SimStatus>()
+            .example(json!({"timescale": 0.25})),
         |app, p: SimSetParams| {
             // Validate everything first: a refused call changes nothing.
             if let Some(t) = p.timescale
@@ -636,10 +837,14 @@ pub(crate) fn register(app: &mut App) {
             Ok(status(app, false))
         },
     );
-    api.add("sim.seed", spec("sim", "Re-seed the deterministic RNG (core.Rng)").mutates(), |app, p: SeedParams| {
-        app.seed(p.seed);
-        Ok(json!({"seed": p.seed}))
-    });
+    api.add(
+        "sim.seed",
+        spec("sim", "Re-seed the deterministic RNG (core.Rng)").mutates().returns::<Seeded>().example(json!({"seed": 7})),
+        |app, p: SeedParams| {
+            app.seed(p.seed);
+            Ok(Seeded { seed: p.seed })
+        },
+    );
 
     // ---------------------------------------------------------------- world
     api.add(
@@ -756,6 +961,7 @@ pub(crate) fn register(app: &mut App) {
         "entity.spawn",
         spec("entity", "Spawn an entity with components (all-or-nothing)")
             .mutates()
+            .returns::<EntityComponents>()
             .example(json!({"name": "crate", "components": {"core.Transform2D": {"pos": [0.0, 2.0]}}})),
         |app, p: SpawnParams| {
             let e = app.world.spawn();
@@ -770,7 +976,7 @@ pub(crate) fn register(app: &mut App) {
                 }
             }
             match res {
-                Ok(()) => Ok(json!({"entity": e, "components": app.world.components_of(e)})),
+                Ok(()) => Ok(entity_components(app, e)),
                 Err(err) => {
                     // Exact undo: the allocator (and so the state hash and later ids) is as before.
                     app.world.unspawn(e);
@@ -779,15 +985,19 @@ pub(crate) fn register(app: &mut App) {
             }
         },
     );
-    api.add("entity.despawn", spec("entity", "Despawn an entity and all its components").mutates(), |app, p: EntityParams| {
-        if !app.world.despawn(p.entity) {
-            return Err(crate::ReflectError::NoSuchEntity(p.entity).into());
-        }
-        Ok(json!({"despawned": p.entity}))
-    });
+    api.add(
+        "entity.despawn",
+        spec("entity", "Despawn an entity and all its components").mutates().returns::<Despawned>().example(json!({"entity": "3v0"})),
+        |app, p: EntityParams| {
+            if !app.world.despawn(p.entity) {
+                return Err(crate::ReflectError::NoSuchEntity(p.entity).into());
+            }
+            Ok(Despawned { despawned: p.entity })
+        },
+    );
     api.add(
         "entity.get",
-        spec("entity", "All (or selected) component values of an entity").example(json!({"entity": "0v0"})),
+        spec("entity", "All (or selected) component values of an entity").returns::<EntityValues>().example(json!({"entity": "0v0"})),
         |app, p: GetParams| {
             if let Some(names) = &p.components {
                 for n in names {
@@ -800,13 +1010,18 @@ pub(crate) fn register(app: &mut App) {
                     }
                 }
             }
-            Ok(json!({"entity": p.entity, "components": app.world.entity_json(p.entity, p.components.as_deref())?}))
+            let components = match app.world.entity_json(p.entity, p.components.as_deref())? {
+                Value::Object(m) => m.into_iter().collect(),
+                _ => BTreeMap::new(),
+            };
+            Ok(EntityValues { entity: p.entity, components })
         },
     );
     api.add(
         "entity.set",
         spec("entity", "Insert/replace components with full values (all-or-nothing)")
             .mutates()
+            .returns::<EntityComponents>()
             .example(json!({"entity": "0v0", "components": {"core.Transform2D": {"pos": [1.0, 2.0], "rot": 0.0}}})),
         |app, p: SetParams| {
             // Keep previous values so a failure leaves the entity untouched.
@@ -826,70 +1041,105 @@ pub(crate) fn register(app: &mut App) {
                 }
                 prev.push((name, old));
             }
-            Ok(json!({"entity": p.entity, "components": app.world.components_of(p.entity)}))
+            Ok(entity_components(app, p.entity))
         },
     );
     api.add(
         "entity.patch",
         spec("entity", "Set one field of a component by JSON pointer")
             .mutates()
+            .returns::<Patched>()
             .example(json!({"entity": "0v0", "component": "core.Transform2D", "pointer": "/pos/1", "value": 5.0})),
         |app, p: PatchParams| {
             app.world.patch_json(p.entity, &p.component, &p.pointer, p.value)?;
-            Ok(json!({"entity": p.entity, "component": p.component, "value": app.world.get_json(p.entity, &p.component)?}))
+            let value = app.world.get_json(p.entity, &p.component)?;
+            Ok(Patched { entity: p.entity, component: p.component, value })
         },
     );
-    api.add("entity.remove", spec("entity", "Remove components from an entity (all-or-nothing)").mutates(), |app, p: RemoveParams| {
-        // Validate the entity and every name first: an error never follows a partial removal.
-        for n in &p.components {
-            app.world.has_component_named(p.entity, n)?;
-        }
-        if !app.world.is_alive(p.entity) {
-            return Err(crate::ReflectError::NoSuchEntity(p.entity).into());
-        }
-        let mut removed = Vec::new();
-        for n in &p.components {
-            if app.world.remove_by_name(p.entity, n)? {
-                removed.push(n.clone());
+    api.add(
+        "entity.remove",
+        spec("entity", "Remove components from an entity (all-or-nothing)")
+            .mutates()
+            .returns::<Removed>()
+            .example(json!({"entity": "3v0", "components": ["core.Name"]})),
+        |app, p: RemoveParams| {
+            // Validate the entity and every name first: an error never follows a partial removal.
+            for n in &p.components {
+                app.world.has_component_named(p.entity, n)?;
             }
-        }
-        Ok(json!({"entity": p.entity, "removed": removed}))
-    });
-    api.add("entity.find", spec("entity", "Entities whose core.Name equals `name`"), |app, p: FindParams| {
-        Ok(json!({"entities": app.world.find_by_name(&p.name)}))
-    });
+            if !app.world.is_alive(p.entity) {
+                return Err(crate::ReflectError::NoSuchEntity(p.entity).into());
+            }
+            let mut removed = Vec::new();
+            for n in &p.components {
+                if app.world.remove_by_name(p.entity, n)? {
+                    removed.push(n.clone());
+                }
+            }
+            Ok(Removed { entity: p.entity, removed })
+        },
+    );
+    api.add(
+        "entity.find",
+        spec("entity", "Entities whose core.Name equals `name`").returns::<Found>().example(json!({"name": "crate"})),
+        |app, p: FindParams| Ok(Found { entities: app.world.find_by_name(&p.name) }),
+    );
 
     // ---------------------------------------------------------------- snapshot
     api.add(
         "snapshot.hash",
-        spec("snapshot", "FNV-1a hash of the full simulation state (determinism checks)").host(),
-        |app, _: NoParams| Ok(json!({"tick": app.world.tick, "hash": app.state_hash_hex()})),
+        spec("snapshot", "FNV-1a hash of the full simulation state (determinism checks)").host().returns::<HashResult>().example(json!({})),
+        |app, _: NoParams| Ok(HashResult { tick: app.world.tick, hash: app.state_hash_hex() }),
     );
-    api.add("snapshot.save", spec("snapshot", "Save current state into an in-memory slot").control_only(), |app, p: SlotParams| {
-        let bytes = app.snapshot()?;
-        let info = slot_info(app, &p.slot, &bytes);
-        app.world.runtime_or_default::<SnapshotSlots>().0.insert(p.slot, Rc::new(bytes));
-        Ok(info)
-    });
-    api.add("snapshot.load", spec("snapshot", "Restore state from an in-memory slot").mutates().control_only(), |app, p: SlotParams| {
-        not_in_stage(app, "snapshot.load")?;
-        let bytes = get_slot(app, &p.slot)?;
-        app.restore(&bytes)?;
-        Ok(restored(app))
-    });
-    api.add("snapshot.list", spec("snapshot", "In-memory snapshot slots").host(), |app, _: NoParams| {
-        let slots: Vec<(String, Rc<Vec<u8>>)> =
-            app.world.runtime::<SnapshotSlots>().map(|s| s.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
-        Ok(slots.iter().map(|(k, v)| slot_info(app, k, v)).collect::<Vec<_>>())
-    });
-    api.add("snapshot.delete", spec("snapshot", "Delete an in-memory slot").control_only(), |app, p: SlotParams| {
-        let removed = app.world.runtime_mut::<SnapshotSlots>().is_some_and(|mut s| s.0.remove(&p.slot).is_some());
-        Ok(json!({"deleted": removed}))
-    });
+    api.add(
+        "snapshot.save",
+        spec("snapshot", "Save current state into an in-memory slot")
+            .control_only()
+            .returns::<SlotInfo>()
+            .example(json!({"slot": "before"})),
+        |app, p: SlotParams| {
+            let bytes = app.snapshot()?;
+            let info = slot_info(app, &p.slot, &bytes);
+            app.world.runtime_or_default::<SnapshotSlots>().0.insert(p.slot, Rc::new(bytes));
+            Ok(info)
+        },
+    );
+    api.add(
+        "snapshot.load",
+        spec("snapshot", "Restore state from an in-memory slot")
+            .mutates()
+            .control_only()
+            .returns::<Restored>()
+            .example(json!({"slot": "before"})),
+        |app, p: SlotParams| {
+            not_in_stage(app, "snapshot.load")?;
+            let bytes = get_slot(app, &p.slot)?;
+            app.restore(&bytes)?;
+            Ok(restored(app))
+        },
+    );
+    api.add(
+        "snapshot.list",
+        spec("snapshot", "In-memory snapshot slots").host().returns::<Vec<SlotInfo>>().example(json!({})),
+        |app, _: NoParams| {
+            let slots: Vec<(String, Rc<Vec<u8>>)> =
+                app.world.runtime::<SnapshotSlots>().map(|s| s.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+            Ok(slots.iter().map(|(k, v)| slot_info(app, k, v)).collect::<Vec<_>>())
+        },
+    );
+    api.add(
+        "snapshot.delete",
+        spec("snapshot", "Delete an in-memory slot").control_only().returns::<Deleted>().example(json!({"slot": "before"})),
+        |app, p: SlotParams| {
+            let deleted = app.world.runtime_mut::<SnapshotSlots>().is_some_and(|mut s| s.0.remove(&p.slot).is_some());
+            Ok(Deleted { deleted })
+        },
+    );
     api.add(
         "snapshot.diff",
         spec("snapshot", "What changed between two slots (or a slot and 'current')")
             .host()
+            .returns::<crate::diff::WorldDiff>()
             .example(json!({"a": "before", "b": "current", "eps": 1e-6})),
         |app, p: DiffParams| {
             let load = |app: &App, name: &str| -> Result<Option<crate::World>, ApiError> {
@@ -908,7 +1158,10 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "snapshot.export",
-        spec("snapshot", "Export current state or a slot as JSON (readable) or postcard (base64, exact)").host(),
+        spec("snapshot", "Export current state or a slot as JSON (readable) or postcard (base64, exact)")
+            .host()
+            .returns::<Exported>()
+            .example(json!({"format": "postcard"})),
         |app, p: ExportParams| {
             let w = match &p.slot {
                 Some(s) => Some(app.world.decode_postcard(&get_slot(app, s)?)?),
@@ -916,10 +1169,15 @@ pub(crate) fn register(app: &mut App) {
             };
             let w = w.as_ref().unwrap_or(&app.world);
             match p.format.as_str() {
-                "json" => Ok(w.to_json(!p.full)?),
+                "json" => Ok(Exported::Json(w.to_json(!p.full)?)),
                 "postcard" => {
                     let bytes = w.to_postcard()?;
-                    Ok(json!({"format": "postcard", "bytes": bytes.len(), "hash": hash_hex(fnv1a(&bytes)), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}))
+                    Ok(Exported::Postcard(PostcardExport {
+                        format: "postcard".into(),
+                        bytes: bytes.len(),
+                        hash: hash_hex(fnv1a(&bytes)),
+                        data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    }))
                 }
                 f => Err(ApiError::invalid(format!("unknown format '{f}'; use json|postcard"))),
             }
@@ -927,7 +1185,10 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "snapshot.import",
-        spec("snapshot", "Import state from JSON or base64 postcard (into current state or a slot)").mutates().control_only(),
+        spec("snapshot", "Import state from JSON or base64 postcard (into current state or a slot)")
+            .mutates()
+            .control_only()
+            .returns::<Imported>(),
         |app, p: ImportParams| {
             not_in_stage(app, "snapshot.import")?;
             let bytes = match p.format.as_str() {
@@ -941,14 +1202,13 @@ pub(crate) fn register(app: &mut App) {
                     return match p.slot {
                         Some(slot) => {
                             let bytes = w.to_postcard()?;
-                            let mut info = serde_json::to_value(slot_info(app, &slot, &bytes)).unwrap_or_default();
-                            info["notes"] = json!(w.restore_notes());
+                            let info = SlotImported { slot: slot_info(app, &slot, &bytes), notes: w.restore_notes().to_vec() };
                             app.world.runtime_or_default::<SnapshotSlots>().0.insert(slot, Rc::new(bytes));
-                            Ok(info)
+                            Ok(Imported::Slot(info))
                         }
                         None => {
                             app.restore_decoded(w);
-                            Ok(restored(app))
+                            Ok(Imported::Current(restored(app)))
                         }
                     };
                 }
@@ -959,14 +1219,13 @@ pub(crate) fn register(app: &mut App) {
             match p.slot {
                 Some(slot) => {
                     let w = app.world.decode_postcard(&bytes)?; // validate
-                    let mut info = serde_json::to_value(slot_info(app, &slot, &bytes)).unwrap_or_default();
-                    info["notes"] = json!(w.restore_notes());
+                    let info = SlotImported { slot: slot_info(app, &slot, &bytes), notes: w.restore_notes().to_vec() };
                     app.world.runtime_or_default::<SnapshotSlots>().0.insert(slot, Rc::new(bytes));
-                    Ok(info)
+                    Ok(Imported::Slot(info))
                 }
                 None => {
                     app.restore(&bytes)?;
-                    Ok(restored(app))
+                    Ok(Imported::Current(restored(app)))
                 }
             }
         },

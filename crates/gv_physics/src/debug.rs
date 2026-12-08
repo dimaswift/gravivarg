@@ -10,16 +10,19 @@ use std::f32::consts::PI;
 const CAP_SEGMENTS: usize = 8;
 
 /// One outline: a circle or a polyline (closed for polygons/boxes/capsules).
-#[derive(Serialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, schemars::JsonSchema, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Outline {
+    /// A circle.
     Circle {
         /// World centre.
         center: [f32; 2],
+        /// m.
         radius: f32,
         /// World rotation of the shape (draw a radius line to show spin).
         angle: f32,
     },
+    /// A polyline (a polygon when closed).
     Polyline {
         /// World points.
         points: Vec<[f32; 2]>,

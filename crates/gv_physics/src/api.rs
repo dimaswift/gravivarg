@@ -9,7 +9,7 @@
 //!   ECS → rapier sync, so they also work on entities spawned earlier in the same tick / control
 //!   batch.
 use crate::{
-    components::{BodyKind, Collider, DepthLayer, Joint, JointKind, MotorModel, RigidBody, Shape, Velocity, check},
+    components::{BodyKind, Collider, DepthLayer, Joint, JointKind, Motor, MotorModel, RigidBody, Shape, Velocity, check},
     debug::{self, Outline},
     layers,
     settings::Settings,
@@ -17,7 +17,7 @@ use crate::{
     state::{BodyEntry, ColState, PhysicsRuntime, PhysicsState},
     sync,
 };
-use gv_core::{ApiError, App, Entity, JsonSchema, Stage, Time, World, json, spec};
+use gv_core::{ApiError, App, Entity, JsonSchema, Stage, Time, Value, World, json, spec};
 use rapier2d::parry::bounding_volume::BoundingVolume;
 use rapier2d::prelude as rp;
 use rapier2d::prelude::{Pose, Vector};
@@ -530,8 +530,9 @@ pub struct DebugShapesParams {
 // ------------------------------------------------------------------------------------ results
 
 /// A ray hit.
-#[derive(Serialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, JsonSchema, Debug, Clone, PartialEq)]
 pub struct RayHit {
+    /// The body (or collider entity) hit.
     pub entity: Entity,
     /// World hit point.
     pub point: [f32; 2],
@@ -539,10 +540,12 @@ pub struct RayHit {
     pub normal: [f32; 2],
     /// Distance from origin in metres.
     pub distance: f32,
+    /// A sensor (no contact forces).
     pub sensor: bool,
 }
 
-#[derive(Serialize)]
+/// `physics.raycast`.
+#[derive(Serialize, JsonSchema)]
 struct RaycastResult {
     /// Closest hit (null = nothing).
     hit: Option<RayHit>,
@@ -551,9 +554,11 @@ struct RaycastResult {
     hits: Option<Vec<RayHit>>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, JsonSchema)]
 struct QueryHit {
+    /// The collider's entity.
     entity: Entity,
+    /// A sensor (no contact forces).
     sensor: bool,
     /// The collider's depth layer (absent: on every layer).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -566,29 +571,36 @@ impl QueryHit {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, JsonSchema)]
 struct CircleHitInfo {
+    /// The collider's entity.
     entity: Entity,
     /// Distance from the centre to the collider in metres (0 = the centre is inside it).
     distance: f32,
+    /// A sensor (no contact forces).
     sensor: bool,
     /// The collider's depth layer (absent: on every layer).
     #[serde(skip_serializing_if = "Option::is_none")]
     depth_layer: Option<i32>,
 }
 
-#[derive(Serialize)]
+/// `physics.query_circle`.
+#[derive(Serialize, JsonSchema)]
 struct CircleResult {
     /// Nearest first (ties by entity).
     hits: Vec<CircleHitInfo>,
+    /// Number of hits.
     count: usize,
 }
 
-#[derive(Serialize)]
+/// `physics.snap_layer`.
+#[derive(Serialize, JsonSchema)]
 struct SnapLayerResult {
+    /// The body.
     entity: Entity,
     /// Depth layer before the call (null: the body was on every layer).
     from: Option<i32>,
+    /// The layer asked for.
     to: i32,
     /// The body is on `to` now (false: blocked, or dry_run).
     moved: bool,
@@ -596,16 +608,23 @@ struct SnapLayerResult {
     blocked_by: Vec<Entity>,
 }
 
-#[derive(Serialize)]
+/// `physics.query_point`, `physics.query_aabb`.
+#[derive(Serialize, JsonSchema)]
 struct QueryResult {
+    /// In entity order.
     hits: Vec<QueryHit>,
+    /// Number of hits.
     count: usize,
 }
 
-#[derive(Serialize)]
+/// A touching pair (or a sensor overlap).
+#[derive(Serialize, JsonSchema)]
 struct ContactInfo {
+    /// The entity asked about (or the lower id).
     a: Entity,
+    /// The other one.
     b: Entity,
+    /// A sensor overlap (no point, normal or impulse).
     sensor: bool,
     /// Average world contact point (null for sensors).
     point: Option<[f32; 2]>,
@@ -615,6 +634,373 @@ struct ContactInfo {
     impulse: f32,
     /// Number of contact points.
     points: usize,
+}
+
+/// `physics.contacts`.
+#[derive(Serialize, JsonSchema)]
+struct ContactsResult {
+    /// Sorted by entities.
+    contacts: Vec<ContactInfo>,
+    /// All pairs found (`contacts` stops at `limit`).
+    count: usize,
+    /// More than `limit` were found.
+    truncated: bool,
+}
+
+/// `physics.apply_impulse`, `physics.set_velocity`: the body's velocity now.
+#[derive(Serialize, JsonSchema)]
+struct VelocityResult {
+    /// The body.
+    entity: Entity,
+    /// Linear velocity, m/s.
+    linvel: [f32; 2],
+    /// Angular velocity, rad/s (counter-clockwise positive).
+    angvel: f32,
+}
+
+/// `physics.set_gravity`.
+#[derive(Serialize, JsonSchema)]
+struct GravityResult {
+    /// The gravity now, m/s².
+    gravity: [f32; 2],
+    /// The gravity before the call.
+    previous: [f32; 2],
+}
+
+/// `physics.settings`.
+#[derive(Serialize, JsonSchema)]
+struct SettingsResult {
+    /// physics.Settings now.
+    settings: Settings,
+    /// physics.Settings before the call.
+    previous: Settings,
+    /// The call changed them.
+    changed: bool,
+    /// What rapier derives from them: prediction_distance, allowed_linear_error, ... (m).
+    derived: Value,
+}
+
+/// Impulses of a joint's last step along its axis.
+#[derive(Serialize, JsonSchema)]
+struct AxisImpulse {
+    /// Of the motor, N·s (N·m·s turning).
+    motor: f32,
+    /// Of the limits, N·s.
+    limit: f32,
+}
+
+/// `physics.joint`, `physics.joint_motor`: a joint's state.
+#[derive(Serialize, JsonSchema)]
+struct JointInfo {
+    /// The joint entity (the one carrying physics.Joint).
+    joint: Entity,
+    /// "revolute", "prismatic", "fixed" or "rope".
+    kind: String,
+    /// The first body.
+    a: Entity,
+    /// The second body.
+    b: Entity,
+    /// It is in the physics world (false: see `error`).
+    active: bool,
+    /// Why it is not active (not created yet, a missing body...).
+    error: Option<String>,
+    /// Position along its axis: rad (revolute), m (prismatic; a rope: the distance). Null when
+    /// inactive or without an axis.
+    position: Option<f32>,
+    /// Velocity along its axis: rad/s or m/s.
+    velocity: Option<f32>,
+    /// [min, max] along the axis (a rope: [0, length]); null = free.
+    limits: Option<[f32; 2]>,
+    /// Its motor (revolute and prismatic joints), if it has one.
+    motor: Option<Motor>,
+    /// Impulses of the last step along the axis (null: inactive or no axis).
+    impulse: Option<AxisImpulse>,
+    /// Anchor points on a and on b, world (null: inactive).
+    anchors_world: Option<[[f32; 2]; 2]>,
+    /// The two bodies still collide with each other.
+    contacts_enabled: bool,
+}
+
+/// Two bodies inside each other.
+#[derive(Serialize, JsonSchema)]
+struct OverlapInfo {
+    /// The lower entity id.
+    a: Entity,
+    /// The other one.
+    b: Entity,
+    /// How deep, m.
+    depth: f32,
+}
+
+/// `physics.overlaps`.
+#[derive(Serialize, JsonSchema)]
+struct OverlapsResult {
+    /// Deepest first.
+    overlaps: Vec<OverlapInfo>,
+    /// All pairs found (`overlaps` stops at `limit`).
+    count: usize,
+    /// The deepest overlap, m (0: none).
+    deepest: f32,
+    /// The depth asked for (default: the tolerance), m.
+    min_depth: f32,
+    /// What the solver allows anyway (its allowed penetration), m.
+    tolerance: f32,
+    /// More than `limit` were found.
+    truncated: bool,
+}
+
+/// A world box.
+#[derive(Serialize, JsonSchema)]
+struct Aabb {
+    /// Lower-left corner, m.
+    min: [f32; 2],
+    /// Upper-right corner, m.
+    max: [f32; 2],
+}
+
+/// The collider of a body (`physics.body`).
+#[derive(Serialize, JsonSchema)]
+struct ColliderInfo {
+    /// "none" (no collider), "ready", "pending" (an asset is loading) or "error".
+    status: String,
+    /// Why it is pending or failed.
+    message: Option<String>,
+    /// rapier handle [index, generation] (debugging).
+    handle: Option<[u32; 2]>,
+    /// A sensor (no contact forces).
+    sensor: Option<bool>,
+    /// Its world box now.
+    aabb: Option<Aabb>,
+    /// Its mass, kg.
+    mass: Option<f32>,
+    /// For an asset collider: {path, built_generation, current_generation, stale, hint}.
+    asset: Option<Value>,
+}
+
+/// rapier handles (debugging).
+#[derive(Serialize, JsonSchema)]
+struct Handles {
+    /// [index, generation].
+    body: [u32; 2],
+    /// [index, generation] (null: no collider).
+    collider: Option<[u32; 2]>,
+}
+
+/// `physics.body`: a body's state.
+#[derive(Serialize, JsonSchema)]
+struct BodyInfo {
+    /// The body.
+    entity: Entity,
+    /// "dynamic", "fixed", "kinematic_position" or "kinematic_velocity".
+    kind: String,
+    /// No physics.RigidBody: a collider alone makes a fixed body.
+    implicit: bool,
+    /// Position of its origin, m.
+    pos: [f32; 2],
+    /// Rotation, rad (as rapier has it).
+    angle: f32,
+    /// Rotation, rad, as last applied to or written to core.Transform2D.
+    rot: f32,
+    /// Linear velocity, m/s.
+    linvel: [f32; 2],
+    /// Angular velocity, rad/s (counter-clockwise positive).
+    angvel: f32,
+    /// Asleep (it wakes when touched or changed).
+    sleeping: bool,
+    /// rapier has it enabled.
+    enabled: bool,
+    /// Taken out of the simulation after it went non-finite (see `quarantine_hint`).
+    quarantined: bool,
+    /// What to do about a quarantined body.
+    quarantine_hint: Option<String>,
+    /// Mass, kg.
+    mass: f32,
+    /// Moment of inertia, kg·m².
+    inertia: f32,
+    /// Centre of mass, world, m.
+    center_of_mass: [f32; 2],
+    /// Centre of mass, body-local, m.
+    local_center_of_mass: [f32; 2],
+    /// Gravity multiplier.
+    gravity_scale: f32,
+    /// Linear damping.
+    linear_damping: f32,
+    /// Angular damping.
+    angular_damping: f32,
+    /// Continuous collision detection.
+    ccd: bool,
+    /// It may fall asleep.
+    can_sleep: bool,
+    /// It does not turn.
+    lock_rotation: bool,
+    /// Its depth layer (null: on every layer).
+    depth_layer: Option<i32>,
+    /// Its collider.
+    collider: ColliderInfo,
+    /// physics.MassProps, when set.
+    mass_props: Option<crate::components::MassProps>,
+    /// Joint entities that hold it.
+    joints: Vec<Entity>,
+    /// rapier handles (debugging).
+    handles: Handles,
+}
+
+/// Bodies by kind.
+#[derive(Serialize, JsonSchema)]
+struct ByKind {
+    dynamic: usize,
+    fixed: usize,
+    kinematic_position: usize,
+    kinematic_velocity: usize,
+}
+
+/// A body whose collider is pending or failed.
+#[derive(Serialize, JsonSchema)]
+struct ColliderProblem {
+    /// The body.
+    entity: Entity,
+    /// What is pending (`pending_colliders`) or what failed (`collider_errors`).
+    message: String,
+}
+
+/// A joint that is not active.
+#[derive(Serialize, JsonSchema)]
+struct JointProblem {
+    /// The joint entity.
+    joint: Entity,
+    /// Why.
+    error: String,
+}
+
+/// A quarantined body.
+#[derive(Serialize, JsonSchema)]
+struct Quarantined {
+    /// The body.
+    entity: Entity,
+    /// Its rigid body went non-finite.
+    body: bool,
+    /// Its collider did.
+    collider: bool,
+}
+
+/// A body whose asset collider was built from an older version of the asset.
+#[derive(Serialize, JsonSchema)]
+struct StaleCollider {
+    /// The body.
+    entity: Entity,
+    /// {path, built_generation, current_generation, stale, hint}.
+    asset: Value,
+}
+
+/// What rapier runs with.
+#[derive(Serialize, JsonSchema)]
+struct Integration {
+    /// The settings rapier has now.
+    applied: Settings,
+    /// What rapier derives from them (m).
+    derived: Value,
+}
+
+/// `physics.stats`.
+#[derive(Serialize, JsonSchema)]
+struct StatsResult {
+    /// rapier version.
+    rapier: String,
+    /// Physics state format (snapshots).
+    format: u32,
+    /// Physics steps run.
+    steps: u64,
+    /// Seconds per tick.
+    dt: f32,
+    /// m/s².
+    gravity: [f32; 2],
+    /// Bodies.
+    bodies: usize,
+    /// Bodies by kind.
+    by_kind: ByKind,
+    /// Bodies awake.
+    awake: usize,
+    /// Bodies asleep.
+    sleeping: usize,
+    /// Colliders.
+    colliders: usize,
+    /// Joints in rapier.
+    joints: usize,
+    /// Entities with physics.Joint.
+    joint_entities: usize,
+    /// Touching collider pairs.
+    contact_pairs: usize,
+    /// Colliders waiting for an asset.
+    pending_colliders: Vec<ColliderProblem>,
+    /// Colliders that could not be built.
+    collider_errors: Vec<ColliderProblem>,
+    /// Joints that are not active.
+    joint_errors: Vec<JointProblem>,
+    /// Bodies taken out after going non-finite.
+    quarantined: Vec<Quarantined>,
+    /// Asset colliders built from an older asset.
+    stale_colliders: Vec<StaleCollider>,
+    /// The physics world was rebuilt from the components (an older or foreign snapshot).
+    rebuilt_from_components: bool,
+    /// That rebuild: {format, rapier, pending}.
+    rebuild: Option<Value>,
+    /// physics.Settings (null: none).
+    settings: Option<Settings>,
+    /// physics.Settings differ from what rapier runs with (applied at the next sync).
+    settings_pending: bool,
+    /// What rapier runs with.
+    integration: Integration,
+    /// Step timings (ms) and signal counts (runtime only).
+    timing: Option<Value>,
+}
+
+/// A joint's anchors (`physics.debug_shapes`).
+#[derive(Serialize, JsonSchema)]
+struct JointOutline {
+    /// The joint entity.
+    joint: Entity,
+    /// "revolute", "prismatic", "fixed" or "rope".
+    kind: String,
+    /// The first body.
+    a: Entity,
+    /// The second body.
+    b: Entity,
+    /// Anchor on a, world.
+    anchor_a: [f32; 2],
+    /// Anchor on b, world.
+    anchor_b: [f32; 2],
+    /// Origin of a, world.
+    body_a: [f32; 2],
+    /// Origin of b, world.
+    body_b: [f32; 2],
+}
+
+/// A collider's outlines (`physics.debug_shapes`).
+#[derive(Serialize, JsonSchema)]
+struct ShapeOutline {
+    /// The collider's entity.
+    entity: Entity,
+    /// Its body's kind (null: no body).
+    body: Option<String>,
+    /// Its body is asleep.
+    sleeping: bool,
+    /// A sensor.
+    sensor: bool,
+    /// Circles and polylines, world.
+    outlines: Vec<Outline>,
+}
+
+/// `physics.debug_shapes`.
+#[derive(Serialize, JsonSchema)]
+struct DebugShapes {
+    /// In entity order.
+    shapes: Vec<ShapeOutline>,
+    /// Joint anchors (with `joints: true`).
+    joints: Vec<JointOutline>,
+    /// Number of shapes.
+    count: usize,
+    /// More than `limit` shapes.
+    truncated: bool,
 }
 
 // ------------------------------------------------------------------------------------ handlers
@@ -754,7 +1140,7 @@ fn snap_layer(app: &mut App, p: SnapLayerParams) -> Result<SnapLayerResult, ApiE
     Ok(SnapLayerResult { entity: p.entity, from, to, moved, blocked_by })
 }
 
-fn apply_impulse(app: &mut App, p: ApplyImpulseParams) -> Result<serde_json::Value, ApiError> {
+fn apply_impulse(app: &mut App, p: ApplyImpulseParams) -> Result<VelocityResult, ApiError> {
     if p.impulse == [0.0, 0.0] && p.angular_impulse.is_none() {
         return Err(ApiError::invalid("physics.apply_impulse: impulse is zero and no angular_impulse given")
             .hint("e.g. {\"entity\": \"3v0\", \"impulse\": [0, 5]} kicks the body upward by 5 N·s"));
@@ -782,10 +1168,10 @@ fn apply_impulse(app: &mut App, p: ApplyImpulseParams) -> Result<serde_json::Val
         }
     }
     let (linvel, angvel) = mirror_velocity(&app.world, &mut st, p.entity, h);
-    Ok(json!({"entity": p.entity, "linvel": linvel, "angvel": angvel}))
+    Ok(VelocityResult { entity: p.entity, linvel, angvel })
 }
 
-fn set_velocity(app: &mut App, p: SetVelocityParams) -> Result<serde_json::Value, ApiError> {
+fn set_velocity(app: &mut App, p: SetVelocityParams) -> Result<VelocityResult, ApiError> {
     if p.linvel.is_none() && p.angvel.is_none() {
         return Err(ApiError::invalid("physics.set_velocity: give linvel and/or angvel")
             .hint("e.g. {\"entity\": \"3v0\", \"linvel\": [2, 0]}; read the current velocity with physics.body"));
@@ -823,10 +1209,10 @@ fn set_velocity(app: &mut App, p: SetVelocityParams) -> Result<serde_json::Value
         }
     }
     let (linvel, angvel) = mirror_velocity(&app.world, &mut st, p.entity, h);
-    Ok(json!({"entity": p.entity, "linvel": linvel, "angvel": angvel}))
+    Ok(VelocityResult { entity: p.entity, linvel, angvel })
 }
 
-fn set_gravity(app: &mut App, p: SetGravityParams) -> Result<serde_json::Value, ApiError> {
+fn set_gravity(app: &mut App, p: SetGravityParams) -> Result<GravityResult, ApiError> {
     if p.gravity.iter().any(|g| g.abs() > MAX_GRAVITY) {
         return Err(ApiError::invalid(format!("physics.set_gravity: gravity {:?} exceeds {MAX_GRAVITY:e} m/s² per component", p.gravity))
             .hint("Earth gravity is {\"gravity\": [0, -9.81]}; much larger values freeze or explode every body"));
@@ -838,10 +1224,10 @@ fn set_gravity(app: &mut App, p: SetGravityParams) -> Result<serde_json::Value, 
         // Sleeping bodies would otherwise ignore the new gravity until touched.
         st.world.wake_up_all(true);
     }
-    Ok(json!({"gravity": p.gravity, "previous": previous}))
+    Ok(GravityResult { gravity: p.gravity, previous })
 }
 
-fn settings(app: &mut App, p: SettingsParams) -> Result<serde_json::Value, ApiError> {
+fn settings(app: &mut App, p: SettingsParams) -> Result<SettingsResult, ApiError> {
     let previous = app.world.resource::<Settings>().clone();
     let mut next = if p.reset { Settings::default() } else { previous.clone() };
     if let Some(v) = p.length_unit {
@@ -885,12 +1271,7 @@ fn settings(app: &mut App, p: SettingsParams) -> Result<serde_json::Value, ApiEr
     sync::sync_world(&mut app.world);
     let st = app.world.resource::<PhysicsState>();
     let ip = &st.world.integration_parameters;
-    Ok(json!({
-        "settings": next,
-        "previous": previous,
-        "changed": changed,
-        "derived": Settings::derived_json(ip),
-    }))
+    Ok(SettingsResult { settings: next, previous, changed, derived: Settings::derived_json(ip) })
 }
 
 fn joint_component(world: &World, j: Entity) -> Result<Joint, ApiError> {
@@ -906,13 +1287,13 @@ fn joint_component(world: &World, j: Entity) -> Result<Joint, ApiError> {
 }
 
 /// State of a joint entity (physics.joint / physics.joint_motor result).
-fn joint_info(world: &World, j: Entity, spec: &Joint) -> serde_json::Value {
+fn joint_info(world: &World, j: Entity, spec: &Joint) -> JointInfo {
     let st = world.resource::<PhysicsState>();
     let entry = st.joints.get(&j);
     let rj = entry.and_then(|e| e.handle).and_then(|h| st.world.impulse_joints.get(h));
     let (position, velocity) = match rj.and_then(|rj| sync::joint_position(&st.world, rj, spec)) {
-        Some((p, v)) => (json!(p), json!(v)),
-        None => (json!(null), json!(null)),
+        Some((p, v)) => (Some(p), Some(v)),
+        None => (None, None),
     };
     let anchors = rj.and_then(|rj| {
         let b1 = st.world.bodies.get(rj.body1())?;
@@ -925,29 +1306,29 @@ fn joint_info(world: &World, j: Entity, spec: &Joint) -> serde_json::Value {
     let (limits, impulse) = match (rj, sync::joint_axis(spec)) {
         (Some(rj), Some(axis)) => {
             let i = axis as usize;
-            (spec_limits(spec), json!({"motor": rj.data.motors[i].impulse, "limit": rj.data.limits[i].impulse}))
+            (spec_limits(spec), Some(AxisImpulse { motor: rj.data.motors[i].impulse, limit: rj.data.limits[i].impulse }))
         }
-        _ => (spec_limits(spec), json!(null)),
+        _ => (spec_limits(spec), None),
     };
     let error = match entry {
         Some(e) => e.error.clone(),
         None => Some("not created yet: joints are created by physics.sync at Tick 490 (sim.step {\"ticks\": 1})".to_string()),
     };
-    json!({
-        "joint": j,
-        "kind": spec.kind_name(),
-        "a": spec.a,
-        "b": spec.b,
-        "active": rj.is_some(),
-        "error": error,
-        "position": position,
-        "velocity": velocity,
-        "limits": limits,
-        "motor": spec.motor(),
-        "impulse": impulse,
-        "anchors_world": anchors,
-        "contacts_enabled": spec.contacts_enabled,
-    })
+    JointInfo {
+        joint: j,
+        kind: spec.kind_name().into(),
+        a: spec.a,
+        b: spec.b,
+        active: rj.is_some(),
+        error,
+        position,
+        velocity,
+        limits,
+        motor: spec.motor().cloned(),
+        impulse,
+        anchors_world: anchors,
+        contacts_enabled: spec.contacts_enabled,
+    }
 }
 
 fn spec_limits(spec: &Joint) -> Option<[f32; 2]> {
@@ -958,13 +1339,13 @@ fn spec_limits(spec: &Joint) -> Option<[f32; 2]> {
     }
 }
 
-fn joint(app: &mut App, p: JointParams) -> Result<serde_json::Value, ApiError> {
+fn joint(app: &mut App, p: JointParams) -> Result<JointInfo, ApiError> {
     let spec = joint_component(&app.world, p.joint)?;
     sync_if_in_tick(app);
     Ok(joint_info(&app.world, p.joint, &spec))
 }
 
-fn joint_motor(app: &mut App, p: JointMotorParams) -> Result<serde_json::Value, ApiError> {
+fn joint_motor(app: &mut App, p: JointMotorParams) -> Result<JointInfo, ApiError> {
     let mut spec = joint_component(&app.world, p.joint)?;
     let any = p.target_vel.is_some()
         || p.target_pos.is_some()
@@ -1014,7 +1395,7 @@ fn joint_motor(app: &mut App, p: JointMotorParams) -> Result<serde_json::Value, 
     Ok(joint_info(&app.world, p.joint, &spec))
 }
 
-fn contacts(app: &mut App, p: ContactsParams) -> Result<serde_json::Value, ApiError> {
+fn contacts(app: &mut App, p: ContactsParams) -> Result<ContactsResult, ApiError> {
     if p.limit == 0 {
         return Err(ApiError::invalid("physics.contacts: limit must be >= 1").hint("omit limit for the default (256)"));
     }
@@ -1059,10 +1440,10 @@ fn contacts(app: &mut App, p: ContactsParams) -> Result<serde_json::Value, ApiEr
     out.sort_by_key(|x| (x.a, x.b, x.sensor));
     let total = out.len();
     out.truncate(p.limit as usize);
-    Ok(json!({"contacts": out, "count": total, "truncated": total > p.limit as usize}))
+    Ok(ContactsResult { contacts: out, count: total, truncated: total > p.limit as usize })
 }
 
-fn overlaps(app: &mut App, p: OverlapsParams) -> Result<serde_json::Value, ApiError> {
+fn overlaps(app: &mut App, p: OverlapsParams) -> Result<OverlapsResult, ApiError> {
     if p.limit == 0 {
         return Err(ApiError::invalid("physics.overlaps: limit must be >= 1").hint("omit limit for the default (256)"));
     }
@@ -1078,18 +1459,18 @@ fn overlaps(app: &mut App, p: OverlapsParams) -> Result<serde_json::Value, ApiEr
     let min_depth = p.min_depth.unwrap_or(tolerance);
     let found = layers::overlaps(&st, p.entity, min_depth);
     let total = found.len();
-    let list: Vec<_> = found.iter().take(p.limit as usize).map(|o| json!({"a": o.a, "b": o.b, "depth": o.depth})).collect();
-    Ok(json!({
-        "overlaps": list,
-        "count": total,
-        "deepest": found.first().map_or(0.0, |o| o.depth),
-        "min_depth": min_depth,
-        "tolerance": tolerance,
-        "truncated": total > p.limit as usize,
-    }))
+    let list: Vec<_> = found.iter().take(p.limit as usize).map(|o| OverlapInfo { a: o.a, b: o.b, depth: o.depth }).collect();
+    Ok(OverlapsResult {
+        overlaps: list,
+        count: total,
+        deepest: found.first().map_or(0.0, |o| o.depth),
+        min_depth,
+        tolerance,
+        truncated: total > p.limit as usize,
+    })
 }
 
-fn body(app: &mut App, p: BodyParams) -> Result<serde_json::Value, ApiError> {
+fn body(app: &mut App, p: BodyParams) -> Result<BodyInfo, ApiError> {
     require_alive(&app.world, p.entity)?;
     sync_if_in_tick(app);
     let st = app.world.resource::<PhysicsState>();
@@ -1109,51 +1490,54 @@ fn body(app: &mut App, p: BodyParams) -> Result<serde_json::Value, ApiError> {
         ColState::Pending(m) => ("pending", Some(m.clone())),
         ColState::Error(m) => ("error", Some(m.clone())),
     };
-    let col = json!({
-        "status": status,
-        "message": message,
-        "handle": entry.collider.map(|h| raw(h.into_raw_parts())),
-        "sensor": collider.map(|c| c.is_sensor()),
-        "aabb": collider.map(|c| { let a = c.compute_aabb(); json!({"min": p2(a.mins), "max": p2(a.maxs)}) }),
-        "mass": collider.map(|c| c.mass()),
-        "asset": asset_build_info(&app.world, p.entity, entry),
-    });
+    let col = ColliderInfo {
+        status: status.into(),
+        message,
+        handle: entry.collider.map(|h| raw(h.into_raw_parts())),
+        sensor: collider.map(|c| c.is_sensor()),
+        aabb: collider.map(|c| {
+            let a = c.compute_aabb();
+            Aabb { min: p2(a.mins), max: p2(a.maxs) }
+        }),
+        mass: collider.map(|c| c.mass()),
+        asset: asset_build_info(&app.world, p.entity, entry),
+    };
     let (q_body, q_col) = quarantine_of(&st, entry);
     let quarantined = q_body || q_col;
     let joints: Vec<Entity> = st.joints.iter().filter(|(_, j)| j.spec.a == p.entity || j.spec.b == p.entity).map(|(e, _)| *e).collect();
     let rb = entry.rb.clone().unwrap_or(RigidBody { kind: BodyKind::Fixed, ..RigidBody::default() });
-    Ok(json!({
-        "entity": p.entity,
-        "kind": kind_name(body_kind(b)),
-        "implicit": entry.rb.is_none(),
-        "pos": p2(b.translation()),
-        "angle": b.rotation().angle(),
-        "rot": entry.pose.rot,
-        "linvel": p2(b.linvel()),
-        "angvel": b.angvel(),
-        "sleeping": b.is_sleeping(),
-        "enabled": b.is_enabled(),
-        "quarantined": quarantined,
-        "quarantine_hint": quarantined.then_some(QUARANTINE_HINT),
-        "mass": b.mass(),
-        "inertia": mp.principal_inertia(),
-        "center_of_mass": p2(b.center_of_mass()),
-        "local_center_of_mass": p2(mp.local_com),
-        "gravity_scale": b.gravity_scale(),
-        "linear_damping": rb.linear_damping,
-        "angular_damping": rb.angular_damping,
-        "ccd": rb.ccd,
-        "can_sleep": rb.can_sleep,
-        "lock_rotation": rb.lock_rotation,
-        "depth_layer": entry.layer,
-        "collider": col,
-        "mass_props": entry.mass,
-        "joints": joints,
-        "handles": {"body": raw(entry.body.into_raw_parts()), "collider": entry.collider.map(|h| raw(h.into_raw_parts()))},
-    }))
+    Ok(BodyInfo {
+        entity: p.entity,
+        kind: kind_name(body_kind(b)).into(),
+        implicit: entry.rb.is_none(),
+        pos: p2(b.translation()),
+        angle: b.rotation().angle(),
+        rot: entry.pose.rot,
+        linvel: p2(b.linvel()),
+        angvel: b.angvel(),
+        sleeping: b.is_sleeping(),
+        enabled: b.is_enabled(),
+        quarantined,
+        quarantine_hint: quarantined.then(|| QUARANTINE_HINT.to_string()),
+        mass: b.mass(),
+        inertia: mp.principal_inertia(),
+        center_of_mass: p2(b.center_of_mass()),
+        local_center_of_mass: p2(mp.local_com),
+        gravity_scale: b.gravity_scale(),
+        linear_damping: rb.linear_damping,
+        angular_damping: rb.angular_damping,
+        ccd: rb.ccd,
+        can_sleep: rb.can_sleep,
+        lock_rotation: rb.lock_rotation,
+        depth_layer: entry.layer,
+        collider: col,
+        mass_props: entry.mass.clone(),
+        joints,
+        handles: Handles { body: raw(entry.body.into_raw_parts()), collider: entry.collider.map(|h| raw(h.into_raw_parts())) },
+    })
 }
 
-fn stats(app: &mut App, _: StatsParams) -> Result<serde_json::Value, ApiError> {
+fn stats(app: &mut App, _: StatsParams) -> Result<StatsResult, ApiError> {
     sync_if_in_tick(app);
     let dt = app.world.resource::<Time>().dt;
     let st = app.world.resource::<PhysicsState>();
@@ -1168,21 +1552,22 @@ fn stats(app: &mut App, _: StatsParams) -> Result<serde_json::Value, ApiError> {
     let mut stale = Vec::new();
     for (e, entry) in &st.bodies {
         match &entry.col_state {
-            ColState::Pending(m) => pending.push(json!({"entity": e, "message": m})),
-            ColState::Error(m) => col_errors.push(json!({"entity": e, "error": m})),
+            ColState::Pending(m) => pending.push(ColliderProblem { entity: *e, message: m.clone() }),
+            ColState::Error(m) => col_errors.push(ColliderProblem { entity: *e, message: m.clone() }),
             _ => {}
         }
         let (q_body, q_col) = quarantine_of(&st, entry);
         if q_body || q_col {
-            quarantined.push(json!({"entity": e, "body": q_body, "collider": q_col}));
+            quarantined.push(Quarantined { entity: *e, body: q_body, collider: q_col });
         }
         if let Some(a) = asset_build_info(&app.world, *e, entry)
             && a["stale"] == json!(true)
         {
-            stale.push(json!({"entity": e, "asset": a}));
+            stale.push(StaleCollider { entity: *e, asset: a });
         }
     }
-    let joint_errors: Vec<_> = st.joints.iter().filter_map(|(e, j)| j.error.as_ref().map(|m| json!({"joint": e, "error": m}))).collect();
+    let joint_errors: Vec<_> =
+        st.joints.iter().filter_map(|(e, j)| j.error.as_ref().map(|m| JointProblem { joint: *e, error: m.clone() })).collect();
     let contacts = st.world.narrow_phase.contact_pairs().filter(|p| p.has_any_active_contact()).count();
     let settings = app.world.try_resource::<Settings>().map(|s| s.clone());
     let ip = &st.world.integration_parameters;
@@ -1197,35 +1582,36 @@ fn stats(app: &mut App, _: StatsParams) -> Result<serde_json::Value, ApiError> {
             "signals": {"last_step": rt.last_signals, "total": rt.total_signals},
         })
     });
-    Ok(json!({
-        "rapier": rapier2d::VERSION,
-        "format": crate::STATE_FORMAT,
-        "steps": st.steps,
-        "dt": dt,
-        "gravity": st.gravity(),
-        "bodies": st.world.bodies.len(),
-        "by_kind": {"dynamic": kinds[0], "fixed": kinds[1], "kinematic_position": kinds[2], "kinematic_velocity": kinds[3]},
-        "awake": st.world.islands.active_bodies().count(),
-        "sleeping": sleeping,
-        "colliders": st.world.colliders.len(),
-        "joints": st.world.impulse_joints.len(),
-        "joint_entities": st.joints.len(),
-        "contact_pairs": contacts,
-        "pending_colliders": pending,
-        "collider_errors": col_errors,
-        "joint_errors": joint_errors,
-        "quarantined": quarantined,
-        "stale_colliders": stale,
-        "rebuilt_from_components": st.rebuilt.is_some(),
-        "rebuild": st.rebuilt.as_ref().map(|o| json!({"format": o.format, "rapier": o.rapier, "pending": st.rebuild_pending})),
-        "settings": settings,
-        "settings_pending": settings.as_ref().is_some_and(|s| *s != applied),
-        "integration": {"applied": applied, "derived": Settings::derived_json(ip)},
-        "timing": timing,
-    }))
+    let settings_pending = settings.as_ref().is_some_and(|s| *s != applied);
+    Ok(StatsResult {
+        rapier: rapier2d::VERSION.into(),
+        format: crate::STATE_FORMAT,
+        steps: st.steps,
+        dt,
+        gravity: st.gravity(),
+        bodies: st.world.bodies.len(),
+        by_kind: ByKind { dynamic: kinds[0], fixed: kinds[1], kinematic_position: kinds[2], kinematic_velocity: kinds[3] },
+        awake: st.world.islands.active_bodies().count(),
+        sleeping,
+        colliders: st.world.colliders.len(),
+        joints: st.world.impulse_joints.len(),
+        joint_entities: st.joints.len(),
+        contact_pairs: contacts,
+        pending_colliders: pending,
+        collider_errors: col_errors,
+        joint_errors,
+        quarantined,
+        stale_colliders: stale,
+        rebuilt_from_components: st.rebuilt.is_some(),
+        rebuild: st.rebuilt.as_ref().map(|o| json!({"format": o.format, "rapier": o.rapier, "pending": st.rebuild_pending})),
+        settings,
+        settings_pending,
+        integration: Integration { applied, derived: Settings::derived_json(ip) },
+        timing,
+    })
 }
 
-fn debug_shapes(app: &mut App, p: DebugShapesParams) -> Result<serde_json::Value, ApiError> {
+fn debug_shapes(app: &mut App, p: DebugShapesParams) -> Result<DebugShapes, ApiError> {
     let region = match (p.min, p.max) {
         (None, None) => None,
         (Some(min), Some(max)) => {
@@ -1261,13 +1647,13 @@ fn debug_shapes(app: &mut App, p: DebugShapesParams) -> Result<serde_json::Value
         let parent = co.parent().and_then(|h| st.world.bodies.get(h));
         let mut outlines: Vec<Outline> = Vec::new();
         debug::outlines(co.shape(), &pose, &mut outlines);
-        shapes.push(json!({
-            "entity": e,
-            "body": parent.map(|b| kind_name(body_kind(b))),
-            "sleeping": parent.is_some_and(|b| b.is_sleeping()),
-            "sensor": co.is_sensor(),
-            "outlines": outlines,
-        }));
+        shapes.push(ShapeOutline {
+            entity: e,
+            body: parent.map(|b| kind_name(body_kind(b)).to_string()),
+            sleeping: parent.is_some_and(|b| b.is_sleeping()),
+            sensor: co.is_sensor(),
+            outlines,
+        });
     }
     let mut joints = Vec::new();
     if p.joints {
@@ -1282,19 +1668,20 @@ fn debug_shapes(app: &mut App, p: DebugShapesParams) -> Result<serde_json::Value
             {
                 continue;
             }
-            joints.push(json!({
-                "joint": je,
-                "kind": entry.spec.kind_name(),
-                "a": entry.spec.a,
-                "b": entry.spec.b,
-                "anchor_a": p2(a),
-                "anchor_b": p2(b),
-                "body_a": p2(b1.translation()),
-                "body_b": p2(b2.translation()),
-            }));
+            joints.push(JointOutline {
+                joint: *je,
+                kind: entry.spec.kind_name().into(),
+                a: entry.spec.a,
+                b: entry.spec.b,
+                anchor_a: p2(a),
+                anchor_b: p2(b),
+                body_a: p2(b1.translation()),
+                body_b: p2(b2.translation()),
+            });
         }
     }
-    Ok(json!({"shapes": shapes, "joints": joints, "count": shapes.len(), "truncated": truncated}))
+    let count = shapes.len();
+    Ok(DebugShapes { shapes, joints, count, truncated })
 }
 
 // ------------------------------------------------------------------------------------ registry
@@ -1304,22 +1691,26 @@ pub(crate) fn register(app: &mut App) {
     api.add(
         "physics.raycast",
         spec("physics", "Cast a ray; closest hit (or all hits) with entity, point, normal, distance")
+            .returns::<RaycastResult>()
             .example(json!({"origin": [0.0, 10.0], "dir": [0.0, -1.0], "max_dist": 50.0})),
         raycast,
     );
     api.add(
         "physics.query_point",
-        spec("physics", "Entities whose collider contains a world point").example(json!({"point": [1.0, 0.5]})),
+        spec("physics", "Entities whose collider contains a world point").returns::<QueryResult>().example(json!({"point": [1.0, 0.5]})),
         query_point,
     );
     api.add(
         "physics.query_aabb",
-        spec("physics", "Entities whose collider overlaps a world box").example(json!({"min": [-2.0, 0.0], "max": [2.0, 3.0]})),
+        spec("physics", "Entities whose collider overlaps a world box")
+            .returns::<QueryResult>()
+            .example(json!({"min": [-2.0, 0.0], "max": [2.0, 3.0]})),
         query_aabb,
     );
     api.add(
         "physics.query_circle",
         spec("physics", "Colliders within a radius of a point, nearest first, with distance and depth layer")
+            .returns::<CircleResult>()
             .example(json!({"center": [0.0, 1.0], "radius": 0.05, "depth_layer": 0})),
         query_circle,
     );
@@ -1327,6 +1718,7 @@ pub(crate) fn register(app: &mut App) {
         "physics.snap_layer",
         spec("physics", "Move a body to another depth layer (to | delta) if nothing overlaps it there; reports what blocks it")
             .mutates()
+            .returns::<SnapLayerResult>()
             .example(json!({"entity": "3v0", "delta": 1})),
         snap_layer,
     );
@@ -1334,23 +1726,31 @@ pub(crate) fn register(app: &mut App) {
         "physics.apply_impulse",
         spec("physics", "Apply a linear (and/or angular) impulse to a dynamic body")
             .mutates()
+            .returns::<VelocityResult>()
             .example(json!({"entity": "3v0", "impulse": [0.0, 5.0]})),
         apply_impulse,
     );
     api.add(
         "physics.set_velocity",
-        spec("physics", "Set a body's linear and/or angular velocity").mutates().example(json!({"entity": "3v0", "linvel": [2.0, 0.0]})),
+        spec("physics", "Set a body's linear and/or angular velocity")
+            .mutates()
+            .returns::<VelocityResult>()
+            .example(json!({"entity": "3v0", "linvel": [2.0, 0.0]})),
         set_velocity,
     );
     api.add(
         "physics.set_gravity",
-        spec("physics", "Set world gravity (m/s²); wakes sleeping bodies").mutates().example(json!({"gravity": [0.0, -9.81]})),
+        spec("physics", "Set world gravity (m/s²); wakes sleeping bodies")
+            .mutates()
+            .returns::<GravityResult>()
+            .example(json!({"gravity": [0.0, -9.81]})),
         set_gravity,
     );
     api.add(
         "physics.settings",
         spec("physics", "Read or set physics.Settings (length_unit, solver iterations, CCD substeps, ...); applied at once")
             .mutates()
+            .returns::<SettingsResult>()
             .example(json!({"length_unit": 0.05, "num_solver_iterations": 8})),
         settings,
     );
@@ -1358,12 +1758,15 @@ pub(crate) fn register(app: &mut App) {
         "physics.joint_motor",
         spec("physics", "Set or remove a revolute/prismatic joint motor (velocity or servo)")
             .mutates()
+            .returns::<JointInfo>()
             .example(json!({"joint": "5v0", "target_vel": 3.0, "max_force": 500.0})),
         joint_motor,
     );
     api.add(
         "physics.joint",
-        spec("physics", "Joint state: active, error, position/velocity along its axis, motor, anchors").example(json!({"joint": "5v0"})),
+        spec("physics", "Joint state: active, error, position/velocity along its axis, motor, anchors")
+            .returns::<JointInfo>()
+            .example(json!({"joint": "5v0"})),
         joint,
     );
     api.add(
@@ -1372,7 +1775,8 @@ pub(crate) fn register(app: &mut App) {
             "physics",
             "Touching pairs and sensor overlaps (all, or of one entity) as the last step found them: from the poses at its start, one step behind core.Transform2D",
         )
-        .example(json!({"entity": "3v0"})),
+        .returns::<ContactsResult>()
+            .example(json!({"entity": "3v0"})),
         contacts,
     );
     api.add(
@@ -1381,19 +1785,26 @@ pub(crate) fn register(app: &mut App) {
             "physics",
             "Solid bodies stuck inside each other: pairs that overlap deeper than min_depth, deepest first, measured on the shapes now",
         )
+        .returns::<OverlapsResult>()
         .example(json!({"min_depth": 0.001})),
         overlaps,
     );
     api.add(
         "physics.body",
         spec("physics", "Body state: kind, pose, velocity, mass, inertia, centre of mass, sleeping, collider status")
+            .returns::<BodyInfo>()
             .example(json!({"entity": "3v0"})),
         body,
     );
-    api.add("physics.stats", spec("physics", "Physics counts, gravity, errors and step timings").host(), stats);
+    api.add(
+        "physics.stats",
+        spec("physics", "Physics counts, gravity, errors and step timings").host().returns::<StatsResult>().example(json!({})),
+        stats,
+    );
     api.add(
         "physics.debug_shapes",
         spec("physics", "World-space collider outlines (circles/polylines) and joint anchors for debug drawing")
+            .returns::<DebugShapes>()
             .example(json!({"min": [-10.0, -10.0], "max": [10.0, 10.0]})),
         debug_shapes,
     );

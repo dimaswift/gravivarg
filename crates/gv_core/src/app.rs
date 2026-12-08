@@ -17,7 +17,7 @@ use std::{cell::Cell, panic::AssertUnwindSafe};
 pub const PROTOCOL: &str = "gv-control/1";
 
 /// Why [`App::step_checked`] stopped before running every requested tick.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Stopped {
     /// A tick left simulation-critical work pending (a loading gate closed).

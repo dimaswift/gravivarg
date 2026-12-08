@@ -63,6 +63,7 @@ a rope from a drum over the boom to a block; hoist, drive, lower, both ways):
 | #51 (code mode): an error in a helper defined by an earlier program named `run#1:3` but not the text there. | `data.source_lines` quotes every line the error points at (the VM keeps the latest 256 programs' sources). Tests `errors_in_programs_point_to_help_...`, `errors_quote_only_the_sources_still_kept`. |
 | #52 (code mode): no way to time anything in a program (`os` is gone). | `os.clock()`: wall seconds since the program started (timing only; agent.md says it breaks determinism if used to decide). Test `os_clock_times_a_program_and_the_rest_of_os_is_not_there`. |
 | #53 (code mode): `help("render.screenshot")` said 16..8192 a side and offered `path`, which programs may not use. | Its declaration adds what programs may ask (16..=1280, at most 16, no `path`). Test `help_for_screenshots_states_what_programs_may_ask`. |
+| #54 (code mode): `help()` declarations had no return types, so a program guessed result shapes (`entity.spawn{...}.entity`) from the summary or a first call. | `MethodSpec::returns::<R>()` declares a method's result (`result` in `rpc.discover {method}`); `help()` turns it into the Luau return type, one documented field a line. The entity, sim, snapshot, physics, scene and build groups (57 methods) declare theirs; a typed handler must return its R (checked at registration), and JSON replies are checked in debug builds (`gv_core::conform`). Tests: `every_method_returns_what_it_declares` (apps/gravivarg `api_results`: each method called with its example, the reply checked field for field), `help_declares_what_methods_return`, `results_become_return_types`. |
 | #56: a parked motor did not hold in the code-mode crane retest: the wheels crept at ~0.195 rad/s under the load, the same whatever `max_torque`, and the crane slid 18.7 mm in 300 ticks. | `build.motor` re-parked the motor on every call: a read (`build.motor {anchor}`), a new `max_torque` or speed 0 again moved the hold to the angle the load had pulled the part to, so calls every tick let the solver's small slip each tick add up (reproduced: 0.086 rad in 300 ticks at scale 10, 0.83 rad at scale 1; the motor never neared its limit, hence bit-identical runs). A motor that stays parked now keeps its hold; one that becomes parked holds where its part is (workshop.md "How to park"). Test `reading_or_reparking_a_parked_motor_keeps_its_hold` (same hash as a crane left alone). Left: at scale 1 a parked crane skids on held wheels (#47). |
 
 ## Open: engine API (gv_core and plugins)
@@ -180,11 +181,6 @@ Items 1–5 are fixed (see the Fixed table).
     engine now go to e16 (before: e15)" for an engine another session had left running, and
     passed `engine` on every call. The note now says when the engine calls went to before is no
     longer running. Proposal: each client's default is the engine it launched last.
-54. **`help()` declarations have no return types** (code mode): a program guesses result
-    shapes (`entity.spawn{...}.entity`, `physics.body{...}.linvel[2]`) from the method summary or
-    a first call. Proposal: an optional result type on methods (`MethodSpec::returns::<R>()`,
-    `JsonSchema`), emitted as `-> {...}` in the declarations, starting with the build and
-    physics groups.
 55. **An untagged-enum param error says only "data did not match any variant of untagged enum
     RopePoint"** (gv_core `parse_params`), with the whole schema: the crane agent could not tell
     which of the variants it was close to. Proposal: for an untagged enum field, try each

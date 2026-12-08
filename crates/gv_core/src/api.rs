@@ -5,8 +5,10 @@
 //! - Rust tests (`app.call("sim.step", json!({"ticks": 60}))`)
 //!
 //! Methods are typed: params are a serde struct deriving `JsonSchema` (use
-//! `#[serde(deny_unknown_fields)]` so typos are rejected), results are any `Serialize`.
-//! The schema is generated, so `rpc.discover` can never drift from the code.
+//! `#[serde(deny_unknown_fields)]` so typos are rejected), results are any `Serialize`. A method
+//! declares its result type with [`MethodSpec::returns`] (`rpc.discover` shows it as `result`,
+//! agent programs as the Luau return type). The schemas are generated, so `rpc.discover` can
+//! never drift from the code.
 //!
 //! Naming: `<group>.<verb>` — groups: engine, sim, world, entity, snapshot, log, perf, app,
 //! physics, script, assets, scene, render, input. Keep params flat (no `#[serde(flatten)]`).
@@ -165,6 +167,9 @@ pub struct MethodInfo {
     /// depend only on simulation state; allowed from `script.eval` and the control plane.
     pub host: bool,
     pub params: Value,
+    /// JSON schema of the result, as serialized ([`MethodSpec::returns`]); null = not declared.
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub result: Value,
     #[serde(skip_serializing_if = "Value::is_null")]
     pub example: Value,
 }
@@ -180,11 +185,24 @@ pub struct MethodSpec {
     /// Set by [`MethodSpec::host`].
     pub host: bool,
     pub example: Value,
+    /// Set by [`MethodSpec::returns`]: the result's schema and Rust type name.
+    pub result: Value,
+    result_type: Option<&'static str>,
 }
 
 /// Start a method spec: `spec("physics", "Cast a ray").example(json!({...}))`.
 pub fn spec(group: &'static str, summary: &'static str) -> MethodSpec {
-    MethodSpec { group, summary, mutates: false, scriptable: true, no_rollback: false, host: false, example: Value::Null }
+    MethodSpec {
+        group,
+        summary,
+        mutates: false,
+        scriptable: true,
+        no_rollback: false,
+        host: false,
+        example: Value::Null,
+        result: Value::Null,
+        result_type: None,
+    }
 }
 impl MethodSpec {
     /// Effects a snapshot restore cannot undo (files, input queue, settings, loaded content,
@@ -212,6 +230,16 @@ impl MethodSpec {
     }
     pub fn example(mut self, v: Value) -> Self {
         self.example = v;
+        self
+    }
+    /// Declare the result type: `rpc.discover {method}` shows its schema as `result`, agent
+    /// programs see it as the Luau return type. A handler that returns a typed value must return
+    /// exactly `R` (checked when the method is registered); one that returns a `Value` is checked
+    /// against the schema in debug builds (an error in the log) and by the tests that call every
+    /// method with its example.
+    pub fn returns<R: JsonSchema>(mut self) -> Self {
+        self.result = result_schema_of::<R>();
+        self.result_type = Some(std::any::type_name::<R>());
         self
     }
 }
@@ -243,7 +271,16 @@ pub struct Api {
 }
 
 pub fn schema_of<P: JsonSchema>() -> Value {
-    let mut s = serde_json::to_value(schemars::schema_for!(P)).unwrap_or(Value::Null);
+    trimmed(schemars::schema_for!(P))
+}
+
+/// The schema of `R` as it is serialized (a field skipped when empty is optional), for results.
+pub fn result_schema_of<R: JsonSchema>() -> Value {
+    trimmed(schemars::generate::SchemaSettings::default().for_serialize().into_generator().into_root_schema_for::<R>())
+}
+
+fn trimmed(s: schemars::Schema) -> Value {
+    let mut s = serde_json::to_value(s).unwrap_or(Value::Null);
     if let Some(o) = s.as_object_mut() {
         o.remove("$schema");
         o.remove("title");
@@ -319,6 +356,16 @@ impl Api {
         R: Serialize + 'static,
         F: Fn(&mut App, P) -> Result<R, ApiError> + 'static,
     {
+        let returns = std::any::type_name::<R>();
+        let untyped = returns == std::any::type_name::<Value>();
+        if let Some(declared) = s.result_type
+            && !untyped
+            && declared != returns
+        {
+            panic!("API method '{name}' declares the result type {declared} but returns {returns}");
+        }
+        // Results built as a `Value` are checked against the declared type in debug builds.
+        let check = if untyped && cfg!(debug_assertions) { s.result.clone() } else { Value::Null };
         let info = MethodInfo {
             name,
             group: s.group,
@@ -329,14 +376,20 @@ impl Api {
             host: s.host && s.scriptable,
             no_rollback: s.no_rollback,
             params: schema_of::<P>(),
+            result: s.result,
             example: s.example,
         };
         let handler: Handler = Rc::new(move |app, params, _tok| {
-            Reply::Now(
-                parse_params::<P>(name, params)
-                    .and_then(|p| f(app, p))
-                    .and_then(|r| serde_json::to_value(r).map_err(|e| ApiError::internal(e.to_string()))),
-            )
+            let r = parse_params::<P>(name, params)
+                .and_then(|p| f(app, p))
+                .and_then(|r| serde_json::to_value(r).map_err(|e| ApiError::internal(e.to_string())));
+            if let Ok(v) = &r
+                && !check.is_null()
+                && let Some(m) = crate::conform::mismatches(&check, v, true).first()
+            {
+                log::error!(target: "api", "{name} returned a result its declared type does not describe: {m}");
+            }
+            Reply::Now(r)
         });
         self.insert(name, info, handler);
     }
@@ -358,6 +411,7 @@ impl Api {
             no_rollback: s.no_rollback,
             host: false,
             params: schema_of::<P>(),
+            result: s.result,
             example: s.example,
         };
         let handler: Handler = Rc::new(move |app, params, tok| match parse_params::<P>(name, params).and_then(|p| f(app, p, tok)) {
@@ -782,7 +836,8 @@ impl Rollback {
 #[derive(serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DiscoverParams {
-    /// One method's full entry (params schema, example), e.g. "entity.spawn".
+    /// One method's full entry (params schema, result schema when declared, example), e.g.
+    /// "entity.spawn".
     #[serde(default)]
     method: Option<String>,
     /// Full entries of every method in this group, e.g. "physics" ("rpc": the built-ins).
@@ -837,6 +892,7 @@ fn builtin_infos() -> [MethodInfo; 2] {
             no_rollback: false,
             host: false,
             params: schema_of::<BatchParams>(),
+            result: Value::Null,
             example: json!({"atomic": true, "calls": [
                 {"method": "entity.spawn", "params": {"name": "probe"}},
                 {"method": "sim.step", "params": {"ticks": 10}}
@@ -852,6 +908,7 @@ fn builtin_infos() -> [MethodInfo; 2] {
             no_rollback: false,
             host: false,
             params: schema_of::<DiscoverParams>(),
+            result: Value::Null,
             example: json!({"group": "entity"}),
         },
     ]
