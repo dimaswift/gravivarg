@@ -80,10 +80,15 @@ env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_HOT_RELOAD, GV_CONTROL_URL, GV_CO
 
 ```
 control.pump        gv_control::Hub::pump; while paused it keeps serving queued requests for up to 4 ms
+agent programs      gv_script::agent_pump: the running agent program (agent.run, agent.md) gets
+                    its time slice (0.1 s; 12 ms in a window, so it keeps drawing); while it runs
+                    the simulation is held (no real-time ticks; only the program steps); then
+                    ui_input::flush_held_releases gives the game the releases kept meanwhile
 quit check          engine.quit / window close
 startup             app.startup() (first frame only), then, once packages are mounted, content
                     boot: mod main scripts (script.load_mod), --scene / [scenes] start via
-                    scene.load (skipped when a restore came first: the restored state stands)
+                    scene.load (skipped when a restore came first: the restored state stands;
+                    waits while an agent program works: SimControl::content_may_apply)
 scene errors        a pending scene load that failed (gv_assets SceneErrors): the start scene →
                     exit 4; another one → exit 4 in a run that ends by itself with no agent
 prefetch            app.prefetch(): request the scripts and collider assets the current state
@@ -149,6 +154,11 @@ window, keys and text while a field is edited or a modal is open. Releases, move
 focus changes always pass, so nothing stays held; a touch that began on a window stays the UI's
 until it ends. The engine sets the UI's host size and scale each frame and moves copied text to
 the system clipboard (pastes reach the UI).
+
+While an agent program holds the simulation ([agent.md](agent.md)), the window only shows it:
+presses, moves, text, pastes and drops reach neither the UI, the host tools nor the game, so the
+program sees only its own changes. Releases are kept and reach the game when the program ends
+(`flush_held_releases`, each frame), so nothing stays pressed; window events pass.
 
 Host tools (the game's editor) read the scene's events the UI did not take from `SceneInput`
 (`take_scene_events`, at most 256 kept). A tool can **claim** the scene (`claim_scene(app,

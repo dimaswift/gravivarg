@@ -59,6 +59,30 @@ fn scene_event(ev: &InputEvent) -> bool {
 }
 
 /// A press: what a claimed scene keeps from the game.
+/// What the user does (keys, pointer, touch, paste, drop), as opposed to window events.
+fn user_input(ev: &InputEvent) -> bool {
+    matches!(
+        ev,
+        InputEvent::KeyDown { .. }
+            | InputEvent::KeyUp { .. }
+            | InputEvent::Char { .. }
+            | InputEvent::MouseDown { .. }
+            | InputEvent::MouseUp { .. }
+            | InputEvent::MouseMove { .. }
+            | InputEvent::MouseWheel { .. }
+            | InputEvent::Touch { .. }
+            | InputEvent::ClipboardPasted { .. }
+            | InputEvent::FilesDropped { .. }
+    )
+}
+
+fn release(ev: &InputEvent) -> bool {
+    matches!(
+        ev,
+        InputEvent::KeyUp { .. } | InputEvent::MouseUp { .. } | InputEvent::Touch { phase: TouchPhase::Ended | TouchPhase::Cancelled, .. }
+    )
+}
+
 fn press(ev: &InputEvent) -> bool {
     matches!(
         ev,
@@ -142,7 +166,42 @@ pub fn for_game(ev: &InputEvent, cap: Capture, owned: &mut BTreeSet<u64>) -> Opt
 }
 
 /// Feed one platform event to the UI and (what the UI leaves) to the game's input.
+/// Releases that came while an agent program held the simulation ([`platform_event`]).
+#[derive(Default)]
+struct HeldReleases(Vec<InputEvent>);
+const MAX_HELD_RELEASES: usize = 256;
+
+/// Give the game the releases kept while a program held the simulation, once it no longer
+/// does (engines call this every frame; [`platform_event`] too, before a new event).
+pub fn flush_held_releases(app: &mut App) {
+    if app.control.hold.is_some() {
+        return;
+    }
+    let evs = match app.world.runtime_mut::<HeldReleases>() {
+        Some(mut h) if !h.0.is_empty() => std::mem::take(&mut h.0),
+        _ => return,
+    };
+    for ev in evs {
+        input::queue_platform_event(app, &ev);
+    }
+}
+
 pub fn platform_event(app: &mut App, ev: &InputEvent, dpi: f32) {
+    // While an agent program holds the simulation (`SimControl::hold`, agent.run) the window only
+    // shows it: what the user presses, moves or types reaches neither the UI, the host tools nor
+    // the game, so the program sees only its own changes. Releases are kept and reach the game
+    // when the program ends (nothing stays pressed, and the program's ticks never depend on when
+    // the user let go); window events (resize, focus) pass as always.
+    if app.control.hold.is_some() && user_input(ev) {
+        if release(ev) {
+            let mut held = app.world.runtime_or_default::<HeldReleases>();
+            if held.0.len() < MAX_HELD_RELEASES {
+                held.0.push(ev.clone());
+            }
+        }
+        return;
+    }
+    flush_held_releases(app);
     for e in to_ui(ev, dpi) {
         gv_ui::push_input(app, e);
     }
@@ -235,6 +294,33 @@ mod tests {
             platform_event(&mut app, &InputEvent::MouseMove { pos: [1.0; 2], norm: [0.1; 2], delta: [1.0, 0.0] }, 1.0);
         }
         assert_eq!(take_scene_events(&app).len(), MAX_SCENE_EVENTS, "an unread queue keeps the newest");
+    }
+
+    #[test]
+    fn while_a_program_holds_the_simulation_the_window_only_shows_it() {
+        let mut app = App::new();
+        app.add_plugin(gv_ui::UiPlugin { backend: gv_ui::BackendKind::None });
+        let queued = |app: &App| app.world.runtime::<input::InputQueue>().map_or(0, |q| q.events.len());
+        let up = InputEvent::MouseUp { button: gv_platform::MouseButton::Left, pos: [0.0; 2], norm: [0.2, 0.2], mods: Mods::default() };
+        app.control.hold = Some(gv_core::Hold { owner: "agent.run", allow: &[], hint: "" });
+        platform_event(&mut app, &down([10.0, 10.0]), 1.0);
+        platform_event(&mut app, &InputEvent::Char { ch: 'x' }, 1.0);
+        platform_event(&mut app, &InputEvent::KeyDown { key: Key::W, repeat: false, mods: Mods::default() }, 1.0);
+        platform_event(&mut app, &InputEvent::ClipboardPasted { text: "x".into() }, 1.0);
+        assert_eq!(queued(&app), 0, "presses, moves and text are dropped");
+        assert!(take_scene_events(&app).is_empty(), "the host tools see nothing either");
+        platform_event(&mut app, &up, 1.0);
+        platform_event(&mut app, &InputEvent::KeyUp { key: Key::W, mods: Mods::default() }, 1.0);
+        assert_eq!(queued(&app), 0, "releases wait for the program to end (its ticks never see when the user let go)");
+        assert!(take_scene_events(&app).is_empty());
+        platform_event(&mut app, &InputEvent::Resized { window: [800, 600], framebuffer: [800, 600], dpi_scale: 1.0 }, 1.0);
+        flush_held_releases(&mut app);
+        assert_eq!(queued(&app), 0, "still held");
+        app.control.hold = None;
+        flush_held_releases(&mut app);
+        assert_eq!(queued(&app), 3, "the program ended: the releases reach the game (move + up, key up)");
+        platform_event(&mut app, &down([10.0, 10.0]), 1.0);
+        assert_eq!(queued(&app), 5, "released: input reaches the game again");
     }
 
     #[test]

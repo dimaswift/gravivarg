@@ -15,6 +15,11 @@ pub const GATE_TIMEOUT_S: f64 = 60.0;
 /// Web: when no frame came for this long (a hidden tab gets no animation frames), timers and
 /// incoming control messages pump the control link instead ([`Engine::pump_idle`]).
 pub const IDLE_PUMP_AFTER_S: f64 = 0.25;
+/// Seconds of agent-program work per frame where nobody watches the frames (nogpu, headless,
+/// node): long, so programs lose little time to frames.
+pub const AGENT_SLICE_S: f64 = 0.1;
+/// The same in a window or a web page: short, so the picture keeps moving while a program runs.
+pub const AGENT_SLICE_WATCHED_S: f64 = 0.012;
 
 /// Exit codes of the engine process (`engine.quit {code}` takes any of 0..=125).
 pub mod exit {
@@ -265,6 +270,9 @@ impl Engine {
         game(&mut app);
         app.control.paused = cfg.paused;
         app.control.timescale = cfg.timescale;
+        // Agent programs work in slices between frames: short where someone watches the frames
+        // (a window, a page), so drawing goes on while a program runs.
+        gv_script::set_agent_slice(&mut app, if cfg.mode == RunMode::Windowed { AGENT_SLICE_WATCHED_S } else { AGENT_SLICE_S });
         input::set_viewport(&mut app, cfg.width as f32, cfg.height as f32);
         let hub = gv_control::Hub::start(cfg.control.clone());
         let scene = cfg.scene.clone();
@@ -422,6 +430,7 @@ impl Engine {
             return None;
         }
         self.pump();
+        gv_script::agent_pump(&mut self.app);
         if let Some(code) = self.quit_requested() {
             log::info!(target: "engine", "quit requested while no frames come (hidden tab); finishing now");
             return Some(self.finish(code));
@@ -570,11 +579,16 @@ impl Engine {
         self.frames += 1;
         self.last_frame = Some(now);
         self.pump();
+        // A running agent program continues here, between ticks (it holds the simulation: no
+        // ticks of the frame's own run while it does).
+        gv_script::agent_pump(&mut self.app);
+        crate::ui_input::flush_held_releases(&mut self.app);
         if let Some(code) = self.quit_requested() {
             return Step::Exit(code);
         }
         self.app.startup();
-        if !self.booted() && packages_mounted(&self.app) {
+        // Content boot changes the world: never in the middle of an agent program's work.
+        if !self.booted() && packages_mounted(&self.app) && self.app.control.content_may_apply() {
             if let Some(mut c) = self.app.world.runtime_mut::<EngineCtl>() {
                 c.booted = true;
             }
@@ -603,7 +617,11 @@ impl Engine {
         }
         self.resolve_ready_waiters(pending, now);
         if pending > 0 {
-            // loading gate: no ticks while simulation-critical assets load
+            // loading gate: no ticks while simulation-critical assets load. Time an agent
+            // program holds content back (it works, it does not wait) does not count.
+            if !self.app.control.content_may_apply() {
+                self.gate_since = None;
+            }
             let since = *self.gate_since.get_or_insert(now);
             if now - since > GATE_TIMEOUT_S {
                 let loading = self.app.loading();
@@ -624,7 +642,7 @@ impl Engine {
             self.gate_warned = false;
             if self.cfg.fast() {
                 let target = self.cfg.ticks.unwrap_or(u64::MAX);
-                if !self.app.control.paused {
+                if !self.app.control.paused && self.app.control.hold.is_none() {
                     // ends early at a tick that starts a critical load (same ticks as any driver)
                     self.app.step_checked(FAST_BATCH.min(target.saturating_sub(self.app.world.tick)));
                 }

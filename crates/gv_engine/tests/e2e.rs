@@ -375,6 +375,48 @@ fn paused_engine_does_not_tick_but_serves_requests() {
     assert_eq!(e.app.world.tick, 3);
 }
 
+/// An agent program (`agent.run`, docs/systems/agent.md) runs across engine frames: the engine
+/// pumps it every frame in time slices, nothing ticks on its own meanwhile (the simulation is
+/// held, although it runs in real time), and the program's steps give the same state as one
+/// `sim.step` call.
+#[test]
+fn an_agent_program_runs_across_engine_frames_and_holds_the_simulation() {
+    let mut e = engine(&["--paused"]);
+    e.frame(0.0); // startup
+    call(&mut e.app, "sim.resume", json!({}));
+    gv_script::set_agent_slice(&mut e.app, 0.0002); // a few ticks per frame
+    let t0 = e.app.world.tick;
+    let code = "local t0 = gv.tick()\nlocal s = gv.step(1500)\nreturn {t0 = t0, ran = s.ticks_run, tick = gv.tick(), hash = gv.hash()}";
+    let tok = match e.app.dispatch("agent.run", json!({"code": code}), true) {
+        gv_core::Reply::Deferred(t) => t,
+        gv_core::Reply::Now(r) => panic!("{r:?}"),
+    };
+    let mut frames = 0;
+    let reply = loop {
+        if let Some((_, r)) = e.app.api.take_completed().into_iter().find(|(t, _)| *t == tok) {
+            break r.unwrap_or_else(|e| panic!("program failed: {e} {}", e.data));
+        }
+        assert!(gv_script::agent_running(&e.app));
+        assert_eq!(e.app.call("sim.status", json!({})).unwrap()["held_by"], "agent.run");
+        assert_eq!(e.frame(0.1), Step::Continue);
+        frames += 1;
+        assert!(frames < 100_000, "the program never finished");
+    };
+    let r = &reply["result"];
+    assert_eq!((r["t0"].as_u64(), r["ran"].as_u64(), r["tick"].as_u64()), (Some(t0), Some(1500), Some(t0 + 1500)), "{reply}");
+    assert!(frames > 1, "it spanned frames ({frames})");
+    assert_eq!(reply["ticks_run"], 1500);
+    // Released: real time ticks again.
+    assert!(!gv_script::agent_running(&e.app));
+    e.frame(0.1);
+    assert!(e.app.world.tick > t0 + 1500, "real time ticks again after the program");
+    // The same ticks by one sim.step give the same state.
+    let mut b = engine(&["--paused"]);
+    b.frame(0.0);
+    call(&mut b.app, "sim.step", json!({"ticks": t0 + 1500}));
+    assert_eq!(r["hash"].as_str(), Some(b.app.state_hash_hex().as_str()));
+}
+
 /// A paused fast run (`--paused --ticks`, waiting for an agent) waits between idle frames
 /// instead of spinning a core (engine_tools-15). Natively only: under node the idle wait is
 /// skipped (sleeping would busy-wait anyway).
