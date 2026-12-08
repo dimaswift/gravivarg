@@ -57,6 +57,12 @@ a rope from a drum over the boom to a block; hoist, drive, lower, both ways):
 | #42: a screw from a Fix click 1.9 mm off the edge of the part behind was reported where the click was, outside that part. | The screw goes where it passes through both parts (the nearest such point within a pin's radius). Fixing two parts that turn on each other is refused (it would stop the axle). |
 | #43: the status line kept "undone" through 400 ticks of running. | Notes go 180 ticks into a run (`NOTE_TICKS`). Test `a_note_goes_away_once_the_world_runs_past_it`. |
 | #44: in screenshots the selected rope's outline started at the drum's centre (the rope leaves its rim), turned wheels had square outlines, the toolbar read "1.00x Speed 14.67 s", and the Motors panel grew with each motor. | The rope outline follows the drawn rope, round parts get round outlines (test `the_overlay_outlines_ropes_as_drawn_and_round_parts_round`), the time comes before the "time speed" slider, the Motors panel has one compact `< Stop > Free` row per motor, and a drum has eight flats so it is seen to turn. |
+| Open #32 (runtime): no way to watch a metric on every tick from the control plane: finding the one tick in which a dropped part was 1 mm inside another needed a Rust test, since `script.eval` cannot step and stepping tick by tick over MCP costs a round trip each. | Code mode (`run` / `agent.run`, docs/systems/agent.md): a Luau program steps tick by tick (`gv.step(1)`, or `gv.step_until(fn, max_ticks)` with a predicate checked after every tick), calls any method between ticks and returns the min/max and the tick, in one round trip. The real-engine session runs its whole gear-train build (279 requests by calls) as one `run` with the same state hashes, native and wasm (`tools/agent/engine_e2e.py`). |
+| #49 (code mode): `print(t)` in a program showed `table: 0x...`, and there was no JSON helper. | `print` shows tables as compact JSON in programs; `gv.json(v)` everywhere (agent.md, scripting.md). Test `print_shows_tables_as_json_and_gv_json_encodes_values`. |
+| #50 (code mode): an API error inside a program pointed at `rpc.discover {"method":...}` (a control-plane call) and carried a 50-line JSON schema. | Programs see `help("m")` in hints and the method's Luau declaration (`data.declaration`) instead of `params_schema`, inside `rpc.batch` replies too. Test `errors_in_programs_point_to_help_and_quote_the_source_lines`. |
+| #51 (code mode): an error in a helper defined by an earlier program named `run#1:3` but not the text there. | `data.source_lines` quotes every line the error points at (the VM keeps the latest 256 programs' sources). Tests `errors_in_programs_point_to_help_...`, `errors_quote_only_the_sources_still_kept`. |
+| #52 (code mode): no way to time anything in a program (`os` is gone). | `os.clock()`: wall seconds since the program started (timing only; agent.md says it breaks determinism if used to decide). Test `os_clock_times_a_program_and_the_rest_of_os_is_not_there`. |
+| #53 (code mode): `help("render.screenshot")` said 16..8192 a side and offered `path`, which programs may not use. | Its declaration adds what programs may ask (16..=1280, at most 16, no `path`). Test `help_for_screenshots_states_what_programs_may_ask`. |
 
 ## Open: engine API (gv_core and plugins)
 
@@ -112,7 +118,8 @@ Items 1–5 are fixed (see the Fixed table).
     reused in between. Proposal: decide it with the netcode design (hash at tick boundaries
     only; a test that a local-only read never changes the hash after the next tick).
 
-32. **No way to watch a metric on every tick from the control plane** (gv_core `sim.*`).
+32. ~~**No way to watch a metric on every tick from the control plane**~~ Fixed by code mode
+    (see the table above). (gv_core `sim.*`).
     Finding the one tick in which a dropped part was 1 mm inside another needed a Rust test:
     `script.eval` cannot call `sim.step`, `sim.step_until` takes one component pointer, and
     stepping tick by tick over MCP costs a round trip each. Proposal: `sim.step {ticks, watch:
@@ -166,6 +173,50 @@ Items 1–5 are fixed (see the Fixed table).
     engine now go to e16 (before: e15)" for an engine another session had left running, and
     passed `engine` on every call. The note now says when the engine calls went to before is no
     longer running. Proposal: each client's default is the engine it launched last.
+54. **`help()` declarations have no return types** (code mode): a program guesses result
+    shapes (`entity.spawn{...}.entity`, `physics.body{...}.linvel[2]`) from the method summary or
+    a first call. Proposal: an optional result type on methods (`MethodSpec::returns::<R>()`,
+    `JsonSchema`), emitted as `-> {...}` in the declarations, starting with the build and
+    physics groups.
+55. **An untagged-enum param error says only "data did not match any variant of untagged enum
+    RopePoint"** (gv_core `parse_params`), with the whole schema: the crane agent could not tell
+    which of the variants it was close to. Proposal: for an untagged enum field, try each
+    variant and report the error of the one that got furthest (and its declaration).
+56. **A parked motor did not hold wheels under a hanging load in the code-mode crane retest**
+    (workshop): speed 0 let them creep at ~0.195 rad/s, changing `max_torque` gave bit-identical
+    motion, a non-zero speed braked, and the crane slid 18.7 mm in 300 ticks. That contradicts
+    #40's fix (a parked motor holds its angle), so either the agent's motors were not "parked"
+    as the hold expects (made through `build.axle` with `speed = 0` vs the Motors panel?) or the
+    hold misses a case. Proposal: reproduce with the agent's program
+    (`build.axle` motors at speed 0 on a two-wheel cart, a rope hoist), then fix the hold or
+    say in workshop.md how to park.
+57. **`build.state` reports `fasteners: 0` while the world has 11 `build.Fastener`
+    entities** (workshop, crane retest). Proposal: count what `build.Fastener` holds, and test it
+    against `world.query`.
+58. **A slack rope is drawn taut and from the drum's centre** (workshop rendering; #44 fixed only
+    the selection outline). Proposal: draw the rope along its slack (a catenary or a sag through
+    the length) from the rim tangent.
+59. **The Motors panel shows 0.01 rad/s as "0.0"** (workshop UI). Proposal: two decimals below 1,
+    or the unit's significant digits.
+60. **Screenshots in programs cannot hide the panels or aim the camera** (render / workshop):
+    the crane agent's shots had panels over the machine. Proposal: `render.screenshot {ui: false,
+    view: {center, size}}` (the camera only for that shot).
+
+## Code-mode retest (December 2026)
+
+A fresh agent rebuilt the workshop crane with `run` only, after the call-by-call baseline:
+
+| | Call by call | Code mode (`run`) |
+|---|---|---|
+| Engine round trips | 61 tool calls | 15 `run` calls (2 failed) of 38 tool uses |
+| Tokens | 185k | 177k |
+| Wall time | 364 s | 505 s |
+| Crane works | yes | yes |
+
+Caveat: the code-mode agent read the answer section of the brief by accident, so the comparison
+favours it. The programs moved the round trips into Lua, but the tokens went to reading
+declarations and screenshots (6.9 MB of replies, mostly images), and two programs failed on
+errors that #49–#55 address. What it ran into is #49–#60 above.
 
 ## Open: build and tooling (tools/xtask, tools/gv_cook)
 
