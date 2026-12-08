@@ -860,11 +860,11 @@ struct AxleParams {
     /// Drive it (default false: a free axle).
     #[serde(default)]
     motor: bool,
-    /// Motor speed, rad/s, counter-clockwise positive (default 0: parked, it holds the part
-    /// still until build.motor runs it).
+    /// Motor speed, rad/s, counter-clockwise positive (default 0: parked, it locks the part
+    /// until build.motor runs it).
     #[serde(default)]
     speed: Option<f32>,
-    /// Motor torque limit, N·m (default 0.2).
+    /// Motor torque limit while it runs, N·m (default 0.2).
     #[serde(default)]
     max_torque: Option<f32>,
 }

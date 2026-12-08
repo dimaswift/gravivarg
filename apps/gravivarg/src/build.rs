@@ -86,9 +86,6 @@ pub const MOTOR_SPEED: f32 = 3.0;
 pub const MOTOR_TORQUE: f32 = 0.2;
 /// Torque a motor pin applies per rad/s it is off its speed, N·m·s (up to its torque limit).
 pub const MOTOR_GAIN: f32 = 100.0;
-/// How hard a parked motor (on, speed 0) pulls its part back to where it was parked, N·m per
-/// rad (up to its torque limit): a speed of 0 alone lets a load creep the part round.
-pub const HOLD_GAIN: f32 = 1000.0;
 /// How far ahead of a moving part contacts are predicted in one physics step (m), its
 /// `physics.RigidBody.soft_ccd`: what a part at 20 m/s covers in two of the workshop's eight
 /// physics steps per tick (a quarter of a tick).
@@ -776,25 +773,39 @@ fn spawn_rope(app: &mut App, name: &str, k: &Kind, pos: [f32; 2], rot: f32, laye
 
 // ------------------------------------------------------------------------------------ locks
 
-/// A pin's drive as a joint motor: it holds its speed with whatever torque that takes, up to
-/// the limit ([`MOTOR_GAIN`] as a torque gain; a gain scaled by the driven part's inertia would
-/// stall a light wheel at a few thousandths of the limit). Parked (speed 0) it also holds the
-/// angle `hold` (the part's turn on its host, [`joint_angle`]) with [`HOLD_GAIN`].
-fn motor_of(m: &Option<PinMotor>, hold: f32) -> Option<Motor> {
-    m.as_ref().filter(|m| m.on).map(|m| {
-        let parked = m.speed == 0.0;
-        Motor {
-            target_vel: m.speed,
-            target_pos: if parked { hold } else { 0.0 },
-            stiffness: if parked { HOLD_GAIN } else { 0.0 },
-            max_force: Some(m.max_torque),
-            damping: MOTOR_GAIN,
-            model: MotorModel::Force,
+/// The joint that holds a part on its pin (`anchor_a` on the pin's body, `anchor_b` the part's
+/// socket), with the pin's drive. Free (no drive, or off): a revolute joint. Running: a
+/// revolute joint whose motor holds its speed with whatever torque that takes, up to the limit
+/// ([`MOTOR_GAIN`] as a torque gain; a gain scaled by the driven part's inertia would stall a
+/// light wheel at a few thousandths of the limit). Parked (on, speed 0): a fixed joint at the
+/// angle `hold` (the part's turn on its host, [`joint_angle`]), whatever the load.
+///
+/// With the workshop's one solver iteration nothing softer holds a parked part. rapier solves
+/// friction only in the pass after the bodies move, where a motor still asks for its speed,
+/// the pull of a spring towards the hold included: a crane whose hanging load kept its parked
+/// wheels 0.02 rad off their hold rolled along in that pass while its wheels stayed put, and
+/// slid 18.7 mm in 5 s (#56). An angle limit pulls back at most 0.15 rad/s and stops when the
+/// part falls asleep: a wheel slipped 0.12 rad round its limit under a running winch and
+/// stayed there.
+fn lock_kind(m: &Option<PinMotor>, anchor_a: [f32; 2], anchor_b: [f32; 2], hold: f32) -> JointKind {
+    match m {
+        Some(m) if m.on && m.speed == 0.0 => JointKind::Fixed { anchor_a, anchor_b, angle: hold },
+        Some(m) if m.on => {
+            let motor = Motor {
+                target_vel: m.speed,
+                target_pos: 0.0,
+                stiffness: 0.0,
+                max_force: Some(m.max_torque),
+                damping: MOTOR_GAIN,
+                model: MotorModel::Force,
+            };
+            JointKind::Revolute { anchor_a, anchor_b, limits: None, motor: Some(motor) }
         }
-    })
+        _ => JointKind::Revolute { anchor_a, anchor_b, limits: None, motor: None },
+    }
 }
 
-/// The angle a lock's motor measures: how far `part` is turned on `body`, in [-pi, pi].
+/// How far `part` is turned on `body`, in [-pi, pi]: the angle a parked lock holds.
 fn joint_angle(world: &World, body: Entity, part: Entity) -> f32 {
     let rot = |e| world.get::<Transform2D>(e).map_or(0.0, |t| t.rot);
     let a = rot(part) - rot(body);
@@ -810,8 +821,7 @@ pub(crate) fn lock(app: &mut App, pin_e: Entity, part: Entity, socket: [f32; 2])
         None => (pin_e, [0.0, 0.0]),
     };
     let j = app.world.spawn_named("lock");
-    let hold = joint_angle(&app.world, body, part);
-    let kind = JointKind::Revolute { anchor_a, anchor_b: socket, limits: None, motor: motor_of(&a.motor, hold) };
+    let kind = lock_kind(&a.motor, anchor_a, socket, joint_angle(&app.world, body, part));
     app.world.insert(j, Joint { a: body, b: part, kind, contacts_enabled: false });
     if let Some(mut a) = app.world.get_mut::<Anchor>(pin_e) {
         a.lock = Some(Lock { part, joint: j, socket });
@@ -1584,14 +1594,19 @@ pub fn set_drive(app: &mut App, pin_e: Entity, m: Option<PinMotor>) {
         None => return,
     };
     if let Some(l) = lock
-        && let Some(hold) = app.world.get::<Joint>(l.joint).map(|j| match j.motor() {
-            Some(held) if parked(&was) && parked(&m) => held.target_pos,
-            _ => joint_angle(&app.world, j.a, j.b),
-        })
-        && let Some(mut j) = app.world.get_mut::<Joint>(l.joint)
-        && let Some(slot) = j.motor_mut()
+        && let Some(j) = app.world.get_cloned::<Joint>(l.joint)
+        && let JointKind::Revolute { anchor_a, anchor_b, .. } | JointKind::Fixed { anchor_a, anchor_b, .. } = j.kind
     {
-        *slot = motor_of(&m, hold);
+        let hold = match j.kind {
+            JointKind::Fixed { angle, .. } if parked(&was) && parked(&m) => angle,
+            _ => joint_angle(&app.world, j.a, j.b),
+        };
+        let kind = lock_kind(&m, anchor_a, anchor_b, hold);
+        if kind != j.kind
+            && let Some(mut j) = app.world.get_mut::<Joint>(l.joint)
+        {
+            j.kind = kind;
+        }
     }
     let material = if m.is_some() { "pm/steel_painted?tint=#d0731a" } else { "pm/brass" };
     if let Some(mut v) = app.world.get_mut::<Visual>(pin_e)
@@ -1801,10 +1816,11 @@ struct MotorParams {
     /// Run it or let the part turn freely.
     #[serde(default)]
     on: Option<bool>,
-    /// Target speed, rad/s (CCW positive), |speed| <= 100.
+    /// Target speed, rad/s (CCW positive), |speed| <= 100. 0 parks it: its part is locked at
+    /// the angle it is at.
     #[serde(default)]
     speed: Option<f32>,
-    /// Torque limit, N·m (0 < t <= 100).
+    /// Torque limit while it runs, N·m (0 < t <= 100). A parked motor holds whatever the load.
     #[serde(default)]
     max_torque: Option<f32>,
 }

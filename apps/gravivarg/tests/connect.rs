@@ -527,6 +527,19 @@ fn a_parked_motor_holds_its_part_still_under_a_load() {
     assert_eq!(stuck(app), 0);
 }
 
+/// The lock of `pin`'s part: how far the part is turned on the pin's body (rad, in [-pi, pi]),
+/// and the angle the lock holds it at when its motor is parked (a fixed joint; else None).
+fn lock_state(app: &App, pin: Entity) -> (f32, Option<f32>) {
+    let joint = app.world.get::<gravivarg::build::Anchor>(pin).unwrap().lock.unwrap().joint;
+    let j = app.world.get_cloned::<gv_physics::Joint>(joint).unwrap();
+    let turn = (tf(app, j.b).rot - tf(app, j.a).rot + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    let hold = match j.kind {
+        gv_physics::JointKind::Fixed { angle, .. } => Some(angle),
+        _ => None,
+    };
+    (turn, hold)
+}
+
 /// Reading a parked motor (`build.motor {anchor}`), parking it again or changing its torque
 /// limit leaves its hold where it was parked: an agent that reads its parked wheels every tick
 /// sees the same world as one that leaves them alone (#56). Each call used to take the angle the
@@ -535,10 +548,7 @@ fn a_parked_motor_holds_its_part_still_under_a_load() {
 #[test]
 fn reading_or_reparking_a_parked_motor_keeps_its_hold() {
     let part_on = |app: &App, pin: Entity| app.world.get::<gravivarg::build::Anchor>(pin).unwrap().lock.unwrap().part;
-    let hold = |app: &mut App, pin: Entity| {
-        let joint = app.world.get::<gravivarg::build::Anchor>(pin).unwrap().lock.unwrap().joint;
-        f(&call(app, "physics.joint", json!({"joint": joint}))["motor"]["target_pos"])
-    };
+    let hold = |app: &App, pin: Entity| lock_state(app, pin).1.expect("a parked motor locks its part");
     // The crane hoists, parks its drum, then stands 300 ticks; `touch` runs before every tick.
     let run = |touch: &dyn Fn(&mut App, [Entity; 2])| {
         let mut e = floor(10.0);
@@ -570,15 +580,12 @@ fn reading_or_reparking_a_parked_motor_keeps_its_hold() {
         }
     });
     assert_eq!(reparked, (alone, turned, slid), "parking the parked motors again every tick changed the run");
-    // A new torque limit keeps the hold too (and is used), while the hoisting crane has pulled
+    // A new torque limit keeps the hold too (it applies once the motor runs), while the hoisting crane has pulled
     // the wheel a little off it.
     let mut e = floor(10.0);
     let app = &mut e.app;
     let (_, drive, hoist, _) = build_crane(app);
-    let angle = |app: &mut App, pin: Entity| {
-        let joint = app.world.get::<gravivarg::build::Anchor>(pin).unwrap().lock.unwrap().joint;
-        f(&call(app, "physics.joint", json!({"joint": joint}))["position"])
-    };
+    let angle = |app: &App, pin: Entity| lock_state(app, pin).0;
     step(app, 60);
     let h0 = hold(app, drive[0]);
     call(app, "build.motor", json!({"anchor": hoist, "speed": 3.0}));
@@ -596,8 +603,84 @@ fn reading_or_reparking_a_parked_motor_keeps_its_hold() {
     assert!((h1 - now).abs() < 1e-5, "parked from free it holds where it is: hold {h1}, at {now}");
 }
 
+/// Speed of body `e`, m/s.
+fn speed(app: &mut App, e: Entity) -> f32 {
+    let v = &call(app, "physics.body", json!({"entity": e}))["linvel"];
+    (f(&v[0]).powi(2) + f(&v[1]).powi(2)).sqrt()
+}
+
+/// The crane of #56's code-mode retest: a short boom over the front wheel, the load on 3 cm of
+/// rope. Returns (chassis, load, [rear, front, drum] pins, every body of the crane).
+fn build_short_crane(app: &mut App) -> (Entity, Entity, [Entity; 3], Vec<Entity>) {
+    let (x, y) = (-0.15, 0.021);
+    let chassis = spawn(app, "rod_11", [x, y], 1, 0.0);
+    let rear = spawn(app, "wheel", [x - 0.05, y], 2, 0.0);
+    let tower = spawn(app, "rod_7", [x, y + 0.03], 0, std::f32::consts::FRAC_PI_2);
+    let front = spawn(app, "wheel", [x + 0.05, y], 2, 0.0);
+    let drum = spawn(app, "drum", [x - 0.01, y], 2, 0.0);
+    let counter = spawn(app, "weight", [x - 0.04, y], 0, 0.0);
+    let boom = spawn(app, "rod_11", [x + 0.04, y + 0.06], 1, 0.0);
+    for (at, part) in [([x, y], chassis), ([x - 0.04, y], chassis), ([x, y + 0.06], boom)] {
+        assert_eq!(call(app, "build.fix", json!({"at": at, "part": part}))["made"], json!("screw"));
+    }
+    let pins = [rear, front, drum].map(|part| {
+        let at = pos(app, part);
+        ent(&call(app, "build.axle", json!({"at": at, "part": part, "motor": true}))["pin"])
+    });
+    let load = spawn(app, "weight", [x + 0.09, 0.008], 3, 0.0);
+    call(app, "build.rope", json!({"from": [x - 0.01, y], "via": [[x + 0.09, y + 0.06]], "to": [x + 0.09, 0.014], "slack": 0.005}));
+    (chassis, load, pins, vec![chassis, tower, boom, rear, front, drum, counter, load])
+}
+
+/// Parked on its wheels with its load hanging, a crane stays where it is (#56). Parked motors
+/// were springs towards their hold, and under this load the wheels sat 0.02 rad off it: rapier
+/// solves friction only in the pass after the bodies move, where the springs asked the wheels
+/// to roll back (0.2 rad/s), so the crane rolled in that pass while its wheels stayed put. It
+/// slid 18.7 mm in 300 ticks, whatever `max_torque` was, and never slept. A parked motor now
+/// locks its part (a fixed joint at the hold).
+#[test]
+fn a_crane_parked_with_its_load_hanging_stays_put() {
+    let mut e = floor(10.0);
+    let app = &mut e.app;
+    let (chassis, load, [rear, front, drum], bodies) = build_short_crane(app);
+    let mut settled = false;
+    for t in 0..240 {
+        step(app, 1);
+        if t > 5 && bodies.iter().all(|b| speed(app, *b) < 1e-3) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "the crane settles on its wheels");
+    let y0 = pos(app, load)[1];
+    call(app, "build.motor", json!({"anchor": drum, "speed": 3.0}));
+    for _ in 0..400 {
+        step(app, 1);
+        if pos(app, load)[1] >= y0 + 0.035 {
+            break;
+        }
+    }
+    assert!(pos(app, load)[1] >= y0 + 0.035, "hoisted: {:?}", pos(app, load));
+    call(app, "build.motor", json!({"anchor": drum, "speed": 0.0}));
+    step(app, 6);
+    let x0 = pos(app, chassis)[0];
+    for _ in 0..5 {
+        step(app, 60);
+        for pin in [rear, front] {
+            let (at, hold) = lock_state(app, pin);
+            let hold = hold.expect("a parked wheel is locked");
+            assert!((at - hold).abs() < 1e-3, "the parked wheel stays at its hold: {at} (hold {hold})");
+            let wheel = app.world.get::<gravivarg::build::Anchor>(pin).unwrap().lock.unwrap().part;
+            let spin = f(&call(app, "physics.body", json!({"entity": wheel}))["angvel"]);
+            assert!(spin.abs() < 0.01, "nor rolls: {spin} rad/s");
+        }
+    }
+    let slid = pos(app, chassis)[0] - x0;
+    assert!(slid.abs() < 1e-4, "the crane stays put: it slid {} mm", slid * 1000.0);
+}
+
 /// The crane after its run (native and wasm must agree).
-const GOLDEN_CRANE_HASH: &str = "5777d247e7b4803c";
+const GOLDEN_CRANE_HASH: &str = "d144c2b0a09f9f36";
 
 #[test]
 fn golden_a_crane_on_wheels_lifts_a_load_and_drives_off_with_it() {

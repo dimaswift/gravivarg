@@ -47,9 +47,10 @@ fn spawn(app: &mut App, kind: &str, at: [f32; 2], layer: i32, rot: f32) -> Entit
 }
 
 /// The world the examples run in, and what their placeholder ids stand for: two rods crossed
-/// at the examples' point (0.1, 0.05) on layers 0 and 1, a wheel on a parked motor (its pin and
-/// lock joint), a weight on a rope, a gear alone on layer 2, a screw one layer in front of the
-/// rods, and a snapshot slot "before".
+/// at the examples' point (0.1, 0.05) on layers 0 and 1, a wheel on a running motor (its pin and
+/// lock joint, a revolute joint with a motor: a parked motor's lock is a fixed joint), a weight
+/// on a rope, a gear alone on layer 2, a screw one layer in front of the rods, and a snapshot
+/// slot "before".
 struct Fixture {
     ids: Vec<(&'static str, Entity)>,
     item: Entity,
@@ -61,7 +62,7 @@ fn fixture(app: &mut App) -> Fixture {
     let rod = spawn(app, "rod_7", [0.1, 0.05], 0, 0.0);
     spawn(app, "rod_7", [0.1, 0.05], 1, std::f32::consts::FRAC_PI_2);
     spawn(app, "wheel", [-0.1, 0.15], 0, 0.0);
-    let pin = ent(&call(app, "build.axle", json!({"at": [-0.1, 0.15], "motor": true}))["pin"]);
+    let pin = ent(&call(app, "build.axle", json!({"at": [-0.1, 0.15], "motor": true, "speed": 1.0}))["pin"]);
     let weight = spawn(app, "weight", [-0.25, 0.1], 1, 0.0);
     let rope = ent(&call(app, "build.rope", json!({"from": [-0.25, 0.2], "to": [-0.25, 0.106]}))["cable"]);
     let gear = spawn(app, "gear_20", [0.3, 0.3], 2, 0.0);
