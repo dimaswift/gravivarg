@@ -408,6 +408,7 @@ fn api_methods_are_documented_and_flagged() {
     assert_eq!(
         names,
         [
+            "script.call",
             "script.errors",
             "script.eval",
             "script.list",
@@ -421,7 +422,8 @@ fn api_methods_are_documented_and_flagged() {
     for i in &infos {
         assert!(!i.example.is_null(), "{} needs an example", i.name);
         assert!(i.params["additionalProperties"] == json!(false), "{} params must deny unknown fields", i.name);
-        let control = ["script.eval", "script.reload", "script.signal", "script.load_mod", "script.unload_mod"].contains(&i.name);
+        let control =
+            ["script.call", "script.eval", "script.reload", "script.signal", "script.load_mod", "script.unload_mod"].contains(&i.name);
         // script.list/errors/stats are runtime diagnostics (hook timings, Lua heap size, error
         // ring): `host`, so hooks cannot branch on them; script.eval can read them.
         assert!(!i.scriptable, "{}: no script.* method is callable from hooks", i.name);

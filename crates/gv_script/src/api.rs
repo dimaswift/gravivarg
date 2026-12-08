@@ -21,7 +21,9 @@ pub struct EvalParams {
     /// Luau source: an expression (`gv.tick()`) or statements (`local n = 0 for i = 1, 3 do n += i end return n`).
     pub code: String,
     /// Run as this entity: `self = {entity, src, vars}` (vars of its script.Script, written back on success) and
-    /// the script's own globals are visible. Omit to run in the sandbox globals.
+    /// the script's own globals are visible. Omit to run in the sandbox globals. When the script
+    /// belongs to a bundle, the code runs under hook rules (no host methods; the reply says
+    /// `hook_rules: <bundle>`), so bundle code never runs with host access.
     pub entity: Option<Entity>,
     /// Interrupt budget for this call, 1..=1000000000 (default: ScriptPlugin.eval_budget). A
     /// wall-clock watchdog (ScriptPlugin.eval_timeout_s, default 10 s) stops it in any case.
@@ -101,6 +103,21 @@ pub struct UnloadModParams {
     pub package: String,
 }
 
+/// Params of `script.call`: call a function of a mod's `api` table.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallParams {
+    /// Package whose mod defines the api (e.g. a bundle id: "clockwork").
+    pub package: String,
+    /// Function name in its `api` table, e.g. "wind".
+    pub function: String,
+    /// Arguments, in order (entities as strings like "3v0").
+    #[serde(default)]
+    pub args: Vec<Value>,
+    /// Interrupt budget (default: the hook budget, script.Settings).
+    pub budget: Option<u64>,
+}
+
 /// Params of `script.signal`: deliver a `core.Signal` to an entity script right now.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -168,6 +185,91 @@ fn eval_hint(mut f: Failure) -> Failure {
     f
 }
 
+/// `script.call`: `api[function](args...)` of a mod, in hook mode (no host methods) under the
+/// hook budget; signals it sends are delivered before the reply, as for script.signal.
+fn call_api_fn(app: &mut App, vm: &mut ScriptVm, p: CallParams) -> Result<Value, ApiError> {
+    if let Some(st) = app.running_stage() {
+        return Err(ApiError::bad_state(format!("script.call cannot run inside a system ({st:?})"))
+            .hint("scripts call gv.import(package).fn(...) directly"));
+    }
+    let budget = match p.budget {
+        Some(b) if !(1..=crate::MAX_EVAL_BUDGET).contains(&b) => {
+            return Err(ApiError::invalid(format!("script.call: budget {b} is out of range 1..={}", crate::MAX_EVAL_BUDGET))
+                .hint("omit it for the hook budget"));
+        }
+        Some(b) => b,
+        None => app.world.resource::<crate::component::Settings>().budget(),
+    };
+    runtime::begin_entry(vm);
+    runtime::ensure_mods(app, vm);
+    let state = app.world.resource::<Mods>().mods.iter().find(|m| m.package == p.package).map(|m| (m.enabled, m.error.clone()));
+    match state {
+        None => {
+            let known: Vec<String> = app.world.resource::<Mods>().mods.iter().map(|m| m.package.clone()).collect();
+            return Err(ApiError::not_found("mod", format!("'{}'", p.package))
+                .with("loaded", json!(known))
+                .hint("a bundle's mod loads with bundle.import (load_mod: true) or script.load_mod; script.list shows mods"));
+        }
+        Some((false, err)) => {
+            return Err(ApiError::bad_state(format!(
+                "mod '{}' is disabled{}",
+                p.package,
+                err.map(|e| format!(": {e}")).unwrap_or_default()
+            ))
+            .hint("script.errors shows why; fix it and script.reload"));
+        }
+        Some((true, _)) => {}
+    }
+    let Some(api) = vm.host.apis.borrow().get(&p.package).cloned() else {
+        return Err(ApiError::not_found("api of mod", format!("'{}'", p.package))
+            .hint("its main script defines no global `api` table (or it is still loading: engine.wait_ready)"));
+    };
+    let names: Vec<String> = api
+        .pairs::<Lua, Lua>()
+        .flatten()
+        .filter_map(|(k, v)| match (k, v) {
+            (Lua::String(k), Lua::Function(_)) => k.to_str().ok().map(|s| s.to_string()),
+            _ => None,
+        })
+        .collect();
+    let f = match api.raw_get::<Lua>(p.function.as_str()) {
+        Ok(Lua::Function(f)) => f,
+        _ => {
+            let mut names = names;
+            names.sort();
+            return Err(ApiError::not_found("api function", format!("'{}.{}'", p.package, p.function))
+                .with("functions", json!(names))
+                .with("similar", json!(gv_core::registry::similar(&p.function, names.iter().map(String::as_str))))
+                .hint("data.functions lists what the api offers; bundle.info shows the bundle's README"));
+        }
+    };
+    let lua = vm.lua.clone();
+    let mut args = mlua::MultiValue::new();
+    for a in &p.args {
+        args.push_back(crate::bindings::result_to_lua(&lua, a).map_err(|e| ApiError::invalid(format!("script.call: args: {e}")))?);
+    }
+    *vm.host.ctx.borrow_mut() =
+        CallCtx { src: Some(format!("{}:api.{}", p.package, p.function).into()), entity: None, package: Some(p.package.as_str().into()) };
+    let before = app.events::<gv_core::Signal>().len();
+    let r = vm.call(app, Mode::Run, &f, args, budget);
+    let delivered = runtime::flush_outside_tick(app, vm, before);
+    let out = r.map_err(|f| failure_error("script.call", &f, None))?;
+    let vals: Vec<Lua> = out.into_iter().collect();
+    let mut results = Vec::with_capacity(vals.len());
+    for v in vals {
+        results
+            .push(crate::bindings::to_json_with(&v, &vm.array_mt).map_err(|e| {
+                ApiError::invalid(format!("script.call: result: {e}")).hint("return plain data (numbers, strings, tables)")
+            })?);
+    }
+    let result = results.first().cloned().unwrap_or(Value::Null);
+    let mut reply = json!({"result": result, "signals_delivered": delivered, "tick": app.world.tick});
+    if results.len() > 1 {
+        reply["results"] = json!(results);
+    }
+    Ok(reply)
+}
+
 fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiError> {
     if let Some(b) = p.budget
         && !(1..=crate::MAX_EVAL_BUDGET).contains(&b)
@@ -177,6 +279,7 @@ fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiErr
     }
     let budget = p.budget.unwrap_or(vm.eval_budget);
     runtime::begin_entry(vm);
+    runtime::ensure_mods(app, vm);
     let lua = vm.lua.clone();
     let le = |e: mlua::Error| failure_error("script.eval", &crate::vm::describe(&e), None);
     // Context: an entity's script env + self, or the plain sandbox globals.
@@ -206,6 +309,13 @@ fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiErr
         }
         None => (vm.globals.clone(), None, None),
     };
+    // A bundle's script env holds the bundle's code (globals it defined, functions it replaced):
+    // eval there follows hook rules, so that code never runs with host methods.
+    let bundle = script_src
+        .as_deref()
+        .and_then(|s| runtime::package_of(s).ok())
+        .filter(|pkg| app.world.runtime::<gv_assets::Assets>().is_some_and(|a| a.package_is_bundle(pkg)));
+    let mode = if bundle.is_some() { Mode::Run } else { Mode::Eval };
     let env = vm.new_env(&parent).map_err(le)?;
     if let Some(t) = &self_t {
         env.raw_set("self", t.clone()).map_err(le)?;
@@ -216,7 +326,7 @@ fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiErr
     *vm.host.ctx.borrow_mut() = ctx;
     *vm.host.output.borrow_mut() = Some(Vec::new());
     vm.host.output_bytes.set(0);
-    let r = vm.call(app, Mode::Eval, &f, (), budget);
+    let r = vm.call(app, mode, &f, (), budget);
     let output = vm.host.output.borrow_mut().take().unwrap_or_default();
     // Eval code can call a script's functions (as an entity): no top-level local may change.
     runtime::check_upvalues(app, vm, true);
@@ -241,7 +351,16 @@ fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiErr
                 });
             }
             runtime::flush_outside_tick(app, vm, before);
-            return Err(failure_error("script.eval", &fail, Some(output)));
+            let mut err = failure_error("script.eval", &fail, Some(output));
+            if let Some(pkg) = &bundle {
+                err = err.with("hook_rules", json!(pkg));
+                if fail.message.contains("host state") {
+                    err = err.hint(format!(
+                        "this entity runs a script of bundle '{pkg}', so script.eval in its env follows hook rules (bundle code never runs with host methods): call host methods from a script.eval without entity"
+                    ));
+                }
+            }
+            return Err(err);
         }
     };
     // Write self.vars back (eval is how agents poke script state).
@@ -274,7 +393,12 @@ fn eval(app: &mut App, vm: &mut ScriptVm, p: EvalParams) -> Result<Value, ApiErr
         1 => vals.into_iter().next().unwrap_or(Value::Null),
         _ => Value::Array(vals),
     };
-    Ok(json!({"result": result, "output": output, "tick": app.world.tick, "wrote_vars": wrote_vars, "signals_delivered": delivered}))
+    let mut reply =
+        json!({"result": result, "output": output, "tick": app.world.tick, "wrote_vars": wrote_vars, "signals_delivered": delivered});
+    if let Some(pkg) = bundle {
+        reply["hook_rules"] = json!(pkg);
+    }
+    Ok(reply)
 }
 
 // ------------------------------------------------------------------------------------------ registration
@@ -289,6 +413,18 @@ pub(crate) fn register(app: &mut App) {
             .control_only()
             .example(json!({"code": "self.vars.speed = 2; return self.vars", "entity": "3v0"})),
         |app, p: EvalParams| with_vm(app, |app, vm| eval(app, vm, p)).unwrap_or_else(|| Err(vm_busy())),
+    );
+
+    api.add(
+        "script.call",
+        spec(
+            "script",
+            "Call a function of a mod's api table (what gv.import(package) returns) now, as a hook would; returns its results as JSON",
+        )
+        .mutates()
+        .control_only()
+        .example(json!({"package": "clockwork", "function": "wind", "args": ["3v0", 5]})),
+        |app, p: CallParams| with_vm(app, |app, vm| call_api_fn(app, vm, p)).unwrap_or_else(|| Err(vm_busy())),
     );
 
     api.add(

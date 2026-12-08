@@ -271,6 +271,7 @@ pub(crate) fn compile_mod_src(app: &mut App, vm: &mut ScriptVm, package: &str, s
         let slot = Slot::Failed { generation, src: src.into(), message };
         diag(app).mod_chunks.insert(package.to_string(), chunk_info(src, &slot));
         vm.mod_chunks.insert(package.to_string(), slot);
+        vm.host.apis.borrow_mut().remove(package);
         Err(f)
     };
     let (bytes, generation) = match source(app, src) {
@@ -291,6 +292,21 @@ pub(crate) fn compile_mod_src(app: &mut App, vm: &mut ScriptVm, package: &str, s
             Ok(ChunkState::Ready(c))
         }
         Err(f) => fail(app, vm, generation, f),
+    }
+}
+
+/// Compile every enabled mod's main script that is not compiled yet (in `Mods` order), before
+/// any hook runs: `gv.import` then finds every mod's `api` whatever ran first, so a restored or
+/// freshly loaded world behaves like one that kept running. Top-level code cannot touch the
+/// world, so compiling all first changes no results.
+pub(crate) fn ensure_mods(app: &mut App, vm: &mut ScriptVm) {
+    let list: Vec<(String, String)> =
+        app.world.resource::<Mods>().mods.iter().filter(|m| m.enabled).map(|m| (m.package.clone(), m.src.clone())).collect();
+    for (package, src) in list {
+        if faulted(app, vm) {
+            return;
+        }
+        let _ = ensure_mod_chunk(app, vm, &package, &src);
     }
 }
 
@@ -656,6 +672,7 @@ pub(crate) fn tick_system(app: &mut App) {
             return;
         }
         refresh(app, vm, None, false);
+        ensure_mods(app, vm);
         let dt = app.world.resource::<Time>().dt as f64;
         run_mods_tick(app, vm, dt);
         let ents: Vec<Entity> = app.world.store::<Script>().entities().to_vec();
@@ -794,6 +811,7 @@ pub(crate) fn signal_system(app: &mut App) {
         if faulted(app, vm) {
             return;
         }
+        ensure_mods(app, vm);
         deliver_signals(app, vm, 0);
         check_upvalues(app, vm, false);
     });
@@ -805,6 +823,7 @@ pub(crate) fn flush_outside_tick(app: &mut App, vm: &mut ScriptVm, before: usize
     if app.running_stage().is_some() {
         return 0; // inside a tick the PostTick dispatcher delivers them
     }
+    ensure_mods(app, vm);
     let n = deliver_signals(app, vm, before);
     app.events_mut::<Signal>().0.truncate(before);
     check_upvalues(app, vm, false);

@@ -270,7 +270,7 @@ pub(crate) fn call_api(app: &mut App, method: &str, params: Json, mode: Mode) ->
 }
 
 /// API result → Lua: like hook data (`json_to_lua`), so nulls in arrays arrive as `gv.null`.
-fn result_to_lua(lua: &Lua, v: &Json) -> LuaResult<Value> {
+pub(crate) fn result_to_lua(lua: &Lua, v: &Json) -> LuaResult<Value> {
     json_to_lua(lua, v, &lua.array_metatable())
 }
 
@@ -498,6 +498,49 @@ pub(crate) fn install(lua: &Lua, g: &Table, host: Rc<Host>) -> LuaResult<()> {
             Ok(())
         })?,
     )?;
+    // ---------------------------------------------------------------- gv.import (bundles)
+    let h = host.clone();
+    gv.raw_set(
+        "import",
+        lua.create_function(move |_, id: String| {
+            match h.mode.get() {
+                Mode::Load => {
+                    return Err(rt(format!(
+                        "gv.import('{id}'): call it inside a hook (on_load, on_tick, on_<signal>), not in top-level code: top-level code runs before other mods are loaded and again after every reload"
+                    )));
+                }
+                Mode::Agent => {
+                    return Err(rt(format!(
+                        "gv.import('{id}'): agent programs call a mod's api with script.call{{package = '{id}', ['function'] = 'name', args = {{...}}}}"
+                    )));
+                }
+                // script.eval may call host methods; a mod's code (a bundle's, from anywhere) must
+                // never run with them.
+                Mode::Eval => {
+                    return Err(rt(format!(
+                        "gv.import('{id}'): script.eval runs with host access, which a mod's code never gets: call the api with script.call {{\"package\": \"{id}\", \"function\": \"name\", \"args\": [...]}} (hook rules)"
+                    )));
+                }
+                _ => {}
+            }
+            let state = h.with_app("gv.import", |app| {
+                app.world.resource::<crate::Mods>().mods.iter().find(|m| m.package == id).map(|m| (m.enabled, m.error.clone()))
+            })?;
+            match state {
+                None => Err(rt(format!(
+                    "gv.import('{id}'): no mod '{id}' is loaded (script.list shows mods; a bundle's mod loads with bundle.import, or script.load_mod)"
+                ))),
+                Some((false, err)) => Err(rt(format!(
+                    "gv.import('{id}'): mod '{id}' is disabled{}",
+                    err.map(|e| format!(" ({e})")).unwrap_or_default()
+                ))),
+                Some((true, _)) => h.apis.borrow().get(&id).cloned().ok_or_else(|| {
+                    rt(format!("gv.import('{id}'): mod '{id}' has no api table (its main script defines functions in a global `api = {{}}`)"))
+                }),
+            }
+        })?,
+    )?;
+
     let h = host.clone();
     gv.raw_set("tick", lua.create_function(move |_, ()| h.with_app("gv.tick", |app| app.world.tick))?)?;
     let h = host.clone();

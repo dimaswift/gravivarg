@@ -87,7 +87,7 @@ named `run#N` (N counts programs since the VM was made), so errors and traceback
   - `gv.screenshot{width = 640, height = 360}` is `render.screenshot` (16..=1280 a side, at most
     16 per program, no `path`) and needs a rendering engine.
   - It returns `{screenshot = n, tick, width, height}`, and the image goes back with the reply.
-  - Deferred methods (screenshots, `engine.wait_ready`) can wait only from the program itself,
+  - Deferred methods (screenshots, `engine.wait_ready`, `bundle.download`) can wait only from the program itself,
     not from code that cannot yield: a coroutine it made, a metamethod, a `table.sort`
     comparator, a `gsub` callback. There they are refused with a hint saying so.
 - **Helpers**: `gv.hash()` (state hash), `gv.tick()`, `gv.dt()`, `gv.get`, `gv.set`,
@@ -158,7 +158,10 @@ So a program sees only its own changes, and its result does not depend on when f
   slices checks its condition once, up front, like one call: its entity may go later, which
   only leaves it unmet.
 - A program waits for a frame when its slice ends, for content its ticks started to load
-  (`engine.wait_ready`'s gate), or for a deferred reply.
+  (`engine.wait_ready`'s gate), or for a deferred reply. `bundle.download` waits like
+  `engine.wait_ready`: content may apply meanwhile, so the bundle mounts between frames and the
+  program continues with it (docs/systems/bundles.md "Downloads"). Its mod is then called with
+  `script.call`; `gv.import` is for hooks only.
 - A screenshot is dispatched like any request, then *claimed* (`Api::claim`): its reply goes to
   the program (`take_claimed`), never to the control link, even when the method replied inside
   its own handler (`engine.wait_ready` with nothing loading). A program that stops while one is

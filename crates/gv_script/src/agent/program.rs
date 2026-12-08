@@ -1049,8 +1049,9 @@ fn advance(app: &mut App, host: &AgentHost, p: &mut Pending, can_wait: bool) -> 
             }
             None => Ok(Out::Wait(match method.as_str() {
                 "render.screenshot" => Wait::Screenshot,
-                // It waits for content: content may apply meanwhile.
-                "engine.wait_ready" => Wait::Loading,
+                // They wait for content: content may apply meanwhile (a download mounts when it
+                // arrives; holding content back would wait forever).
+                "engine.wait_ready" | "bundle.download" => Wait::Loading,
                 _ => Wait::Reply,
             })),
         },

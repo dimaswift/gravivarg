@@ -76,6 +76,30 @@ Mods (`ScriptPlugin::default().with_mod("core", "core:/scripts/main.lua")` or
 `script.load_mod`) run in their **package environment**: their globals are visible (read-only) to
 every entity script of the same package, not to other packages.
 
+### Mod apis (`gv.import`, `script.call`)
+
+A mod offers functions to other packages through a global `api` table (or the `api` field of the
+module table its main script returns). This is how a bundle's machine is driven
+(docs/systems/bundles.md):
+
+```lua
+-- clockwork:/scripts/main.lua
+api = {}
+function api.wind(id, turns) gv.signal(id, "wind", { turns = turns }) end
+function api.state(id) return gv.get(id, "script.Script").vars end
+```
+
+- Another package's hook calls `gv.import("clockwork").wind(e, 3)`. Errors name the problem: no
+  such mod, the mod is disabled (with its error), it has no `api`, or the call is in top-level
+  code (which runs before other mods load and again on every reload, so it cannot import).
+- The control plane calls `script.call {package: "clockwork", function: "wind", args: [e, 3]}`.
+- The table is frozen like everything a chunk leaves behind; its functions run in their own
+  package environment, under the caller's budget and hook rules (no `host` or `control_only`
+  methods). State belongs in `self.vars` of the entities they act on (snapshots save it), not in
+  the mod.
+- After any restore the VM is rebuilt; every enabled mod compiles before the first hook runs, so
+  an import in the first hook after a restore sees the same api as a continued run.
+
 ## The `gv` table
 
 Entities are strings `"3v0"` (`self` works wherever an entity is expected).
@@ -95,6 +119,7 @@ Entities are strings `"3v0"` (`self` works wherever an entity is expected).
 | `gv.tick()`, `gv.dt()` | Current tick, fixed step. |
 | `gv.rng():float()`, `:range(lo, hi)`, `:int(lo, hi)` | Draw from `core.Rng`. |
 | `gv.null` | JSON null inside tables (plain `nil` drops the key). |
+| `gv.import(package)` | The frozen `api` table of another package's mod (see "Mod apis"). Hooks only: refused in top-level code, in agent programs (they use `script.call`) and in `script.eval` (which may call host methods; a mod's code never runs with them). |
 
 Lua ↔ JSON: arrays get a marker metatable so `[]` stays an array; `{}` built in Lua is an object;
 keys `1..n` (gaps up to half) make arrays, string keys make objects, mixing both is an error;
@@ -129,8 +154,9 @@ is the game shell's job (`save.write` is host): signal it instead.
 
 | Method | Flags | Summary |
 | --- | --- | --- |
-| `script.eval {code, entity?, budget?}` | mutates, control_only | Run Luau now: an expression or statements. With `entity`, `self = {entity, src, vars}` and the script's globals are visible; `self.vars` is written back. `budget` 1..=1 000 000 000 interrupts (default 20 000 000); wall-clock watchdog `ScriptPlugin.eval_timeout_s`. May call `host` methods. Returns `{result, output (print lines, at most 256 KiB), tick, wrote_vars, signals_delivered}`. Errors: code 1004 `SCRIPT_ERROR` with `data {kind, message, traceback, output, hint}`; kinds `syntax`, `runtime`, `budget`, `memory`, `timeout`. |
+| `script.eval {code, entity?, budget?}` | mutates, control_only | Run Luau now: an expression or statements. With `entity`, `self = {entity, src, vars}` and the script's globals are visible; `self.vars` is written back. If that script belongs to a bundle, the code runs under hook rules (no `host` methods; `hook_rules: <bundle id>` in the reply and errors), so bundle code never runs with host access. `budget` 1..=1 000 000 000 interrupts (default 20 000 000); wall-clock watchdog `ScriptPlugin.eval_timeout_s`. May call `host` methods. Returns `{result, output (print lines, at most 256 KiB), tick, wrote_vars, signals_delivered}`. Errors: code 1004 `SCRIPT_ERROR` with `data {kind, message, traceback, output, hint}`; kinds `syntax`, `runtime`, `budget`, `memory`, `timeout`. |
 | `script.signal {entity, name, data}` | mutates, control_only | Queue a signal and deliver it (and the cascade it causes) immediately. |
+| `script.call {package, function, args?, budget?}` | mutates, control_only | Call `api[function](args...)` of a mod now, as a hook would (no `host` methods; the hook budget unless `budget` 1..=1 000 000 000 is given). Signals it sends are delivered before the reply. Returns `{result, results? (when it returns more than one value), signals_delivered, tick}`. Unknown function: `NOT_FOUND` with `data.functions` and `data.similar`; unknown mod: `data.loaded`. |
 | `script.reload {src?}` | mutates, control_only | Re-read changed script files (and load files that failed before, e.g. created after first use), recompile from the current asset bytes; re-enables scripts the engine disabled, or disables them again with the new error. Returns `{reloaded, errors, files_reread}`; `files_reread: false` (browser) comes with a hint: `assets.reload {path}` first. |
 | `script.list {src?, limit, offset}` | read, host | Scripted entities (paged), compiled scripts with their hooks/status/generation/error and `entities` (how many entities run each), mods. |
 | `script.errors {after?, limit, src?, entity?, clear}` | read, host | Recent errors with `seq` cursor, `kind`, `src`, `entity`/`package`, `entities` (load/compile errors: the entities running that source, first 32), `hook`, `message` (`<src>:<line>: ...`), trimmed `traceback`, `hint`. `entity` also matches `entities`. |

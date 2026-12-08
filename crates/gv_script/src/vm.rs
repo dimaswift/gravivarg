@@ -117,6 +117,9 @@ pub(crate) struct Host {
     pub output_bytes: Cell<usize>,
     /// `ScriptPlugin::max_signals_per_tick` (gv.signal refuses to queue past it).
     pub max_signals_per_tick: Cell<usize>,
+    /// The `api` table of each compiled mod main script (`gv.import`, `script.call`): a global
+    /// `api`, or the `api` field of the module table the script returns. Frozen like the rest.
+    pub apis: RefCell<BTreeMap<String, Table>>,
 }
 
 struct BusyGuard<'a>(&'a Cell<bool>);
@@ -136,6 +139,7 @@ impl Host {
             output: RefCell::new(None),
             output_bytes: Cell::new(0),
             max_signals_per_tick: Cell::new(usize::MAX),
+            apis: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -302,6 +306,8 @@ pub(crate) struct Chunk {
     pub generation: u64,
     /// The chunk's own environment (globals it defines), frozen after load.
     pub env: Table,
+    /// The table the chunk returned, if any (frozen too).
+    pub module: Option<Table>,
     pub on_spawn: Option<Function>,
     pub on_tick: Option<Function>,
     pub on_signal: Option<Function>,
@@ -536,6 +542,7 @@ impl ScriptVm {
         self.chunks.clear();
         self.mod_chunks.clear();
         self.pkg_envs.clear();
+        self.host.apis.borrow_mut().clear();
         self.fault_tick = None;
         self.fault_now = false;
     }
@@ -650,6 +657,7 @@ impl ScriptVm {
             on_signal: get("on_signal"),
             on_load: get("on_load"),
             env,
+            module,
             handlers,
             guards,
             ran: Cell::new(false),
@@ -709,12 +717,24 @@ impl ScriptVm {
         let chunk = self.load_chunk(app, src, package, generation, code, env.clone(), budget)?;
         self.pkg_envs.insert(package.to_string(), env);
         self.chunks.retain(|_, slot| !matches!(slot, Slot::Ready(c) if c.package == package));
+        let api = match chunk.env.raw_get::<Value>("api") {
+            Ok(Value::Table(t)) => Some(t),
+            _ => chunk.module.as_ref().and_then(|m| match m.raw_get::<Value>("api") {
+                Ok(Value::Table(t)) => Some(t),
+                _ => None,
+            }),
+        };
+        match api {
+            Some(t) => self.host.apis.borrow_mut().insert(package.to_string(), t),
+            None => self.host.apis.borrow_mut().remove(package),
+        };
         Ok(Rc::new(chunk))
     }
 
     /// Forget a package env (mod unloaded): entity scripts of the package recompile on next use.
     pub fn reset_package(&mut self, package: &str) {
         self.pkg_envs.remove(package);
+        self.host.apis.borrow_mut().remove(package);
         self.chunks.retain(|_, slot| !matches!(slot, Slot::Ready(c) if c.package == package));
     }
 
