@@ -1,0 +1,366 @@
+# ADR 0009: Core entities: bodies, machines, joints, effects, tools, power
+
+Status: accepted for building (2026-12-09), after a review by four critics against the code
+(§11 lists what the review changed). Built in the stages of §9; each stage turns its section
+into `docs/systems/<name>.md` and this record stays as the reasoning.
+
+The premise of the game is that everything a player touches is **physical and tactile**: a
+thing has weight, a surface and a sound, a connection can be overloaded, a tool works on what
+its tip touches and uses something up, electricity comes down a cable somebody plugged in.
+The workshop so far has parts, pins, screws and welds as a hard-coded Rust table with no
+material, no sound, no load on a joint, no grouping and no electricity. This record defines
+the building blocks that the rest of the game (and multiplayer after it) is made of.
+
+Five use cases drive it and are the acceptance test of the design (§8): a battery with a
+socket, an electric motor that needs a source, a welding torch that melts iron rods into
+welds, a screwdriver that uses up screws or nuts and bolts, a generic button.
+
+## 1. Principles
+
+1. **Data over code.** A new part, battery, tool, material or effect is a file in a package:
+   a prefab under `prefabs/kinds/` or an entry in `tables/materials.json`, `tables/effects.json`,
+   `tables/tools.json`. Rust owns mechanisms (a circuit solver, a stress monitor, tool verbs);
+   data picks and parameterises them.
+2. **Composition by components, addressed by NAME.** A thing is what its components say:
+   `body.Body` + `power.Source` is a battery, `body.Body` + `tool.Tool` is a tool. No kind
+   enum decides behaviour.
+3. **One API for players, scripts and agents, in both directions.** Whatever a hand or a tool
+   does goes through a method a script or an agent can call, and every operation the brief
+   gives a player (move, turn, shift, copy, delete a machine; make every kind of joint) has a
+   hand or editor action, not only a method.
+4. **Simulation state is components and resources; presentation is derived.** Particles and
+   voices are never state.
+5. **Events are born inside a tick.** A method called between ticks (control plane, stasis)
+   only writes state; a tick system turns that state into the signal or the burst. Queued
+   events are not in snapshots, so this is what keeps "save, step" equal to "restore, step".
+   Each such method has a test: call, snapshot, step, hash; restore, step, same hash.
+6. **Signals are the nervous system.** Systems tell scripts what happened (`joint_broke`,
+   `pressed`, `power_on`) through `core::Signal`. What every body does every tick (impacts)
+   travels as a typed tick-local event and becomes a Signal only for those who ask.
+7. **One connectivity rule.** "What is joined to this" is answered by one function,
+   `build::connected_set(root, rule)` (§3), for layer moves, stasis drags and machines alike.
+8. **Input is hostile.** Component fields are validated when deserialized (finite; positive
+   where a division follows), a missing material, tool or effect name is ordinary input, every
+   system skips dead entity references, and nothing non-finite is ever stored.
+9. **The engine gets primitives, the game gets meaning.** gv_physics learns to report joint
+   loads and impacts; gv_render to draw sprites; gv_audio to play at a point and keep a loop;
+   gv_script to relay a signal; gv_assets to capture a list of entities. Materials, machines,
+   stress, effects, tools and power are game plugins in `apps/gravivarg`.
+
+## 2. Body and material (`body` plugin)
+
+A **body** is any simulated entity: `core.Transform2D` + `physics.RigidBody` +
+`physics.Collider` + `body.Body`. The bench is a body; a gear is a body that is also a
+`build.Part`. A collider without `body.Body` counts as the default material.
+
+`body.Body { material, volume?, friction?, restitution?, look? }`
+- `material`: a name in the materials table (unknown: the default material, and
+  `body.info` says so). With `volume` (m³) the mass is density × volume and the inertia keeps
+  the authored ratio to the mass; the centre of mass is never touched. Without `volume` the
+  authored `physics.MassProps` stand.
+- The optional fields override the material for this one body. An empty `look` leaves
+  `render.Visual.material` alone (cooked parts keep the materials baked into their mesh).
+- `body::apply(app, entity)` is the one writer of `physics.Collider.friction`,
+  `.restitution`, `physics.MassProps` mass and inertia, and `Visual.material` for an entity
+  with a Body. It is a function, called by `build::spawn`, `body.set`,
+  `body.define_material` and the editor's settle, so it also works in stasis where no tick
+  runs; a Tick-185 system calls it for bodies whose components were written raw.
+
+Resource `body.Materials { default, materials: BTreeMap<name, Material> }`: serialized state,
+so a save carries the materials it was made with.
+`Material { density (kg/m³), friction, restitution, look, effects: {event: effect name}
+(impact, scrape, destroy), tags: set of names (metal, weldable, conductive, …), props:
+{name: number} }`. The layout is fixed now; the three open maps are where later features put
+what they need, so a new property does not refuse old saves. Built-in table: steel, iron,
+aluminium, brass, copper, pom, rubber, wood, glass, read from `tables/materials.json` of the
+mounted packages in package order; a loaded save's table wins. `body.define_material` and
+`world.set_resource` are the writers; both are checked (density > 0, friction ≥ 0,
+0 ≤ restitution ≤ 1, all finite).
+
+**Stage 1 changes no behaviour.** Every catalog kind states `volume` so that its mass is
+today's (gears POM 1410, rods steel 7850) and a `friction` override equal to today's number
+(wood is 0.8, 0.6 and 0.7 today, depending on the part); every built-in restitution is 0. A
+test pins mass, inertia, centre and friction of every kind to numbers captured before the
+change. Bounce comes later, as its own commit checked against the stability table.
+
+API (`body.*`): `materials`, `define_material`, `info {entity}`, `set {entity, material?,
+overrides}`, `copy {entity, at?, layer?}` (a loose copy of one body), `destroy {entity,
+effect?}`. Destroy marks the body; the tick plays its material's `destroy` effect, sends
+`destroyed` to it and its machine, and removes it through `build::delete` after the scripts
+of that tick ran. `build.delete` stays the silent removal for editing.
+
+## 3. Connectors, joints and stress (`joint` plugin, on top of `physics.Joint`)
+
+**One vocabulary.** A connector is the entity a player addresses; its kind is one of
+`weld`, `screw`, `bolt` (fixed joints), `hinge` (a part on a pin: today's axle), `slide`
+(prismatic; with a position motor it is a sprung slide), `spring` (a new physics kind: a
+spring between two points, `{anchor_a, anchor_b, rest_length, stiffness, damping}`), `rope`,
+`dock` (§7) and `link` (rope segments, internal). A fastener is the joint entity itself with
+`build.Fastener {kind}`; a hinge is a pin (`build.Anchor`) whose lock joint comes and goes; a
+rope is a `build.Cable`. `tidy`, `delete`, `connectors()` and the connector limit cover every
+kind. `joint.make {kind, a, b, at, strength?, …}` is the one maker; `build.fix`, `build.axle`
+and `build.rope` stay as its short forms.
+
+**One connectivity rule**, `build::connected_set(root, rule)`:
+
+| Rule | Follows | Used by |
+|---|---|---|
+| `fastened` | welds, screws, bolts, links, slides, springs, docks | (inside the others) |
+| `carried` | fastened, plus the pins a member hosts and the parts on those pins | the hand's hop |
+| `bound` | fastened and hinges, both ways; not ropes, wires or docks | machines (§5) |
+| `tied` | bound, plus ropes, docks and gripping hands | stasis drags |
+
+Holding a chassis and hopping takes its wheels along (refused today); holding a wheel and
+hopping pulls it off its axle (as today).
+
+**Load.** gv_physics reports, for every joint, the wrench it applied in the last tick: force
+(N) and torque (N·m) about the joint's anchor, averaged over the tick's substeps, kept in the
+physics state. rapier's stored joint impulses cannot give this (they are orthogonalised and
+ordered differently on its two solver paths), so rapier 0.36.1 is vendored with one patch:
+both write-back paths add up `impulse × jacobian` of every row into a new serialized field,
+and gv shifts the torque to the anchor. The gate is analytic: a beam welded to the bench
+reports F = m·g and τ = m·g·L/2, also with 64 welds awake, natively and in wasm. A joint
+with a sleeping body keeps its last value.
+
+`joint.Stress { break_force?, break_torque?, yield_torque?, bend_rate, max_bend, hold, effect?;
+  state: load {force, torque}, peak, over, bent }` sits on the **connector** entity (the
+fastener, the pin), so it survives a lock that is remade.
+- System `joint.stress` (Tick 530): copies the load; when it stays over a limit for `hold`
+  ticks (default 2; a sleeping joint does not count) the connector **breaks**: a fastener is
+  removed, a hinge frees its part and keeps the pin, `joint_broke {joint, kind, pos, a, b,
+  force, torque}` goes to both bodies and the effect plays there. The parts come apart in
+  the next tick, and collide with each other again.
+- A hinge counts `break_force` only: a parked motor holds whatever torque it is given (#56),
+  and a test keeps it so. Ropes do not break in the first version (their tension is readable).
+- A weld with `yield_torque` **bends** (after breaking works): while the tick's torque is
+  over it, the rest angle moves the way the load pushes, in capped steps; `joint_bent` is
+  sent when it starts, and past `max_bend` it breaks. A weld sags before it snaps.
+- A connector made without a `strength` has no Stress and never breaks, so today's scenes
+  behave as before. Tools give the strength of what they used up (§6).
+- `joint.break {joint}` sets `over = hold`; the next tick breaks it (principle 5).
+
+API (`joint.*`): `make`, `info {joint}` (the connector or the raw joint: kind, bodies, load,
+peak, limits, bent), `set {joint, strength | limits}`, `break {joint}`.
+
+## 4. Effect (`effect` plugin; sprites in gv_render/gv_gfx, loops in gv_audio)
+
+An **effect** is a named recipe: a sound and any number of particle bursts.
+`EffectDef { sound?: {ref, volume, pitch, jitter}, particles: [ {count, life, speed, spread,
+gravity, drag, size: [from, to], color: [from, to], blend: add|alpha, shape: spark|puff|dot,
+stretch} ] }`; an effect's strength scales its volume and its particle count. Recipes are a
+**runtime table** read from `tables/effects.json` through the package override stack: they
+are presentation, not in the state hash, and an unknown name plays nothing.
+
+- **One-shots.** Simulation code calls `effect::emit(app, name, pos, layer, strength, dir)`
+  inside a tick, which queues a tick-local `effect.Burst` event. `effect.emit` from outside a
+  tick goes straight to the presentation pool and returns a constant.
+- **Continuous.** `effect.Stream { effect, on, rate, pitch, offset, drive?: {component,
+  pointer, scale} }` is a component (state): a torch's arc, a motor's hum whose pitch
+  follows its speed through `drive`.
+- **Presentation** (runtime, never hashed). A PostTick system turns the tick's bursts and
+  streams (rate × dt, seeded from tick and entity) into particle bursts; a particle is drawn
+  in closed form from its burst and its age, so the Frame stage only draws (camera-facing
+  unlit sprites, a new instanced pipeline, additive for sparks, alpha for smoke) and
+  reconciles voices. Sounds are started for the last tick or two only, merged and capped;
+  loops are keyed by (entity, effect, sound) and fade while paused. A restore clears the
+  pool and stops the loops. With `--audio=off` or no GPU, bursts are counted and dropped.
+- **Wiring.** gv_physics publishes `physics.Impact` (a typed tick-local event, one per pair
+  whose contact force first rises over the lower of the two colliders' thresholds: colliders,
+  point, normal, force, impulse; sorted by entity pair). `effect.collect` turns each into the
+  two materials' `impact` effects. The `impact` *Signal* goes only to colliders that ask.
+  Joint breaks, tool work, destruction and switches call `emit`.
+- `audio.Emitter` stays the engine's signal-to-sound primitive; the workshop's collision
+  sounds come from materials only.
+
+## 5. Machine (`machine` plugin)
+
+A **machine** is the set of bodies bound together by joints: the unit a player moves, turns,
+shifts, copies, deletes and scripts. Welding three rods makes one; nobody has to group them.
+Every `machine.*` method takes any entity and acts on its `bound` set (§3).
+
+A machine gets a **root** when it needs to hold something: a script, a pivot, a name, a kind.
+`machine.Machine { kind?, name?, pivot: {body, local}, listen: [signal names] }` on the root
+entity, whose `core.Transform2D` follows the pivot (Tick 540). `machine.Member { machine }`
+on its bodies and on its script entities. Pins, joints and sockets belong to the machine of
+their body (derived).
+
+**Membership follows connectivity** (`machine::track`, called by `build::tidy` and at Tick
+532; a derived member index is rebuilt after a restore):
+- a loose body bound to a member joins that member's machine (the nearest member decides;
+  ties go to the lower root);
+- a member no longer bound to the pivot body leaves: when a weld breaks, the half without
+  the pivot is loose again;
+- two rooted machines joined together both keep their members and scripts (a battery welded
+  into a car is still a battery); whole-machine operations act on the bound set, so they
+  take both;
+- the pivot body gone: the pivot moves to the lowest remaining body, keeping its world
+  point; no bodies left: the root and its scripts go.
+The root hears `member_added {member}` and `member_removed {member, why}`.
+
+**Scripts.** A behaviour is a script entity of the root (`machine.script {entity, src,
+vars}`): any number per machine, each with its own `vars`, `enabled` and error. gv_script
+gets a relay hook that `dispatch()` asks for extra receivers; the machine plugin answers with
+the script entities of the target's machine, so they hear what happens to any member, with
+`member` added to the data, in every cascade round. `listen` names the signals that cost
+something to make (`impact`, contacts): naming one turns it on for the members. A script
+finds its machine with `gv.get(self.entity, "machine.Member").machine` and its parts by role
+with `machine.members {entity, name?, with?}` (names scoped to the machine), never by ids
+kept in `vars`: a copy does not remap those. A copy starts its scripts afresh with the same
+`vars`.
+
+**Kinds are prefabs.** Every prefab under `prefabs/kinds/` of a mounted package is a catalog
+kind, one body or a whole machine (`build.catalog`, the parts panel, `build.spawn {kind}`).
+The catalog becomes a registry filled at mount (the set of kinds is fixed until the next
+mount); a kind's room is its colliders' boxes per relative layer, checked before anything is
+spawned; its bodies and connectors count against the limits; every body is a `build.Part`.
+
+**As a whole** (`machine.*`): `info`, `list`, `members`, `bounds` (union of the bodies'
+tight boxes), `move {to | by, rot | turn}` (rigid, about the pivot, world pins that hold a
+member included; in a running simulation velocities turn with it; refused while a hand
+holds a member), `pivot {body, local | at}`, `shift {delta}` (all layers at once or
+nothing), `copy {at | by, layer?}` (gv_assets captures the entity list as a prefab value and
+spawns it; references to anything outside are dropped; world pins and layers are fixed up),
+`delete`, `save {name}` (writes a prefab kind: host only), `script`, `name`. A script
+controls its machine's children with `body.destroy`, `body.copy` and `build.spawn`.
+
+**By hand.** In the editor a second click on a selected part selects its machine; drag,
+turn (about the pivot), layer, duplicate and delete then act on the machine. In play the
+hop takes what the held part carries.
+
+## 6. Tool (`tool` plugin)
+
+A **tool** is a body a hand holds that does work at its tip while the player holds `work`.
+`tool.Tool { def, loaded: {kind: count}, progress, target?, working, note }`; resource
+`tool.Kit { tools: BTreeMap<name, ToolDef> }` (state, from `tables/tools.json`).
+`ToolDef { tip, reach, grip: {at, angle}, holds: {kind: capacity}, verbs: [Verb] }`; a grab
+snaps the tool to its grip, so the tip is where the player expects. Each tick of work the
+first verb that applies runs (its refusal is the tool's `note`). Verbs are stored as
+self-describing JSON checked on write, so a new verb does not refuse old saves.
+
+| Verb | Does |
+|---|---|
+| `load {kinds}` | takes a consumable body at the tip into the tool |
+| `join {targets: touching \| stacked, uses: {kind: n}, makes: {kind, strength}, ticks, needs?: tag, effect?}` | uses up loaded consumables to join the two bodies at the tip: side by side on one layer, or stacked on adjacent layers |
+| `unjoin {kinds, ticks, returns: loaded \| nothing}` | takes out (or cuts) the connector at the tip |
+| `spawn {kind}` / `destroy {kinds}` | makes or removes a body at the tip |
+| `signal {name}` | hands the work to the tool's own script: `tool_work {tip, layer, targets, loaded, holder}`, `tool_done` |
+
+- The **torch** is an electrode holder: `load` clamps a `weld_rod` (shown on the tool),
+  `join {touching, uses: {weld_rod: 1}, makes: weld, needs: weldable}` burns it into a weld
+  while the arc effect runs. One hand is enough.
+- The **screwdriver**: `load` screws, bolts and nuts; `join {stacked}` with a screw, or with
+  a bolt and a nut (stronger); `unjoin` puts them back in the tool.
+- A glue gun, a rivet gun or a bolt cutter is a row of the table. Moving things is the
+  hand's job; a tool that moves is `signal` and Lua.
+- **Input.** `use` stays on the press of F; `work` is a held control on the same key. A hand
+  holding a tool ignores `use`, any other hand ignores `work`. Tool bodies and loaded
+  consumables are not buildable (nothing is welded onto a torch).
+- Agents drive a tool with `tool.use {tool, on}` (queued like hand input) or skip it with
+  `joint.make`.
+- The instant `welder` item and the self-applying `screw` go in the stage that lands these.
+  The editor's Select / Axle / Motor / Fix / Rope are renamed **modes** there, so "tool"
+  means one thing.
+
+## 7. Docks, senses and power (`dock`, `sense`, `power` plugins)
+
+**Dock.** `dock.Socket { host, local, dir, accepts: tag, reach, strength, on, plug? }` is a
+socket on a body's edge (its own entity, drawn); `dock.Plug { tag, socket?, armed }` sits on
+a small body. An armed plug brought within `reach` (4 mm) of a free socket that accepts its
+tag, on its layer, docks: a `dock` connector with a Stress of `strength` newtons, so **pull
+it and it comes out**. Later the same pair takes bodies by material tag (an electromagnet).
+
+**Sense.** `sense.Watch { source: {component, pointer} | {joint: position | speed | force |
+torque}, op, value, hold, signal: [rise, fall], sets?: {component, pointer}; state }` watches
+one value (Tick 207) and, when it crosses, sends a named signal and can write the result
+into a field of its entity. A button, a pressure plate, a fuse and a battery-low lamp are
+watches, not code.
+
+**Power.** Two-pole cables: a wire carries both poles, so a **net** is everything plugged
+together, and everything on a net is in parallel.
+- `power.Port { node }` on a socket that accepts `power`; a **wire** is a prefab kind: two
+  plugs and a cable between them (`power.Wire {a, b}`, a rope).
+- `power.Source { voltage, resistance, capacity, charge, node; volts, current }` (a battery:
+  EMF falls as it drains), `power.Load { resistance, rated, node; volts, current }`,
+  `power.Motor { k, resistance, rated, throttle, idle: hold | free, node; volts, current }`
+  on a motor pin, `power.Switch { a, b, closed; current }` joining two nodes of a device.
+- System `power.solve` (Tick 210): nets by union-find over docked wires and closed switches,
+  in entity order; per net the bus voltage by Millman's theorem over sources and loads
+  (back-EMF `k·ω` for motors); currents; batteries drain, or charge: a motor turned by hand
+  is a generator, and a net without a battery still solves. Nets without conductance are
+  skipped and resistances floored.
+- **One motor.** `power.Motor` is the electrical side of a motor pin. On such a pin
+  `power.solve` is the only writer of the pin's drive: speed `throttle × V/k`, a new
+  per-pin gain `k²/R` (torque falls linearly to zero at the no-load speed), rewritten only
+  when the speed moved by more than a slop so a stalled motor can sleep. Unpowered it holds
+  (`idle: hold`, today's parked lock, the default: a winch keeps its load) or has no motor
+  at all (`idle: free`, a generator). `build.motor`, the Motors mode and the hand's `use`
+  set `throttle` there. The self-powered `motor` item is the same pin without `power.Motor`.
+- `power_on` / `power_off` go to a device when its volts cross 10 % of `rated`; a watched
+  switch sends `pressed` / `released` whether or not anything is wired to it. `use` flips a
+  switch that has no watch (a rocker) and picks a switch before a motor pin; a button with
+  a cap has to be pushed. `power.set {switch, closed}` writes the state; the tick sends the
+  signal.
+- Not modelled: series circuits (two batteries for twice the voltage), wire resistance,
+  short circuits. A net is one bus.
+
+## 8. The use cases, composed
+
+| Use case | Is |
+|---|---|
+| battery | prefab kind: a body, `power.Source` (9 V, drains), one power socket |
+| electric motor | prefab kind: a housing, a motor pin on it with `power.Motor`, one power socket; plugged in it runs at a speed set by the battery's voltage and slows under load, unplugged it holds |
+| welding torch | prefab kind: a body with `tool.Tool {def: torch}` and an `effect.Stream` for its arc; consumable `weld_rod`; the weld it leaves has a `joint.Stress`: it sags, then snaps |
+| screwdriver | prefab kind: a body with `tool.Tool {def: screwdriver}`; consumables `screw`, `bolt`, `nut` |
+| button | prefab kind: a housing, a cap on a sprung slide, `power.Switch`, a `sense.Watch` on the slide that closes it and sends `pressed`, two power sockets; pushed by a solid hand, a marble or a lever |
+
+None of them is a line of Rust of its own.
+
+## 9. Stages (each: tests natively and in wasm, docs, `cargo xtask check`, a commit)
+
+0. Engine primitives. gv_physics on vendored rapier: joint load (the beam test), `Impact`
+   event and the `impact` signal on request, `spring` joint, tight boxes of compound bodies
+   and a box from a collider spec without a live body, one state-format bump (5).
+1. Catalog registry and prefab kinds; the `body` plugin and the materials table, changing no
+   behaviour; the plain bodies of the Rust catalog moved to prefabs.
+2. Effects, sound: play-at-a-point and new synth kinds (gv_audio), the `effect` plugin and
+   its table, impact and destroy sounds from materials.
+3. Effects, sight: the sprite pipeline (gv_render, gv_gfx), particles, streams and loops.
+4. `joint`: the connector vocabulary and `connected_set`, `joint.make`, stress and breaking;
+   then bending.
+5. `machine`: gv_assets capture of an entity list, the gv_script relay; tracking, roots,
+   scripts, move / shift / copy / delete / save; the editor's machine selection and the hop.
+6. `dock`, `sense`, `power`: sockets and plugs, watches, the solver, one motor; battery,
+   electric motor, button, lamp, wire.
+7. `tool`: the kit, verbs, torch + rods, screwdriver + screws, bolts, nuts; the hand's
+   `work`; the old welder and screw items go; editor modes.
+8. Inspector read-outs, an agent session through gv-mcp over the five use cases, the system
+   docs.
+
+## 10. Costs accepted
+
+- Saves and snapshots made before this do not load (new components on every part, a new
+  joint kind, physics state format 5). Every workshop golden hash changes, each time on
+  purpose and said so in the commit.
+- rapier is vendored (`third_party/rapier2d`, one patch, recorded like sokol's).
+- The hop changes for a held host: its pins and what sits on them come along.
+- Left for later, with the seam in place: bounce (restitution above 0), ropes that part,
+  sockets that take bodies (magnets), a linear `power.Motor` (solenoid), a moving collider
+  surface (conveyor belt), latching switches, series circuits, particle effects that scale
+  anything but count and volume.
+
+## 11. What the review changed
+
+Four critics read the first draft against the code (engine, state, workshop fit, the brief).
+- Joint load cannot be read from rapier's stored impulses: vendored patch and an analytic
+  gate (§3). Impacts are a typed event, signals only on request (§4).
+- Events only inside ticks (principle 5); signal relay as a gv_script hook instead of one
+  forwarding pass (§5); effect recipes out of the state (§4); validation rules (principle 8).
+- A machine is the bound set, not a hand-kept list; roots only hold scripts, pivot and name
+  (§5). One connectivity function replaces three grouping rules (§3).
+- Stress lives on the connector, hinges break by force only, unbreakable unless given a
+  strength (§3). `body::apply` is a function so it works in stasis, and stage 1 changes no
+  behaviour (§2).
+- One motor: `power.Motor` drives the existing pin, and holds when unpowered (§7).
+- Tool verbs merged into `join` / `unjoin`; the torch loads its rods; `work` and `use`
+  routed by what the hand holds (§6). Docks and watches as generic mechanisms (§7).
+- Kinds and tables are files, so a modder's copper rod needs no Rust (§1, §5).
