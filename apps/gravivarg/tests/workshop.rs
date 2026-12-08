@@ -35,17 +35,14 @@ fn engine(scene: Option<&str>) -> Engine {
     e
 }
 
-/// The workshop scene's `physics.Settings` (packages/core/scenes/workshop.scene.json), for the
-/// empty worlds below.
+/// The workshop scene's `physics.Settings`, read from packages/core/scenes/workshop.scene.json,
+/// for the empty worlds below.
 fn shop_physics() -> Value {
-    json!({
-        "length_unit": 0.05,
-        "substeps": 8,
-        "num_solver_iterations": 1,
-        "num_internal_pgs_iterations": 4,
-        "num_internal_stabilization_iterations": 8,
-        "contact_frequency": 480.0,
-    })
+    let path = format!("{}/core/scenes/workshop.scene.json", packages());
+    let scene: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))).unwrap();
+    let s = scene["resources"]["physics.Settings"].clone();
+    assert!(s.is_object(), "{path} has no physics.Settings");
+    s
 }
 
 /// Empty world without gravity: parts stay where they are put.
@@ -332,7 +329,8 @@ fn grab_carry_pull_and_throw() {
     assert!(g[1] > rest[1] + 0.09, "lifted: {g:?}");
     // Weight: the gear hangs the hand a little below the cursor; the bare hand does not sag.
     let sag_gear = 0.15 - h[1];
-    assert!(sag_gear > 0.0004 && sag_gear < 0.003, "sag under a 55 g gear: {sag_gear}");
+    let gear_mass = f(&body(app, gear)["mass"]);
+    assert!(sag_gear > 0.0004 && sag_gear < 0.003, "sag under a {gear_mass} kg gear: {sag_gear}");
     // Pull: it follows sideways, rigidly held.
     let offset = [g[0] - h[0], g[1] - h[1]];
     go(app, 1, [-0.1, 0.15], 90);
@@ -349,13 +347,23 @@ fn grab_carry_pull_and_throw() {
     let x0 = pos(app, gear)[0];
     step(app, 20);
     assert!(pos(app, gear)[0] > x0 + 0.1, "it keeps flying: {x0} -> {:?}", pos(app, gear));
-    // A light rod sags far less than the gear did.
+    // The sag goes with the weight: a light gear sags a third as much as the gear_20 did, and the
+    // steel rod (as heavy as the plastic gear_20) as much.
     step(app, 120);
     ghost_to_layer(app, 1, 0);
-    pick(app, 1, rod);
-    go(app, 1, [0.15, 0.15], 90);
-    let sag_rod = 0.15 - hand_pos(app, 1)[1];
-    assert!(sag_rod < sag_gear / 3.0, "rod {sag_rod} vs gear {sag_gear}");
+    let small = spawn(app, "gear_12", [-0.1, 0.015], 0);
+    step(app, 60);
+    for (part, home) in [(small, [-0.1, 0.15]), (rod, [0.15, 0.15])] {
+        pick(app, 1, part);
+        go(app, 1, home, 90);
+        let sag = 0.15 - hand_pos(app, 1)[1];
+        let expect = sag_gear * f(&body(app, part)["mass"]) / gear_mass;
+        assert!((sag - expect).abs() < 0.15 * sag_gear, "{part}: sag {sag} where its weight says {expect} (gear_20: {sag_gear})");
+        if part == small {
+            call(app, "hand.grab", json!({"on": false}));
+            step(app, 60);
+        }
+    }
     // Releasing the materialize button lets go as well.
     call(app, "hand.materialize", json!({"on": false}));
     step(app, 1);
@@ -407,6 +415,7 @@ fn parts_touch_only_within_their_layer() {
     let app = &mut e.app;
     let low = spawn(app, "gear_32", [0.0, 0.035], 0);
     step(app, 30);
+    let rest = pos(app, low)[1];
     // Dropped over it on the next layer: falls straight through to the floor (on every layer).
     let through = spawn(app, "gear_12", [0.0, 0.2], 1);
     step(app, 60);
@@ -416,12 +425,14 @@ fn parts_touch_only_within_their_layer() {
     // Dropped over it on its own layer: lands on it.
     let onto = spawn(app, "gear_12", [0.003, 0.2], 0);
     step(app, 240);
-    assert!(pos(app, onto)[1] > 0.03 || pos(app, onto)[0].abs() > 0.03, "kept out of the big gear: {:?}", pos(app, onto));
-    assert!(dist(pos(app, low), [0.0, 0.035]) < 0.03, "the big gear stayed near its place");
+    assert!(dist(pos(app, onto), pos(app, low)) > 0.04, "kept out of the big gear: {:?} / {:?}", pos(app, onto), pos(app, low));
+    // The hit may roll the big (plastic, 26 g) gear along the floor, but not into it.
+    assert!((pos(app, low)[1] - rest).abs() < 0.001, "the big gear stays on the floor: {:?}, rested at {rest}", pos(app, low));
+    assert_eq!(stuck(app).0, 0);
     // No room on the layer: build.spawn says what is in the way.
     let at = pos(app, low);
     let err = app.call("build.spawn", json!({"kind": "gear_12", "pos": at, "layer": 0})).unwrap_err();
-    assert_eq!(err.data["blocked_by"], json!([low]), "{err}");
+    assert!(err.data["blocked_by"].as_array().unwrap().contains(&json!(low)), "{err}");
     assert!(app.call("build.spawn", json!({"kind": "gear_12", "pos": at, "layer": 2})).is_ok(), "the layer in front is free");
     let err = app.call("build.spawn", json!({"kind": "geer_12", "pos": at})).unwrap_err();
     assert!(err.data["similar"].as_array().unwrap().iter().any(|s| s == "gear_12"), "{err}");
@@ -730,6 +741,88 @@ fn the_welder_joins_two_parts_on_its_own_layer() {
     assert_eq!((layer(app, a), layer(app, b)), (Some(1), Some(1)));
 }
 
+/// Every refusal of a tool says what to do about it and names what it found: the connector
+/// limit and a doubled screw used to come with the general hint on where to hold each tool
+/// (`pins_screws_and_welds_are_limited` checks those two).
+#[test]
+fn a_refused_tool_says_what_to_do() {
+    let mut e = floor();
+    let app = &mut e.app;
+    let refused = |app: &mut App, item: Entity| {
+        let err = app.call("build.use", json!({"item": item})).unwrap_err();
+        assert!(app.world.is_alive(item), "a refused item stays: {err}");
+        let hint = err.data["hint"].as_str().unwrap_or_else(|| panic!("no hint: {err}")).to_string();
+        (err, hint)
+    };
+    // A second pin on the spot of one.
+    let peg = world_pin(app, "anchor", [0.1, 0.2], 3);
+    let item = spawn(app, "anchor", [0.103, 0.2], 3);
+    let (err, hint) = refused(app, item);
+    assert!(err.message.contains("already a pin here") && err.data["pin"] == json!(peg), "{err}");
+    assert!(hint.contains("7 mm or more from the pin"), "{err}");
+    // A screw with nothing under it.
+    let screw = spawn(app, "screw", [0.2, 0.2], 3);
+    let (err, hint) = refused(app, screw);
+    assert!(err.message.contains("needs two bodies") && hint.contains("two stacked bodies"), "{err}");
+    // Two rods welded twice.
+    spawn(app, "rod_5", [-0.031, 0.006], 0);
+    spawn(app, "rod_5", [0.031, 0.006], 0);
+    let welder = spawn(app, "welder", [0.0, 0.0045], 0);
+    step(app, 30);
+    let weld = ent(&call(app, "build.use", json!({"item": welder}))["entity"]);
+    let (err, hint) = refused(app, welder);
+    assert!(err.message.contains("already welded") && err.data["weld"] == json!(weld), "{err}");
+    assert!(hint.contains("another pair"), "{err}");
+    // A welder with nothing in reach.
+    let lone = spawn(app, "welder", [0.2, 0.25], 5);
+    let (err, hint) = refused(app, lone);
+    assert!(err.message.contains("two bodies within reach") && hint.contains("touching both"), "{err}");
+}
+
+/// What `build.spawn` keeps clear for a new part covers its whole collider. The welder is a
+/// square whose corners reach 5.7 mm and its room was a circle of 4 mm: an unforced spawn put it
+/// 1.5 mm into a motor item beside it.
+#[test]
+fn the_room_a_spawn_keeps_clear_covers_the_collider() {
+    let mut e = space();
+    let app = &mut e.app;
+    spawn(app, "motor", [0.0, 0.1], 4);
+    let err = app.call("build.spawn", json!({"kind": "welder", "pos": [0.0072, 0.1072], "layer": 4})).unwrap_err();
+    assert!(err.message.contains("no room"), "{err}");
+    assert_eq!(stuck(app).0, 0);
+    // Every kind, straight and turned: each point of its collider is in the room checked.
+    let at = [0.3f32, 0.2f32];
+    for k in gravivarg::build::CATALOG.iter().filter(|k| k.name != "rope") {
+        for rot in [0.0f32, 0.7] {
+            let before = app.snapshot().unwrap();
+            let part = ent(&call(app, "build.spawn", json!({"kind": k.name, "pos": at, "rot": rot, "layer": 6}))["entity"]);
+            let (r, grid) = (k.radius + 0.002, 0.0015f32);
+            let n = (2.0 * r / grid).ceil() as i32;
+            let mut inside = 0;
+            for i in 0..=n {
+                for j in 0..=n {
+                    let q = [at[0] - r + i as f32 * grid, at[1] - r + j as f32 * grid];
+                    let hits = call(app, "physics.query_point", json!({"point": q, "depth_layer": 6}));
+                    if !hits["hits"].as_array().unwrap().iter().any(|h| h["entity"] == json!(part)) {
+                        continue;
+                    }
+                    inside += 1;
+                    let covered = match k.boxed {
+                        Some(h) => {
+                            let l = gravivarg::build::rotate([q[0] - at[0], q[1] - at[1]], -rot);
+                            l[0].abs() <= h[0] + 1e-4 && l[1].abs() <= h[1] + 1e-4
+                        }
+                        None => gravivarg::build::footprint(k, at, rot).iter().any(|(c, rr)| dist(q, *c) <= rr + 1e-4),
+                    };
+                    assert!(covered, "{} turned {rot}: {q:?} is in its collider but not in the room a spawn checks", k.name);
+                }
+            }
+            assert!(inside > 0, "{}: the grid found its collider", k.name);
+            app.restore(&before).unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_rope_hangs_from_a_pin_and_holds_a_load() {
     let mut e = floor();
@@ -1030,11 +1123,11 @@ fn hands_and_grips_are_part_of_snapshots() {
 // physics or the hand change: edit a constant only when native and wasm fail with the same new
 // value.
 /// A motor, an anchor and two gears placed with the hand, then two seconds of running.
-const GOLDEN_GEAR_TRAIN_HASH: &str = "d41330c120a674d2";
+const GOLDEN_GEAR_TRAIN_HASH: &str = "2e270422cfd026fc";
 /// `duo_session`: two players carry, hop, turn, snap, spawn and leave.
-const GOLDEN_DUO_SESSION_HASH: &str = "c698d56113c75722";
+const GOLDEN_DUO_SESSION_HASH: &str = "12f41b6902ffa549";
 /// The workshop scene after five seconds, then a player carries the wheel to layer 1.
-const GOLDEN_WORKSHOP_HASH: &str = "61f77536ac9d92d6";
+const GOLDEN_WORKSHOP_HASH: &str = "ca7a9151f7147c38";
 
 #[test]
 fn golden_gear_train_built_by_hand_hash() {
@@ -1461,9 +1554,12 @@ fn the_workshop_has_an_edge() {
     let item = spawn(app, "anchor", [0.0, 0.3], 1);
     let pin_e = ent(&call(app, "build.use", json!({"item": item}))["entity"]);
     call(app, "physics.set_velocity", json!({"entity": rod, "linvel": [0.0, 20.0]}));
-    step(app, 25);
-    assert!(app.world.is_alive(rod) && pos(app, rod)[1] > 8.0, "on its way out (bodies move 20 m/s at most): {:?}", pos(app, rod));
-    step(app, 8);
+    step(app, 1);
+    let v = speed(app, rod);
+    assert!((v - gravivarg::build::MAX_PART_SPEED).abs() < 0.01, "a part goes MAX_PART_SPEED at most: {v} m/s");
+    step(app, 59);
+    assert!(app.world.is_alive(rod) && pos(app, rod)[1] > 8.0, "on its way out: {:?}", pos(app, rod));
+    step(app, 20);
     assert!(!app.world.is_alive(rod) && !app.world.is_alive(pin_e), "the rod left the workshop and is gone, with its pin");
     assert_eq!(parts(app, "rod_7"), Vec::<Entity>::new());
     assert_eq!(call(app, "build.state", json!({}))["anchors"], json!([]));
@@ -1606,8 +1702,117 @@ fn dropped_parts_land_on_the_kit_and_not_in_it() {
     }
 }
 
-/// A marble thrown down at 15 m/s (62 mm a physics step, ten times a rod's thickness) stops on
-/// the rod it hits.
+/// The workshop scene at `scale` with the kit settled, saved in snapshot slot "bench".
+fn bench_at_scale(scale: f32) -> Engine {
+    let mut e = engine(None);
+    call(&mut e.app, "build.workshop", json!({"scale": scale}));
+    step(&mut e.app, 1);
+    call(&mut e.app, "snapshot.save", json!({"slot": "bench"}));
+    e
+}
+
+/// A gear_32 dropped from 10 to 25 cm onto a rod_5 or rod_7 lying on the bench at scale 1 (real
+/// gravity: the hardest hit). It used to push the rod through the bench, and the rod fell out
+/// of the workshop and was removed (a 147 g steel gear on a 3.3 g aluminium rod). Now (a 26 g
+/// plastic gear, a 9.6 g steel rod) the rod is squeezed for three ticks at most and stays.
+#[test]
+fn a_gear_dropped_on_a_rod_leaves_it_on_the_bench() {
+    let mut e = bench_at_scale(1.0);
+    let app = &mut e.app;
+    let drops = [
+        ("rod_5", [0.008, 0.1439]),
+        ("rod_5", [0.004, 0.2]),
+        ("rod_5", [0.012, 0.2]),
+        ("rod_5", [0.0, 0.25]),
+        ("rod_7", [0.008, 0.2]),
+        ("rod_7", [0.012, 0.1]),
+    ];
+    for (kind, at) in drops {
+        call(app, "snapshot.load", json!({"slot": "bench"}));
+        let rod = spawn(app, kind, [0.0, 0.0061], 3);
+        step(app, 150);
+        let rest = pos(app, rod)[1];
+        spawn(app, "gear_32", at, 3);
+        let (worst, longest) = watch(app, 120);
+        step(app, 600);
+        assert!(app.world.is_alive(rod), "{kind} under a gear_32 from {at:?}: the rod was lost");
+        assert!(
+            (pos(app, rod)[1] - rest).abs() < 0.0005,
+            "{kind} under a gear_32 from {at:?}: the rod left the bench: {:?}",
+            pos(app, rod)
+        );
+        assert!(worst < 0.005 && longest <= 3, "{kind} under a gear_32 from {at:?}: {worst} m deep, {longest} ticks in a row");
+        assert_eq!(stuck(app).0, 0, "{kind} under a gear_32 from {at:?}");
+    }
+}
+
+/// A gear lying on a rod falls asleep, at the workshop's scale and at scale 1: a gear_20 used to
+/// rock on two teeth for ever (and the rod under it jittered), and so did a gear_32 at scale 1
+/// with contacts at 480 Hz.
+#[test]
+fn a_gear_on_a_rod_falls_asleep() {
+    for scale in [10.0, 1.0] {
+        let mut e = bench_at_scale(scale);
+        let app = &mut e.app;
+        for (gear, rest) in [("gear_20", 0.0318), ("gear_32", 0.0438)] {
+            for rod_kind in ["rod_5", "rod_7", "rod_11"] {
+                for x in [0.0, 0.004, 0.012] {
+                    call(app, "snapshot.load", json!({"slot": "bench"}));
+                    let rod = spawn(app, rod_kind, [0.0, 0.0061], 3);
+                    step(app, 150);
+                    let g = spawn(app, gear, [x, rest + 0.001], 3);
+                    step(app, 300);
+                    let (bg, br) = (body(app, g), body(app, rod));
+                    assert!(pos(app, g)[1] > 0.02, "scale {scale}: the {gear} stays on the {rod_kind}: {:?}", pos(app, g));
+                    assert!(
+                        bg["sleeping"] == true && br["sleeping"] == true,
+                        "scale {scale}: a {gear} {x} m off a {rod_kind}'s middle sleeps: gear {} {} / rod {}",
+                        bg["linvel"],
+                        bg["angvel"],
+                        br["linvel"]
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A gear thrown at its neighbour, or two thrown at each other, end up beside each other and not
+/// one inside the other: a gear_32 at 20 m/s used to end 9 mm inside the gear_20 beside it for
+/// good, and two at 11 m/s each did too. No part goes faster than `MAX_PART_SPEED`.
+#[test]
+fn a_gear_thrown_at_its_neighbour_does_not_end_inside_it() {
+    use gravivarg::build::MAX_PART_SPEED;
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 120);
+    call(app, "snapshot.save", json!({"slot": "kit"}));
+    let (big, small) = (parts(app, "gear_32")[0], parts(app, "gear_20")[0]);
+    assert_eq!((layer(app, big), layer(app, small)), (Some(0), Some(0)));
+    let throws: [([f32; 2], [f32; 2]); 6] = [
+        ([20.0, 0.0], [0.0, 0.0]),
+        ([40.0, 0.0], [0.0, 0.0]),
+        ([1000.0, 0.0], [0.0, 0.0]),
+        ([11.0, 0.0], [-11.0, 5.5]),
+        ([15.0, 0.0], [-15.0, 7.5]),
+        ([20.0, 0.0], [-20.0, 10.0]),
+    ];
+    for (vb, vs) in throws {
+        call(app, "snapshot.load", json!({"slot": "kit"}));
+        call(app, "physics.set_velocity", json!({"entity": big, "linvel": vb}));
+        call(app, "physics.set_velocity", json!({"entity": small, "linvel": vs}));
+        step(app, 1);
+        for g in [big, small] {
+            assert!(speed(app, g) <= MAX_PART_SPEED + 0.01, "{g} thrown at {vb:?} / {vs:?} goes {} m/s", speed(app, g));
+        }
+        step(app, 299);
+        let o = call(app, "physics.overlaps", json!({"min_depth": STUCK}));
+        assert_eq!(o["count"], 0, "thrown at {vb:?} / {vs:?}: {o}");
+    }
+}
+
+/// A marble thrown down at 15 m/s goes `MAX_PART_SPEED` (33 mm a physics step, five times a
+/// rod's thickness) and stops on the rod it hits.
 #[test]
 fn a_fast_marble_stops_on_a_rod() {
     let mut e = floor();
@@ -1717,7 +1922,7 @@ fn rover_run(app: &mut App) -> String {
 }
 
 /// The rover on the marble pile, after its trip there and back.
-const GOLDEN_ROVER_HASH: &str = "1982d5159e2d6c93";
+const GOLDEN_ROVER_HASH: &str = "d245b86606e5bfb3";
 
 /// A mechanism built by an agent drives over a pile of round marbles: it gets across and back,
 /// and no marble, wheel or rod is ever stuck in another.
@@ -1893,9 +2098,10 @@ fn a_heap_of_parts_settles() {
     assert_eq!((stuck(app).0, call(app, "physics.stats", json!({}))["awake"].clone()), (0, json!(0)), "the pile is at rest");
 }
 
-/// A wheel (30 g) resting on a rod (7.5 g) used to sit 1.4 mm inside it, deeper than a layer
-/// change tolerates: it could not be snapped away and back, nor handed to an identical rod on
-/// the next layer. It rests on the rod, and each of those snaps goes through.
+/// A wheel (30 g) resting on a rod_11 (aluminium and 7.5 g then, steel and 21.8 g now) used to
+/// sit 1.4 mm inside it, deeper than a layer change tolerates: it could not be snapped away and
+/// back, nor handed to an identical rod on the next layer. It rests on the rod, and each of those
+/// snaps goes through.
 #[test]
 fn a_heavy_part_rests_on_a_light_one() {
     let mut e = engine(None);
@@ -2228,6 +2434,169 @@ fn the_nearest_hole_goes_on_the_pin() {
         (json!([-0.02f32, 0.0]), json!([0.02f32, 0.0]))
     );
     assert_eq!(pos(app, rod), [0.0, 0.1]);
+    // The first pin pulls the rod 1 mm onto its hole; the second, 1 mm off its own hole too
+    // (the pins are exactly 40 mm apart), is then on its hole as well: both locks are closed,
+    // and they stay closed.
+    let (worst, longest) = watch(app, 120);
+    assert!(worst < STUCK && longest == 0, "{worst} m, {longest} ticks");
+    for p in [a, b] {
+        assert!(lock_gap(app, p) < 1e-4, "{p}: {} m from its hole", lock_gap(app, p));
+    }
+}
+
+/// How far a locked pin is from the hole it holds (world, m).
+fn lock_gap(app: &mut App, peg: Entity) -> f32 {
+    let p = pin(app, peg);
+    let part = ent(&p["lock"]["part"]);
+    let s = [f(&p["lock"]["socket"][0]), f(&p["lock"]["socket"][1])];
+    let (c, r) = (pos(app, part), rot(app, part));
+    let hole = [c[0] + s[0] * r.cos() - s[1] * r.sin(), c[1] + s[0] * r.sin() + s[1] * r.cos()];
+    dist(hole, [f(&p["pos"][0]), f(&p["pos"][1])])
+}
+
+/// A rod snapped onto two pins, the second a few millimetres off the hole the first one leaves
+/// over it: both locked, the two joints turned the rod about one pin and into the rod beside it
+/// (5 mm off: 7 mm deep, for good). The second pin now takes the rod only if it is on that hole
+/// or within `MESH_REACH` of it (then it moves onto the hole, and the snap lists it as nudged).
+#[test]
+fn a_second_pin_locks_only_on_its_hole() {
+    use gravivarg::build::MESH_REACH;
+    for (off, both) in [(0.005f32, false), (0.0029, false), (MESH_REACH + 0.0003, false), (0.0015, true), (0.0, true)] {
+        let mut e = space();
+        let app = &mut e.app;
+        let side = spawn(app, "rod_7", [-0.045, 0.005], 3);
+        let a = world_pin(app, "anchor", [0.0, 0.0156], 3);
+        let b = world_pin(app, "anchor", [0.01, 0.0156 + off], 3);
+        let rod = spawn(app, "rod_5", [0.0, 0.0156], 4);
+        assert_eq!(stuck(app).0, 0);
+        let moved = call(app, "build.snap", json!({"entity": rod, "delta": -1}));
+        let (worst, longest) = watch(app, 240);
+        assert!(worst < STUCK && longest == 0, "B {off} m off: {worst} m deep into the rod beside it ({side}), {longest} ticks: {moved}");
+        assert!(rot(app, rod).abs() < 1e-3, "B {off} m off: the rod turned {}", rot(app, rod));
+        if both {
+            assert_eq!(moved["locked"], json!([a, b]), "B {off} m off: {moved}");
+            assert_eq!(moved["nudged"], if off > 0.0 { json!([b]) } else { json!([]) }, "B {off} m off: {moved}");
+            assert!(lock_gap(app, b) < 1e-4, "B {off} m off: {} m from its hole", lock_gap(app, b));
+        } else {
+            assert_eq!(moved["locked"], json!([a]), "B {off} m off: {moved}");
+            assert_eq!(pin(app, b)["lock"], json!(null));
+            assert!(dist(pin_at(app, b), [0.01, 0.0156 + off]) < 1e-6, "B stays where it was put: {:?}", pin_at(app, b));
+        }
+        assert!(lock_gap(app, a) < 1e-4, "B {off} m off: A is {} m from its hole", lock_gap(app, a));
+    }
+    // Through a hand: held on layer 4 and snapped down (Z), the same.
+    let mut e = space();
+    let app = &mut e.app;
+    spawn(app, "rod_7", [-0.045, 0.005], 3);
+    let a = world_pin(app, "anchor", [0.0, 0.0156], 3);
+    let b = world_pin(app, "anchor", [0.01, 0.0185], 3);
+    let rod = spawn(app, "rod_5", [0.0, 0.04], 4);
+    ghost_to_layer(app, 1, 4);
+    pick(app, 1, rod);
+    carry(app, 1, rod, [0.0, 0.0156]);
+    call(app, "hand.snap", json!({"delta": -1}));
+    step(app, 1);
+    assert_eq!(note(app, 1), "snap: moved 1, locked 1, released 0");
+    assert_eq!((pin(app, a)["lock"]["part"].clone(), pin(app, b)["lock"].clone()), (json!(rod), json!(null)));
+    let (worst, longest) = watch(app, 120);
+    assert!(worst < STUCK && longest == 0, "held: {worst} m, {longest} ticks");
+}
+
+/// A second pin that fits no hole used to take the rod too: the two holes 20 mm apart on pins
+/// 12 mm apart, one lock left 8 mm open for good and the rod fixed instead of turning. A rod
+/// over two pins now locks on the nearest pair, and on a second pin only where its hole is; every
+/// lock it has is closed, and on one pin it turns.
+#[test]
+fn a_pin_that_fits_no_hole_does_not_take_the_rod() {
+    // (pin B's x, where the rod comes from, the pins that lock, B moved onto a hole).
+    // The re-check's case had B at 12 mm: seated on B, A is then exactly MESH_REACH off a hole.
+    let cases: [(f32, [f32; 2], &[usize], bool); 4] = [
+        (0.0125, [-0.0045, 0.1], &[1], false), // B's hole (3 mm) is nearer than A's (4.5 mm); A is then 2.5 mm off a hole
+        (0.014, [0.0, 0.105], &[0], false),    // seated on A; B is 4 mm off the next hole
+        (0.0085, [0.0, 0.1], &[0, 1], true),   // seated on A; B 1.5 mm off a hole gives to it
+        (0.0205, [-0.0045, 0.1], &[0, 1], true), // A first (4.5 mm against 5), B 0.5 mm off
+    ];
+    for (bx, from, want, gave) in cases {
+        let mut e = space();
+        let app = &mut e.app;
+        let pins = [world_pin(app, "anchor", [0.0, 0.1], 0), world_pin(app, "anchor", [bx, 0.1], 0)];
+        let rod = spawn(app, "rod_5", from, 1);
+        let moved = call(app, "build.snap", json!({"entity": rod, "delta": -1}));
+        let locked: Vec<Entity> = want.iter().map(|&i| pins[i]).collect();
+        assert_eq!(moved["locked"], json!(locked), "B at {bx}, rod from {from:?}: {moved}");
+        assert_eq!(moved["nudged"], if gave { json!([pins[1]]) } else { json!([]) }, "B at {bx}: {moved}");
+        // A rod seated on one pin is on it at once; one over two pins is pulled onto both.
+        step(app, 30);
+        for &p in &locked {
+            assert!(lock_gap(app, p) < 2e-4, "B at {bx}: {p} is {} m from its hole", lock_gap(app, p));
+        }
+        // Spun: on one pin the rod turns about it, its hole staying on the pin (2 rad/s about the
+        // centre is 0.7 rad/s about an end hole); on two it holds.
+        call(app, "physics.set_velocity", json!({"entity": rod, "angvel": 2.0}));
+        step(app, 30);
+        for &p in &locked {
+            assert!(lock_gap(app, p) < 5e-4, "B at {bx}, spun: {p} is {} m from its hole", lock_gap(app, p));
+        }
+        if locked.len() == 1 {
+            assert!(rot(app, rod).abs() > 0.25, "B at {bx}: the rod turns on its pin: {}", rot(app, rod));
+        } else {
+            assert!(rot(app, rod).abs() < 0.01, "B at {bx}: the rod is held by two pins: {}", rot(app, rod));
+        }
+    }
+}
+
+/// In the corners of the board one spot of the screen is up to 5 mm apart on two neighbouring
+/// layers. A gear lined up on screen over pin A of the layer below, with another free pin B
+/// 8 mm from A toward the middle of the board (3.2 mm from the gear in world x/y, against A's
+/// 4.75 mm), used to lock onto B. The pin it is lined up with on screen wins, through
+/// `build.snap` and through a hand and Z; a rod's end hole 5 mm off in a corner locks too.
+#[test]
+fn a_part_lined_up_on_screen_in_a_corner_locks_onto_that_pin() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 61);
+    call(app, "snapshot.save", json!({"slot": "start"}));
+    let ray = |app: &mut App, screen: [f32; 2]| {
+        call(app, "input.set_mouse", json!({"screen": screen}));
+        step(app, 2);
+        ghost_to_layer(app, 1, 6);
+        step(app, 2);
+        let below = cursor(app, 1);
+        ghost_to_layer(app, 1, 7);
+        step(app, 2);
+        (below, cursor(app, 1))
+    };
+    let (below, above) = ray(app, [0.94, 0.877]);
+    let apart = dist(below, above);
+    assert!(apart > 0.0047, "a bottom corner: the layers are {apart} m apart");
+    let toward = [(above[0] - below[0]) / apart, (above[1] - below[1]) / apart];
+    let a = world_pin(app, "anchor", below, 6);
+    let b = world_pin(app, "anchor", [below[0] + 0.008 * toward[0], below[1] + 0.008 * toward[1]], 6);
+    call(app, "snapshot.save", json!({"slot": "corner"}));
+    let gear = spawn(app, "gear_12", above, 7);
+    let moved = call(app, "build.snap", json!({"entity": gear, "delta": -1}));
+    assert_eq!(moved["locked"], json!([a]), "{moved}");
+    assert!(dist(pos(app, gear), below) < 1e-5, "seated on A: {:?} against {below:?}", pos(app, gear));
+    // A hand carries the gear there on layer 7 and Z snaps it down.
+    call(app, "snapshot.load", json!({"slot": "corner"}));
+    let gear = spawn(app, "gear_12", [0.17, 0.03], 7);
+    step(app, 30);
+    pick(app, 1, gear);
+    carry(app, 1, gear, above);
+    tap(app, "z");
+    assert_eq!(note(app, 1), "snap: moved 1, locked 1, released 0");
+    assert_eq!((pin(app, a)["lock"]["part"].clone(), pin(app, b)["lock"].clone()), (json!(gear), json!(null)));
+    // A rod_5's end hole lined up 5 mm off, further into the bottom right corner.
+    call(app, "snapshot.load", json!({"slot": "start"}));
+    let (below, above) = ray(app, [0.96, 0.9]);
+    let apart = dist(below, above);
+    assert!(apart > 0.0049, "the bottom right corner: {apart} m");
+    let peg = world_pin(app, "anchor", below, 6);
+    let rod = spawn(app, "rod_5", [above[0] - 0.02, above[1]], 7);
+    let moved = call(app, "build.snap", json!({"entity": rod, "delta": -1}));
+    assert_eq!(moved["locked"], json!([peg]), "{moved}");
+    assert_eq!(pin(app, peg)["lock"]["socket"], json!([0.02f32, 0.0]));
+    assert!(lock_gap(app, peg) < 1e-5, "{}", lock_gap(app, peg));
 }
 
 // ------------------------------------------------------------------------------------ devices
@@ -2276,7 +2645,7 @@ fn device_session(app: &mut App) {
     );
     let shift = dist(before, cursor(app, 1));
     assert!(shift > 0.0005 && shift < gravivarg::build::LOCK_TOLERANCE, "the cursor moved {shift} m along the ray");
-    // Keys: T / R turn the grip, Q hops back, X snaps the part a layer up and lets go.
+    // Keys: T / R turn the grip, Q / E hop, Z snaps the part a layer down and lets go.
     tap(app, "t");
     assert_eq!(note(app, 1), "turn: 15 degrees");
     tap(app, "r");
@@ -2290,15 +2659,27 @@ fn device_session(app: &mut App) {
         (note(app, 1), layer(app, part), hand(app, 1)["grip"].clone()),
         ("snap: moved 1, locked 0, released 0".to_string(), Some(0), json!(null))
     );
-    // Both buttons up: a ghost again.
+    // X: the hand goes back down to the wheel's layer, grabs it again (a new press of the left
+    // button) and snaps it a layer up: the wheel goes alone, the hand stays and lets go.
+    call(app, "input.release", json!({"key": "mouse_left"}));
+    step(app, 1);
+    tap(app, "q");
+    assert_eq!(hand(app, 1)["layer"], json!(0), "{}", note(app, 1));
+    call(app, "input.press", json!({"key": "mouse_left"}));
+    step(app, 1);
+    assert_eq!(hand(app, 1)["grip"]["target"], json!(part), "{}", hand(app, 1));
+    tap(app, "x");
+    assert_eq!(
+        (note(app, 1), layer(app, part), hand(app, 1)["layer"].clone(), hand(app, 1)["grip"].clone()),
+        ("snap: moved 1, locked 0, released 0".to_string(), Some(1), json!(0), json!(null))
+    );
+    // Both buttons up: a ghost again, on the board's layer. B spawns an anchor item at the
+    // ghost; it drops onto the bench, the solid hand comes down on it, grabs it and carries it
+    // up, F uses it there: a pin.
     call(app, "input.release", json!({"key": "mouse_left"}));
     call(app, "input.release", json!({"key": "mouse_right"}));
     step(app, 2);
     assert_eq!((hand(app, 1)["solid"].clone(), hand(app, 1)["held"].clone()), (json!(false), json!([])));
-    // Q: the ghost goes back to the board's layer. B spawns an anchor item at the ghost; it
-    // drops onto the bench, the solid hand comes down on it, grabs it and carries it up, F uses
-    // it there: a pin.
-    tap(app, "q");
     assert_eq!(hand(app, 1)["layer"], json!(0), "{}", note(app, 1));
     mouse_to(app, [0.215, 0.2]);
     step(app, 2);
@@ -2456,6 +2837,20 @@ fn the_wheel_hops_one_layer_a_gesture() {
         step(app, 6);
     }
     assert_eq!(hand_layer(app, 1), 3, "{}", hand(app, 1));
+    step(app, 10);
+    // The limit (workshop.md): movements 8 ticks apart are one gesture, 9 ticks apart two.
+    wheel(app, &[1.0]);
+    step(app, 7);
+    wheel(app, &[1.0]);
+    assert_eq!(hand_layer(app, 1), 4, "8 ticks apart: {}", hand(app, 1));
+    step(app, 10);
+    wheel(app, &[-1.0]);
+    step(app, 8);
+    wheel(app, &[-1.0]);
+    assert_eq!(hand_layer(app, 1), 2, "9 ticks apart: {}", hand(app, 1));
+    step(app, 10);
+    wheel(app, &[1.0]);
+    assert_eq!(hand_layer(app, 1), 3);
     step(app, 10);
     // A gesture is simulation state: a snapshot taken in the middle of one goes on the same way.
     wheel(app, &[0.4, 0.3]);
@@ -2685,8 +3080,19 @@ fn a_forced_spawn_does_not_pile_parts_without_end() {
     let err = app.call("build.spawn", json!({"kind": "gear_12", "pos": [0.2, 0.15], "layer": 2})).unwrap_err();
     assert!(err.message.contains("no room"), "{err}");
     assert_eq!(call(app, "build.catalog", json!({}))["max_forced_overlap"], json!(8));
-    // The pile is pushed apart by ordinary ticks, and the simulation goes on.
-    step(app, 30);
+    // The pile is pushed apart by ordinary ticks, and the simulation goes on: the gears are out
+    // of each other within 20 s (810 ticks, measured; after 30 ticks, where this test used to
+    // stop looking, they were still 8 mm inside each other).
+    let mut ticks = 0;
+    while call(app, "physics.overlaps", json!({"min_depth": STUCK}))["count"] != 0 {
+        assert!(
+            ticks < 1200,
+            "still inside each other after {ticks} ticks: {}",
+            call(app, "physics.overlaps", json!({"min_depth": STUCK}))
+        );
+        step(app, 30);
+        ticks += 30;
+    }
     assert_eq!(call(app, "sim.status", json!({}))["last_panic"], json!(null));
 }
 
@@ -2712,45 +3118,75 @@ fn pins_screws_and_welds_are_limited() {
         let st = call(app, "build.state", json!({}));
         (st["anchors"].as_array().unwrap().len(), st["fasteners"].as_array().unwrap().iter().filter(|f| f["kind"] != "link").count())
     };
-    // Two rods, one behind the other: a screw joins them once at one point.
+    // Two rods, one behind the other: a screw joins them once at one point. The refusal names
+    // the screw there and says how far off a second one goes (it used to carry the general hint
+    // on where to hold each tool).
     spawn(app, "rod_7", [0.0, 0.2], 0);
     spawn(app, "rod_7", [0.0, 0.2], 1);
-    tool(app, "screw", [0.025, 0.2], 2).unwrap();
+    let first = ent(&tool(app, "screw", [0.025, 0.2], 2).unwrap()["entity"]);
     for at in [[0.025, 0.2], [0.028, 0.202]] {
         let err = tool(app, "screw", at, 2).unwrap_err();
         assert!(err.message.contains("already screwed together here"), "{err}");
+        assert_eq!(err.data["screw"], json!(first), "{err}");
+        assert!(err.data["hint"].as_str().is_some_and(|h| h.contains("7 mm or more from it")), "{err}");
     }
     tool(app, "screw", [-0.025, 0.2], 2).unwrap();
     assert_eq!(count(app), (0, 2));
+    // A weld counts as well: two rods end to end on layer 4 and a welder between them.
+    spawn(app, "rod_5", [0.119, 0.2], 4);
+    spawn(app, "rod_5", [0.181, 0.2], 4);
+    let weld = tool(app, "welder", [0.15, 0.2], 4).unwrap();
+    assert_eq!(weld["made"], json!("weld"), "{weld}");
+    assert_eq!(count(app), (0, 3));
     // Pins on a grid up to the limit: the next tool of any kind is refused and says why.
     let spot = |i: usize| [-0.45 + (i % 90) as f32 * 0.01, 0.3 + (i / 90) as f32 * 0.01];
-    for i in 0..MAX_CONNECTORS - 2 {
+    for i in 0..MAX_CONNECTORS - 3 {
         tool(app, if i % 2 == 0 { "anchor" } else { "motor" }, spot(i), 3).unwrap_or_else(|e| panic!("pin {i}: {e}"));
     }
-    assert_eq!(count(app), (MAX_CONNECTORS - 2, 2));
+    assert_eq!(count(app), (MAX_CONNECTORS - 3, 3));
+    // A snapshot at the limit loads, and the limit holds after it.
+    call(app, "snapshot.save", json!({"slot": "full"}));
+    let one = ent(&call(app, "build.state", json!({}))["anchors"][0]["entity"]);
+    call(app, "build.delete", json!({"entity": one}));
+    assert_eq!(count(app), (MAX_CONNECTORS - 4, 3));
+    call(app, "snapshot.load", json!({"slot": "full"}));
+    assert_eq!(count(app), (MAX_CONNECTORS - 3, 3));
     let full = format!("the workshop is full of connectors ({MAX_CONNECTORS} of {MAX_CONNECTORS} pins, screws and welds)");
     for (kind, at, layer) in
         [("anchor", spot(MAX_CONNECTORS), 3), ("motor", spot(MAX_CONNECTORS), 3), ("screw", [0.0, 0.2], 2), ("welder", [0.0, 0.21], 1)]
     {
         let err = tool(app, kind, at, layer).unwrap_err();
         assert!(err.message.contains(&full), "{kind}: {err}");
+        // What to do and the numbers, as the part limit gives them.
+        assert_eq!((err.data["connectors"].clone(), err.data["max_connectors"].clone()), (json!(MAX_CONNECTORS), json!(MAX_CONNECTORS)));
+        assert!(err.data["hint"].as_str().is_some_and(|h| h.starts_with("delete pins, screws or welds")), "{kind}: {err}");
     }
-    assert_eq!(count(app), (MAX_CONNECTORS - 2, 2));
+    assert_eq!(count(app), (MAX_CONNECTORS - 3, 3));
     assert_eq!(call(app, "build.catalog", json!({}))["max_connectors"], json!(MAX_CONNECTORS));
-    // A hand's tool says the same and keeps its item.
+    // A hand's tool says the same and keeps its item: an anchor, and a welder held between two
+    // rod ends.
     let item = spawn(app, "anchor", [0.3, 0.1], 0);
     pick(app, 1, item);
     call(app, "hand.use", json!({}));
     step(app, 1);
     assert_eq!(note(app, 1), format!("use: {full}: delete some first"));
     assert_eq!(hand(app, 1)["grip"]["target"], json!(item));
+    spawn(app, "rod_5", [-0.181, 0.2], 5);
+    spawn(app, "rod_5", [-0.119, 0.2], 5);
+    let welder = spawn(app, "welder", [-0.15, 0.2], 5);
+    ghost_to_layer(app, 2, 5);
+    pick(app, 2, welder);
+    call(app, "hand.use", json!({"player": 2}));
+    step(app, 1);
+    assert_eq!(note(app, 2), format!("use: {full}: delete some first"));
+    assert_eq!(hand(app, 2)["grip"]["target"], json!(welder));
     // Room again once a connector is deleted.
     let one = ent(&call(app, "build.state", json!({}))["anchors"][0]["entity"]);
     call(app, "build.delete", json!({"entity": one}));
     call(app, "hand.use", json!({}));
     step(app, 1);
     assert!(note(app, 1).starts_with("use: anchor "), "{}", note(app, 1));
-    assert_eq!(count(app), (MAX_CONNECTORS - 2, 2));
+    assert_eq!(count(app), (MAX_CONNECTORS - 3, 3));
 }
 
 /// A refused `build.spawn` changed the physics state for good. Its room check synced the parts
@@ -2761,7 +3197,8 @@ fn pins_screws_and_welds_are_limited() {
 /// other, so a refused call finds nothing to sync.
 #[test]
 fn a_refused_spawn_leaves_the_state_as_it_was() {
-    let run = |refused: bool, generic: bool, at: [f32; 2]| {
+    // `refused`: none, or the build call that is refused (spawn, snap or use).
+    let run = |refused: Option<&str>, generic: bool, at: [f32; 2]| {
         let mut e = engine(None);
         let app = &mut e.app;
         step(app, 30);
@@ -2770,12 +3207,23 @@ fn a_refused_spawn_leaves_the_state_as_it_was() {
         // What a build call made is in the physics state when the call returns.
         let seen = call(app, "physics.query_circle", json!({"center": [0.0, 0.2], "radius": 0.001, "depth_layer": 3}));
         assert_eq!(seen["hits"][0]["entity"], json!(first), "{seen}");
+        // In the way of a snap of the first wheel to layer 2, and a welder with nothing to weld.
+        let block = spawn(app, "wheel", [0.0, 0.2], 2);
+        let welder = spawn(app, "welder", [0.15, 0.25], 5);
         call(app, "entity.despawn", json!({"entity": x}));
-        if refused {
+        if let Some(method) = refused {
             let before = app.state_hash_hex();
-            let err = app.call("build.spawn", json!({"kind": "wheel", "pos": [0.0, 0.2], "layer": 3})).unwrap_err();
-            assert_eq!(err.data["blocked_by"], json!([first]), "{err}");
-            assert_eq!(app.state_hash_hex(), before, "the refused call changed the state");
+            let err = match method {
+                "spawn" => app.call("build.spawn", json!({"kind": "wheel", "pos": [0.0, 0.2], "layer": 3})).unwrap_err(),
+                "snap" => app.call("build.snap", json!({"entity": first, "delta": -1})).unwrap_err(),
+                _ => app.call("build.use", json!({"item": welder})).unwrap_err(),
+            };
+            match method {
+                "spawn" => assert_eq!(err.data["blocked_by"], json!([first]), "{err}"),
+                "snap" => assert_eq!(err.data["blocked_by"], json!([block]), "{err}"),
+                _ => assert!(err.message.contains("two bodies"), "{err}"),
+            }
+            assert_eq!(app.state_hash_hex(), before, "the refused build.{method} changed the state");
         }
         // The next body reuses the freed index, below the first wheel's.
         let second = if generic {
@@ -2798,7 +3246,14 @@ fn a_refused_spawn_leaves_the_state_as_it_was() {
     for generic in [false, true] {
         // Apart, and where the two meet as they fall.
         for at in [[0.05, 0.2], [0.015, 0.245]] {
-            assert_eq!(run(true, generic, at), run(false, generic, at), "generic {generic}, at {at:?}: with and without the refused call");
+            let without = run(None, generic, at);
+            for method in ["spawn", "snap", "use"] {
+                assert_eq!(
+                    run(Some(method), generic, at),
+                    without,
+                    "generic {generic}, at {at:?}: with and without the refused build.{method}"
+                );
+            }
         }
     }
 }

@@ -240,19 +240,30 @@ body agree before it moves. Contact sag grows with the length of one such part, 
 iteration the step itself has to be short (`substeps`) and the contacts stiff
 (`contact_frequency`).
 
-The workshop (workshop.md) runs parts of 1–7 cm weighing 2–50 g with
+The workshop (workshop.md) runs parts of 1–7 cm weighing 2–40 g with
 
 ```json
 "physics.Settings": {"length_unit": 0.05, "substeps": 8, "num_solver_iterations": 1,
   "num_internal_pgs_iterations": 4, "num_internal_stabilization_iterations": 8,
-  "contact_frequency": 480.0}
+  "contact_frequency": 400.0}
 ```
+
+Two more things matter there. **Mass ratios**: with one solver iteration a heavy body landing on
+a light one is not held apart by a few sweeps; a 147 g gear dropped on a 3.3 g rod (45:1) at
+real gravity pushed the rod through the bench. The workshop keeps the parts that land on each
+other within a few times each other's mass (plastic gears, steel rods). **Top speed**: soft CCD
+predicts contacts 85 mm ahead, and a gear at 20 m/s went through the teeth of the gear beside it
+and stayed there; the workshop caps every part at 8 m/s (`cap_linear_speed`, Systems).
+`contact_frequency` is not monotonic in its effects at this scale: 480 Hz left a gear_32 rocking
+awake on a rod at scale 1, 380 Hz stretched a hand's grip 1.6 mm under a full press, 360 Hz let a
+pushed gear sit 1.4 mm deep for 6 ticks; 400 Hz passed every bound. Re-measure the workshop
+tests after any change to it.
 
 `soft_ccd` 0.085 m on every part, and `solid` asset colliders. Measured there (the game's tests
 assert these bounds): a resting kit and a pile of 86 marbles overlap by less than 0.1 mm and
-fall asleep; a part dropped onto others is at most 1 mm inside them for one tick; a marble at
-15 m/s stops on a rod. With rapier's defaults and 8 iterations the same scenes left parts
-8 mm inside each other, some for good.
+fall asleep; a part dropped onto others is at most 1 mm inside them for one tick; a marble
+thrown at 15 m/s (8 m/s after the top speed) stops on a rod. With rapier's defaults and
+8 iterations the same scenes left parts 8 mm inside each other, some for good.
 
 Check a scene with `physics.overlaps` (API below): it measures the shapes as they are, so it
 also sees what the solver has given up on. A pair deeper than its `tolerance` for more than a

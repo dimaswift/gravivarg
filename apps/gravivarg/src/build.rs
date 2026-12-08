@@ -90,6 +90,11 @@ pub const MOTOR_GAIN: f32 = 100.0;
 /// `physics.RigidBody.soft_ccd`: what a part at 20 m/s covers in two of the workshop's eight
 /// physics steps per tick (a quarter of a tick).
 pub const SOFT_CCD: f32 = 0.085;
+/// No part moves faster than this (m/s): a part thrown at the parts of the workshop (or two
+/// thrown at each other) is stopped on them up to about 20 m/s between the two, and a gear
+/// that hit its neighbour faster ended up inside it for good. Falls, throws and motors stay far
+/// below it (a fall from the ceiling: 2.4 m/s; a rod_11 at 100 rad/s: 5.5 m/s at its tip).
+pub const MAX_PART_SPEED: f32 = 8.0;
 /// Radius of a marble (m).
 pub const MARBLE_RADIUS: f32 = 0.008;
 /// Radius of a rope drum (m): a turn winds 2π × 9 mm = 57 mm of rope.
@@ -97,6 +102,8 @@ pub const DRUM_RADIUS: f32 = 0.009;
 /// Half extents of a block and of a weight (m).
 pub const BLOCK_HALF: [f32; 2] = [0.012, 0.012];
 pub const WEIGHT_HALF: [f32; 2] = [0.01, 0.008];
+/// Half extents of the welder item, a square (m).
+pub const WELDER_HALF: [f32; 2] = [0.004, 0.004];
 /// How deep a new part may go into what it rests on (m): the room check lets it touch.
 pub const SPAWN_TOUCH: f32 = 0.0002;
 /// Rope: segment count, spacing (m), capsule radius (m) and segment mass (kg).
@@ -351,7 +358,17 @@ pub const CATALOG: &[Kind] = &[
         0.004,
     ),
     tool("motor", "Tool item. Like an anchor, but its pin drives the part locked on it", 0.006),
-    tool("welder", "Tool item (not used up). Use it between two bodies on its own layer: welds them together", 0.004),
+    // A box: its corners reach 5.7 mm, and the room it needs is that box, not a circle.
+    Kind {
+        name: "welder",
+        doc: "Tool item (not used up). Use it between two bodies on its own layer: welds them together",
+        cooked: None,
+        sockets: &[],
+        radius: 0.0057,
+        bar: None,
+        boxed: Some(WELDER_HALF),
+        tool: true,
+    },
 ];
 
 pub fn kind(name: &str) -> Option<&'static Kind> {
@@ -526,6 +543,27 @@ pub fn spawn_blockers(app: &mut App, k: &Kind, pos: [f32; 2], rot: f32, layer: i
     out.into_iter().collect()
 }
 
+/// Density of the workshop's gears: POM, an acetal plastic (kg/m³).
+pub const GEAR_DENSITY: f32 = 1410.0;
+/// Density of the workshop's rods: steel strip (kg/m³).
+pub const ROD_DENSITY: f32 = 7850.0;
+
+/// How much heavier (or lighter) the workshop makes a cooked part than its CAD design: the
+/// workshop's gears are POM, not the design's steel ([`GEAR_DENSITY`]), and its rods steel, not
+/// the cooked aluminium ([`ROD_DENSITY`]). Inertia scales with the mass. A steel gear_32 was 147 g
+/// against 3.3 g for a rod_5: dropped onto the rod it pressed it through the bench (the solver
+/// cannot hold a part 44 times heavier on a light one in one tick), and a gear_20 lying on a
+/// rod rocked for ever. Now they are 26 g and 9.6 g.
+pub fn material_scale(kind: &str) -> f32 {
+    const STEEL: f32 = 7850.0;
+    const ALUMINIUM: f32 = 2700.0;
+    match kind {
+        "gear_12" | "gear_20" | "gear_32" => GEAR_DENSITY / STEEL,
+        "rod_5" | "rod_7" | "rod_11" => ROD_DENSITY / ALUMINIUM,
+        _ => 1.0,
+    }
+}
+
 /// Make a cooked part safe to throw around: contacts predicted along its motion
 /// ([`SOFT_CCD`]) and a collider without holes (its holes only take pins).
 fn harden(app: &mut App, e: Entity) {
@@ -616,6 +654,13 @@ pub fn spawn(
         app.world.insert(root, DepthLayer { index: layer });
         app.world.insert(root, Part { kind: k.name.into(), sockets: k.sockets.to_vec() });
         harden(app, root);
+        let scale = material_scale(k.name);
+        if scale != 1.0
+            && let Some(mut m) = app.world.get_mut::<MassProps>(root)
+        {
+            m.mass *= scale;
+            m.inertia = m.inertia.map(|i| i * scale);
+        }
         if let Some(mut v) = app.world.get_mut::<Visual>(root) {
             v.z = layer_z(layer);
         }
@@ -724,7 +769,7 @@ pub fn spawn(
         "welder" => one(
             app,
             BodySpec {
-                shape: Shape::Cuboid { half_extents: [0.004, 0.004] },
+                shape: Shape::Cuboid { half_extents: WELDER_HALF },
                 mass: 0.02,
                 friction: 0.5,
                 bits: ALL,
@@ -976,6 +1021,49 @@ fn move_pin(world: &mut World, pe: Entity, to: [f32; 2]) {
     }
 }
 
+/// The point of layer `to` that the camera shows where it shows world point `p` of layer
+/// `from`: where the line of sight through `p` meets the plane of `to`. Neighbouring layers are
+/// 8 mm apart in depth and seen in perspective, so this is up to 5 mm from `p` near the corners
+/// of the board. `p` itself without a camera (or one looking along the layers).
+pub(crate) fn seen_on(world: &World, p: [f32; 2], from: i32, to: i32) -> [f32; 2] {
+    let Some((_, view)) = gv_engine::view::active_camera_view(world) else { return p };
+    let (z0, z1) = (layer_z(from), layer_z(to));
+    let (e, t) = (view.eye, view.target);
+    let seen = match view.lens {
+        // Along the ray from the eye through p.
+        gv_engine::view::Lens::Perspective { .. } => {
+            let dz = z0 - e[2];
+            if dz.abs() < 1e-4 {
+                return p;
+            }
+            let k = (z1 - e[2]) / dz;
+            [e[0] + (p[0] - e[0]) * k, e[1] + (p[1] - e[1]) * k]
+        }
+        // Along the view direction.
+        gv_engine::view::Lens::Ortho { .. } => {
+            let d = [t[0] - e[0], t[1] - e[1], t[2] - e[2]];
+            if d[2].abs() < 1e-6 {
+                return p;
+            }
+            let k = (z1 - z0) / d[2];
+            [p[0] + d[0] * k, p[1] + d[1] * k]
+        }
+    };
+    if finite2(seen) { seen } else { p }
+}
+
+/// How near a socket at world point `at` is to a pin at `pp` of `layer`, for picking the pin it
+/// goes on: the nearer of their distance in world x/y and their distance as the camera shows
+/// them, when the part came from layer `from` (a part lined up on screen over one pin may be
+/// nearer another pin in world x/y).
+fn pin_nearness(world: &World, at: [f32; 2], pp: [f32; 2], layer: i32, from: Option<i32>) -> f32 {
+    let d = dist(at, pp);
+    match from {
+        Some(f) if f != layer => d.min(dist(seen_on(world, at, f, layer), pp)),
+        _ => d,
+    }
+}
+
 /// Can pin `pin` at `pp` take `socket` of `part`? A lock pulls the socket onto the pin (up to
 /// [`LOCK_TOLERANCE`]): the part gives way, or the pin's `host` when it can move. True when one of
 /// the two, moved that far, is clear of everything it collides with: the parts of its layer and
@@ -1001,86 +1089,158 @@ fn lock_fits(app: &App, pin: Entity, host: Option<Entity>, pp: [f32; 2], part: E
     clear(part, pull) || host.is_some_and(|h| is_dynamic(&app.world, h) && clear(h, [-pull[0], -pull[1]]))
 }
 
-/// Lock the free sockets of `part` onto free pins of its layer that they are over and that can
-/// take them ([`lock_fits`]): the nearest pairs first, each socket and each pin once (two holes
-/// of a rod can both be within reach of one pin). Returns the pins.
-fn lock_part(app: &mut App, part: Entity) -> Vec<Entity> {
-    let (Some(p), Some(t), Some(layer)) = (app.world.get_cloned::<Part>(part), pose(&app.world, part), layer_of(&app.world, part)) else {
-        return Vec::new();
-    };
-    /// A free socket and a free pin within reach of each other.
-    struct Pair {
-        d: f32,
-        socket: usize,
-        pin: Entity,
-        host: Option<Entity>,
-        at: [f32; 2],
-    }
-    let pins = anchors(&app.world);
+/// A free socket of a part and a free pin within reach of each other ([`LOCK_TOLERANCE`]).
+struct Pair {
+    /// [`pin_nearness`]: the pairs are taken nearest first.
+    near: f32,
+    socket: usize,
+    pin: Entity,
+    host: Option<Entity>,
+    /// The pin's position.
+    at: [f32; 2],
+}
+
+/// The pairs of free sockets of `part` (at pose `t`) and free pins of `layer` within reach,
+/// nearest first. `from`: the layer the part came from.
+fn pairs_for(world: &World, part: Entity, p: &Part, t: &Transform2D, layer: i32, from: Option<i32>) -> Vec<Pair> {
+    let pins = anchors(world);
     let mut pairs: Vec<Pair> = Vec::new();
     for (i, socket) in p.sockets.iter().enumerate() {
         if pins.iter().any(|(_, a)| a.lock.is_some_and(|l| l.part == part && l.socket == *socket)) {
             continue;
         }
-        let at = to_world(&t, *socket);
+        let at = to_world(t, *socket);
         for (pe, a) in &pins {
             if a.layer != layer || a.lock.is_some() || a.host == Some(part) {
                 continue;
             }
-            let Some(pp) = pin_pos(&app.world, a) else { continue };
-            let d = dist(pp, at);
-            if d <= LOCK_TOLERANCE {
-                pairs.push(Pair { d, socket: i, pin: *pe, host: a.host, at: pp });
+            let Some(pp) = pin_pos(world, a) else { continue };
+            if dist(pp, at) <= LOCK_TOLERANCE {
+                pairs.push(Pair { near: pin_nearness(world, at, pp, layer, from), socket: i, pin: *pe, host: a.host, at: pp });
             }
         }
     }
-    pairs.sort_by(|x, y| x.d.total_cmp(&y.d).then(x.socket.cmp(&y.socket)).then(x.pin.cmp(&y.pin)));
-    let (mut used, mut locked) = (Vec::new(), Vec::new());
+    pairs.sort_by(|x, y| x.near.total_cmp(&y.near).then(x.socket.cmp(&y.socket)).then(x.pin.cmp(&y.pin)));
+    pairs
+}
+
+/// Where a pin that is to take the hole at `hole` of a part already held by another pin goes:
+/// onto the hole, when that is at most [`MESH_REACH`] away (a pin put down by eye gives, as it
+/// does for gears) and no other pin of its layer is there. None when it is further: two joints
+/// that disagree would hold the part off one of the pins for good, or turn it into its
+/// neighbour.
+fn give_to_hole(world: &World, pe: Entity, pp: [f32; 2], hole: [f32; 2]) -> Option<[f32; 2]> {
+    if dist(pp, hole) > MESH_REACH || !inside(hole) {
+        return None;
+    }
+    let layer = world.get::<Anchor>(pe)?.layer;
+    let crowded = anchors(world)
+        .iter()
+        .any(|(oe, o)| *oe != pe && o.layer == layer && pin_pos(world, o).is_some_and(|op| dist(op, hole) < 2.0 * PIN_RADIUS));
+    (!crowded).then_some(hole)
+}
+
+/// What locking did: the pins that took the part, and those of them that gave (moved onto the
+/// part's hole, [`give_to_hole`]).
+#[derive(Default)]
+struct Locked {
+    pins: Vec<Entity>,
+    gave: Vec<Entity>,
+}
+
+/// Lock the free sockets of `part` onto free pins of its layer that they are over: the nearest
+/// pairs first ([`pin_nearness`]; `from` is the layer the part came from), each socket and each
+/// pin once (two holes of a rod can both be within reach of one pin). The first lock pulls the
+/// socket onto its pin, if one of the two fits there ([`lock_fits`]). Every further lock, and
+/// any lock of a part that a pin holds already, is made only where the hole already is, its pin
+/// giving up to [`MESH_REACH`] ([`give_to_hole`]): the part is not to be pulled two ways.
+fn lock_part(app: &mut App, part: Entity, from: Option<i32>) -> Locked {
+    let (Some(p), Some(t), Some(layer)) = (app.world.get_cloned::<Part>(part), pose(&app.world, part), layer_of(&app.world, part)) else {
+        return Locked::default();
+    };
+    let pairs = pairs_for(&app.world, part, &p, &t, layer, from);
+    // Where the part will be held: where it is, or where its first lock pulls it.
+    let mut goal = t;
+    let mut held = anchors(&app.world).iter().any(|(_, a)| a.lock.is_some_and(|l| l.part == part));
+    let (mut used, mut out) = (Vec::new(), Locked::default());
     for Pair { socket, pin, host, at, .. } in pairs {
-        if used.contains(&socket) || locked.contains(&pin) || !lock_fits(app, pin, host, at, part, p.sockets[socket]) {
+        if used.contains(&socket) || out.pins.contains(&pin) {
             continue;
         }
-        lock(app, pin, part, p.sockets[socket]);
+        let s = p.sockets[socket];
+        if !held {
+            if !lock_fits(app, pin, host, at, part, s) {
+                continue;
+            }
+            let hole = to_world(&goal, s);
+            goal.pos = [goal.pos[0] + at[0] - hole[0], goal.pos[1] + at[1] - hole[1]];
+            held = true;
+        } else {
+            let hole = to_world(&goal, s);
+            let Some(to) = give_to_hole(&app.world, pin, at, hole) else { continue };
+            if !meshes(&app.world, pin, part) {
+                continue;
+            }
+            if dist(to, at) > 1e-6 {
+                move_pin(&mut app.world, pin, to);
+                out.gave.push(pin);
+            }
+        }
+        lock(app, pin, part, s);
         used.push(socket);
-        locked.push(pin);
+        out.pins.push(pin);
     }
-    locked.sort();
-    locked
+    out.pins.sort();
+    out.gave.sort();
+    out
 }
 
 /// Lock a part of the pin's layer whose free socket is over free pin `pin_e` (a pin pushed into
-/// a part) and that the pin can take ([`lock_fits`]). Returns whether it locked.
-fn lock_pin(app: &mut App, pin_e: Entity) -> bool {
-    let Some(a) = app.world.get_cloned::<Anchor>(pin_e) else { return false };
-    let Some(pp) = pin_pos(&app.world, &a) else { return false };
+/// a part) and that the pin can take ([`lock_fits`]): the nearest such socket. A part that
+/// another pin holds already is taken only where its hole is, the pin giving up to
+/// [`MESH_REACH`] ([`give_to_hole`]). Returns whether it locked, and whether the pin gave.
+fn lock_pin(app: &mut App, pin_e: Entity) -> (bool, bool) {
+    let Some(a) = app.world.get_cloned::<Anchor>(pin_e) else { return (false, false) };
+    let Some(pp) = pin_pos(&app.world, &a) else { return (false, false) };
     if a.lock.is_some() {
-        return false;
+        return (false, false);
     }
-    let taken: Vec<(Entity, [f32; 2])> = anchors(&app.world).iter().filter_map(|(_, a)| a.lock.map(|l| (l.part, l.socket))).collect();
+    let all = anchors(&app.world);
+    let taken: Vec<(Entity, [f32; 2])> = all.iter().filter_map(|(_, a)| a.lock.map(|l| (l.part, l.socket))).collect();
     let parts: Vec<(Entity, Part)> = app.world.store::<Part>().iter().map(|(e, p)| (e, p.clone())).collect();
-    let mut best: Option<(f32, Entity, [f32; 2])> = None;
+    /// The nearest socket so far: distance, part, socket, where the pin goes when it gives.
+    type Best = (f32, Entity, [f32; 2], Option<[f32; 2]>);
+    let mut best: Option<Best> = None;
     for (e, p) in parts {
         if Some(e) == a.host || layer_of(&app.world, e) != Some(a.layer) {
             continue;
         }
         let Some(t) = pose(&app.world, e) else { continue };
+        let held = taken.iter().any(|(part, _)| *part == e);
         for s in p.sockets {
-            let d = dist(to_world(&t, s), pp);
-            if d <= LOCK_TOLERANCE
-                && !taken.contains(&(e, s))
-                && best.is_none_or(|(bd, _, _)| d < bd)
-                && lock_fits(app, pin_e, a.host, pp, e, s)
-            {
-                best = Some((d, e, s));
+            let hole = to_world(&t, s);
+            let d = dist(hole, pp);
+            if d > LOCK_TOLERANCE || taken.contains(&(e, s)) || best.as_ref().is_some_and(|(bd, ..)| d >= *bd) {
+                continue;
+            }
+            if held {
+                if let Some(to) = give_to_hole(&app.world, pin_e, pp, hole).filter(|_| meshes(&app.world, pin_e, e)) {
+                    best = Some((d, e, s, (d > 1e-6).then_some(to)));
+                }
+            } else if lock_fits(app, pin_e, a.host, pp, e, s) {
+                best = Some((d, e, s, None));
             }
         }
     }
     match best {
-        Some((_, e, s)) => {
+        Some((_, e, s, give)) => {
+            if let Some(to) = give {
+                move_pin(&mut app.world, pin_e, to);
+            }
             lock(app, pin_e, e, s);
-            true
+            (true, give.is_some())
         }
-        None => false,
+        None => (false, false),
     }
 }
 
@@ -1149,8 +1309,8 @@ pub struct Shift {
     pub locked: Vec<Entity>,
     /// Pins that let go of their part.
     pub released: Vec<Entity>,
-    /// Pins that moved a little (at most [`MESH_REACH`]) so that the gear seated on them meshes
-    /// with the gears around.
+    /// Pins that moved a little (at most [`MESH_REACH`]): so that the gear seated on them meshes
+    /// with the gears around, or onto the hole of a part that another pin holds.
     pub nudged: Vec<Entity>,
 }
 
@@ -1164,42 +1324,24 @@ fn passing_joints(world: &World) -> Vec<(Entity, Entity)> {
     pairs
 }
 
-/// Where `part` is seated when it arrives on `layer`: the free socket (part-local) that goes on
-/// a free pin of that layer, the pin and its position. Each free socket looks for its nearest
-/// free pin within [`LOCK_TOLERANCE`]; when they all find the same pin, the socket nearest to it
-/// is the one (two holes of a rod can both be within reach of a pin between them). None when no
-/// socket is over a pin, or when sockets are over different pins: they cannot all be seated.
-fn seat_for(world: &World, part: Entity, layer: i32) -> Option<([f32; 2], Entity, [f32; 2])> {
-    let (p, t) = (world.get::<Part>(part)?, pose(world, part)?);
-    let pins = anchors(world);
-    // (distance, socket, pin, the pin's position).
-    let mut seats: Vec<(f32, [f32; 2], Entity, [f32; 2])> = Vec::new();
-    for socket in &p.sockets {
-        if pins.iter().any(|(_, a)| a.lock.is_some_and(|l| l.part == part && l.socket == *socket)) {
-            continue;
-        }
-        let at = to_world(&t, *socket);
-        let mut best: Option<(f32, Entity, [f32; 2])> = None;
-        for (pe, a) in &pins {
-            if a.layer != layer || a.lock.is_some() || a.host == Some(part) {
-                continue;
-            }
-            let Some(pp) = pin_pos(world, a) else { continue };
-            let d = dist(pp, at);
-            if d <= LOCK_TOLERANCE && best.is_none_or(|(bd, _, _)| d < bd) {
-                best = Some((d, *pe, pp));
-            }
-        }
-        if let Some((d, pe, pp)) = best {
-            seats.push((d, *socket, pe, pp));
-        }
-    }
-    let one = seats.first()?.2;
-    if seats.iter().any(|s| s.2 != one) {
-        return None;
-    }
-    // The first of equally near sockets (`min_by` keeps the first minimum).
-    seats.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, socket, pe, pp)| (socket, pe, pp))
+/// Where `part` is seated when it arrives on `layer` from layer `from`: the free socket
+/// (part-local) that goes on a free pin of that layer, the pin and its position. The nearest
+/// pair of socket and pin within [`LOCK_TOLERANCE`] ([`pin_nearness`]: in world x/y or as seen
+/// on screen) is the one (two holes of a rod can both be within reach of a pin between them).
+/// None when no socket is over a pin, or when another socket, with the part on that pin, is
+/// within reach of a pin's give ([`give_to_hole`]): the part goes on both, and its locks pull
+/// it there. A pin further from its hole than that takes nothing: the part is seated on the
+/// nearest pin alone.
+fn seat_for(world: &World, part: Entity, layer: i32, from: Option<i32>) -> Option<([f32; 2], Entity, [f32; 2])> {
+    let (p, t) = (world.get_cloned::<Part>(part)?, pose(world, part)?);
+    let pairs = pairs_for(world, part, &p, &t, layer, from);
+    let first = pairs.first()?;
+    let (socket, pin, pp) = (p.sockets[first.socket], first.pin, first.at);
+    let hole = to_world(&t, socket);
+    let on = Transform2D { pos: [t.pos[0] + pp[0] - hole[0], t.pos[1] + pp[1] - hole[1]], rot: t.rot };
+    let two =
+        pairs.iter().any(|o| o.socket != first.socket && o.pin != pin && dist(to_world(&on, p.sockets[o.socket]), o.at) <= MESH_REACH);
+    (!two).then_some((socket, pin, pp))
 }
 
 /// What stops the group (and its rider) from arriving on its new layers. `st` is the synced
@@ -1341,9 +1483,9 @@ pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> 
     };
     // The poses to try: as it is, or seated on a pin (straight, then turned a little).
     let seat = match (rider, group.as_slice()) {
-        (None, [part]) => {
-            seat_for(&app.world, *part, to[0]).zip(pose(&app.world, *part)).map(|((socket, pe, pin), was)| (*part, socket, pe, pin, was))
-        }
+        (None, [part]) => seat_for(&app.world, *part, to[0], layer_of(&app.world, *part))
+            .zip(pose(&app.world, *part))
+            .map(|((socket, pe, pin), was)| (*part, socket, pe, pin, was)),
         _ => None,
     };
     // A gear seated beside pinned gears: the pin gives a little so that they mesh, or the seat
@@ -1387,22 +1529,31 @@ pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> 
     if let Some((pe, to)) = nudge {
         move_pin(&mut app.world, pe, to);
     }
+    let came_from: Vec<Option<i32>> = group.iter().map(|e| layer_of(&app.world, *e)).collect();
     for (e, n) in group.iter().zip(&to).map(|(e, n)| (*e, *n)).chain(rider_to) {
         app.world.insert(e, DepthLayer { index: n });
     }
     sync_world(&mut app.world);
     let released = tidy(app);
-    let mut locked = Vec::new();
-    for e in &group {
-        locked.extend(lock_part(app, *e));
+    let (mut locked, mut nudged) = (Vec::new(), nudge.map(|(pe, _)| pe).into_iter().collect::<Vec<_>>());
+    for (e, from) in group.iter().zip(came_from) {
+        let l = lock_part(app, *e, from);
+        locked.extend(l.pins);
+        nudged.extend(l.gave);
         let hosted: Vec<Entity> = anchors(&app.world).into_iter().filter(|(_, a)| a.host == Some(*e)).map(|(pe, _)| pe).collect();
         for pe in hosted {
-            if lock_pin(app, pe) {
+            let (took, gave) = lock_pin(app, pe);
+            if took {
                 locked.push(pe);
+            }
+            if gave {
+                nudged.push(pe);
             }
         }
     }
-    Ok(Shift { moved: group, locked, released, nudged: nudge.map(|(pe, _)| pe).into_iter().collect() })
+    nudged.sort();
+    nudged.dedup();
+    Ok(Shift { moved: group, locked, released, nudged })
 }
 
 // ------------------------------------------------------------------------------------ tools
@@ -1453,33 +1604,44 @@ pub(crate) fn fastener_pos(world: &World, j: Entity, a: Entity) -> Option<[f32; 
 
 /// Apply tool item `item` where it is. Screws and anchors are used up; the welder stays.
 /// Refuses when the workshop holds [`MAX_CONNECTORS`] pins, screws and welds.
-pub fn use_item(app: &mut App, item: Entity) -> Result<Used, String> {
+pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
     let (Some(p), Some(t), Some(layer)) = (app.world.get_cloned::<Part>(item), pose(&app.world, item), layer_of(&app.world, item)) else {
-        return Err("it is not a tool item on a layer".into());
+        return Err(ToolRefused::new(
+            "it is not a tool item on a layer",
+            "use a screw, anchor, motor or welder item (build.state lists the parts)",
+        ));
     };
     // The item's layer is data anyone can write: tools work on the workshop's layers only.
     if !(MIN_LAYER..=MAX_LAYER).contains(&layer) {
-        return Err(format!("the item is on layer {layer}, outside the layers {MIN_LAYER}..={MAX_LAYER}"));
+        return Err(ToolRefused::new(
+            format!("the item is on layer {layer}, outside the layers {MIN_LAYER}..={MAX_LAYER}"),
+            format!("bring it onto a layer {MIN_LAYER}..={MAX_LAYER} first (build.snap)"),
+        ));
     }
     let at = t.pos;
     let have = connectors(&app.world);
     if have >= MAX_CONNECTORS && matches!(p.kind.as_str(), "screw" | "anchor" | "motor" | "welder") {
-        return Err(format!("the workshop is full of connectors ({have} of {MAX_CONNECTORS} pins, screws and welds): delete some first"));
+        return Err(ToolRefused::new(
+            format!("the workshop is full of connectors ({have} of {MAX_CONNECTORS} pins, screws and welds): delete some first"),
+            "delete pins, screws or welds you no longer need (build.delete, a hand's delete; build.state lists them): the item stays and can be used then",
+        )
+        .with("connectors", json!(have))
+        .with("max_connectors", json!(MAX_CONNECTORS)));
     }
     match p.kind.as_str() {
         "screw" => {
-            let mut doubled = false;
+            let mut doubled = None;
             // From above (the two layers behind the screw), else from below.
             for (la, lb) in [(layer - 1, layer - 2), (layer + 1, layer + 2)] {
                 let (Some(a), Some(b)) = (body_at(app, at, la, &[item]), body_at(app, at, lb, &[item])) else { continue };
                 // One screw holds two bodies at a point; a second one there adds only a joint.
-                let here = fasteners(&app.world).into_iter().any(|(j, k, x, y)| {
-                    k == FastenerKind::Screw
-                        && ((x == a && y == b) || (x == b && y == a))
-                        && fastener_pos(&app.world, j, x).is_some_and(|sp| dist(sp, at) < 2.0 * PIN_RADIUS)
+                let here = fasteners(&app.world).into_iter().find(|(j, k, x, y)| {
+                    *k == FastenerKind::Screw
+                        && ((*x == a && *y == b) || (*x == b && *y == a))
+                        && fastener_pos(&app.world, *j, *x).is_some_and(|sp| dist(sp, at) < 2.0 * PIN_RADIUS)
                 });
-                if here {
-                    doubled = true;
+                if let Some((j, ..)) = here {
+                    doubled = Some(j);
                     continue;
                 }
                 let mesh = "builtin:/prim/cylinder?r=0.0028&h=0.002&seg=24&bevel=0.0004";
@@ -1487,17 +1649,34 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, String> {
                 app.world.despawn(item);
                 return Ok(Used { made: "screw", entity: j, bodies: vec![a, b], consumed: true });
             }
-            if doubled {
-                return Err("these two are already screwed together here".into());
+            if let Some(j) = doubled {
+                return Err(ToolRefused::new(
+                    "these two are already screwed together here",
+                    format!(
+                        "one screw holds two bodies at a point (the screw in data.screw): to hold them more firmly, use this one {:.0} mm or more from it",
+                        2000.0 * PIN_RADIUS
+                    ),
+                )
+                .with("screw", json!(j)));
             }
-            Err(format!("a screw needs two bodies under it on layers {} and {} (or {} and {})", layer - 1, layer - 2, layer + 1, layer + 2))
+            Err(ToolRefused::new(
+                format!("a screw needs two bodies under it on layers {} and {} (or {} and {})", layer - 1, layer - 2, layer + 1, layer + 2),
+                "hold the screw one layer in front of two stacked bodies (or one layer behind them), over a solid spot of both: the middle of a rod hole does not count",
+            ))
         }
         "anchor" | "motor" => {
             let taken = anchors(&app.world)
-                .iter()
-                .any(|(_, a)| a.layer == layer && pin_pos(&app.world, a).is_some_and(|pp| dist(pp, at) < 2.0 * PIN_RADIUS));
-            if taken {
-                return Err("there is already a pin here".into());
+                .into_iter()
+                .find(|(_, a)| a.layer == layer && pin_pos(&app.world, a).is_some_and(|pp| dist(pp, at) < 2.0 * PIN_RADIUS));
+            if let Some((pe, _)) = taken {
+                return Err(ToolRefused::new(
+                    "there is already a pin here",
+                    format!(
+                        "two pins cannot share a spot: use the item {:.0} mm or more from the pin in data.pin, or delete that pin first",
+                        2000.0 * PIN_RADIUS
+                    ),
+                )
+                .with("pin", json!(pe)));
             }
             let host = body_at(app, at, layer - 1, &[item]);
             let is_motor = p.kind == "motor";
@@ -1515,18 +1694,63 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, String> {
             // The two nearest bodies that can move; a fixed one (the bench) only as the second.
             let (free, fixed): (Vec<Entity>, Vec<Entity>) = found.into_iter().partition(|e| is_dynamic(&app.world, *e));
             let (Some(a), Some(b)) = (free.first().copied(), free.get(1).or(fixed.first()).copied()) else {
-                return Err("a weld needs two bodies within reach on the welder's layer".into());
+                return Err(ToolRefused::new(
+                    "a weld needs two bodies within reach on the welder's layer",
+                    format!(
+                        "put the welder on the layer of the two bodies, touching both (within {:.0} mm of each); with one loose body it welds that one to the bench",
+                        WELD_REACH * 1000.0
+                    ),
+                ));
             };
-            let already =
-                fasteners(&app.world).iter().any(|(_, k, x, y)| *k == FastenerKind::Weld && ((*x == a && *y == b) || (*x == b && *y == a)));
-            if already {
-                return Err("these two are already welded".into());
+            let already = fasteners(&app.world)
+                .into_iter()
+                .find(|(_, k, x, y)| *k == FastenerKind::Weld && ((*x == a && *y == b) || (*x == b && *y == a)));
+            if let Some((j, ..)) = already {
+                return Err(ToolRefused::new(
+                    "these two are already welded",
+                    "a weld holds two bodies rigidly, so a second one between them adds nothing: weld another pair (keep other loose parts out of the welder's reach), or delete the weld in data.weld first",
+                )
+                .with("weld", json!(j)));
             }
             let mesh = "builtin:/prim/sphere?r=0.002&seg=12";
-            let j = fixed_between(app, FastenerKind::Weld, a, b, at, (mesh, "pm/copper")).ok_or("a body has no pose")?;
+            let j = fixed_between(app, FastenerKind::Weld, a, b, at, (mesh, "pm/copper"))
+                .ok_or_else(|| ToolRefused::new("a body has no pose", "the bodies to weld must have a core.Transform2D"))?;
             Ok(Used { made: "weld", entity: j, bodies: vec![a, b], consumed: false })
         }
-        other => Err(format!("a {other} is not a tool")),
+        other => Err(ToolRefused::new(format!("a {other} is not a tool"), "the tools are screw, anchor, motor and welder items")),
+    }
+}
+
+/// Why a tool item could not be used: what is wrong (`why`, also a hand's note), what to do
+/// about it (`hint`) and the numbers or entities involved (`data`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolRefused {
+    pub why: String,
+    pub hint: String,
+    pub data: Vec<(&'static str, Value)>,
+}
+
+impl ToolRefused {
+    fn new(why: impl Into<String>, hint: impl Into<String>) -> Self {
+        ToolRefused { why: why.into(), hint: hint.into(), data: Vec::new() }
+    }
+    fn with(mut self, key: &'static str, v: Value) -> Self {
+        self.data.push((key, v));
+        self
+    }
+    /// The `build.use` error.
+    pub fn api_error(self) -> ApiError {
+        let mut err = ApiError::bad_state(format!("build.use: {}", self.why)).hint(self.hint);
+        for (k, v) in self.data {
+            err = err.with(k, v);
+        }
+        err
+    }
+}
+
+impl std::fmt::Display for ToolRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
     }
 }
 
@@ -1730,6 +1954,16 @@ fn prepare(app: &mut App) {
     crate::connect::wind(app);
 }
 
+/// Tick 495 (after `physics.sync`, before `physics.step`): no part moves faster than
+/// [`MAX_PART_SPEED`], whoever set its speed (`physics.set_velocity`, a script).
+fn top_speed(app: &mut App) {
+    let parts: Vec<Entity> = app.world.store::<Part>().iter().map(|(e, _)| e).collect();
+    let mut st = app.world.resource_mut::<PhysicsState>();
+    for e in parts {
+        st.cap_linear_speed(e, MAX_PART_SPEED);
+    }
+}
+
 /// Tick 520 (after the physics write-back): pins and fastener marks follow their bodies, and
 /// everything is drawn at its layer's depth.
 pub(crate) fn follow(app: &mut App) {
@@ -1927,10 +2161,7 @@ fn register_api(app: &mut App) {
             .example(json!({"item": "9v0"})),
         settled(|app, p: UseParams| {
             alive(app, "build.use", p.item)?;
-            use_item(app, p.item).map_err(|why| {
-                ApiError::bad_state(format!("build.use: {why}"))
-                    .hint("screw: hold it one layer in front of two stacked bodies; anchor / motor: one layer in front of the host (or over the bare board); welder: touching two bodies on its own layer")
-            })
+            use_item(app, p.item).map_err(ToolRefused::api_error)
         }),
     );
     api.add(
@@ -2042,6 +2273,7 @@ impl Plugin for BuildPlugin {
             .register::<Kit>("Scene placeholder {kind, layer}: replaced by that catalog part on the first tick.");
         crate::connect::register(app);
         app.add_system(Stage::Tick, "build.prepare", 180, prepare);
+        app.add_system(Stage::Tick, "build.top_speed", 495, top_speed);
         app.add_system(Stage::Tick, "build.follow", 520, follow);
         // Collider files of cooked parts: requested up front, so a spawn never waits for one.
         app.add_prefetch("build", |app| {

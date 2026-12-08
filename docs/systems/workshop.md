@@ -148,7 +148,7 @@ check is their box, not a circle around them.
 
 `golden_a_crane_on_wheels_lifts_a_load_and_drives_off_with_it` (tests/connect.rs) runs it: the
 load comes 3 cm off the floor, the crane drives 12 cm with it hanging and stays upright, nothing
-is inside anything, and the hash (`d144c2b0a09f9f36`) is the same natively and in wasm.
+is inside anything, and the hash (`3663be2d25380c3e`) is the same natively and in wasm.
 `a_parked_motor_holds_its_part_still_under_a_load` checks the parked wheels and drum, and
 `a_crane_parked_with_its_load_hanging_stays_put` #56's crane.
 
@@ -190,9 +190,9 @@ is inside anything, and the hash (`d144c2b0a09f9f36`) is the same natively and i
 
 | Kind | What | Sockets |
 |---|---|---|
-| `gear_12`, `gear_20`, `gear_32` | spur gears, module 2 mm (pitch radius = teeth mm) | the bore |
-| `rod_5`, `rod_7`, `rod_11` | perforated rods, holes at 10 mm pitch | every hole |
-| `crank` | crank arm, 40 mm throw | pivot and crank pin |
+| `gear_12`, `gear_20`, `gear_32` | plastic (POM) spur gears, module 2 mm (pitch radius = teeth mm), 3.2 / 9.9 / 26.5 g | the bore |
+| `rod_5`, `rod_7`, `rod_11` | steel perforated rods, holes at 10 mm pitch, 9.6 / 13.7 / 21.8 g | every hole |
+| `crank` | crank arm, 40 mm throw, 20.8 g | pivot and crank pin |
 | `wheel` | rubber wheel, radius 20 mm, 30 g | the hub |
 | `marble` | glass marble, radius 8 mm, 5.4 g | none |
 | `drum` | rope drum, radius 9 mm: a rope tied to it winds as it turns | the hub |
@@ -202,26 +202,38 @@ is inside anything, and the hash (`d144c2b0a09f9f36`) is the same natively and i
 | `screw` | tool item: fixes two bodies on adjacent layers together | |
 | `anchor` | tool item: leaves a pin on a body or on the bare board | |
 | `motor` | tool item: an anchor whose pin drives the locked part (3 rad/s, 0.2 N·m) | |
-| `welder` | tool item (not used up): welds two bodies of its own layer | |
+| `welder` | tool item (not used up): welds two bodies of its own layer; an 8 mm square, whose room check is that square | |
 
 Gears, rods and the crank are the cooked SolidCraft parts (`core:/prefabs/parts/*`); a test checks
-the catalog's sockets against the cooked `*.part.json`.
+the catalog's sockets against the cooked `*.part.json`, and another that the room `build.spawn`
+keeps clear covers every kind's collider. The cooked parts are steel; the workshop makes its gears
+plastic and its rods steel (`material_scale`: the mass and inertia times `GEAR_DENSITY` 1410 or
+`ROD_DENSITY` 7850 over the cooked density). A 147 g steel gear on a 3.3 g aluminium rod (45 to 1)
+was more than the solver could hold apart: dropped on a rod, a gear_32 pushed it through the bench
+(Stability).
 
 ## Stability: nothing gets stuck in anything
 
-The parts are 1–7 cm across and weigh 2–50 g under real gravity (9.81 m/s²). At that scale a
-part that has fallen 2 cm moves a rod's width (1 cm) per tick, and rapier's defaults let parts end
-up inside each other. Gravity stays real; these four things keep parts apart
-([physics.md](physics.md#small-fast-parts-what-keeps-them-out-of-each-other) has the reasons):
+The parts are 1–7 cm across and weigh 2–40 g under real gravity (9.81 m/s² at scale 1, a tenth
+of it at the workshop's scale 10). At that scale a part that has fallen 2 cm moves a rod's width
+(1 cm) per tick, and rapier's defaults let parts end up inside each other. These six things keep
+parts apart ([physics.md](physics.md#small-fast-parts-what-keeps-them-out-of-each-other) has the
+reasons):
 
 - **The scene's settings**, `workshop.scene.json`: `length_unit` 0.05, `substeps` 8,
   `num_solver_iterations` 1, `num_internal_pgs_iterations` 4,
-  `num_internal_stabilization_iterations` 8, `contact_frequency` 480. A workshop built in another
+  `num_internal_stabilization_iterations` 8, `contact_frequency` 400. A workshop built in another
   scene needs the same `physics.Settings`.
 - **Every part has soft CCD** (`physics.RigidBody.soft_ccd` = `SOFT_CCD`, 85 mm: a part at
   20 m/s is still stopped at what it is about to hit), and so has a solid hand.
+- **No part goes faster than 8 m/s** (`MAX_PART_SPEED`, the system `build.top_speed` before each
+  physics step), whoever set its speed (`physics.set_velocity`, a script, a throw): the
+  direction and the spin are kept. Faster, a gear thrown at its neighbour went through the teeth
+  (20 m/s, or two at 11 m/s each) and stayed 9 mm inside it.
 - **Cooked parts are solid** (`{"asset": {"path", "solid": true}}`): rod and gear holes only
   take pins, so nothing can sit in them and two rods cannot lock into each other.
+- **Masses the solver can hold apart.** Plastic gears and steel rods (Catalog): the heaviest
+  part that can land on another weighs a few times what it lands on, not 45 times.
 - **Nothing pushes much harder than a part weighs.** A solid hand is 0.1 kg and pulls with at
   most 5 N (below); a motor pin holds its speed with at most its `max_torque`.
 
@@ -230,18 +242,21 @@ than `min_depth`, measured on the shapes. What the tests assert, at `min_depth` 
 
 | scene | bound asserted (measured) | how long |
 |---|---|---|
-| the starter kit landing on the bench | < 1 mm (0.47 mm) | one tick; then everything is asleep |
-| a pile of 86 marbles | < 0.3 mm (0.09 mm) | –; asleep |
-| parts dropped onto the kit | < 1.5 mm (0.95 mm) | one tick |
-| a heap of 18 parts | < 1 mm (0.15 mm) | –; asleep |
-| the same heap dropped onto the marbles | < 2.5 mm (1.6 mm) | one tick; asleep afterwards |
-| a marble at 15 m/s onto a rod | it stops on the rod | – |
-| a hand pressing down on three stacked rods | < 3 mm at the hit (1.8 mm), < 1 mm while it presses (0.4 mm) | < 0.5 mm one tick after the release |
-| a held gear pushed into the kit | < 5 mm at the hit (3.6 mm, 2–3 ticks), < 1.5 mm while it pushes (0.9 mm) | gone after the release |
+| the starter kit landing on the bench | < 1 mm (0.08 mm) | –; then everything is asleep |
+| a pile of 86 marbles | < 0.3 mm (0.005 mm) | –; asleep |
+| parts dropped onto the kit | < 1.5 mm (0.44 mm) | one tick |
+| a heap of 18 parts | < 1 mm (0.08 mm) | –; asleep |
+| the same heap dropped onto the marbles | < 2.5 mm (0.09 mm) | –; asleep afterwards |
+| a marble thrown at 15 m/s (it goes 8) onto a rod | it stops on the rod | – |
+| a gear_32 dropped from 10–25 cm onto a rod_5 or rod_7 at scale 1, six spots | < 5 mm (4 mm); the rod stays where it lay (±0.5 mm; it used to go through the bench and was lost) | at most three ticks (2) |
+| a gear_20 or gear_32 put on a rod_5, 7 or 11, at scales 10 and 1 | stays on the rod | asleep within 300 ticks (it used to rock for ever) |
+| a gear_32 thrown at the gear_20 beside it at 20, 40 and 1000 m/s, or the two at each other at 11–20 m/s each | at most 8 m/s after a tick; nothing inside anything 300 ticks later (it used to stay 9 mm deep) | – |
+| a hand pressing down on three stacked rods | < 3 mm at the hit (0.8 mm), < 1 mm while it presses (0.13 mm) | < 0.5 mm one tick after the release |
+| a held gear pushed into the kit | < 5 mm at the hit (0.11 mm), < 1.5 mm while it pushes (0.1 mm) | gone after the release |
 | a two-wheeled rover driving across the marbles and back | nothing above 0.3 mm at any of 16 checks | – |
-| a wheel (30 g) resting on a rod (7.5 g) | < 0.3 mm (0.005 mm); it used to rest 1.4 mm deep and could then not change layer | –; asleep |
-| a hand pressing on the wheel or on a tool item, cursor far below the bench | < 3 mm at the hit (1 mm), < 1 mm while it presses (0.1 mm) | – |
-| a held screw pushed at the bench | < 3 mm at the hit (0.5 mm), < 1 mm while pushed (0.3 mm) | gone on release |
+| a wheel (30 g) resting on a rod_11 (21.8 g) | < 0.3 mm (0.005 mm); it used to rest 1.4 mm deep and could then not change layer | –; asleep |
+| a hand pressing on the wheel or on a tool item, cursor far below the bench | < 3 mm at the hit (1 mm), < 1 mm while it presses (0.03 mm) | – |
+| a held screw pushed at the bench | < 3 mm at the hit (0.6 mm), < 1 mm while pushed (0.6 mm) | gone on release |
 | a hand slammed onto a tool item (2–20 g) from 15 cm | < 3 mm (1.4 mm); the item stays on the bench (it used to go through it and was lost) | at most two ticks |
 | a wheel held by a pin and pulled against a side board | < 1 mm; the hand rests (it used to bounce 2 cm at 15 Hz) | – |
 
@@ -277,10 +292,18 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   and seen in perspective, so one spot on screen is up to 5.2 mm apart in world x/y on two
   neighbouring layers (bottom corners of the board, top layers; 3.9 mm at the right end of the
   bench). A part lined up on screen over a pin of the next layer therefore locks, and goes
-  straight down the line of sight. With several sockets or pins within reach the nearest pairs
-  lock first, each socket and pin once (a rod's holes are 10 mm apart).
+  straight down the line of sight. With several sockets or pins within reach the nearest pair
+  locks first: nearest in world x/y or as the camera shows them, whichever is nearer (in a
+  corner of the board a part lined up on screen over one pin can be nearer another pin 8 mm
+  away in world x/y; it goes on the one it is lined up with). That first lock pulls its socket
+  onto its pin. **A second pin takes the part only where the part's hole is**, held on the first
+  pin: a pin up to 2 mm (`MESH_REACH`) from that hole gives, moves onto it and is listed in
+  `nudged` (the hand's note says `a pin moved onto its hole`); a pin further away, or one that fits no hole, takes nothing (`locked` does not list
+  it), as two joints that disagree would hold the part off one pin for good or pull it into its
+  neighbour. Each socket and each pin locks once (a rod's holes are 10 mm apart). A pin pushed
+  into a part that another pin holds (a hosted pin arriving) takes it the same way.
 - **Seating.** A single part sent alone onto a pin (`hand.snap`, `build.snap`) is put with its
-  socket exactly on the pin, at the nearest turn (up to ±15°, `SEAT_STEPS`) where it is clear of
+  socket exactly on the pin (the nearest pair, as above), at the nearest turn (up to ±15°, `SEAT_STEPS`) where it is clear of
   everything (less than 0.02 mm inside, `SEAT_CLEAR`): a gear's teeth find the gaps of the gear
   it will mesh with. The turn is looked for at whole degrees first, then in tenths of a degree
   down the slope from the whole degrees that nearly fit (two gears at their exact distance have
@@ -293,11 +316,15 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   would be in the bench (a pin lower than the hole of a part that lies on the bench) is refused
   with the bench in `blocked_by`.
   A part carried along by `hand.hop` is not seated; it locks where it is and the joint pulls it in.
+  Nor is a part with a second socket within 2 mm of a second pin once it would be seated on the
+  first: it locks on both (the second pin giving onto its hole) and the locks pull it onto them
+  over the next ticks (less than 0.2 mm off either pin after 30 ticks).
 - **A pin never pulls a part into something.** A lock made on arrival (a carried part, a
   fastened group, a hosted pin arriving under a socket) pulls the socket onto the pin, up to
   6 mm. It is made only if the part moved that far, or else the pin's host moved the other way,
   is clear of the parts of its layer and of the bench; if neither is, the part arrives unlocked
-  (`locked` does not list the pin).
+  (`locked` does not list the pin). Only the first lock pulls; a second pin moves itself onto
+  the hole or takes nothing (above), so two pins never pull a part into its neighbour.
 - **Gears mesh.** Two gears on pins of one layer and one host (the board, or one body) turn
   together when the pins are the sum of the pitch radii apart (12, 20 and 32 mm: 32 mm for a
   12 and a 20) or up to 3 mm more (`MESH_LOOSE`). Measured with a motor on every pair of the
@@ -333,7 +360,12 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   behind them: `k+1`, `k+2`), it fixes them together where it is. The body must be under the
   screw's centre within the pin radius (3.5 mm): the middle of a rod hole does not count. Two
   bodies take one screw at a point: a second one within 7 mm of it is refused ("already screwed
-  together here") and the item stays.
+  together here", the screw that is there in `data.screw`, and a hint to use this one 7 mm or
+  more from it) and the item stays.
+- **Connector limit.** With `max_connectors` (1024) pins, screws and welds in the workshop every
+  tool item is refused, by `build.use` and by a hand, with `data.connectors` and
+  `data.max_connectors` and a hint to delete pins, screws or welds no longer needed; the item
+  stays and works once one is deleted.
 - **Welder** (stays): joins the two nearest bodies that can move within 12 mm on its own layer.
   With only one such body within reach, it welds that one to the nearest fixed body within
   reach (the bench): to weld a part to the bench, keep other loose parts 12 mm away.
@@ -456,7 +488,9 @@ has nothing left to sync and leaves the state hash as it was.
 |---|---|---|
 | 180 | `build.prepare` | the scale's gravity; kits → parts; remove parts that left the workshop; drop connectors and ropes whose bodies are gone, keep hosted pins one layer in front of their host, free locks whose part left; drums wind their ropes and every rope joint gets the length that hangs from its last point |
 | 200 | `hand.update` | one hand per player, stepped from that player's input in id order; then grips that no longer hold are ended |
-| 490–510 | physics | |
+| 490 | `physics.sync` | |
+| 495 | `build.top_speed` | no part goes faster than `MAX_PART_SPEED` (8 m/s) into the physics step |
+| 500–510 | physics | |
 | 520 | `build.follow` | pins and fastener marks follow their bodies; ropes are drawn along their ties; visuals at their layer's depth |
 
 ## Determinism
@@ -468,9 +502,9 @@ has nothing left to sync and leaves the state hash as it was.
   in entity order.
 - **Native == wasm**: the workshop tests run natively and as wasm under node
   (`cargo wtest -p gravivarg`, part of `cargo xtask check`), and five golden hashes must match
-  on both: a gear train built with the hand (`d41330c120a674d2`), a two-player session
-  (`c698d56113c75722`), the workshop scene with a carried wheel (`61f77536ac9d92d6`), the
-  rover on a marble pile (`1982d5159e2d6c93`) and the crane on wheels (`d144c2b0a09f9f36`). Over
+  on both: a gear train built with the hand (`2e270422cfd026fc`), a two-player session
+  (`12f41b6902ffa549`), the workshop scene with a carried wheel (`ca7a9151f7147c38`), the
+  rover on a marble pile (`d245b86606e5bfb3`) and the crane on wheels (`3663be2d25380c3e`). Over
   MCP, `tools/agent/engine_e2e.py` runs a two-player session (two hands hold a gear each, mount
   them on a motor pin and an anchor pin, the train turns at the 12:20 ratio) on native nogpu,
   native headless and the wasm build under node, and requires equal state hashes. In Chrome (windowed web, WebGL2) the same calls give a world identical to native
@@ -501,27 +535,45 @@ has nothing left to sync and leaves the state hash as it was.
   part pushed into the kit comes out again; a heap of parts settles on the bench and on the
   marbles; a heavy part rests on a light one and can change layer; a pressing hand stays out
   of what it presses; a held item pressed on the bench stays out of it; a hand slammed onto a
-  tool item leaves it on the bench; a part held by its pin rests against a wall. Review
+  tool item leaves it on the bench; a part held by its pin rests against a wall; a gear_32
+  dropped on a rod at scale 1 leaves it on the bench (six spots); a gear on a rod falls asleep
+  (two gears, three rods, three spots, scales 10 and 1); a gear thrown at its neighbour does not
+  end inside it (six throws, the top speed after one tick); the top speed in gv_physics
+  (`a_top_speed_slows_only_what_is_faster`: direction and spin kept, slow, fixed and missing
+  bodies untouched, a velocity written as a component capped too). Review
   regressions: a hand takes a pin that is close to the bench (and drags, sets down, takes it
   again); a part lined up on screen over a pin of the next layer locks (four screen spots, the
-  cursor taken from the mouse ray); the nearest hole of a rod goes on the pin; the device
+  cursor taken from the mouse ray); in a corner of the board, lined up on screen over one pin
+  with another 8 mm away in world x/y, a gear (`build.snap` and the hand's `Z`) and a rod's end
+  hole lock onto the pin they are lined up with; the nearest hole of a rod goes on the pin (also
+  over two pins, both holes on their pins 120 ticks later, nothing stuck); a second pin locks only
+  on its hole (five offsets of the second pin, through `build.snap` and the hand: within 2 mm it
+  gives and is nudged, further it takes nothing and stays where it was, the rod never turns or
+  ends inside its neighbour); a pin that fits no hole does not take the rod (four layouts, the
+  locks and the nudged pins, every lock on its hole 30 ticks later, the rod spun: free about
+  one pin, held by two); the device
   binder keeps nothing outside the world (a hop after a restored snapshot moves the cursor along
   the mouse ray, three runs with one hash). Devices: one session with mouse and keys only, every
-  binding of the table above (right and left button, wheel, `Q E`, `Z`, `T R`, `F`, `Delete`,
-  `Backspace`, all thirteen spawn keys), run twice from one snapshot and replayed from its
-  recording with one state hash; the wheel hops one layer a gesture (small movements, a long
-  swipe, notches of every size, a snapshot in the middle of a gesture, a held part). Gears:
+  binding of the table above (right and left button, wheel, `Q E`, `Z`, `X` with the wheel held,
+  `T R`, `F`, `Delete`, `Backspace`, all thirteen spawn keys), run twice from one snapshot and
+  replayed from its recording with one state hash; the wheel hops one layer a gesture (small
+  movements, a long swipe, notches of every size and 8 or 9 ticks apart on either side of the
+  idle limit, a snapshot in the middle of a gesture, a held part). Gears:
   three pairs with the second pin from 1.5 mm too close to 4.4 mm too far (the pin stays or
   gives, the seat is clear of the neighbour's teeth, the train runs at full speed and the right
   ratio with nothing stuck); the refusals with their distances; an idler between two gears; no
   lock for a carried gear that would jam; the review's hand-built pair 31.5 mm apart. Limits:
   a forced spawn goes into 8 bodies at most (nine gears on one spot, the tenth refused, the
-  pile comes apart in ordinary ticks); pins, screws and welds up to 1024, then every tool is
-  refused (API and hand) until one is deleted; no second screw through two bodies at one point.
-  A refused spawn leaves the state as it was (the hash right after it, and hashes and poses
-  240 ticks later, against a run without it; the next body made by a forced spawn or by
-  `entity.spawn` on a reused entity index); a part is in the physics state when `build.spawn`
-  returns.
+  pile comes apart in ordinary ticks: nothing inside anything within 1200 ticks); pins, screws
+  and welds up to 1024 (a weld counted among them, a snapshot taken at the limit and loaded
+  after a delete restores it), then every tool is refused (API and hand, an anchor and a
+  welder; with the connector count, the limit and the hint to delete some) until one is
+  deleted; no second screw through two bodies at one point (with the screw that is there and
+  its own hint). A refused spawn, a refused snap and a refused welder use leave the state as it
+  was (the hash right after it, and hashes and poses 240 ticks later, against a run without it;
+  the next body made by a forced spawn or by `entity.spawn` on a reused entity index); the room
+  `build.spawn` keeps clear covers every kind's collider (the welder's square); a part is in the
+  physics state when `build.spawn` returns.
 - `apps/gravivarg/tests/connect.rs` (native and wasm): the scale (a marble falls 10 cm in
   √10 times the ticks at scale 10, measured against scale 1); an axle through a wheel on a rod
   turns it, a motor drives it; an axle through a rod's hole and on the board when nothing is
@@ -559,6 +611,15 @@ has nothing left to sync and leaves the state hash as it was.
   force component in gv_physics.
 - **Gears roll when dropped from high up.** From 5–10 cm a gear stays within 5 mm of where it
   lands and falls asleep; from 30 cm `gear_20` and `gear_32` still roll about 4 cm.
+- **No part goes faster than 8 m/s** (`MAX_PART_SPEED`). A part falls 3.3 m at scale 1 before
+  it gets there, so only throws and velocities set by a script or `physics.set_velocity` are
+  slowed: a gear thrown at 20 m/s goes 8.
+- **At scale 1 a wheel balanced on top of a gear stays awake.** Centred on a `gear_20` or
+  `gear_32` it rocks on two teeth for ever (a little off centre it rolls off and sleeps); at the
+  workshop's scale 10 every such stack sleeps (measured at contact frequencies 360 and 400). With
+  one solver iteration the two teeth it stands on take the load in turns, a small rocking just
+  above the sleep threshold (2 cm/s); softer contacts (240 Hz) let it sleep but put parts deeper
+  into each other elsewhere.
 - **A wheel driven into a side board wedges** between the board and what it stands on (the
   rover on marbles stalls there until its motors are reversed). That is traction, not parts
   inside each other.
@@ -622,7 +683,9 @@ has nothing left to sync and leaves the state hash as it was.
   played over a network.
 - A part cannot span two layers (one collider per body); build it from two bodies and a screw.
 - Seating applies to a single part sent alone whose free sockets are over one pin (the nearest
-  socket is seated). With sockets over different pins they lock where they are.
+  socket is seated). A part over two pins is not seated: it locks on both when the second pin
+  is within 2 mm of its hole (the pin gives), and the locks pull it onto them over the next
+  ticks, clear of what is beside it only as far as the physics keeps it.
 - A lock reaches 6 mm, so a hole cannot be put closer than that beside a free pin of its layer
   without locking onto it.
 - Hands do not grab fixed bodies, and a pin grab needs a host that can move.

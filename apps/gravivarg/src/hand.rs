@@ -362,7 +362,12 @@ fn snap(app: &mut App, e: Entity, h: &mut Hand, delta: i32) {
     match build::shift(app, g.target, delta, None) {
         Ok(s) => {
             release(app, h);
-            let nudged = if s.nudged.is_empty() { "" } else { ", the pin moved to let the gears mesh" };
+            let gear = app.world.get::<build::Part>(g.target).is_some_and(|p| p.kind.starts_with("gear_"));
+            let nudged = match (s.nudged.is_empty(), gear) {
+                (true, _) => "",
+                (false, true) => ", the pin moved to let the gears mesh",
+                (false, false) => ", a pin moved onto its hole",
+            };
             h.note = format!("snap: moved {}, locked {}, released {}{nudged}", s.moved.len(), s.locked.len(), s.released.len());
         }
         Err(r) => h.note = format!("snap: {}", r.reason),

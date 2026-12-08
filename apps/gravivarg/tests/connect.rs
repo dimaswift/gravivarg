@@ -39,7 +39,7 @@ fn shop_physics() -> Value {
         "num_solver_iterations": 1,
         "num_internal_pgs_iterations": 4,
         "num_internal_stabilization_iterations": 8,
-        "contact_frequency": 480.0,
+        "contact_frequency": 400.0,
     })
 }
 
@@ -680,7 +680,7 @@ fn a_crane_parked_with_its_load_hanging_stays_put() {
 }
 
 /// The crane after its run (native and wasm must agree).
-const GOLDEN_CRANE_HASH: &str = "d144c2b0a09f9f36";
+const GOLDEN_CRANE_HASH: &str = "3663be2d25380c3e";
 
 #[test]
 fn golden_a_crane_on_wheels_lifts_a_load_and_drives_off_with_it() {

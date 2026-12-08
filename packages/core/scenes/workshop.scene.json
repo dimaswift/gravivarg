@@ -8,7 +8,7 @@
       "num_solver_iterations": 1,
       "num_internal_pgs_iterations": 4,
       "num_internal_stabilization_iterations": 8,
-      "contact_frequency": 480.0
+      "contact_frequency": 400.0
     },
     "build.Workshop": {
       "scale": 10.0

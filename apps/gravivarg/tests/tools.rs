@@ -37,7 +37,7 @@ fn engine(scene: Option<&str>) -> Engine {
 fn space() -> Engine {
     let mut e = engine(Some("none"));
     let settings = json!({"length_unit": 0.05, "substeps": 8, "num_solver_iterations": 1, "num_internal_pgs_iterations": 4,
-        "num_internal_stabilization_iterations": 8, "contact_frequency": 480.0});
+        "num_internal_stabilization_iterations": 8, "contact_frequency": 400.0});
     call(&mut e.app, "physics.settings", settings);
     call(&mut e.app, "physics.set_gravity", json!({"gravity": [0.0, 0.0]}));
     e

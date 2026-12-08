@@ -57,7 +57,7 @@ struct Fixture {
 }
 
 fn fixture(app: &mut App) -> Fixture {
-    call(app, "physics.settings", json!({"length_unit": 0.05, "substeps": 8, "num_solver_iterations": 1, "contact_frequency": 480.0}));
+    call(app, "physics.settings", json!({"length_unit": 0.05, "substeps": 8, "num_solver_iterations": 1, "contact_frequency": 400.0}));
     call(app, "physics.set_gravity", json!({"gravity": [0.0, 0.0]}));
     let rod = spawn(app, "rod_7", [0.1, 0.05], 0, 0.0);
     spawn(app, "rod_7", [0.1, 0.05], 1, std::f32::consts::FRAC_PI_2);
