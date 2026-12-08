@@ -13,7 +13,7 @@ use crate::{
     debug::{self, Outline},
     layers,
     settings::Settings,
-    shapes::{unit_dir, v2},
+    shapes::{self, unit_dir, v2},
     state::{BodyEntry, ColState, JointLoad, PhysicsRuntime, PhysicsState},
     sync,
 };
@@ -694,7 +694,7 @@ struct AxisImpulse {
 struct JointInfo {
     /// The joint entity (the one carrying physics.Joint).
     joint: Entity,
-    /// "revolute", "prismatic", "fixed" or "rope".
+    /// "revolute", "prismatic", "fixed", "rope" or "spring".
     kind: String,
     /// The first body.
     a: Entity,
@@ -704,8 +704,8 @@ struct JointInfo {
     active: bool,
     /// Why it is not active (not created yet, a missing body...).
     error: Option<String>,
-    /// Position along its axis: rad (revolute), m (prismatic; a rope: the distance). Null when
-    /// inactive or without an axis.
+    /// Position along its axis: rad (revolute), m (prismatic; a rope or a spring: the distance
+    /// between the anchors). Null when inactive or for a fixed joint.
     position: Option<f32>,
     /// Velocity along its axis: rad/s or m/s.
     velocity: Option<f32>,
@@ -713,7 +713,8 @@ struct JointInfo {
     limits: Option<[f32; 2]>,
     /// Its motor (revolute and prismatic joints), if it has one.
     motor: Option<Motor>,
-    /// Impulses of the last step along the axis (null: inactive or no axis).
+    /// Impulses of the last step along the axis (null: inactive or no axis; a spring's force
+    /// is in `load`).
     impulse: Option<AxisImpulse>,
     /// The load it carried in the last tick it was solved in: the force (N, world) and the
     /// torque about `anchors_world[1]` (N·m) it applied to `b` (null: inactive).
@@ -962,7 +963,7 @@ struct StatsResult {
 struct JointOutline {
     /// The joint entity.
     joint: Entity,
-    /// "revolute", "prismatic", "fixed" or "rope".
+    /// "revolute", "prismatic", "fixed", "rope" or "spring".
     kind: String,
     /// The first body.
     a: Entity,
@@ -1339,7 +1340,7 @@ fn spec_limits(spec: &Joint) -> Option<[f32; 2]> {
     match &spec.kind {
         JointKind::Revolute { limits, .. } | JointKind::Prismatic { limits, .. } => *limits,
         JointKind::Rope { length, .. } => Some([0.0, *length]),
-        JointKind::Fixed { .. } => None,
+        JointKind::Fixed { .. } | JointKind::Spring { .. } => None,
     }
 }
 
@@ -1367,9 +1368,16 @@ fn joint_motor(app: &mut App, p: JointMotorParams) -> Result<JointInfo, ApiError
         ));
     }
     let kind = spec.kind_name();
+    let is_spring = matches!(spec.kind, JointKind::Spring { .. });
     let Some(slot) = spec.motor_mut() else {
-        return Err(ApiError::unsupported(format!("physics.joint_motor: joint {} is a {kind} joint, which has no motor axis", p.joint))
-            .hint("motors exist on revolute (rad/s) and prismatic (m/s) joints"));
+        let hint = if is_spring {
+            "a spring is driven by its own fields: change rest_length, stiffness or damping with entity.patch {\"entity\": <joint>, \"component\": \"physics.Joint\", \"pointer\": \"/kind/spring/rest_length\", \"value\": 0.5}; motors exist on revolute (rad/s) and prismatic (m/s) joints"
+        } else {
+            "motors exist on revolute (rad/s) and prismatic (m/s) joints"
+        };
+        return Err(
+            ApiError::unsupported(format!("physics.joint_motor: joint {} is a {kind} joint, which has no motor axis", p.joint)).hint(hint)
+        );
     };
     if p.remove {
         *slot = None;
@@ -1500,8 +1508,8 @@ fn body(app: &mut App, p: BodyParams) -> Result<BodyInfo, ApiError> {
         handle: entry.collider.map(|h| raw(h.into_raw_parts())),
         sensor: collider.map(|c| c.is_sensor()),
         aabb: collider.map(|c| {
-            let a = c.compute_aabb();
-            Aabb { min: p2(a.mins), max: p2(a.maxs) }
+            let [min, max] = shapes::world_box(c.position(), c.shape());
+            Aabb { min, max }
         }),
         mass: collider.map(|c| c.mass()),
         asset: asset_build_info(&app.world, p.entity, entry),

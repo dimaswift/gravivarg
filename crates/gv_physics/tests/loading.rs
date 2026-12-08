@@ -126,3 +126,28 @@ fn spawn_then_step_in_one_batch_has_the_collider_from_the_first_tick() {
     let b = body(&mut fresh, l);
     assert_eq!(b["collider"]["status"], "ready", "{b}");
 }
+
+/// `collider_box` (the box of a collider before it is spawned) of an asset that is not loaded
+/// yet: it says so, has requested the file, and gives the box once the file arrived; a corrupt
+/// file is an error, not a wait.
+#[test]
+fn collider_box_waits_for_its_asset() {
+    use gv_core::Transform2D;
+    use gv_physics::{Collider, NoBox, collider_box};
+    let dir = root("box");
+    let mut app = new_app(dir.clone());
+    std::fs::write(dir.join("pk/colliders/late.gvcol"), square()).unwrap();
+    let col = |path: &str| serde_json::from_value::<Collider>(json!({"shape": {"asset": {"path": path}}})).unwrap();
+    let at = Transform2D { pos: [2.0, 1.0], rot: 0.0 };
+    let before = app.state_hash();
+
+    let waiting = collider_box(&app.world, &col("pk:/colliders/late.gvcol"), &at).expect_err("not loaded yet");
+    assert!(matches!(&waiting, NoBox::Loading(m) if m.contains("pk:/colliders/late.gvcol")), "{waiting:?}");
+    settle(&mut app);
+    let b = collider_box(&app.world, &col("pk:/colliders/late.gvcol"), &at).expect("loaded now");
+    assert_eq!(b, [[1.75, 0.75], [2.25, 1.25]]);
+
+    let bad = collider_box(&app.world, &col("pk:/colliders/bad.gvcol"), &at).expect_err("corrupt");
+    assert!(matches!(&bad, NoBox::Invalid(m) if m.contains("bad.gvcol")), "{bad:?}");
+    assert_eq!(app.state_hash(), before, "asking for a box changes no state");
+}

@@ -680,7 +680,7 @@ fn a_crane_parked_with_its_load_hanging_stays_put() {
 }
 
 /// The crane after its run (native and wasm must agree).
-const GOLDEN_CRANE_HASH: &str = "f7692d5dd306a0a1";
+const GOLDEN_CRANE_HASH: &str = "e3a9a6bea9c296c3";
 
 #[test]
 fn golden_a_crane_on_wheels_lifts_a_load_and_drives_off_with_it() {

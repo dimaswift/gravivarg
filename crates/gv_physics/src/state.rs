@@ -20,7 +20,11 @@ use std::collections::BTreeMap;
 /// payload is postcard inside the resource's bytes, so the snapshot fingerprint does not see its
 /// layout (a test pins it to this number; the rapier world is guarded by the rapier version, and
 /// by this number where the vendored rapier's own layout changes without a version: format 5
-/// added the applied impulse of a joint, third_party/rapier2d/VENDORED.md).
+/// added the applied impulse of a joint, third_party/rapier2d/VENDORED.md). Still format 5 with
+/// the impact fields of `physics.Collider` and the spring joint: the spring is the last variant
+/// (older joints keep their bytes), and a payload whose bytes did change holds colliders, so
+/// its snapshot has a `physics.Collider` column, whose fingerprint (it changed with the fields)
+/// refuses the snapshot by name before this payload is read.
 pub const STATE_FORMAT: u32 = 5;
 
 /// Collider build status of a body entry.
@@ -415,7 +419,7 @@ mod tests {
         let pin = (STATE_FORMAT, format!("{:016x}", gv_core::snapshot::fnv1a(t.text.as_bytes())));
         assert_eq!(
             pin,
-            (5, "c8f74d8b238a5562".to_string()),
+            (5, "1205879a99f51a3f".to_string()),
             "physics.World payload layout changed: bump STATE_FORMAT and update this pin\n{}",
             t.text
         );

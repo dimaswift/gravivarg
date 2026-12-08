@@ -44,6 +44,7 @@ that fixed it.
 | #32: an edited panel file did not change the UI: `ui.load` only looked for new files, and a headless engine has no file watcher, so the cached text was parsed again (an agent had to know `assets.reload`). | `ui.load` reads every file it loaded before again (and remounts to find new ones; on the web the scan waits for the mount): test `ui_load_reads_edited_and_new_panel_files` (gv_engine e2e, ui.md). |
 | #33: an explicit `id` on a node with `each` gave every copy the same id (`menu.speed`, `menu.speed#2`, …): `key` names only automatic ids. | ui.md says to put the loop item in the id (`"parts.kind.{k.kind}"`); `ui.list` reports the duplicates as problems and the editor test asserts there are none. |
 | #23: no rope joint: a chain of revolute joints stretched under a load. | `physics.Joint` kind `rope` (`length`; slack closer, a hard limit further; `STATE_FORMAT` 4); the workshop's ropes are rope joints from their last point (physics.md, workshop.md). |
+| #21: `physics.body`'s collider `aabb` was loose for rotated compound shapes (the turned local box): "just above the part" computed from it was millimetres off. | `aabb` is the tight world box: the union of the parts' boxes for a compound, the corners for a polyline. `gv_physics::collider_box(world, collider, at)` gives the same box for a collider that is not spawned yet (room for a prefab). Tests `tests/boxes.rs` (every shape kind at 9 angles, bit-equal to `physics.body`; physics.md, World boxes). |
 
 Found by an agent building a crane on wheels through gv-mcp (six parts, a screw, two motor axles,
 a rope from a drum over the boom to a block; hoist, drive, lower, both ways):
@@ -95,11 +96,9 @@ Items 1–5 are fixed (see the Fixed table).
     `ActiveHooks::FILTER_CONTACT_PAIRS`), with a gv_physics test of a bullet pulling a jointed
     body. Since #28, `physics.RigidBody.soft_ccd` covers jointed bodies (it honours such
     joints); the bullet sweep itself is unchanged.
-21. **`physics.body`'s collider `aabb` is loose for rotated compound shapes** (gv_physics). It is
-    rapier's AABB of the rotated local AABB, so "just above the part" computed from it was
-    millimetres off and a hand's grab missed a gear that had rolled. Workaround: scan with
-    `physics.query_circle` (exact). Proposal: return the tight AABB of the posed shape, or add a
-    `physics.extent {entity, dir}` support-point query.
+21. ~~**`physics.body`'s collider `aabb` is loose for rotated compound shapes**~~ Fixed (see the
+    table above): the box is merged part by part; `gv_physics::collider_box` gives it for a
+    collider that is not spawned yet.
 22. **The state hash includes the device** (gv_engine input). `input.State.viewport` follows the
     window, so the same calls on a 1280×633 browser canvas and on a nogpu engine (1280×720) give
     identical worlds (every entity and component equal) and different `snapshot.hash` values.

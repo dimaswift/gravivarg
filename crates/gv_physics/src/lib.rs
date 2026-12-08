@@ -14,12 +14,19 @@
 //!   rapier world by the sync system whenever they differ (also after restores/imports).
 //! - Systems: `physics.sync` (Tick 490, ECS → rapier: create/update/remove, teleports, velocity
 //!   writes), `physics.step` (Tick 500, `core.Time.dt`, contact/sensor `core::Signal`s to both
-//!   entities, the load of every joint), `physics.writeback` (Tick 510, `core.Transform2D` +
+//!   entities, impacts, the load of every joint), `physics.writeback` (Tick 510, `core.Transform2D` +
 //!   `physics.Velocity`), `physics.post_restore` (PostRestore); the "physics" prefetcher
 //!   requests collider assets.
 //! - Joint load: [`PhysicsState::joint_load`] is the force and torque a joint applied to its
 //!   second body in the last tick ([`JointLoad`]; `physics.joint` shows it). It needs the
-//!   vendored rapier (third_party/rapier2d/VENDORED.md).
+//!   vendored rapier (third_party/rapier2d/VENDORED.md). Joint kinds: revolute, prismatic,
+//!   fixed, rope and spring ([`JointKind`]).
+//! - Impacts: a collider with `impact_threshold` (newtons) reports every hit harder than that
+//!   once, as the tick-local event [`Impact`] (`app.events::<Impact>()`, sorted by entity pair)
+//!   and, with `impact_signal`, as the signal `impact` to its entity.
+//! - World boxes: [`collider_box`] is the tight box a collider would take at a pose, without a
+//!   body in the world (room for a prefab before it is spawned); `physics.body` reports the same
+//!   box for a live collider.
 //! - API (`physics.*`): raycast, query_point, query_aabb, query_circle, snap_layer, apply_impulse,
 //!   set_velocity, set_gravity, settings, joint_motor, joint, contacts, body, stats, debug_shapes.
 //!
@@ -41,12 +48,13 @@ pub mod state;
 mod sync;
 
 pub use components::{
-    BodyKind, Collider, DEFAULT_MOTOR_DAMPING, DepthLayer, Joint, JointKind, MassMode, MassProps, Motor, MotorModel, RigidBody, Shape,
-    Velocity,
+    BodyKind, Collider, DEFAULT_MOTOR_DAMPING, DepthLayer, Joint, JointKind, MAX_IMPACT_THRESHOLD, MIN_SPRING_GAIN, MassMode, MassProps,
+    Motor, MotorModel, RigidBody, Shape, Velocity,
 };
 pub use settings::Settings;
+pub use shapes::{NoBox, collider_box};
 pub use state::{JointLoad, PhysicsRuntime, PhysicsState, STATE_FORMAT};
-pub use sync::{step, sync_world, writeback};
+pub use sync::{Impact, step, sync_world, writeback};
 
 use gv_core::{App, Plugin, Stage};
 
@@ -74,6 +82,7 @@ impl Plugin for PhysicsPlugin {
             "rapier integration parameters: length_unit (typical object size, m; ~0.05 for cm CAD parts), num_solver_iterations, num_internal_pgs_iterations, num_internal_stabilization_iterations, max_ccd_substeps, warmstart_joints, contact_recycling. Applied at the next physics sync; physics.settings reads/sets it.",
         );
         app.world.insert_runtime(PhysicsRuntime::default());
+        app.add_event::<Impact>();
 
         app.add_system(Stage::Tick, "physics.sync", ORDER_SYNC, |app| {
             let t0 = gv_core::perf::now();

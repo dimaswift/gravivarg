@@ -11,7 +11,7 @@
 //! poses in entity order, like the `physics.*` queries; they never sync or change state. The
 //! `_at` forms test one body at a pose to try instead of where it is.
 use crate::{
-    shapes::v2,
+    shapes::{v2, world_box},
     state::{BodyEntry, PhysicsState},
 };
 use gv_core::{Entity, Transform2D};
@@ -295,25 +295,10 @@ fn box_of<'a>(st: &'a PhysicsState, entry: &BodyEntry, at: Option<&Transform2D>)
         let w = pose.transform_point(p);
         [w.x, w.y]
     });
-    let [lo, hi] = upright_box(&pose, co.shape());
+    let [lo, hi] = world_box(&pose, co.shape());
     let upright = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
     let cut = clip_convex(&turned, &upright);
     Some((co, if cut.len() >= 3 { cut } else { turned.to_vec() }))
-}
-
-/// The axis-aligned world box of a shape at `pose`, part by part for a compound (whose own box
-/// is its turned local box, as loose as the turned box itself).
-fn upright_box(pose: &Pose, shape: &dyn rp::Shape) -> [[f32; 2]; 2] {
-    if let Some(c) = shape.as_compound() {
-        let mut out = [[f32::MAX; 2], [f32::MIN; 2]];
-        for (lp, s) in c.shapes() {
-            let [lo, hi] = upright_box(&(*pose * *lp), &**s);
-            out = [[out[0][0].min(lo[0]), out[0][1].min(lo[1])], [out[1][0].max(hi[0]), out[1][1].max(hi[1])]];
-        }
-        return out;
-    }
-    let w = shape.compute_aabb(pose);
-    [[w.mins.x, w.mins.y], [w.maxs.x, w.maxs.y]]
 }
 
 fn finite(pts: &[[f32; 2]]) -> bool {

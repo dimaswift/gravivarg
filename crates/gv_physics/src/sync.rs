@@ -1,14 +1,17 @@
 //! The three simulation systems: ECS → rapier sync (Tick 490), step (Tick 500), rapier → ECS
-//! write-back (Tick 510), plus contact/sensor signals. All iteration is over sorted entity lists
-//! or BTreeMaps, so rapier objects are created/updated in the same order on every platform.
+//! write-back (Tick 510), plus contact/sensor signals and impacts ([`Impact`]). All iteration is
+//! over sorted entity lists or BTreeMaps, so rapier objects are created/updated in the same order
+//! on every platform.
 use crate::{
-    components::{BodyKind, Collider, DepthLayer, Joint, JointKind, MassProps, Motor, MotorModel, RigidBody, Shape, Velocity},
+    components::{
+        BodyKind, Collider, DepthLayer, Joint, JointKind, MIN_SPRING_GAIN, MassProps, Motor, MotorModel, RigidBody, Shape, Velocity,
+    },
     layers,
     settings::{SUBSTEPS, Settings},
     shapes::{self, Built, v2},
     state::{BodyEntry, ColState, JointEntry, JointLoad, PhysicsRuntime, PhysicsState, RemovedCollider},
 };
-use gv_core::{App, Entity, Signal, Time, Transform2D, World, json};
+use gv_core::{App, Entity, Events, Serialize, Signal, Time, Transform2D, World, json};
 use rapier2d::prelude as rp;
 use rapier2d::prelude::{Pose, Rotation, Vector};
 use std::{borrow::Cow, collections::BTreeMap, f32::consts::PI, sync::Mutex};
@@ -174,15 +177,17 @@ struct Ctx<'a> {
     removed: &'a mut BTreeMap<(u32, u32), RemovedCollider>,
 }
 
-/// Does this collider send signals (`physics.Collider.signals`)? Read before it is removed.
-fn collider_signals(pw: &rp::PhysicsWorld, ch: rp::ColliderHandle) -> bool {
-    pw.colliders.get(ch).is_none_or(|co| co.active_events().contains(rp::ActiveEvents::COLLISION_EVENTS))
+/// Does a collider built from this component value send contact/sensor signals
+/// (`physics.Collider.signals`)? Asked of the component, not of rapier's event flags: a
+/// collider with an impact threshold reports its contacts to rapier either way
+/// (`shapes::active_events`).
+fn spec_signals(col: Option<&Collider>) -> bool {
+    col.is_none_or(|c| c.signals)
 }
 
 fn remove_body(cx: &mut Ctx, e: Entity, entry: &BodyEntry) {
     if let Some(ch) = entry.collider {
-        let signals = collider_signals(cx.pw, ch);
-        cx.removed.insert(ch.into_raw_parts(), RemovedCollider { entity: e, signals });
+        cx.removed.insert(ch.into_raw_parts(), RemovedCollider { entity: e, signals: spec_signals(entry.col.as_ref()) });
     }
     cx.pw.remove_body(entry.body);
 }
@@ -409,10 +414,12 @@ fn apply_rb_changes(b: &mut rp::RigidBody, old: &RigidBody, new: &RigidBody) {
 /// Bring the entity's rapier collider in line with `col`. Returns true when the collider was
 /// created, rebuilt or removed (mass properties must be recomputed).
 fn sync_collider(cx: &mut Ctx, world: &World, e: Entity, entry: &mut BodyEntry, col: Option<&Collider>, mass: Option<&MassProps>) -> bool {
+    // Of the collider that exists now (built from the previous value of the component).
+    let signals = spec_signals(entry.col.as_ref());
     let Some(c) = col else {
         let had = entry.collider.take();
         if let Some(ch) = had {
-            remove_collider(cx, ch, e);
+            remove_collider(cx, ch, e, signals);
             note_asset_build(world, e, None);
         }
         entry.col = None;
@@ -439,7 +446,7 @@ fn sync_collider(cx: &mut Ctx, world: &World, e: Entity, entry: &mut BodyEntry, 
     match built {
         Built::Ready(shape) => {
             if let Some(ch) = entry.collider.take() {
-                remove_collider(cx, ch, e);
+                remove_collider(cx, ch, e, signals);
             }
             let b = shapes::collider_builder(c, shape, mass, e.to_bits(), entry.layer);
             let ch = cx.pw.insert_collider(b, Some(entry.body));
@@ -450,7 +457,7 @@ fn sync_collider(cx: &mut Ctx, world: &World, e: Entity, entry: &mut BodyEntry, 
         Built::Pending(msg) => {
             let had = entry.collider.take();
             if let Some(ch) = had {
-                remove_collider(cx, ch, e);
+                remove_collider(cx, ch, e, signals);
             }
             if !matches!(entry.col_state, ColState::Pending(_)) {
                 log::debug!(target: "physics", "entity {e}: {msg}");
@@ -461,7 +468,7 @@ fn sync_collider(cx: &mut Ctx, world: &World, e: Entity, entry: &mut BodyEntry, 
         Built::Error(msg) => {
             let had = entry.collider.take();
             if let Some(ch) = had {
-                remove_collider(cx, ch, e);
+                remove_collider(cx, ch, e, signals);
             }
             if spec_changed || entry.col_state != ColState::Error(msg.clone()) {
                 log::warn!(target: "physics", "entity {e}: physics.Collider not built: {msg} (fix the component; physics.body shows the error)");
@@ -472,8 +479,8 @@ fn sync_collider(cx: &mut Ctx, world: &World, e: Entity, entry: &mut BodyEntry, 
     }
 }
 
-fn remove_collider(cx: &mut Ctx, ch: rp::ColliderHandle, e: Entity) {
-    let signals = collider_signals(cx.pw, ch);
+/// Remove a collider; `signals`: whether its entity asked for contact/sensor signals.
+fn remove_collider(cx: &mut Ctx, ch: rp::ColliderHandle, e: Entity, signals: bool) {
     cx.removed.insert(ch.into_raw_parts(), RemovedCollider { entity: e, signals });
     cx.pw.remove_collider(ch);
 }
@@ -538,7 +545,7 @@ pub(crate) fn joint_axis(spec: &Joint) -> Option<rp::JointAxis> {
     match spec.kind {
         JointKind::Revolute { .. } => Some(rp::JointAxis::AngX),
         JointKind::Prismatic { .. } => Some(rp::JointAxis::LinX),
-        JointKind::Fixed { .. } | JointKind::Rope { .. } => None,
+        JointKind::Fixed { .. } | JointKind::Rope { .. } | JointKind::Spring { .. } => None,
     }
 }
 
@@ -578,6 +585,24 @@ pub(crate) fn build_joint(spec: &Joint, entity_bits: u64) -> Result<rp::GenericJ
                 return Err(format!("rope length must be a positive number of metres, got {length}"));
             }
             rp::RopeJointBuilder::new(*length).local_anchor1(v2(*anchor_a)).local_anchor2(v2(*anchor_b)).into()
+        }
+        JointKind::Spring { anchor_a, anchor_b, rest_length, stiffness, damping } => {
+            for (what, v) in [("rest_length", rest_length), ("stiffness", stiffness), ("damping", damping)] {
+                if !(v.is_finite() && *v >= 0.0) {
+                    return Err(format!("spring {what} must be a number >= 0, got {v}"));
+                }
+            }
+            let mut g: rp::GenericJoint = rp::SpringJointBuilder::new(*rest_length, *stiffness, *damping)
+                .local_anchor1(v2(*anchor_a))
+                .local_anchor2(v2(*anchor_b))
+                .into();
+            if *stiffness < MIN_SPRING_GAIN && *damping < MIN_SPRING_GAIN {
+                // rapier turns a force-based motor whose gains are (next to) zero into a rigid
+                // lock of the distance (its soft-constraint terms become 1 / 0 = 0). A spring
+                // without stiffness and damping applies no force: no motor row at all.
+                g.motor_axes = rp::JointAxesMask::empty();
+            }
+            g
         }
     };
     g.contacts_enabled = spec.contacts_enabled;
@@ -681,8 +706,44 @@ struct RawEvent {
     flags: rp::CollisionEventFlags,
 }
 
+/// An impact as rapier reported it, before its colliders are mapped to entities.
+#[derive(Clone, Copy)]
+struct RawImpact {
+    c1: rp::ColliderHandle,
+    c2: rp::ColliderHandle,
+    point: Vector,
+    /// World, unit, from `c1` to `c2`.
+    normal: Vector,
+    force: f32,
+    impulse: f32,
+}
+
+/// What rapier reports during the rapier steps of one tick. rapier wants a `Sync` handler, hence
+/// the mutexes; it calls it from one thread, in a fixed order.
 #[derive(Default)]
-struct Collector(Mutex<Vec<RawEvent>>);
+struct Collector {
+    events: Mutex<Vec<RawEvent>>,
+    impacts: Mutex<Vec<RawImpact>>,
+}
+
+impl Collector {
+    /// How many impacts the rapier steps so far reported.
+    fn impact_count(&self) -> usize {
+        self.impacts.lock().map_or(0, |v| v.len())
+    }
+
+    /// After a rapier step: the impulse it gave the pairs of the first `known` impacts (those of
+    /// the tick's earlier steps) is added to them. A pair that stopped touching adds nothing.
+    fn add_impulses(&self, pw: &rp::PhysicsWorld, known: usize) {
+        let Ok(mut impacts) = self.impacts.lock() else { return };
+        for i in impacts.iter_mut().take(known) {
+            let more = pw.narrow_phase.contact_pair(i.c1, i.c2).map_or(0.0, |pair| pair_contact(pair, &pw.bodies).impulse);
+            if more.is_finite() {
+                i.impulse += more;
+            }
+        }
+    }
+}
 
 impl rp::EventHandler for Collector {
     fn handle_collision_event(&self, _: &rp::RigidBodySet, _: &rp::ColliderSet, ev: rp::CollisionEvent, _: Option<&rp::ContactPair>) {
@@ -690,12 +751,134 @@ impl rp::EventHandler for Collector {
             rp::CollisionEvent::Started(c1, c2, flags) => RawEvent { c1, c2, started: true, flags },
             rp::CollisionEvent::Stopped(c1, c2, flags) => RawEvent { c1, c2, started: false, flags },
         };
-        if let Ok(mut v) = self.0.lock() {
+        if let Ok(mut v) = self.events.lock() {
             v.push(r);
         }
     }
-    fn handle_contact_force_event(&self, _: f32, _: &rp::RigidBodySet, _: &rp::ColliderSet, _: &rp::ContactPair, _: f32) {}
+    /// rapier calls this after every step for every pair whose normal force is above the pair's
+    /// threshold (the lower of the two colliders'), and keeps per pair whether it already was
+    /// in the step before. An impact is the step in which the force rose above it; a tick keeps
+    /// the first one of a pair.
+    fn handle_contact_force_event(&self, dt: f32, bodies: &rp::RigidBodySet, _: &rp::ColliderSet, pair: &rp::ContactPair, force: f32) {
+        if !rp::ContactForceEvent::from_contact_pair(dt, pair, force).started {
+            return;
+        }
+        let Ok(mut impacts) = self.impacts.lock() else { return };
+        let (c1, c2) = (pair.collider1, pair.collider2);
+        if impacts.iter().any(|i| (i.c1, i.c2) == (c1, c2) || (i.c1, i.c2) == (c2, c1)) {
+            return;
+        }
+        let c = pair_contact(pair, bodies);
+        // Nothing non-finite is published (a pair of bodies rapier is about to quarantine).
+        if let (Some(point), Some(normal)) = (c.point, c.normal)
+            && force.is_finite()
+            && c.impulse.is_finite()
+            && point.is_finite()
+        {
+            impacts.push(RawImpact { c1, c2, point, normal, force, impulse: c.impulse });
+        }
+    }
     fn handle_soft_body_tear_event(&self, _: &rp::SoftBodySet, _: &rp::SoftBodyTearEvent) {}
+}
+
+/// The contacts the solver worked on in the last rapier step, as one: see [`pair_contact`].
+struct PairContact {
+    /// Sum of their normal impulses, N·s.
+    impulse: f32,
+    /// Where the impulse acted: the contact points weighted by their impulses (their plain
+    /// mean when no contact carried any). None without a contact.
+    point: Option<Vector>,
+    /// Unit direction of the summed impulse on the pair's second collider, world (the first
+    /// contact normal when the impulses cancel out). None without a contact.
+    normal: Option<Vector>,
+}
+
+/// Sum up the active contacts of a pair. Only the contacts the solver worked on count: a
+/// manifold point it left out keeps the impulse of an earlier step.
+fn pair_contact(pair: &rp::ContactPair, bodies: &rp::RigidBodySet) -> PairContact {
+    let (mut impulse, mut n) = (0.0f32, 0usize);
+    let (mut weighted, mut plain, mut push, mut first) = (Vector::ZERO, Vector::ZERO, Vector::ZERO, None);
+    for m in pair.solver_manifolds() {
+        for sc in &m.data.solver_contacts {
+            let id = sc.contact_indices()[0] as usize;
+            let j = m.points.get(id).map_or(0.0, |p| p.data.impulse);
+            let (p1, p2) = m.data.solver_contact_world_points(sc, bodies);
+            let p = (p1 + p2) * 0.5;
+            impulse += j;
+            weighted += p * j;
+            plain += p;
+            push += m.data.normal * j;
+            n += 1;
+        }
+        if first.is_none() && !m.data.solver_contacts.is_empty() {
+            first = Some(m.data.normal);
+        }
+    }
+    if n == 0 {
+        return PairContact { impulse: 0.0, point: None, normal: None };
+    }
+    let point = if impulse > 0.0 { weighted / impulse } else { plain / n as f32 };
+    let len = push.length();
+    let normal = if len.is_finite() && len > 0.0 { Some(push / len) } else { first };
+    PairContact { impulse, point: Some(point), normal: normal.filter(|v| v.is_finite()) }
+}
+
+/// A hard contact: the normal force between the colliders of two entities rose above their
+/// impact threshold (`physics.Collider.impact_threshold`; the lower one when both have one) in
+/// this tick. Tick-local event (`app.events::<Impact>()`, read it after `physics.step`, Tick
+/// 500); a pair gives at most one per tick, and the next only after its force fell back under
+/// the threshold. In a tick they are ordered by `(a, b)`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+pub struct Impact {
+    /// The entity with the lower id of the two.
+    pub a: Entity,
+    /// The other entity.
+    pub b: Entity,
+    /// Where they hit, world [x, y] m: the contact points weighted by their impulses.
+    pub point: [f32; 2],
+    /// Unit normal of the hit, world, pointing from `a` to `b`.
+    pub normal: [f32; 2],
+    /// Normal force in newtons in the physics step where it rose above the threshold: that
+    /// step's contact impulse divided by its length (`core.Time.dt` / `physics.Settings.substeps`).
+    pub force: f32,
+    /// Normal impulse in N·s the pair exchanged from that step to the end of the tick. For a
+    /// body that is stopped by the hit this is about its mass × its change of speed.
+    pub impulse: f32,
+}
+
+/// Map the tick's raw impacts to entities, oriented from the lower entity to the higher one and
+/// ordered by the entity pair.
+fn make_impacts(st: &PhysicsState, raw: Vec<RawImpact>) -> Vec<Impact> {
+    let mut out: Vec<Impact> = raw
+        .into_iter()
+        .filter_map(|r| {
+            let e1 = st.entity_of_collider(r.c1)?;
+            let e2 = st.entity_of_collider(r.c2)?;
+            let (a, b, n) = if e1 <= e2 { (e1, e2, r.normal) } else { (e2, e1, -r.normal) };
+            Some(Impact { a, b, point: [r.point.x, r.point.y], normal: [n.x, n.y], force: r.force, impulse: r.impulse })
+        })
+        .collect();
+    out.sort_by_key(|i| (i.a, i.b));
+    out
+}
+
+/// The `impact` signals of the tick's impacts: one to each of the two entities whose collider
+/// asked for it (`physics.Collider.impact_signal`), with the normal pointing to the other one.
+fn impact_signals(st: &PhysicsState, impacts: &[Impact], alive: impl Fn(Entity) -> bool) -> Vec<Signal> {
+    let asked = |e: Entity| st.bodies.get(&e).and_then(|b| b.col.as_ref()).is_some_and(|c| c.impact_signal);
+    let mut out = Vec::new();
+    for i in impacts {
+        for (me, other, normal) in [(i.a, i.b, i.normal), (i.b, i.a, [-i.normal[0], -i.normal[1]])] {
+            if alive(me) && asked(me) {
+                out.push(Signal {
+                    entity: me,
+                    name: Cow::Borrowed("impact"),
+                    data: json!({"other": other, "point": i.point, "normal": normal, "force": i.force, "impulse": i.impulse}),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Contact point (world), normal (world, pointing from `c1` to `c2`) and total normal impulse.
@@ -730,7 +913,10 @@ pub(crate) fn contact_info(
 /// `physics.Collider.signals` of a live collider, or of one removed since the last step.
 fn wants_signals(st: &PhysicsState, c: rp::ColliderHandle) -> bool {
     match st.world.colliders.get(c) {
-        Some(co) => co.active_events().contains(rp::ActiveEvents::COLLISION_EVENTS),
+        Some(co) => match st.entity_of_collider(c).and_then(|e| st.bodies.get(&e)) {
+            Some(entry) => spec_signals(entry.col.as_ref()),
+            None => co.active_events().contains(rp::ActiveEvents::COLLISION_EVENTS),
+        },
         None => st.removed.get(&c.into_raw_parts()).is_none_or(|r| r.signals),
     }
 }
@@ -884,8 +1070,9 @@ fn store_loads(st: &mut PhysicsState, loads: Vec<LoadSample>) {
 }
 
 /// The physics of one tick: `physics.Settings.substeps` rapier steps over `core.Time.dt` in
-/// all; emits the contact/sensor signals of all of them (in step order within a pair) and
-/// measures the load of every joint ([`JointLoad`]).
+/// all; emits the contact/sensor signals of all of them (in step order within a pair), then
+/// the tick's impacts ([`Impact`] events and `impact` signals), and measures the load of every
+/// joint ([`JointLoad`]).
 pub fn step(app: &mut App) {
     let dt = app.world.resource::<Time>().dt;
     if !(dt.is_finite() && dt > 0.0) {
@@ -895,7 +1082,7 @@ pub fn step(app: &mut App) {
     let substeps = app.world.try_resource::<Settings>().map_or(1, |s| s.substeps.clamp(SUBSTEPS.0, SUBSTEPS.1));
     let t0 = gv_core::perf::now();
     let collector = Collector::default();
-    let (signals, quarantined, counts) = {
+    let (signals, impacts, quarantined, counts) = {
         let mut st = app.world.resource_mut::<PhysicsState>();
         st.world.integration_parameters.dt = dt / substeps as f32;
         // A kinematic-position body goes to its new pose over the whole tick, an equal share per
@@ -926,7 +1113,9 @@ pub fn step(app: &mut App) {
                 st.world.bodies[*h].set_next_kinematic_position(pose);
             }
             note_arms(&st.world, &mut loads);
+            let known_impacts = collector.impact_count();
             st.world.step_with_events(&layers::LayerHooks, &collector);
+            collector.add_impulses(&st.world, known_impacts);
             sample_loads(&st.world, &mut loads, slice, late);
             let quarantine = st.world.quarantine();
             q.extend(quarantine.bodies().iter().filter_map(|h| st.entity_of_body(*h)));
@@ -935,14 +1124,16 @@ pub fn step(app: &mut App) {
         store_loads(&mut st, loads);
         st.world.integration_parameters.dt = dt;
         st.steps += substeps as u64;
-        let raw = collector.0.into_inner().unwrap_or_else(|p| p.into_inner());
-        let sigs = make_signals(&st, raw, |e| app.world.is_alive(e));
+        let raw = collector.events.into_inner().unwrap_or_else(|p| p.into_inner());
+        let mut sigs = make_signals(&st, raw, |e| app.world.is_alive(e));
+        let impacts = make_impacts(&st, collector.impacts.into_inner().unwrap_or_else(|p| p.into_inner()));
+        sigs.extend(impact_signals(&st, &impacts, |e| app.world.is_alive(e)));
         q.sort_unstable();
         q.dedup();
         st.removed.clear();
         let counts =
             (st.world.bodies.len(), st.world.colliders.len(), st.world.impulse_joints.len(), st.world.islands.active_bodies().count());
-        (sigs, q, counts)
+        (sigs, impacts, q, counts)
     };
     if !quarantined.is_empty() {
         log::error!(
@@ -954,6 +1145,12 @@ pub fn step(app: &mut App) {
     let n = signals.len();
     for s in signals {
         app.send_event(s);
+    }
+    // Registered by PhysicsPlugin; a world stepped without the plugin has no queue for them.
+    if !impacts.is_empty()
+        && let Some(mut queue) = app.world.runtime_mut::<Events<Impact>>()
+    {
+        queue.0.extend(impacts);
     }
     {
         let mut rt = app.world.runtime_or_default::<PhysicsRuntime>();
@@ -1005,7 +1202,7 @@ pub fn writeback(world: &World) {
 }
 
 /// Relative joint position: angle (revolute), translation along the axis (prismatic) or the
-/// distance between the anchors (rope), with its rate.
+/// distance between the anchors (rope, spring), with its rate.
 pub(crate) fn joint_position(pw: &rp::PhysicsWorld, j: &rp::ImpulseJoint, spec: &Joint) -> Option<(f32, f32)> {
     let b1 = pw.bodies.get(j.body1())?;
     let b2 = pw.bodies.get(j.body2())?;
@@ -1024,7 +1221,7 @@ pub(crate) fn joint_position(pw: &rp::PhysicsWorld, j: &rp::ImpulseJoint, spec: 
             let v = (b2.velocity_at_point(f2.translation) - b1.velocity_at_point(f2.translation)).dot(axis);
             Some((p, v))
         }
-        JointKind::Rope { .. } => {
+        JointKind::Rope { .. } | JointKind::Spring { .. } => {
             let p1 = (b1.position() * j.data.local_frame1).translation;
             let p2 = (b2.position() * j.data.local_frame2).translation;
             let d = p2 - p1;

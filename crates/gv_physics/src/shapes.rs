@@ -6,7 +6,7 @@ use crate::{
     state::PhysicsRuntime,
 };
 use gv_assets::{Assets, Collider2D, LoadState, Priority};
-use gv_core::World;
+use gv_core::{Transform2D, World};
 use rapier2d::prelude::*;
 use std::sync::Arc;
 
@@ -166,6 +166,73 @@ pub(crate) fn build_shape(world: &World, shape: &Shape) -> Built {
     }
 }
 
+/// The axis-aligned world box `[[min x, min y], [max x, max y]]` of a shape at `pose`, as tight
+/// as the shape allows: part by part for a compound and corner by corner for a polyline, whose
+/// own boxes are their local boxes turned (as loose as a turned box is).
+pub(crate) fn world_box(pose: &Pose, shape: &dyn rapier2d::prelude::Shape) -> [[f32; 2]; 2] {
+    let grow = |out: [[f32; 2]; 2], lo: [f32; 2], hi: [f32; 2]| {
+        [[out[0][0].min(lo[0]), out[0][1].min(lo[1])], [out[1][0].max(hi[0]), out[1][1].max(hi[1])]]
+    };
+    let empty = [[f32::MAX; 2], [f32::MIN; 2]];
+    if let Some(c) = shape.as_compound() {
+        return c.shapes().iter().fold(empty, |out, (lp, s)| {
+            let [lo, hi] = world_box(&(*pose * *lp), &**s);
+            grow(out, lo, hi)
+        });
+    }
+    if let Some(l) = shape.as_polyline() {
+        return l.vertices().iter().fold(empty, |out, v| {
+            let p = pose.transform_point(*v);
+            grow(out, [p.x, p.y], [p.x, p.y])
+        });
+    }
+    let w = shape.compute_aabb(pose);
+    [[w.mins.x, w.mins.y], [w.maxs.x, w.maxs.y]]
+}
+
+/// Why [`collider_box`] has no box to give.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoBox {
+    /// The collider's asset is still loading (it is requested, as a spawn would): ask again
+    /// once it is there.
+    Loading(String),
+    /// The collider or the pose cannot be built; the message says why.
+    Invalid(String),
+}
+impl std::fmt::Display for NoBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoBox::Loading(m) | NoBox::Invalid(m) => f.write_str(m),
+        }
+    }
+}
+
+/// The axis-aligned world box `[[min x, min y], [max x, max y]]` a `physics.Collider` would
+/// take with its entity at `at`: the same box `physics.body` reports as `collider.aabb` once
+/// the entity is spawned there, without a body in the physics world. For checking that there is
+/// room for something before spawning it. Reads no simulation state and changes none (an asset
+/// shape is requested from gv_assets, like the "physics" prefetcher does).
+pub fn collider_box(world: &World, collider: &Collider, at: &Transform2D) -> Result<[[f32; 2]; 2], NoBox> {
+    let finite = |v: &[f32]| v.iter().all(|x| x.is_finite());
+    if !(finite(&at.pos) && at.rot.is_finite()) {
+        return Err(NoBox::Invalid(format!("the pose {at:?} is not finite")));
+    }
+    if !(finite(&collider.offset) && collider.rotation.is_finite()) {
+        return Err(NoBox::Invalid(format!(
+            "the collider's offset {:?} and rotation {} must be finite",
+            collider.offset, collider.rotation
+        )));
+    }
+    let shape = match build_shape(world, &collider.shape) {
+        Built::Ready(s) => s,
+        Built::Pending(m) => return Err(NoBox::Loading(m)),
+        Built::Error(m) => return Err(NoBox::Invalid(m)),
+    };
+    let pose = Pose::new(v2(at.pos), at.rot) * collider_pose(collider);
+    let b = world_box(&pose, &*shape);
+    if b.iter().all(|c| finite(c)) { Ok(b) } else { Err(NoBox::Invalid(format!("the collider's box at {at:?} is not finite: {b:?}"))) }
+}
+
 /// Interaction groups from layer/mask bits.
 pub(crate) fn groups(c: &Collider) -> InteractionGroups {
     InteractionGroups::new(Group::from_bits_retain(c.layer), Group::from_bits_retain(c.mask), InteractionTestMode::And)
@@ -193,6 +260,36 @@ pub(crate) fn collider_pose(c: &Collider) -> Pose {
     Pose::new(v2(c.offset), c.rotation)
 }
 
+/// The impact threshold a collider takes part with: `physics.Collider.impact_threshold` when it
+/// is a usable force. A value written from Rust past the component's validation (NaN, zero,
+/// negative, above the maximum) counts as none, so nothing invalid reaches rapier.
+pub(crate) fn impact_threshold(c: &Collider) -> Option<f32> {
+    c.impact_threshold.and_then(|t| crate::components::check::impact_threshold(t).ok())
+}
+
+/// What rapier reports for a collider: begin/end of contacts and overlaps when it sends
+/// signals, contact forces when it has an impact threshold.
+///
+/// A collider with a threshold reports begin/end too, whatever `signals` says: rapier forgets
+/// that a pair's force was above its threshold when the pair stops touching only for pairs
+/// that report it, and one that is not forgotten hides the pair's next impact. Whether the
+/// entity gets the signals is decided from the component (`sync::wants_signals`), not from
+/// this flag.
+fn active_events(c: &Collider) -> ActiveEvents {
+    let impacts = impact_threshold(c).is_some();
+    let mut events = ActiveEvents::empty();
+    events.set(ActiveEvents::COLLISION_EVENTS, c.signals || impacts);
+    events.set(ActiveEvents::CONTACT_FORCE_EVENTS, impacts);
+    events
+}
+
+/// rapier's contact-force threshold of a collider. Without an impact threshold it is rapier's
+/// default (which nothing reads while the collider reports no contact forces), so a collider
+/// that never had one and one that lost it are the same.
+fn force_threshold(c: &Collider) -> f32 {
+    impact_threshold(c).unwrap_or(0.0)
+}
+
 /// A complete rapier collider for a component value and a built shape.
 pub(crate) fn collider_builder(
     c: &Collider,
@@ -208,7 +305,8 @@ pub(crate) fn collider_builder(
         .restitution(c.restitution)
         .sensor(c.sensor)
         .collision_groups(groups(c))
-        .active_events(if c.signals { ActiveEvents::COLLISION_EVENTS } else { ActiveEvents::empty() })
+        .active_events(active_events(c))
+        .contact_force_event_threshold(force_threshold(c))
         .active_collision_types(collision_types(c))
         .active_hooks(crate::layers::hooks_for(layer))
         .user_data(crate::layers::user_data(entity_bits, layer))
@@ -222,7 +320,8 @@ pub(crate) fn apply_collider_fields(co: &mut rapier2d::prelude::Collider, c: &Co
     co.set_restitution(c.restitution);
     co.set_sensor(c.sensor);
     co.set_collision_groups(groups(c));
-    co.set_active_events(if c.signals { ActiveEvents::COLLISION_EVENTS } else { ActiveEvents::empty() });
+    co.set_active_events(active_events(c));
+    co.set_contact_force_event_threshold(force_threshold(c));
     co.set_active_collision_types(collision_types(c));
 }
 

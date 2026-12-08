@@ -336,7 +336,7 @@ fn golden_wide_joint_rows_hash_matches_across_platforms() {
     eprintln!("wide joint rows golden hash = {h}");
     assert_eq!(h, GOLDEN_WIDE, "state hash changed: determinism broken or the scene/physics changed (update GOLDEN_WIDE only if intended)");
 }
-const GOLDEN_WIDE: &str = "59ece10ddb8c63b5";
+const GOLDEN_WIDE: &str = "bc9844ff4245ba33";
 
 // ------------------------------------------------------------------------------------ (c) two dynamic bodies
 

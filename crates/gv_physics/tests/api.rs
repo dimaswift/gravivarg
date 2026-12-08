@@ -60,6 +60,8 @@ fn minimal_json_gets_documented_defaults() {
     assert_eq!(col["layer"], json!(1));
     assert_eq!(col["mask"], json!(u32::MAX));
     assert_eq!(col["signals"], json!(true));
+    assert_eq!(col["impact_threshold"], json!(null), "no impacts unless asked for");
+    assert_eq!(col["impact_signal"], json!(false));
     let rb = &c["components"]["physics.RigidBody"];
     assert_eq!(rb["kind"], json!("dynamic"));
     assert_eq!(rb["gravity_scale"], json!(1.0));

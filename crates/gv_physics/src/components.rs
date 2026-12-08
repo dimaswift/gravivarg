@@ -91,6 +91,22 @@ pub(crate) mod check {
             _ => Ok(v),
         }
     }
+    pub fn opt_impact_threshold<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+        match Option::<f32>::deserialize(d)? {
+            Some(x) => impact_threshold(x).map(Some).map_err(D::Error::custom),
+            None => Ok(None),
+        }
+    }
+    /// A usable `physics.Collider.impact_threshold`: finite, above 0, at most [`MAX_IMPACT_THRESHOLD`].
+    pub(crate) fn impact_threshold(x: f32) -> Result<f32, String> {
+        if x.is_finite() && x > 0.0 && x <= MAX_IMPACT_THRESHOLD {
+            Ok(x)
+        } else {
+            Err(format!(
+                "impact_threshold must be a force in newtons, > 0 and <= {MAX_IMPACT_THRESHOLD:e}, got {x:e} (omit it, or null, for a collider that reports no impacts)"
+            ))
+        }
+    }
     /// `v` is finite and within `lo..=hi`, or exactly 0 when `zero_ok`.
     fn bounded(v: f32, lo: f32, hi: f32, zero_ok: bool, what: &str) -> Result<f32, String> {
         if (zero_ok && v == 0.0) || (v.is_finite() && (lo..=hi).contains(&v)) {
@@ -171,6 +187,13 @@ pub const MAX_INERTIA: f32 = 1e12;
 /// `physics.Collider.density` range in kg/m² (0 = massless collider is also allowed).
 pub const MIN_DENSITY: f32 = 1e-9;
 pub const MAX_DENSITY: f32 = 1e9;
+/// Largest `physics.Collider.impact_threshold` in newtons. No contact reaches it (the heaviest
+/// body, 1e9 kg, stopped from 1e6 m/s within one 1/480 s step pushes with 5e17 N), so a larger
+/// number is a mistake, not a threshold.
+pub const MAX_IMPACT_THRESHOLD: f32 = 1e18;
+/// A `spring` joint whose `stiffness` (N/m) and `damping` (N·s/m) are both below this applies
+/// no force at all.
+pub const MIN_SPRING_GAIN: f32 = 1e-6;
 
 fn one() -> f32 {
     1.0
@@ -391,6 +414,22 @@ pub struct Collider {
     /// Send contact_begin/contact_end/sensor_enter/sensor_exit signals to this entity (default true).
     #[serde(default = "yes")]
     pub signals: bool,
+    /// Impact threshold in newtons (> 0, at most 1e18; default none = this collider asks for no
+    /// impacts). A contact whose normal force rises above the threshold is published once as a
+    /// `physics::Impact` event (Rust) with its point, normal, force and the impulse of the tick,
+    /// and again only after the force fell back under it. Two touching colliders use the LOWER
+    /// of their thresholds; one without a threshold takes the other's. The force is the contact
+    /// impulse of one physics step divided by that step's length (`core.Time.dt` /
+    /// `physics.Settings.substeps`), so the same hit reads `substeps` times higher with more
+    /// substeps: choose the threshold for the project's settings. A resting body pushes with its
+    /// weight (m·g), so keep the threshold above that. Sensors report no impacts.
+    #[serde(default, deserialize_with = "check::opt_impact_threshold")]
+    pub impact_threshold: Option<f32>,
+    /// Also send the `impact` signal {other, point, normal, force, impulse} to this entity for
+    /// every impact of its collider (default false). Needs a threshold on this collider or on
+    /// the one it hits.
+    #[serde(default)]
+    pub impact_signal: bool,
 }
 impl Collider {
     /// A collider with default material for `shape`.
@@ -406,6 +445,8 @@ impl Collider {
             layer: 1,
             mask: u32::MAX,
             signals: true,
+            impact_threshold: None,
+            impact_signal: false,
         }
     }
 }
@@ -563,6 +604,31 @@ pub enum JointKind {
         #[serde(deserialize_with = "check::positive")]
         length: f32,
     },
+    /// Spring with a damper: pulls the anchors together when they are farther apart than
+    /// `rest_length` and pushes them apart when closer, with the force
+    /// `stiffness × (distance − rest_length) + damping × (rate of the distance)` along the line
+    /// between them; both bodies turn freely (suspensions, bumpers, catapults). It has no motor
+    /// and no limits: edit `rest_length`, `stiffness` or `damping` to drive it. While the
+    /// anchors coincide the line has no direction and the spring applies nothing.
+    Spring {
+        /// Spring end in a's local frame.
+        #[serde(default, deserialize_with = "check::vec2")]
+        anchor_a: [f32; 2],
+        /// Spring end in b's local frame.
+        #[serde(default, deserialize_with = "check::vec2")]
+        anchor_b: [f32; 2],
+        /// Distance between the anchors at which the spring is relaxed, m (>= 0).
+        #[serde(deserialize_with = "check::non_negative")]
+        rest_length: f32,
+        /// Spring constant in N/m (>= 0): the force per metre of stretch, whatever the masses.
+        /// A weight m hangs m·g / stiffness below the rest length.
+        #[serde(deserialize_with = "check::non_negative")]
+        stiffness: f32,
+        /// Damper constant in N·s/m (>= 0, default 0): the force per m/s of stretching. With
+        /// `stiffness` 0 the joint is a pure damper; with both below 1e-6 it applies no force.
+        #[serde(default, deserialize_with = "check::non_negative")]
+        damping: f32,
+    },
 }
 
 /// `physics.Joint`: put it on its OWN entity; it connects the bodies of entities `a` and `b`
@@ -574,7 +640,7 @@ pub struct Joint {
     pub a: Entity,
     /// Second body's entity.
     pub b: Entity,
-    /// revolute | prismatic | fixed | rope, e.g. {"revolute": {"anchor_a": [0, 1]}}.
+    /// revolute | prismatic | fixed | rope | spring, e.g. {"revolute": {"anchor_a": [0, 1]}}.
     pub kind: JointKind,
     /// Let a and b collide with each other (default false).
     #[serde(default)]
@@ -584,13 +650,13 @@ impl Joint {
     pub fn motor(&self) -> Option<&Motor> {
         match &self.kind {
             JointKind::Revolute { motor, .. } | JointKind::Prismatic { motor, .. } => motor.as_ref(),
-            JointKind::Fixed { .. } | JointKind::Rope { .. } => None,
+            JointKind::Fixed { .. } | JointKind::Rope { .. } | JointKind::Spring { .. } => None,
         }
     }
     pub fn motor_mut(&mut self) -> Option<&mut Option<Motor>> {
         match &mut self.kind {
             JointKind::Revolute { motor, .. } | JointKind::Prismatic { motor, .. } => Some(motor),
-            JointKind::Fixed { .. } | JointKind::Rope { .. } => None,
+            JointKind::Fixed { .. } | JointKind::Rope { .. } | JointKind::Spring { .. } => None,
         }
     }
     pub fn kind_name(&self) -> &'static str {
@@ -599,6 +665,7 @@ impl Joint {
             JointKind::Prismatic { .. } => "prismatic",
             JointKind::Fixed { .. } => "fixed",
             JointKind::Rope { .. } => "rope",
+            JointKind::Spring { .. } => "spring",
         }
     }
 }
@@ -633,13 +700,13 @@ pub(crate) fn register(world: &mut gv_core::World) {
             "Body velocity {linvel:[vx,vy] m/s, angvel rad/s}. Written by physics every tick; writing it sets the velocity. Optional.",
         )
         .register::<Collider>(
-            "Collision shape + material: shape circle|cuboid|capsule|polygon|convex_parts|segment|polyline|asset{path}; offset, rotation, density, friction, restitution, sensor, layer/mask bits, signals.",
+            "Collision shape + material: shape circle|cuboid|capsule|polygon|convex_parts|segment|polyline|asset{path}; offset, rotation, density, friction, restitution, sensor, layer/mask bits, signals, impact_threshold (N) + impact_signal.",
         )
         .register::<MassProps>(
             "Explicit mass {mass kg, center?, inertia?, mode: replace|add}, e.g. from a cooked PartDef. Replace ignores collider densities.",
         )
         .register::<Joint>(
-            "Joint on its own entity between bodies a and b: revolute{anchor_a, anchor_b, limits?, motor?} | prismatic{axis, ...} | fixed{...}.",
+            "Joint on its own entity between bodies a and b: revolute{anchor_a, anchor_b, limits?, motor?} | prismatic{axis, ...} | fixed{...} | rope{length} | spring{rest_length, stiffness, damping}.",
         )
         .register::<DepthLayer>(
             "Depth layer {index}: the body touches only bodies on the same layer and bodies without this component (on every layer). Joints connect across layers. physics.snap_layer moves a body to another layer if nothing blocks it there.",
