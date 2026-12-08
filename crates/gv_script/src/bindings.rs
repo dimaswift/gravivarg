@@ -71,6 +71,13 @@ impl Conv {
 pub(crate) fn to_json(lua: &Lua, v: Value) -> LuaResult<Json> {
     json_of(&v, &lua.array_metatable(), 0, &mut Conv::new())
 }
+/// [`to_json`] of several values under one size limit (an agent program's returned values: the
+/// reply as a whole stays within [`MAX_NODES`] / [`MAX_BYTES`]).
+pub(crate) fn to_json_all(lua: &Lua, vs: &[Value]) -> Vec<LuaResult<Json>> {
+    let mt = lua.array_metatable();
+    let mut conv = Conv::new();
+    vs.iter().map(|v| json_of(v, &mt, 0, &mut conv)).collect()
+}
 /// [`to_json`] with the array marker metatable already at hand (hot path).
 pub(crate) fn to_json_with(v: &Value, array_mt: &Table) -> LuaResult<Json> {
     json_of(v, array_mt, 0, &mut Conv::new())
@@ -562,12 +569,34 @@ pub(crate) fn install(lua: &Lua, g: &Table, host: Rc<Host>) -> LuaResult<()> {
         })?,
     )?;
 
+    // ---------------------------------------------------------------- gv.json
+    gv.raw_set(
+        "json",
+        lua.create_function(|lua, v: Value| {
+            let j = to_json(lua, v).map_err(|e| rt(format!("gv.json: {e}")))?;
+            serde_json::to_string(&j).map_err(|e| rt(format!("gv.json: {e}")))
+        })?,
+    )?;
+
     // ---------------------------------------------------------------- print → engine log
     let h = host.clone();
     g.raw_set(
         "print",
-        lua.create_function(move |_, args: Variadic<Value>| {
-            let parts: Vec<String> = args.iter().map(show).collect();
+        lua.create_function(move |lua, args: Variadic<Value>| {
+            // Agent programs read their output: a table shows as compact JSON (as before when JSON
+            // cannot hold it, e.g. a cycle or a function inside).
+            let agent = h.mode.get() == Mode::Agent;
+            let parts: Vec<String> = args
+                .iter()
+                .map(|v| match v {
+                    Value::Table(_) if agent => to_json(lua, v.clone())
+                        .ok()
+                        .and_then(|j| serde_json::to_string(&j).ok())
+                        .map(|s| clip(&s, MAX_LINE).into_owned())
+                        .unwrap_or_else(|| show(v)),
+                    v => show(v),
+                })
+                .collect();
             let line = clip(&parts.join("\t"), MAX_LINE).into_owned();
             if let Some(out) = h.output.borrow_mut().as_mut() {
                 // script.eval output: capped in total too (one marker line when it overflows).

@@ -3,6 +3,8 @@
 Luau (mlua `=0.12.3`, features `luau` + `serde`) for game logic and mods. One VM per `App`,
 sandboxed, budgeted, deterministic across native and wasm. Scripts reach the engine through the
 same API agents use (`gv.call`) plus fast-path accessors. ADR: docs/adr/0008-luau-sandbox.md.
+Agent programs (`agent.run`, "code mode") run in a second VM of their own, never this one:
+[agent.md](agent.md).
 
 ```lua
 -- packages/core/scripts/spinner.lua (abridged)
@@ -88,7 +90,8 @@ Entities are strings `"3v0"` (`self` works wherever an entity is expected).
 | `gv.spawn(spec)` / `gv.despawn(e)` | `spec` = `entity.spawn` params; returns the entity string. |
 | `gv.query(comp)` / `gv.query{with = {...}, without = {...}}`, `gv.find(name)` | Lists of entity strings. |
 | `gv.signal(e, name, data)` | Queues a `core.Signal`; delivered this tick at PostTick 900. Returns false (and queues nothing) past `ScriptPlugin.max_signals_per_tick` signals this tick. |
-| `gv.log(level, msg)`, `print(...)` | Engine log, target `script`, prefixed with `[src entity]`; each value is clipped to 4 KiB. |
+| `gv.log(level, msg)`, `print(...)` | Engine log, target `script`, prefixed with `[src entity]`; each value is clipped to 4 KiB. (In agent programs `print` is the program's output and shows tables as JSON, docs/systems/agent.md.) |
+| `gv.json(value)` | Compact JSON text of a Lua value (the same conversion as hook data; errors name what JSON cannot hold). |
 | `gv.tick()`, `gv.dt()` | Current tick, fixed step. |
 | `gv.rng():float()`, `:range(lo, hi)`, `:int(lo, hi)` | Draw from `core.Rng`. |
 | `gv.null` | JSON null inside tables (plain `nil` drops the key). |

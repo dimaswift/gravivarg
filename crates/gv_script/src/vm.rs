@@ -79,6 +79,8 @@ pub(crate) enum Mode {
     Run,
     /// script.eval (control plane): hook access plus `host` methods (diagnostics, files).
     Eval,
+    /// An agent program (`agent.run`, its own VM): every method through its own `gv.call`.
+    Agent,
 }
 
 /// Context of the current Lua call, for log prefixes.
@@ -125,7 +127,7 @@ impl Drop for BusyGuard<'_> {
 }
 
 impl Host {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Host {
             app: Cell::new(std::ptr::null_mut()),
             busy: Cell::new(false),
@@ -135,6 +137,12 @@ impl Host {
             output_bytes: Cell::new(0),
             max_signals_per_tick: Cell::new(usize::MAX),
         }
+    }
+
+    /// Bind gv.* to `app` while Lua runs (null: unbound). The caller keeps `app` untouched until
+    /// it unbinds it again (see [`ScriptVm::call`]).
+    pub(crate) fn bind(&self, app: *mut App) {
+        self.app.set(app);
     }
 
     /// Run `f` with the engine. Errors (never UB) when called outside an engine-driven Lua call

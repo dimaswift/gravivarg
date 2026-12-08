@@ -23,8 +23,11 @@
 //!   `on_tick(self, dt)`, `on_signal(self, entity, name, data)`.
 //! - **API:** `script.eval`, `script.signal`, `script.reload`, `script.list`, `script.errors`,
 //!   `script.stats`, `script.load_mod`, `script.unload_mod`.
+//! - **Agent programs** (module `agent`, docs/systems/agent.md): `agent.run {code}` runs a Luau
+//!   program against the whole API in a VM of its own; engines call [`agent_pump`] every frame.
 //!
 //! CONTRACT: [`ScriptPlugin`] (Default).
+mod agent;
 mod api;
 mod bindings;
 mod component;
@@ -36,6 +39,17 @@ mod vm;
 pub use component::{MAX_HOOK_BUDGET, MAX_SIGNAL_ROUNDS, MAX_VARS_DEPTH, ModState, Mods, Script, Settings, Vars};
 pub use diag::{ChunkInfo, ErrorKind, HookStat, ScriptError};
 pub use math::{FloatParity, pow};
+
+/// Agent programs: continue the running one (engines call this once per frame, between ticks).
+pub use agent::pump as agent_pump;
+/// Agent programs: is one running?
+pub use agent::running as agent_running;
+/// Agent programs: seconds of program work per frame (short where someone watches frames).
+pub use agent::set_slice as set_agent_slice;
+pub use agent::{
+    DEFAULT_BUDGET as DEFAULT_AGENT_BUDGET, DEFAULT_MEMORY_LIMIT as DEFAULT_AGENT_MEMORY_LIMIT,
+    DEFAULT_TIMEOUT_S as DEFAULT_AGENT_TIMEOUT_S, MAX_TIMEOUT_S as MAX_AGENT_TIMEOUT_S,
+};
 
 use gv_core::{App, Plugin, Stage};
 
@@ -84,6 +98,8 @@ pub struct ScriptPlugin {
     pub max_signal_rounds: u32,
     /// Mod main scripts to load (in order) into `script.Mods`.
     pub mods: Vec<ModSpec>,
+    /// Lua heap limit of the agent VM (`agent.run` programs), in bytes.
+    pub agent_memory_limit: usize,
 }
 
 impl Default for ScriptPlugin {
@@ -97,6 +113,7 @@ impl Default for ScriptPlugin {
             max_signals_per_tick: DEFAULT_MAX_SIGNALS_PER_TICK,
             max_signal_rounds: Settings::default().max_signal_rounds,
             mods: Vec::new(),
+            agent_memory_limit: agent::DEFAULT_MEMORY_LIMIT,
         }
     }
 }
@@ -181,5 +198,6 @@ impl Plugin for ScriptPlugin {
         });
         app.add_system(Stage::PostRestore, "script.reset_vm", 1, runtime::restore_system);
         api::register(app);
+        agent::install(app, self.agent_memory_limit.max(4 << 20));
     }
 }
