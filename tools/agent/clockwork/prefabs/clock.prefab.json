@@ -1,0 +1,29 @@
+{
+  "doc": "A clockwork movement: a mainspring (the motor joint, driven by scripts/movement.lua) turns a brass z12 pinion, which drives the z32 great wheel carrying the hand; the hand's crank drives a slider-crank hammer that strikes once per turn. Root: the movement entity (returned by api.build).",
+  "vars": {"wound": 0, "speed": 6.0, "torque": 0.2},
+  "entities": [
+    {"name": "movement", "components": {
+      "physics.Joint": {"a": "@frame", "b": "@pinion", "kind": {"revolute": {"anchor_a": [-0.084, 0.12], "anchor_b": [0.0, 0.0],
+        "motor": {"target_vel": 0.0, "damping": 0.05, "max_force": 0.05, "model": "force"}}}},
+      "script.Script": {"src": "clockwork:/scripts/movement.lua", "vars": {"wound": "{{wound}}", "speed": "{{speed}}", "torque": "{{torque}}",
+        "wheel_axle": "@wheel_axle", "rail": "@rail", "pinion": "@pinion", "wheel": "@wheel"}},
+      "audio.Emitter": {"sounds": {"tick": "clockwork:/sounds/tick.wav", "strike": "clockwork:/sounds/strike.wav",
+        "wind": "clockwork:/sounds/wind.wav", "rundown": "clockwork:/sounds/rundown.wav"}, "volume": 0.6}}},
+    {"name": "frame", "components": {"core.Transform2D": {"pos": [0.0, 0.0]}, "physics.RigidBody": {"kind": "fixed"},
+      "render.Visual": {"mesh": "builtin:/prim/plate?w=0.27&h=0.14&t=0.004&holes=9x4&hole_r=0.003", "material": "pm/wood", "offset": [0.013, 0.12], "z": -0.006}}},
+    {"prefab": "core:/prefabs/parts/spur_gear_z12.prefab.json", "name": "pinion", "vars": {"x": -0.084, "y": 0.12, "rot": 0.2617994, "layer": 2, "mask": 2},
+      "components": {"render.Visual": {"material": "pm/brass"}}},
+    {"prefab": "core:/prefabs/parts/spur_gear_z32.prefab.json", "name": "wheel", "vars": {"x": -0.04, "y": 0.12, "layer": 2, "mask": 2},
+      "components": {"render.Visual": {"material": "pm/brass"}}},
+    {"prefab": "core:/prefabs/parts/crank_arm.prefab.json", "name": "hand", "vars": {"x": -0.04, "y": 0.12, "z": 0.0055, "layer": 4, "mask": 0}},
+    {"prefab": "core:/prefabs/parts/perforated_beam_11.prefab.json", "name": "conrod", "vars": {"x": 0.05, "y": 0.12, "z": 0.0095, "layer": 4, "mask": 0},
+      "components": {"render.Visual": {"material": "pm/aluminium"}}},
+    {"prefab": "core:/prefabs/parts/perforated_beam_5.prefab.json", "name": "hammer", "vars": {"x": 0.1, "y": 0.12, "z": 0.0055, "layer": 4, "mask": 0},
+      "components": {"render.Visual": {"material": "pm/copper"}}},
+    {"name": "wheel_axle", "components": {"physics.Joint": {"a": "@frame", "b": "@wheel", "kind": {"revolute": {"anchor_a": [-0.04, 0.12], "anchor_b": [0.0, 0.0]}}}}},
+    {"name": "hand_weld", "components": {"physics.Joint": {"a": "@wheel", "b": "@hand", "kind": {"fixed": {"anchor_a": [0.0, 0.0], "anchor_b": [0.0, 0.0]}}}}},
+    {"name": "crank_pin", "components": {"physics.Joint": {"a": "@hand", "b": "@conrod", "kind": {"revolute": {"anchor_a": [0.04, 0.0], "anchor_b": [-0.05, 0.0]}}}}},
+    {"name": "wrist_pin", "components": {"physics.Joint": {"a": "@conrod", "b": "@hammer", "kind": {"revolute": {"anchor_a": [0.05, 0.0], "anchor_b": [0.0, 0.0]}}}}},
+    {"name": "rail", "components": {"physics.Joint": {"a": "@frame", "b": "@hammer", "kind": {"prismatic": {"axis": [1.0, 0.0], "anchor_a": [0.06, 0.12], "anchor_b": [0.0, 0.0], "limits": [-0.05, 0.05]}}}}}
+  ]
+}

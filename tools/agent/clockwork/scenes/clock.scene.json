@@ -1,0 +1,8 @@
+{
+  "format": "gv-scene/1",
+  "doc": "One clockwork movement, wound 6 turns, with the physics settings centimetre parts need. Boot it with --bundle=<clockwork.gvpk> --scene=clockwork:/scenes/clock.scene.json.",
+  "resources": {"physics.Settings": {"length_unit": 0.05, "num_solver_iterations": 8}},
+  "entities": [
+    {"prefab": "clockwork:/prefabs/clock.prefab.json", "name": "clock", "vars": {"wound": 6}}
+  ]
+}

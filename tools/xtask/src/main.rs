@@ -28,6 +28,7 @@ cargo xtask <command> [options]
                                        nogpu hash: native twice == wasm under node
                                mcp:    scripted MCP agent sessions: echo engine (tools/agent/mcp_e2e.py)
                                        + real engine nogpu/headless/node (tools/agent/engine_e2e.py)
+                                       + asset bundles across engines (tools/agent/bundle_e2e.py)
   web [--profile web-dev|web-size] [--release] [--serve] [--open] [--port N] [--smoke]
       [--package P (--bin B | --example E)] [--no-build] [--smoke-args \"k=v ...\"] [--expect TEXT] [--allow-errors]
       [--timeout S] [--dist DIR]

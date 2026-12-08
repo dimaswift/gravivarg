@@ -197,7 +197,29 @@ fn mcp_e2e(no_web: bool) -> Result<(), Fail> {
     let mut s = Steps::new();
     s.run("echo engine session", || echo_session(no_web));
     s.run("real engine session", engine_session);
+    s.run("bundle session", bundle_session);
     s.finish("test mcp")
+}
+
+/// Asset bundles through gv-mcp (tools/agent/bundle_e2e.py): an engine drafts and exports the
+/// clockwork bundle, a local HTTP server serves it, a second native engine and the wasm build
+/// under node download it, use it, and must agree on the state hash; `--bundle=<url>` boot.
+fn bundle_session() -> Result<(), Fail> {
+    util::run(util::cargo_cmd().args(["build", "-p", "gv-mcp"]))?;
+    util::run(util::cargo_cmd().args(["build", "-p", "gravivarg"]))?;
+    util::run(util::cargo_cmd().args(["build", "--target", web::TARGET, "--profile", "web-dev", "-p", "gravivarg"]))?;
+    let t = target_dir();
+    let root = util::root();
+    let mut c = Command::new("python3");
+    c.current_dir(&root)
+        .arg(root.join("tools/agent/bundle_e2e.py"))
+        .arg("--gv-mcp")
+        .arg(t.join("debug/gv-mcp"))
+        .arg("--engine-bin")
+        .arg(t.join("debug/gravivarg"))
+        .arg("--node-js")
+        .arg(t.join(format!("{}/web-dev/gravivarg.js", web::TARGET)));
+    util::run(&mut c)
 }
 
 /// The real engine as an agent gets it: gv-mcp launches `cargo run -p gravivarg` (built here
