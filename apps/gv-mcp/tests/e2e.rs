@@ -292,10 +292,20 @@ impl Plugin for TestRender {
 }
 
 fn engine(port: u16, token: String, stop: Arc<AtomicBool>) -> JoinHandle<bool> {
+    engine_with(port, token, stop, false)
+}
+
+/// A test engine; `agent`: with scripting and the agent VM (code mode, `agent.run`), pumped
+/// every frame like the real engine does.
+fn engine_with(port: u16, token: String, stop: Arc<AtomicBool>, agent: bool) -> JoinHandle<bool> {
     std::thread::spawn(move || {
         gv_core::log::set_echo(None);
         let mut app = App::new();
         app.add_plugin(TestRender);
+        if agent {
+            app.add_plugin(gv_assets::AssetsPlugin { roots: Vec::new() });
+            app.add_plugin(gv_script::ScriptPlugin::default());
+        }
         let cfg = ControlConfig {
             url: Some(format!("ws://127.0.0.1:{port}/engine?paused=1")),
             token: Some(token),
@@ -306,6 +316,9 @@ fn engine(port: u16, token: String, stop: Arc<AtomicBool>) -> JoinHandle<bool> {
         while !stop.load(Ordering::Acquire) && !hub.quit_requested() {
             hub.pump_until(&mut app, Instant::now() + Duration::from_millis(5));
             app.update(1.0 / 60.0);
+            if agent {
+                gv_script::agent_pump(&mut app);
+            }
         }
         let quit = hub.quit_requested();
         hub.pump(&mut app);
@@ -357,7 +370,7 @@ fn mcp_drives_a_real_engine_end_to_end() {
     names.sort();
     assert_eq!(
         names,
-        ["batch", "call", "discover", "engine_attach", "engine_launch", "engine_list", "engine_stop", "logs", "screenshot", "step"]
+        ["batch", "call", "discover", "engine_attach", "engine_launch", "engine_list", "engine_stop", "logs", "run", "screenshot", "step"]
     );
     for t in tools["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["additionalProperties"], false, "{} must reject unknown fields", t["name"]);
@@ -399,6 +412,11 @@ fn mcp_drives_a_real_engine_end_to_end() {
     assert!(methods.contains(&"sim.step") && methods.contains(&"render.screenshot") && methods.contains(&"control.quit"));
     let d = mcp.ok("discover", json!({"method": "sim.step"}));
     assert!(d["methods"][0]["params"].is_object());
+    // This engine has no agent VM (code mode): run and discover {luau} say how to get one.
+    let e = mcp.err("run", json!({"code": "1"}));
+    assert!(e["error"]["data"]["tool_hint"].as_str().unwrap().contains("engine_launch"), "{e}");
+    let e = mcp.err("discover", json!({"luau": true}));
+    assert!(e["error"]["data"]["tool_hint"].as_str().unwrap().contains("engine_launch"), "{e}");
 
     // --- call / step / determinism
     let st = mcp.ok("call", json!({"method": "sim.status"}));
@@ -676,4 +694,100 @@ fn mcp_drives_a_real_engine_end_to_end() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!root.join(".gravivarg/bridge.json").exists(), "bridge.json removed on exit");
+}
+
+/// Code mode: `run` sends a Luau program to the engine's agent VM and returns its value, output,
+/// screenshots (as images, saved under .gravivarg/shots/) and errors with the program line. A
+/// running program holds the simulation; cancelling the MCP request stops it.
+#[test]
+fn run_executes_programs_in_the_engine() {
+    let root = temp_root("gv-mcp-run");
+    let mut mcp = Mcp::start(&root);
+    mcp.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}}));
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let bridge = read_bridge(&root);
+    let port = bridge["port"].as_u64().unwrap() as u16;
+    let stop = Arc::new(AtomicBool::new(false));
+    let eng = engine_with(port, bridge["token"].as_str().unwrap().to_string(), stop.clone(), true);
+    mcp.ok("engine_attach", json!({"timeout_s": 20}));
+
+    // Values, output and persistent globals.
+    let r = mcp.ok("run", json!({"code": "print('hello', 1)\nx = 21\nreturn x * 2"}));
+    assert_eq!((r["result"].clone(), r["output"][0].clone(), r["run"].clone()), (json!(42), json!("hello\t1"), json!(1)), "{r}");
+    assert_eq!(mcp.ok("run", json!({"code": "x + 1"}))["result"], 22);
+
+    // Steps and screenshots: the images come back as image blocks, the JSON names the files.
+    let (is_err, v, content) = mcp.tool(
+        "run",
+        json!({"code": "gv.step(30)\nlocal a = gv.screenshot{width = 64, height = 32}\ngv.step(5)\ngv.screenshot{}\nreturn a.tick", "hash": true}),
+    );
+    assert!(!is_err, "{v}");
+    assert_eq!((v["result"].as_u64(), v["tick"].as_u64(), v["ticks_run"].as_u64()), (Some(30), Some(35), Some(35)), "{v}");
+    assert!(v["hash"].is_string(), "{v}");
+    let shots = v["screenshots"].as_array().unwrap();
+    assert_eq!(shots.len(), 2, "{v}");
+    assert_eq!((shots[0]["width"].as_u64(), shots[0]["tick"].as_u64()), (Some(64), Some(30)), "{v}");
+    assert_eq!((shots[1]["width"].as_u64(), shots[1]["height"].as_u64()), (Some(640), Some(360)), "the default size: {v}");
+    for s in shots {
+        assert!(s.get("data").is_none(), "no base64 in the JSON: {s}");
+        let saved = root.join(s["path"].as_str().unwrap());
+        assert!(saved.starts_with(root.join(".gravivarg/shots")) && saved.is_file(), "{s}");
+    }
+    let images: Vec<&Value> = content.iter().filter(|c| c["type"] == "image").collect();
+    assert_eq!(images.len(), 2);
+    assert!(base64::engine::general_purpose::STANDARD.decode(images[0]["data"].as_str().unwrap()).unwrap().starts_with(b"\x89PNG"));
+
+    // Errors: the program line, a traceback and a hint; screenshots taken before still arrive.
+    let e = mcp.err("run", json!({"code": "local t = nil\nreturn t.x"}));
+    assert_eq!(
+        (e["error"]["code"].as_i64(), e["error"]["data"]["line"].as_u64()),
+        (Some(gv_core::codes::SCRIPT_ERROR as i64), Some(2)),
+        "{e}"
+    );
+    assert_eq!(e["error"]["data"]["kind"], "runtime");
+    let (is_err, e, content) = mcp.tool("run", json!({"code": "gv.screenshot{width = 32, height = 32}\nentity.get{entity = '99v9'}"}));
+    assert!(is_err, "{e}");
+    assert_eq!((e["error"]["data"]["kind"].as_str(), e["error"]["data"]["line"].as_u64()), (Some("api"), Some(2)), "{e}");
+    assert!(e["error"]["data"]["screenshots"][0]["path"].is_string(), "{e}");
+    assert_eq!(content.iter().filter(|c| c["type"] == "image").count(), 1);
+    // The engine stops a program at its timeout.
+    let e = mcp.err("run", json!({"code": "while true do gv.step(1) end", "timeout_s": 0.5}));
+    assert_eq!(e["error"]["data"]["kind"], "timeout", "{e}");
+    // Arguments are checked before anything is sent.
+    assert_eq!(mcp.err("run", json!({"code": " "}))["error"]["code"], -32015);
+    assert_eq!(mcp.err("run", json!({"code": "1", "timeout_s": 4000}))["error"]["code"], -32015);
+
+    // While a program runs, others may read but not change the simulation; cancelling the MCP
+    // request stops the program and frees it.
+    let id = mcp.next;
+    mcp.next += 1;
+    mcp.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": "run", "arguments": {"code": "while true do gv.step(1) end", "timeout_s": 60}}}));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while mcp.ok("call", json!({"method": "agent.status"}))["running"].is_null() {
+        assert!(Instant::now() < deadline, "the program never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let st = mcp.ok("call", json!({"method": "agent.status"}));
+    assert!(st["running"]["tag"].as_str().unwrap().starts_with("mcp-"), "gv-mcp tags its runs (it cancels by tag): {st}");
+    let e = mcp.err("call", json!({"method": "entity.spawn", "params": {"name": "intruder"}}));
+    assert_eq!(e["error"]["data"]["held_by"], "agent.run", "{e}");
+    assert!(mcp.ok("call", json!({"method": "world.stats"}))["entities"].is_u64());
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id, "reason": "test"}}));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !mcp.ok("call", json!({"method": "agent.status"}))["running"].is_null() {
+        assert!(Instant::now() < deadline, "cancelling the request did not stop the program");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    mcp.ok("call", json!({"method": "entity.spawn", "params": {"name": "after"}}));
+
+    // The API as typed Luau.
+    let (_, t, _) = mcp.tool("discover", json!({"luau": true}));
+    assert!(t.as_str().unwrap().contains("gv.step(ticks"), "{t}");
+    let (_, t, _) = mcp.tool("discover", json!({"luau": true, "method": "sim.step"}));
+    assert!(t.as_str().unwrap().contains("function sim.step("), "{t}");
+    assert_eq!(mcp.err("discover", json!({"luau": true, "group": "sim", "method": "sim.step"}))["error"]["code"], -32015);
+
+    stop.store(true, Ordering::Release);
+    let _ = eng.join();
 }

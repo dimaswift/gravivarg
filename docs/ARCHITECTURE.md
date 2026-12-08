@@ -177,7 +177,9 @@ failures pause the simulation instead of changing script state). Scripts call th
 agents (`gv.call`, scriptable methods only), plus fast-path accessors. Per-entity script state
 lives in the `script.Script` component's `vars` (serialized), never in upvalues: top-level locals
 must keep their load-time values (checked after every hook) and a restore drops every compiled
-chunk, so snapshots stay exact. Hot reload keeps `vars`. See docs/systems/scripting.md.
+chunk, so snapshots stay exact. Hot reload keeps `vars`. See docs/systems/scripting.md. Agent
+programs (`agent.run`) get a second VM of their own, outside the simulation state
+(docs/systems/agent.md).
 
 ## 8. Snapshots and persistence
 
@@ -323,7 +325,10 @@ token), so the identical mechanism works natively, under node and from a browser
 launches the engine (`engine_launch` modes `nogpu`, `headless`, `windowed`, `node` =
 the wasm build under node, `web` = the wasm build in headless Chrome) or attaches to a running
 one, and exposes tools: `engine_launch|attach|list|stop`, `discover`, `call` (any method),
-`batch`, `step`, `screenshot` (MCP image content), `logs`. Requests run on the main thread
+`batch`, `step`, `screenshot` (MCP image content), `logs`, and `run` (**code mode**: a Luau
+program in the engine's agent VM where every method is a function; its value, output and
+screenshots come back in one reply, and while it runs the simulation is held so the program sees
+only its own steps; docs/systems/agent.md). Requests run on the main thread
 between frames; deferred methods (screenshots) reply after the next render. New log records are
 pushed as notifications. Security: loopback only, random token (redacted from tool output),
 Origin check. See docs/systems/control.md and docs/systems/mcp.md.

@@ -101,8 +101,9 @@ The default engine:
 | `engine_attach` | read-only | `timeout_s: 30`, `new: false` | Waits for an engine started elsewhere (`--control=auto`, or a page with `?control=auto`) and makes it the default engine. |
 | `engine_list` | read-only | `status: true` | `{bridge:{url, port, pid, root, discovery_file}, default_engine, engines:[{id, state, client_name, target, pid, engine_pid, engine_version, plugins, methods, launched:{mode, paused, log, command, page, pid}, exit, status}], recent_events:[...]}`. `pid` is the OS process to look for: for node and web launches the node / Chrome process gv-mcp started (wasm engines report a placeholder, kept as `engine_pid`), otherwise the engine's own pid. `launched.pid` is the process gv-mcp started (for `cargo run`, cargo). |
 | `engine_stop` | destructive, idempotent | `engine`, `all: false` | Sends `control.quit`, waits up to 3 s, then kills processes this bridge launched. |
-| `discover` | read-only | `group`, `method`, `types: false`, `engine` | Proxies `rpc.discover`. With no args it lists one line per method plus the groups and component/resource names. `{group}` or `{method}` returns only the full method schemas (the name lists are dropped, ≈1 KB less). An unknown `method` is METHOD_NOT_FOUND and an unknown `group` INVALID_PARAMS, both with `data.similar` (from `rpc.discover` itself). |
+| `discover` | read-only | `group`, `method`, `types: false`, `luau: false`, `engine` | Proxies `rpc.discover`. With no args it lists one line per method plus the groups and component/resource names. `{group}` or `{method}` returns only the full method schemas (the name lists are dropped, ≈1 KB less). An unknown `method` is METHOD_NOT_FOUND and an unknown `group` INVALID_PARAMS, both with `data.similar` (from `rpc.discover` itself). `luau: true` returns the engine's `agent.api` text instead: Luau declarations for `run` programs (alone the overview; with `group` or `method` their typed functions), as plain text. |
 | `call` | not read-only | `method`, `params: {}`, `engine`, `timeout_s: 30` | The method's result, unchanged |
+| `run` | not read-only | `code`, `engine`, `timeout_s: 60` (≤ 3600), `budget` (≤ 1e12), `hash: false` | **Code mode** (docs/systems/agent.md): `agent.run` runs the Luau program in the engine's agent VM, in which every method is a function and `gv.step` / `gv.step_until` / `gv.screenshot` work. Returns `{result, output, run, tick, ticks_run, wall_ms, hash?}` plus one image block per screenshot. In the JSON each screenshot becomes a caption `{index, tick, width, height, path, png_bytes}` (saved under `shots/`; a shot that fails validation becomes `{index, error}`). Failures are `isError` with the engine's SCRIPT_ERROR (`data.kind`, `line`, `traceback`, `hint`; screenshots taken before still come back as images). The tool waits `timeout_s + 30 s`. When the client cancels the MCP request (`notifications/cancelled`) or the bridge times out, it sends `agent.cancel {tag}` with the tag it gave the run (`mcp-<pid>-<n>`), so the simulation is not left held and a newer program is never stopped by mistake (`agent_cancel` in the timeout error). An engine without `agent.run` gets a `tool_hint` to relaunch. |
 | `batch` | not read-only | `calls: [{method, params}]`, `atomic: false`, `stop_on_error: true`, `engine`, `timeout_s: 60` | Proxies `rpc.batch` and returns `{tick, failed, rolled_back, results:[...]}`. If any call fails, the tool result is an error that still carries the full result. An atomic batch also undoes sim control, `last_panic` and snapshot slots, and refuses `no_rollback` methods up front. |
 | `step` | not read-only | `ticks: 1` (≤ 100000), `hash: false`, `engine`, `timeout_s: 120` | `sim.step` result: `sim.status` plus `ticks_run`, `wall_ms` and `hash`. All `ticks` run even when content loads in between. The engine ends a batch at a tick that starts a simulation-critical load (`stopped:"loading"`), and refuses to step while one is pending (BAD_STATE with `data.loading`), so that results never depend on IO timing. The tool then calls `engine.wait_ready` and steps the remaining ticks: the same ticks run as in one uninterrupted call. The reply then has `waited_for_loading: [{tick, waited_ms, loading}]`, and `ticks_run` / `wall_ms` cover the whole call. At most 100 waits are made per call; after that the reply says how many ticks are left. An engine without `engine.wait_ready` gets its own partial reply back. `call sim.step` keeps the engine's behaviour (it stops there). |
 | `screenshot` | read-only | `width: 320`, `height: 180` (each 16..=4096; the engine's minimum is 16, and bigger files go through `call render.screenshot {width, height, path, include_data:false}`, up to 8192), `engine`, `timeout_s: 30` | An MCP **image** block plus a JSON caption `{tick, width, height, path}`. Images over 1024 px are box-downscaled for the inline copy (off the bridge's thread). The full PNG is saved under `shots/`. The engine inlines at most 8 MiB of PNG. A native engine therefore writes the PNG to a fresh `shots/.incoming-*.png` that gv-mcp names (`path`, `include_data:false`). gv-mcp asks for that up front when the raw RGBA is over 8 MiB, and otherwise after the engine's BAD_STATE refusal (`data.bytes`). It reads back only that file: it must be a regular file (not a symlink) of bounded size holding a PNG no larger than requested, and it is renamed to its final name. A browser engine cannot write files, so its refusal gets a `tool_hint` to request a smaller size. The reply's PNG must not be larger than requested (its header is checked before anything is decoded), and a `path` in the reply is never read. On an engine that cannot render, the engine's error gains `data.tool_hint` naming `engine_launch {"mode":"headless"}`. |
@@ -119,7 +120,10 @@ The instructions tell the agent:
 - that engines boot the `packages/` content, and `world.query` lists it;
 - to `discover` once and then use `call` / `batch`, preferring `batch` (one round trip, at one
   frame boundary);
-- that Lua runs through `call script.eval`, and scripts use the same methods via `gv.call`;
+- that code mode, `run {code}`, is the way to do multi-step work: a Luau program in which every
+  method is a function, with `gv.step` / `gv.step_until` / `gv.screenshot`, returning its value,
+  output and screenshots in one reply, with globals kept between runs; and that `discover
+  {luau:true}` or `help()` lists the API as typed Luau;
 - that the simulation is deterministic: `step {ticks, hash:true}`, and that `step` waits for
   content loads (`waited_for_loading`) where `call sim.step` stops at them;
 - the main inspection methods;
@@ -320,6 +324,11 @@ and postcard code runs there (agent-friction #11, #18, #19).
       `args` is BAD_ARGS, a script under `target/` that exits 3 is LAUNCH_FAILED with its output;
       log files 0600 and state dirs 0700;
     - stdin close, after which the process exits and `bridge.json` is removed.
+  - `tests/e2e.rs` `run_executes_programs_in_the_engine`: the `run` tool against an engine with
+    the agent VM (values, output and globals; steps; screenshots as image blocks with saved files;
+    errors with the program line, also with screenshots; the engine's timeout; argument checks;
+    the hold refusing another caller's change while a program runs; MCP cancellation stopping
+    the program; `discover {luau}`).
 - `cargo xtask test mcp` runs two scripted agent sessions (Python stdlib, `tools/agent/`):
   - `engine_e2e.py`, the **real engine**: gv-mcp launches `cargo run -p gravivarg` (nogpu, then
     headless) with the repo's `packages/`, and the web-dev wasm build under node. It checks
@@ -333,8 +342,11 @@ and postcard code runs there (agent-friction #11, #18, #19).
     nogpu, headless and node reach the same state hashes after the same calls. Those calls end
     with a workshop session ([workshop.md](workshop.md)): two players' hands each pick up a
     gear, carry it and snap it onto a motor pin and an anchor pin, and the train turns at the
-    12:20 ratio, all through `hand.*` on a bench the session spawns 3 m away from the scene. It
-    prints the latency figures below and writes them to `target/engine-e2e-metrics.json`. It
+    12:20 ratio, all through `hand.*` on a bench the session spawns 3 m away from the scene.
+    **Code mode**: the same session as ONE `run` (a Luau program, `PARITY_LUA`) on a fresh nogpu
+    engine and in the wasm engine must reach the same hashes. By calls it takes 279 requests and
+    222 KB of replies; by `run`, 1 request and 380 bytes. It also checks `run` values, globals,
+    errors with the line, and `discover {luau}`. It prints the latency figures below and writes them to `target/engine-e2e-metrics.json`. It
     never names scene entities: they are discovered, and its own bodies are called `agent_*`.
     By hand:
     `python3 tools/agent/engine_e2e.py --gv-mcp target/debug/gv-mcp [--engine-bin

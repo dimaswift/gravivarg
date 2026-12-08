@@ -47,6 +47,7 @@ class ToolError(Exception):
 class GvMcp:
     def __init__(self, cmd, cwd=None, env=None, stderr=None, timeout=300.0):
         self.timeout = timeout
+        self.reply_bytes = 0  # bytes of replies so far (what an agent reads; a token proxy)
         self.proc = subprocess.Popen(
             cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=stderr if stderr is not None else subprocess.DEVNULL)
@@ -94,6 +95,7 @@ class GvMcp:
                 raise McpError({"message": f"gv-mcp exited (code {self.proc.poll()}) during {method}"})
             m = json.loads(raw)  # stdout must carry nothing but JSON-RPC
             if m.get("id") == rid:
+                self.reply_bytes += len(raw)
                 if "error" in m:
                     raise McpError(m["error"])
                 return m.get("result")

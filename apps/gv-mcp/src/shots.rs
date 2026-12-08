@@ -252,6 +252,35 @@ pub fn caption(shot: &Shot, saved: &Path, root: &Path, inline_size: (u32, u32), 
     c
 }
 
+/// The screenshots an agent program took (`agent.run`: `[{index, tick, width, height, data}]`,
+/// base64 PNGs): each validated, saved under `<state>/shots/` and turned into a caption; returns
+/// the captions (in place of the list) and the inline images as (base64, caption). A shot that
+/// does not pass becomes `{index, error}` instead: the program's other results still count.
+pub fn program_shots(list: Value, state: &Path, root: &Path, engine: &str) -> (Value, Vec<(String, Value)>) {
+    let mut captions = Vec::new();
+    let mut images = Vec::new();
+    for (i, entry) in list.as_array().into_iter().flatten().enumerate() {
+        let index = entry.get("index").cloned().unwrap_or(json!(i));
+        let r = from_reply(entry.clone(), (MAX_SIDE, MAX_SIDE)).and_then(|shot| {
+            let saved = save(&shot, state, engine)?;
+            let (png, iw, ih) = inline(&shot, MAX_INLINE);
+            let mut c = caption(&shot, &saved, root, (iw, ih), engine);
+            if let Some(o) = c.as_object_mut() {
+                o.remove("engine"); // the run's engine; once is enough
+            }
+            Ok((c, base64::engine::general_purpose::STANDARD.encode(&png)))
+        });
+        match r {
+            Ok((c, b64)) => {
+                captions.push(c.clone());
+                images.push((b64, c));
+            }
+            Err(e) => captions.push(json!({"index": index, "error": e})),
+        }
+    }
+    (json!(captions), images)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +310,34 @@ mod tests {
         assert_eq!(dims(&small).unwrap(), (14, 7));
         let (same, w, h) = inline(&s, 1024);
         assert_eq!((w, h, same.len()), (40, 20, png.len()));
+    }
+
+    #[test]
+    fn program_shots_are_saved_captioned_and_a_bad_one_does_not_sink_the_rest() {
+        let state = std::env::temp_dir().join(format!("gv-mcp-program-shots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let b64 = |w, h| base64::engine::general_purpose::STANDARD.encode(png_rgba(w, h));
+        let list = json!([
+            {"index": 1, "tick": 30, "width": 40, "height": 20, "data": b64(40, 20)},
+            {"index": 2, "tick": 31, "width": 8, "height": 8, "data": "not base64!"},
+            {"index": 3, "tick": 35, "width": 1100, "height": 30, "data": b64(1100, 30)},
+        ]);
+        let (captions, images) = program_shots(list, &state, &state, "e1");
+        let c = captions.as_array().unwrap();
+        assert_eq!(c.len(), 3, "{captions}");
+        assert_eq!((c[0]["index"].as_u64(), c[0]["tick"].as_u64(), c[0]["width"].as_u64()), (Some(1), Some(30), Some(40)), "{captions}");
+        assert!(c[0].get("data").is_none() && c[0].get("engine").is_none(), "{captions}");
+        assert!(state.join(c[0]["path"].as_str().unwrap()).is_file(), "saved under shots/: {captions}");
+        assert_eq!((c[1]["index"].as_u64(), c[1]["error"]["code"].as_i64()), (Some(2), Some(codes::BAD_REPLY as i64)), "{captions}");
+        assert_eq!(c[2]["inline"]["width"], 550, "a wide shot is shrunk by a whole factor for display only: {captions}");
+        assert_eq!(c[2]["width"], 1100, "the saved file stays full size: {captions}");
+        assert_eq!(images.len(), 2, "one image per good shot, in order");
+        assert_eq!(images[1].1["index"], 3);
+        assert!(base64::engine::general_purpose::STANDARD.decode(&images[0].0).unwrap().starts_with(b"\x89PNG"));
+        // Nothing to process: nothing comes back.
+        let (captions, images) = program_shots(json!(null), &state, &state, "e1");
+        assert_eq!((captions, images.len()), (json!([]), 0));
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]

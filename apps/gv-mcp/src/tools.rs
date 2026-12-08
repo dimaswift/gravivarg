@@ -31,7 +31,9 @@ screenshots, starts paused) | \"node\" (the wasm build under node, starts paused
 engine_attach. Engines boot the packages/ content (mod scripts, start scene); engine_launch returns once it \
 is loaded (sim.step is refused while content loads: call engine.wait_ready). world.query lists the entities.
 Then discover once (no args: one line per method; {group} or {method}: params schemas) and use call / batch.
-Lua: call script.eval {code} runs Luau now (any non-control method); script hooks reach the scriptable methods through gv.call(method, params) (not control_only or host ones: rpc.discover marks them).
+Code mode (best for multi-step work): run {code} executes a Luau program in the engine: every method is a function \
+(entity.spawn{...}), gv.step(n) / gv.step_until(fn, max_ticks) / gv.screenshot{} work inside it; the return value, \
+print output and screenshots come back in one reply; globals persist between runs. discover {luau:true} or help() in a program list the API as typed Luau.
 Prefer batch for several reads/writes: one round trip at one frame boundary; atomic:true rolls back on failure.
 The simulation is fixed-step and deterministic: advance paused engines with step {ticks, hash:true}; equal \
 hashes mean identical state. When a tick starts loading content, step waits for it and runs the rest \
@@ -113,8 +115,33 @@ pub struct DiscoverParams {
     /// Also return component and resource JSON schemas.
     #[serde(default)]
     pub types: bool,
+    /// Luau declarations for `run` programs instead of JSON schemas: alone the overview (groups
+    /// and the gv helpers), with group/method their typed functions (agent.api).
+    #[serde(default)]
+    pub luau: bool,
     /// Engine id; default: the engine launched or attached last (engine_list: default_engine).
     pub engine: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunParams {
+    /// Luau program: an expression (`world.stats{}`) or statements ending in `return ...`. Every
+    /// engine method is a function (`entity.spawn{name = "a"}`); gv.step(n), gv.step_until(fn,
+    /// max_ticks), gv.screenshot{width, height}, print(); help() lists the API. Globals persist
+    /// between runs, locals do not.
+    pub code: String,
+    /// Engine id; default: the engine launched or attached last (engine_list: default_engine).
+    pub engine: Option<String>,
+    /// Wall-clock limit in seconds, steps included (default 60, at most 3600): the engine stops
+    /// the program there (what it changed stays changed).
+    pub timeout_s: Option<f64>,
+    /// Instruction budget of the program's own Lua work (default 1e10, at most 1e12):
+    /// deterministic, the same program stops at the same point every time.
+    pub budget: Option<u64>,
+    /// Add the state hash after the program (determinism checks).
+    #[serde(default)]
+    pub hash: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -387,6 +414,29 @@ async fn step_through_loading(bridge: &Bridge, id: &str, ticks: u64, hash: bool,
     }
 }
 
+/// For an engine without `agent.run` / `agent.api`.
+const OLD_ENGINE: &str = "this engine was built before code mode (agent.run): engine_stop, then engine_launch rebuilds it";
+
+/// How much longer than the program's own limit the tool waits for the engine's reply (the
+/// engine stops the program at timeout_s; a screenshot or a slow frame may add a little).
+pub const RUN_MARGIN: Duration = Duration::from_secs(30);
+
+/// Numbers the tags of this server's runs (`agent.run {tag}`).
+static RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The program limits `agent.run` accepts (the engine checks them too).
+pub const RUN_MAX_TIMEOUT_S: f64 = 3600.0;
+
+/// A finished `agent.run` (reply or error) as a tool result: the JSON with each screenshot
+/// replaced by its caption (saved file under .gravivarg/shots/), then the images in order.
+fn program_result(v: Value, is_error: bool, shots: Vec<(String, Value)>, note: Option<String>) -> Result<CallToolResult, McpError> {
+    let body = if is_error { json!({ "error": v }) } else { v };
+    let mut content = vec![ContentBlock::text(util::pretty(&body))];
+    content.extend(shots.into_iter().map(|(b64, _)| ContentBlock::image(b64, "image/png")));
+    let r = if is_error { CallToolResult::error(content) } else { CallToolResult::success(content) };
+    noted(Ok(r), note)
+}
+
 // ------------------------------------------------------------------------------- server
 
 #[derive(Clone)]
@@ -536,6 +586,26 @@ impl GvMcp {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn discover(&self, Parameters(p): Parameters<DiscoverParams>) -> Result<CallToolResult, McpError> {
+        if p.luau {
+            if p.types || (p.group.is_some() && p.method.is_some()) {
+                return fail(err(
+                    codes::BAD_ARGS,
+                    "luau takes at most one of group or method, and not types",
+                    "discover {luau:true, group:\"entity\"} or {luau:true, method:\"entity.spawn\"}",
+                ));
+            }
+            let name = p.method.as_ref().or(p.group.as_ref());
+            let params = name.map_or(json!({}), |n| json!({"name": n}));
+            return match self.bridge.call(p.engine.as_deref(), "agent.api", params, Duration::from_secs(30)).await {
+                // Declarations read best as they are, not as an escaped JSON string.
+                Ok((_, v)) if v["text"].is_string() => {
+                    Ok(CallToolResult::success(vec![ContentBlock::text(v["text"].as_str().unwrap_or_default().to_string())]))
+                }
+                Ok((_, v)) => ok(v),
+                Err(e) if e["code"] == codes::METHOD_NOT_FOUND => fail(with(e, "tool_hint", json!(OLD_ENGINE))),
+                Err(e) => fail(e),
+            };
+        }
         let mut params = json!({});
         if let Some(g) = &p.group {
             params["group"] = json!(g);
@@ -605,6 +675,81 @@ impl GvMcp {
             Err(e) => return fail(e),
         };
         noted(reply(self.bridge.call(Some(&id), &p.method, params, timeout).await.map(|(_, v)| v)), note)
+    }
+
+    #[tool(
+        description = "Code mode: run a Luau program inside the engine (its agent VM) and get its return value, print output, screenshots (as images) and ticks in ONE reply. Every engine method is a function (entity.spawn{...}, build.axle{...}); gv.step(n) and gv.step_until(fn, max_ticks) advance the simulation, gv.screenshot{width, height} captures a frame, help(\"group\") shows typed declarations. Globals persist between runs. While it runs nothing else changes the simulation. Errors carry the program line, a traceback and a hint.",
+        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn run(
+        &self,
+        Parameters(p): Parameters<RunParams>,
+        ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let limit = p.timeout_s.unwrap_or(60.0);
+        if !limit.is_finite() || limit <= 0.0 || limit > RUN_MAX_TIMEOUT_S {
+            return fail(err(
+                codes::BAD_ARGS,
+                format!("timeout_s must be in (0, {RUN_MAX_TIMEOUT_S}], got {limit}"),
+                "omit it for the default (60 s); split longer work into several runs (globals persist)",
+            ));
+        }
+        if p.code.trim().is_empty() {
+            return fail(err(
+                codes::BAD_ARGS,
+                "code is empty",
+                "pass a Luau program, e.g. code:\"return world.stats{}\" (help() lists the API)",
+            ));
+        }
+        let (id, note) = match self.target(p.engine.as_deref()) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        // A tag of our own: cancelling this run (below) never stops another one started since.
+        let tag = format!("mcp-{}-{}", std::process::id(), RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let mut params = json!({"code": p.code, "timeout_s": limit, "hash": p.hash, "tag": tag});
+        if let Some(b) = p.budget {
+            params["budget"] = json!(b);
+        }
+        let wait = Duration::from_secs_f64(limit) + RUN_MARGIN;
+        let r = tokio::select! {
+            r = self.bridge.call(Some(&id), "agent.run", params, wait) => r,
+            // The client gave up (MCP cancellation): stop the program too, or it would hold the
+            // simulation until its timeout.
+            _ = ctx.ct.cancelled() => {
+                let _ = self.bridge.call(Some(&id), "agent.cancel", json!({"tag": tag}), Duration::from_secs(5)).await;
+                return fail(err(codes::BAD_ARGS, "the run was cancelled by the client; the program was stopped", "run it again"));
+            }
+        };
+        let (mut v, is_error) = match r {
+            Ok((_, v)) => (v, false),
+            Err(e) if e["code"] == codes::TIMEOUT => {
+                // The engine did not answer in time (it stops programs at timeout_s itself, so it
+                // is stuck or very slow): stop the program so the simulation is free again.
+                let c = self.bridge.call(Some(&id), "agent.cancel", json!({"tag": tag}), Duration::from_secs(5)).await;
+                let cancelled = match c {
+                    Ok((_, c)) => c,
+                    Err(e) => json!({"error": e}),
+                };
+                return noted(fail(with(e, "agent_cancel", cancelled)), note);
+            }
+            Err(e) if e["code"] == codes::METHOD_NOT_FOUND => return noted(fail(with(e, "tool_hint", json!(OLD_ENGINE))), note),
+            Err(e) => (e, true),
+        };
+        // Screenshots: the reply's `screenshots`, or for an error `data.screenshots`.
+        let slot = if is_error { v.get_mut("data").and_then(|d| d.get_mut("screenshots")) } else { v.get_mut("screenshots") };
+        let Some(list) = slot.map(Value::take).filter(|l| l.as_array().is_some_and(|a| !a.is_empty())) else {
+            return program_result(v, is_error, Vec::new(), note);
+        };
+        let (state, root, engine) = (self.bridge.state.clone(), self.bridge.root.clone(), id.clone());
+        let done = tokio::task::spawn_blocking(move || shots::program_shots(list, &state, &root, &engine)).await;
+        let (captions, images) = match done {
+            Ok(r) => r,
+            Err(e) => (json!([{"error": format!("processing the screenshots failed: {e}")}]), Vec::new()),
+        };
+        let slot = if is_error { &mut v["data"]["screenshots"] } else { &mut v["screenshots"] };
+        *slot = captions;
+        program_result(v, is_error, images, note)
     }
 
     #[tool(

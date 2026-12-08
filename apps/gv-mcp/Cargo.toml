@@ -22,3 +22,6 @@ png.workspace = true
 [dev-dependencies]
 gv_core.workspace = true
 gv_control.workspace = true
+# The run tool's e2e test needs the agent VM (code mode) on the engine side.
+gv_script.workspace = true
+gv_assets.workspace = true

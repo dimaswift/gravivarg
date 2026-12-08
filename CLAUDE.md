@@ -23,6 +23,10 @@ server in `.mcp.json`), Lua (`gv.call`) and Rust tests (`app.call("sim.step", js
 - MCP: `engine_launch {mode}` (`nogpu`, `headless` for screenshots, `node` = the wasm build for
   native-vs-wasm hashes, `web`, `windowed`), then `call`/`batch`/`step`/`screenshot`/`logs`.
 - Start with `rpc.discover` (summary) → `rpc.discover {"group":"entity"}` (schemas).
+- Code mode (multi-step work in one round trip): MCP `run {code}` = `agent.run`, a Luau program
+  where every method is a function (`entity.spawn{...}`), `gv.step(n)`, `gv.step_until(fn, max)`,
+  `gv.screenshot{}`; value, output and screenshots come back together; globals persist.
+  `discover {luau:true}` / `help()` give typed Luau declarations (docs/systems/agent.md).
 - Inspect: `world.stats`, `world.query {with, include}`, `entity.get`, `log.tail`, `perf.stats`.
 - Experiment safely: `snapshot.save {slot}` → try things → `snapshot.diff` → `snapshot.load`.
 - Run the sim deterministically: `sim.pause`, `sim.step {ticks}`, `sim.step_until {until}`.

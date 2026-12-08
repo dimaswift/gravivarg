@@ -282,6 +282,141 @@ def workshop_sequence(m, eid):
     return {"tick": h2["tick"], "hashes": [h1["hash"], h2["hash"]], "speeds": [round(wp, 4), round(wg, 4)]}
 
 
+def lua_lit(v):
+    """A JSON value as a Luau literal."""
+    if isinstance(v, dict):
+        return "{" + ", ".join(f"[{json.dumps(k)}] = {lua_lit(x)}" for k, x in v.items()) + "}"
+    if isinstance(v, list):
+        return "{" + ", ".join(lua_lit(x) for x in v) + "}"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return json.dumps(v)
+
+
+# parity_sequence as ONE code-mode program (the `run` tool): the same calls in the same order, so
+# the state hashes must equal those of the call-by-call session on every engine.
+PARITY_LUA = r"""
+local hashes = {}
+local ground = entity.spawn(@GROUND@).entity
+local ball = entity.spawn(@BALL@).entity
+local h1 = gv.step(90, true)
+hashes[1] = h1.hash
+do
+@LUA_BOX@
+end
+local h2 = gv.step(90, true)
+hashes[2] = h2.hash
+assert(h2.tick == h1.tick + 90)
+
+local SHOP, HAND_RADIUS = {@SHOP_X@, @SHOP_Y@}, @HAND_RADIUS@
+local function run(ticks, hash) return gv.step(ticks, hash) end
+local function hand_of(p) return hand.state{player = p}.hands[1] end
+local function part(e)
+  for _, x in ipairs(build.state{}.parts) do if x.entity == e then return x end end
+end
+local function go(p, to, ticks) hand.move{player = p, to = to}; run(ticks) end
+local function clear_above(e, layer)
+  local pos = part(e).pos
+  local x, y0 = pos[1], pos[2]
+  local y = y0 + 0.03
+  while y > y0 - 0.03 do
+    local q = physics.query_circle{center = {x, y - 0.0005}, radius = HAND_RADIUS + 0.0005, depth_layer = layer}
+    for _, h in ipairs(q.hits) do if h.entity == e then return x, y end end
+    y = y - 0.0005
+  end
+  error("nothing of " .. e .. " under x = " .. x)
+end
+local function pick(p, e, layer)
+  go(p, {SHOP[1], SHOP[2] + 0.2}, 1)
+  for _ = 1, 8 do
+    local now = hand_of(p).layer
+    if now == layer then break end
+    hand.hop{player = p, delta = layer > now and 1 or -1}
+    run(1)
+  end
+  local x, y = clear_above(e, layer)
+  go(p, {x, y + 0.02}, 1)
+  hand.materialize{player = p}
+  run(2)
+  assert(hand_of(p).solid == true)
+  go(p, {x, y}, 30)
+  hand.grab{player = p}
+  run(1)
+  assert(hand_of(p).grip.target == e)
+end
+local function carry(p, e, target)
+  for _ = 1, 16 do
+    local c, at = hand_of(p).cursor, part(e).pos
+    go(p, {c[1] + target[1] - at[1], c[2] + target[2] - at[2]}, 30)
+    at = part(e).pos
+    if (at[1] - target[1]) ^ 2 + (at[2] - target[2]) ^ 2 < 0.0003 ^ 2 then return end
+  end
+  error(e .. " did not reach the target")
+end
+local function mount(p, e)
+  for _ = 1, 240 do
+    hand.snap{player = p, delta = -1}
+    run(1)
+    local note = hand_of(p).note
+    if part(e).layer == 0 then assert(string.find(note, "locked 1", 1, true), note) return end
+    assert(string.sub(note, 1, 17) == "snap: blocked by ", note)
+  end
+  error(e .. " never fitted")
+end
+
+local x0, y0 = SHOP[1], SHOP[2]
+entity.spawn{name = "agent_bench", components = {
+  ["core.Transform2D"] = {pos = {x0, y0 - 0.01}}, ["physics.RigidBody"] = {kind = "fixed"},
+  ["physics.Collider"] = {shape = {cuboid = {half_extents = {0.3, 0.01}}}, friction = 0.8}}}
+local drive, driven = {x0 - 0.02, y0 + 0.12}, {x0 + 0.012, y0 + 0.12}
+local pins = {}
+for _, kp in ipairs({{"motor", drive}, {"anchor", driven}}) do
+  local item = build.spawn{kind = kp[1], pos = kp[2], layer = 0}.entity
+  local used = build.use{item = item}
+  assert(used.made == kp[1] and used.consumed == true)
+  table.insert(pins, used.entity)
+end
+local pinion = build.spawn{kind = "gear_12", pos = {x0 - 0.1, y0 + 0.02}, layer = 1}.entity
+local gear = build.spawn{kind = "gear_20", pos = {x0 + 0.1, y0 + 0.03}, layer = 1}.entity
+run(40)
+pick(1, pinion, 1)
+pick(2, gear, 1)
+carry(1, pinion, drive)
+local s1 = run(1, true)
+mount(1, pinion)
+hand.materialize{player = 1, on = false}
+carry(2, gear, driven)
+mount(2, gear)
+hand.materialize{player = 2, on = false}
+run(120)
+local wp, wg = 0, 0
+for _ = 1, 60 do
+  run(1)
+  wp = wp + physics.body{entity = pinion}.angvel / 60
+  wg = wg + physics.body{entity = gear}.angvel / 60
+end
+hand.leave{player = 2}
+local s2 = run(30, true)
+hashes[3], hashes[4] = s1.hash, s2.hash
+return {ground = ground, ball = ball, tick = s2.tick, hashes = hashes, speeds = {wp, wg}}
+""".replace("@GROUND@", lua_lit(GROUND)).replace("@BALL@", lua_lit(BALL)).replace("@LUA_BOX@", LUA_BOX.replace("return ", "box = ", 1)) \
+    .replace("@SHOP_X@", repr(SHOP[0])).replace("@SHOP_Y@", repr(SHOP[1])).replace("@HAND_RADIUS@", repr(HAND_RADIUS))
+
+
+def code_mode(m, eid, ref, label):
+    """parity_sequence through ONE `run`: the same hashes as call by call, in one round trip."""
+    n0, b0, t0 = m._next, m.reply_bytes, time.monotonic()
+    r = m.call("run", engine=eid, code=PARITY_LUA, timeout_s=300, timeout=360)
+    METRICS.setdefault("parity_by_run", {})[label] = {"requests": m._next - n0, "reply_bytes": m.reply_bytes - b0,
+                                                      "s": round(time.monotonic() - t0, 2)}
+    got = r["result"]
+    assert got["hashes"] == ref["hashes"] and got["tick"] == ref["tick"], f"{label} run {got} != calls {ref}"
+    wp, wg = got["speeds"]
+    assert abs(wp - 3.0) < 0.3 and abs(wg + wp * 12.0 / 20.0) < 0.03, got["speeds"]
+    assert r["ticks_run"] > 400 and r["tick"] == ref["tick"], r
+    return r
+
+
 def launch(m, mode, a, **kw):
     t0 = time.monotonic()
     args = {"mode": mode, "timeout_s": a.launch_timeout}
@@ -342,8 +477,9 @@ def session(m, a, state):
     def init():
         m.initialize()
         assert m.server_info["name"] == "gv-mcp"
-        for word in ("nogpu", "headless", "node", "discover", "script.eval", "snapshot.save"):
+        for word in ("nogpu", "headless", "node", "discover", "run {code}", "luau", "snapshot.save"):
             assert word in m.instructions, word
+        assert "run" in m.tools and "luau" in json.dumps(m.tools["discover"]["inputSchema"]), m.tools.keys()
         modes = m.tools["engine_launch"]["inputSchema"]
         assert "node" in json.dumps(modes), "engine_launch offers mode node"
     init()
@@ -368,9 +504,31 @@ def session(m, a, state):
 
     @step("parity sequence on native nogpu (batch spawn, step, Lua, step; hashes)")
     def parity_native():
-        return parity_sequence(m, native)
+        n0, b0, t0 = m._next, m.reply_bytes, time.monotonic()
+        r = parity_sequence(m, native)
+        METRICS["parity_by_calls"] = {"requests": m._next - n0, "reply_bytes": m.reply_bytes - b0,
+                                      "s": round(time.monotonic() - t0, 2)}
+        return r
     ref = parity_native()
     ball, ground, box = ref["ball"], ref["ground"], ref["box"]
+
+    @step("code mode: run (values, globals, errors with the line, the hold, luau declarations)")
+    def code_basics():
+        r = m.call("run", code="print('hi')\nagent_n = world.stats{}.entities\nreturn agent_n")
+        assert r["result"] == m.call("call", method="world.stats")["entities"] and r["output"] == ["hi"], r
+        assert m.call("run", code="agent_n + 1")["result"] == r["result"] + 1, "globals persist"
+        e = m.expect_error("run", code="local t = nil\nreturn t.x")
+        assert e["code"] == SCRIPT_ERROR and e["data"]["kind"] == "runtime" and e["data"]["line"] == 2, e
+        e = m.expect_error("run", code="entity.spawn{components = {['physics.Colider'] = {}}}")
+        assert e["data"]["kind"] == "api" and "physics.Collider" in e["data"]["api_error"]["data"]["similar"], e
+        e = m.expect_error("run", code="entity.spwan{}")
+        assert "entity.spawn" in e["data"]["message"], e
+        t = m.call("discover", luau=True, method="build.spawn")
+        assert "function build.spawn(" in t, t
+        # A program that waits for content its own ticks load: like the step tool.
+        s = m.call("run", code="return gv.step(5)")
+        assert s["result"]["ticks_run"] == 5, s
+    code_basics()
 
     @step("discover: summary, one group with schemas, unknown names -> similar")
     def discover():
@@ -556,6 +714,13 @@ def session(m, a, state):
         assert METRICS["native_call_sim_status_ms"]["p50"] < 50, METRICS
     latency()
 
+    @step("code mode: parity_sequence as ONE run on a fresh nogpu engine == the call-by-call hashes")
+    def code_parity():
+        eid = launch(m, "nogpu", a)["engine"]["id"]
+        code_mode(m, eid, ref, "native")
+        m.call("engine_stop", engine=eid)
+    code_parity()
+
     if a.no_headless:
         skip("headless screenshot + parity", "--no-headless")
     else:
@@ -580,6 +745,10 @@ def session(m, a, state):
             # every control message wakes the node engine (Engine::pump_message); before, each
             # call waited for the next frame of the ~16 ms main loop (p50 ≈ 17 ms)
             assert METRICS["node_call_sim_status_ms"]["p50"] < 8, METRICS["node_call_sim_status_ms"]
+            m.call("engine_stop", engine=eid)
+            # Code mode in the wasm engine: the same program, the same hashes.
+            eid = launch(m, "node", a)["engine"]["id"]
+            code_mode(m, eid, ref, "node")
             m.call("engine_stop", engine=eid)
         node()
 

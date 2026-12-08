@@ -99,7 +99,7 @@ def session(m, a, work, state, extra):
         lines = m.instructions.strip().splitlines()
         assert 8 <= len(lines) <= 20, len(lines)
         assert set(m.tools) == {"engine_launch", "engine_attach", "engine_list", "engine_stop", "discover",
-                                "call", "batch", "step", "screenshot", "logs"}, sorted(m.tools)
+                                "call", "batch", "step", "screenshot", "logs", "run"}, sorted(m.tools)
         for t in m.tools.values():
             assert t["inputSchema"].get("additionalProperties") is False, t["name"]
         assert os.path.isfile(os.path.join(state, "bridge.json"))

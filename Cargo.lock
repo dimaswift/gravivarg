@@ -524,8 +524,10 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "futures-util",
+ "gv_assets",
  "gv_control",
  "gv_core",
+ "gv_script",
  "png",
  "rmcp",
  "schemars",
