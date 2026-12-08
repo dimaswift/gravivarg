@@ -303,6 +303,10 @@ impl Hub {
         }
         if !st.connected && self.was_connected {
             self.was_connected = false;
+            // Nobody will read these replies: whoever works on them may stop (agent programs).
+            for p in &self.pending {
+                app.api.abandon(p.tok);
+            }
         }
 
         let mut handled = 0;
@@ -316,7 +320,7 @@ impl Hub {
             handled += 1;
         }
         self.flush_deferred(app);
-        self.expire_deferred();
+        self.expire_deferred(app);
         self.push_logs();
         if handled > 0 || perf::now() - self.published_at > 0.5 {
             self.publish(app);
@@ -415,6 +419,9 @@ impl Hub {
         self.was_connected = true;
         self.stats.connects += 1;
         // Requests from the previous connection were failed by the bridge already.
+        for p in self.pending.iter().filter(|p| p.generation != generation) {
+            app.api.abandon(p.tok);
+        }
         self.pending.retain(|p| p.generation == generation);
         let info = app.call("engine.info", json!({})).unwrap_or(Value::Null);
         let hello = json!({
@@ -499,16 +506,19 @@ impl Hub {
         gv_core::api::response_json(id().unwrap_or(Value::Null), Err(err)).to_string()
     }
 
-    fn expire_deferred(&mut self) {
+    fn expire_deferred(&mut self, app: &mut App) {
         if self.pending.is_empty() {
             return;
         }
         let now = perf::now();
-        let limit = self.opts.deferred_timeout.as_secs_f64();
+        let default = self.opts.deferred_timeout.as_secs_f64();
         let mut i = 0;
         while i < self.pending.len() {
+            // A request may ask for longer (an agent program that runs for minutes).
+            let limit = app.api.lifetime(self.pending[i].tok).map_or(default, |l| l.max(default));
             if now - self.pending[i].since > limit {
                 let p = self.pending.swap_remove(i);
+                app.api.abandon(p.tok);
                 self.stats.deferred_expired += 1;
                 log::warn!(target: "control", "deferred '{}' did not complete within {limit:.0} s", p.method);
                 if p.generation == self.generation && self.was_connected {

@@ -304,6 +304,14 @@ impl App {
     /// When the gates already hold before a tick (a test driving the app on purpose while
     /// content loads), that tick runs regardless; `sim.step` refuses that case up front.
     pub fn step_checked(&mut self, n: u64) -> (u64, Option<Stopped>) {
+        self.step_checked_until(n, f64::INFINITY)
+    }
+
+    /// [`App::step_checked`] that also ends the batch, without a `Stopped` reason, once the wall
+    /// clock ([`crate::perf::now`]) passes `deadline` after a tick: for callers that run the
+    /// rest in later frames (agent programs). Ticks are ticks: how the work is cut changes only
+    /// when it runs, never what it computes.
+    pub fn step_checked_until(&mut self, n: u64, deadline: f64) -> (u64, Option<Stopped>) {
         let mut done = 0;
         let panics_before = self.last_panic.clone();
         if n > 0 {
@@ -324,6 +332,9 @@ impl App {
                 return (done, Some(Stopped::Loading));
             }
             open = pending == 0;
+            if done < n && crate::perf::now() > deadline {
+                break;
+            }
         }
         (done, None)
     }
@@ -332,14 +343,19 @@ impl App {
     /// then the `Frame` stage. Returns ticks executed. No tick runs while a loading gate holds
     /// (prefetch + check before every tick, so a tick that starts a critical load ends the
     /// batch); the accumulated time is dropped then, as after a hitch, so frame pacing never
-    /// decides how many ticks run without content.
+    /// decides how many ticks run without content. Nothing ticks while the simulation is held
+    /// ([`SimControl::hold`](crate::SimControl::hold)): its owner steps it.
     pub fn update(&mut self, real_dt: f64) -> u32 {
         self.startup();
         let mut ticks = 0;
-        if !self.control.paused {
+        if !self.control.paused && self.control.hold.is_none() {
             let dt = self.world.resource::<Time>().dt as f64;
             self.control.accumulator += real_dt.max(0.0) * self.control.timescale;
-            while self.control.accumulator >= dt && ticks < self.control.max_ticks_per_update && !self.control.paused {
+            while self.control.accumulator >= dt
+                && ticks < self.control.max_ticks_per_update
+                && !self.control.paused
+                && self.control.hold.is_none()
+            {
                 self.prefetch();
                 if self.loading_total() > 0 {
                     self.control.accumulator = 0.0;

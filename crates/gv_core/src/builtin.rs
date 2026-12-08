@@ -403,6 +403,70 @@ pub fn eval_condition(app: &App, c: &Condition) -> Result<bool, ApiError> {
     })
 }
 
+/// `sim.step` for callers that run the rest in later frames (agent programs): up to `ticks`
+/// ticks (at most 100000), refused like the method while content loads, stopping early like it
+/// and also once the wall clock passes `deadline` after a tick (see
+/// [`App::step_checked_until`]). Replies like `sim.step` (without the hash).
+pub fn step_for(app: &mut App, ticks: u64, deadline: f64) -> Result<Value, ApiError> {
+    not_in_stage(app, "sim.step")?;
+    gate_open(app, "sim.step")?;
+    if ticks > 100_000 {
+        return Err(ApiError::invalid("ticks must be <= 100000 per call").hint("call sim.step repeatedly"));
+    }
+    let t0 = crate::perf::now();
+    let (ran, stopped) = app.step_checked_until(ticks, deadline);
+    let mut v = status(app, false);
+    v["ticks_run"] = json!(ran);
+    v["wall_ms"] = json!(((crate::perf::now() - t0) * 1e5).round() / 100.0);
+    stopped_fields(&mut v, stopped);
+    Ok(v)
+}
+
+/// `sim.step_until`, also for callers that continue in later frames: stops once the wall clock
+/// passes `deadline` after a tick (unmet, no `stopped` reason: call again for the rest). With
+/// `check: false` the condition is not checked up front (a continuation: its entity may have
+/// gone since, which only makes it unmet), so a run cut into parts equals one call.
+pub fn step_until_for(app: &mut App, until: &Condition, max_ticks: u64, deadline: f64, check: bool) -> Result<Value, ApiError> {
+    not_in_stage(app, "sim.step_until")?;
+    gate_open(app, "sim.step_until")?;
+    if check {
+        check_condition(app, until)?;
+    }
+    let mut met = eval_condition(app, until)?;
+    let mut stopped = None;
+    let mut ran_total = 0;
+    while !met && ran_total < max_ticks {
+        // step_checked reports only a panic raised by this tick: a stale last_panic
+        // (e.g. after recovering with snapshot.load) does not stop the run.
+        let (ran, why) = app.step_checked(1);
+        ran_total += ran;
+        if ran == 0 || why == Some(crate::Stopped::Panic) {
+            stopped = why.or(Some(crate::Stopped::Panic));
+            break;
+        }
+        met = eval_condition(app, until)?;
+        if !met && why.is_some() {
+            stopped = why;
+            break;
+        }
+        if crate::perf::now() > deadline {
+            break;
+        }
+    }
+    let mut v = status(app, false);
+    v["met"] = json!(met);
+    v["ticks_run"] = json!(ran_total);
+    stopped_fields(&mut v, stopped);
+    let field = condition_field(app, until)?.unwrap_or(Value::Null);
+    if met {
+        v["value"] = field;
+    } else {
+        // Why it was not met: the watched value at the last tick.
+        v["last_value"] = field;
+    }
+    Ok(v)
+}
+
 fn loading_json(app: &App) -> Value {
     Value::Object(app.loading().into_iter().map(|(name, n)| (name.to_string(), json!(n))).collect())
 }
@@ -461,6 +525,9 @@ fn status(app: &App, hash: bool) -> Value {
         "last_panic": app.last_panic,
         "loading": loading_json(app),
     });
+    if let Some(h) = &app.control.hold {
+        v["held_by"] = json!(h.owner);
+    }
     if hash {
         v["hash"] = json!(app.state_hash_hex());
     }
@@ -534,44 +601,13 @@ pub(crate) fn register(app: &mut App) {
             .control_only()
             .example(json!({"until": {"entity": "3v0", "component": "core.Transform2D", "pointer": "/pos/1", "op": "lt", "value": 0.5}, "max_ticks": 600})),
         |app, p: StepUntilParams| {
-            not_in_stage(app, "sim.step_until")?;
             if p.max_ticks > 100_000 {
+                not_in_stage(app, "sim.step_until")?;
                 return Err(ApiError::invalid(format!("max_ticks must be <= 100000 per call, got {}", p.max_ticks))
                     .with("field", json!("max_ticks"))
                     .hint("the engine cannot answer anything else while it steps; call sim.step_until again to continue"));
             }
-            gate_open(app, "sim.step_until")?;
-            check_condition(app, &p.until)?;
-            let mut met = eval_condition(app, &p.until)?;
-            let mut stopped = None;
-            let mut ran_total = 0;
-            while !met && ran_total < p.max_ticks {
-                // step_checked reports only a panic raised by this tick: a stale last_panic
-                // (e.g. after recovering with snapshot.load) does not stop the run.
-                let (ran, why) = app.step_checked(1);
-                ran_total += ran;
-                if ran == 0 || why == Some(crate::Stopped::Panic) {
-                    stopped = why.or(Some(crate::Stopped::Panic));
-                    break;
-                }
-                met = eval_condition(app, &p.until)?;
-                if !met && why.is_some() {
-                    stopped = why;
-                    break;
-                }
-            }
-            let mut v = status(app, false);
-            v["met"] = json!(met);
-            v["ticks_run"] = json!(ran_total);
-            stopped_fields(&mut v, stopped);
-            let field = condition_field(app, &p.until)?.unwrap_or(Value::Null);
-            if met {
-                v["value"] = field;
-            } else {
-                // Why it was not met: the watched value at the last tick.
-                v["last_value"] = field;
-            }
-            Ok(v)
+            step_until_for(app, &p.until, p.max_ticks, f64::INFINITY, true)
         },
     );
     api.add(

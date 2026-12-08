@@ -229,6 +229,17 @@ pub struct Api {
     methods: BTreeMap<&'static str, Method>,
     completed: Vec<(ReplyToken, Result<Value, ApiError>)>,
     next_token: u64,
+    /// Deferred requests made from inside the engine ([`Api::claim`]): `true` while someone still
+    /// wants the reply, `false` once they gave up ([`Api::drop_claim`]).
+    claimed: BTreeMap<ReplyToken, bool>,
+    /// Replies to claimed requests, kept for [`Api::take_claimed`].
+    claimed_done: BTreeMap<ReplyToken, Result<Value, ApiError>>,
+    /// How long a deferred request may stay pending, where longer than the control link's
+    /// default ([`Api::set_lifetime`]).
+    lifetimes: BTreeMap<ReplyToken, f64>,
+    /// Deferred requests whose requester is gone (its connection closed): nobody will read the
+    /// reply ([`Api::abandon`]).
+    abandoned: std::collections::BTreeSet<ReplyToken>,
 }
 
 pub fn schema_of<P: JsonSchema>() -> Value {
@@ -364,7 +375,59 @@ impl Api {
     }
 
     pub fn complete(&mut self, tok: ReplyToken, r: Result<Value, ApiError>) {
-        self.completed.push((tok, r));
+        self.lifetimes.remove(&tok);
+        self.abandoned.remove(&tok);
+        match self.claimed.remove(&tok) {
+            Some(true) => {
+                self.claimed_done.insert(tok, r);
+            }
+            Some(false) => {} // its requester gave up
+            None => self.completed.push((tok, r)),
+        }
+    }
+
+    /// The engine itself made the deferred request `tok` (an agent program's screenshot): its
+    /// reply goes to [`Api::take_claimed`] instead of the control link.
+    pub fn claim(&mut self, tok: ReplyToken) {
+        // The handler may have replied already (inside the dispatch itself).
+        if let Some(i) = self.completed.iter().position(|(t, _)| *t == tok) {
+            let (_, r) = self.completed.remove(i);
+            self.claimed_done.insert(tok, r);
+            return;
+        }
+        self.claimed.insert(tok, true);
+    }
+    /// The reply to a claimed request, once it arrived.
+    pub fn take_claimed(&mut self, tok: ReplyToken) -> Option<Result<Value, ApiError>> {
+        self.claimed_done.remove(&tok)
+    }
+    /// Nobody wants the reply to claimed request `tok` any more: drop it when it arrives.
+    pub fn drop_claim(&mut self, tok: ReplyToken) {
+        if self.claimed_done.remove(&tok).is_none()
+            && let Some(wanted) = self.claimed.get_mut(&tok)
+        {
+            *wanted = false;
+        }
+    }
+
+    /// Deferred request `tok` may stay pending for `secs` (when longer than the control link's
+    /// default): an agent program that runs for minutes.
+    pub fn set_lifetime(&mut self, tok: ReplyToken, secs: f64) {
+        self.lifetimes.insert(tok, secs);
+    }
+    /// See [`Api::set_lifetime`].
+    pub fn lifetime(&self, tok: ReplyToken) -> Option<f64> {
+        self.lifetimes.get(&tok).copied()
+    }
+
+    /// The requester of deferred request `tok` is gone (the control link calls this when a
+    /// connection closes): whoever produces the reply may stop working on it.
+    pub fn abandon(&mut self, tok: ReplyToken) {
+        self.abandoned.insert(tok);
+    }
+    /// See [`Api::abandon`].
+    pub fn is_abandoned(&self, tok: ReplyToken) -> bool {
+        self.abandoned.contains(&tok)
     }
     /// Drain completed deferred replies (the control hub sends them to the requester).
     pub fn take_completed(&mut self) -> Vec<(ReplyToken, Result<Value, ApiError>)> {
@@ -508,11 +571,40 @@ impl App {
             };
         };
         let params = v.get("params").cloned().unwrap_or(Value::Null);
+        if let Some(e) = self.hold_refusal(&method, &params) {
+            return HandledJson { response: id.map(|id| response_json(id, Err(e)).to_string()), deferred: None };
+        }
         match (id, self.dispatch(&method, params, true)) {
             (None, _) => HandledJson { response: None, deferred: None },
             (Some(id), Reply::Deferred(tok)) => HandledJson { response: None, deferred: Some((tok, id)) },
             (Some(id), Reply::Now(r)) => HandledJson { response: Some(response_json(id, r).to_string()), deferred: None },
         }
+    }
+
+    /// While the simulation is held ([`crate::SimControl::hold`]), a request from the control
+    /// link that would change something is refused (reads pass): the holder must see only its
+    /// own changes. An `rpc.batch` is refused as a whole, before any of its calls runs, if one of
+    /// them would be. Callers inside the engine (`App::call`, Lua, the holder itself) are not
+    /// affected.
+    fn hold_refusal(&self, method: &str, params: &Value) -> Option<ApiError> {
+        let hold = self.control.hold?;
+        let refused = |m: &str| self.api.info(m).is_some_and(|i| i.mutates) && !hold.allow.contains(&m);
+        let culprit = if method == "rpc.batch" {
+            params.get("calls").and_then(Value::as_array)?.iter().filter_map(|c| c.get("method")?.as_str()).find(|m| refused(m))?
+        } else if refused(method) {
+            method
+        } else {
+            return None;
+        };
+        let what = if culprit == method { format!("'{method}'") } else { format!("rpc.batch (its call '{culprit}')") };
+        Some(
+            ApiError::bad_state(format!(
+                "{what} would change the simulation, which {} holds right now: nothing else may change it until that ends (reads still work)",
+                hold.owner
+            ))
+            .with("held_by", json!(hold.owner))
+            .hint(hold.hint),
+        )
     }
 
     /// Summary-first discovery. No params: one line per method + type names.

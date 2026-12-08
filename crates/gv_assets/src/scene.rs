@@ -712,8 +712,12 @@ pub struct SceneErrors {
 const RECENT_SCENE_ERRORS: usize = 16;
 
 /// Retry pending scene loads whose files have arrived (called by [`crate::pump`]). A load that
-/// fails is dropped, logged and recorded in [`SceneErrors`].
+/// fails is dropped, logged and recorded in [`SceneErrors`]. Waits while an agent program holds
+/// the simulation and is not waiting for content (`SimControl::content_may_apply`).
 pub fn apply_pending(app: &mut App) {
+    if !app.control.content_may_apply() {
+        return; // an agent program holds the simulation and is not waiting for content
+    }
     let list = match app.world.runtime_mut::<PendingScenes>() {
         Some(mut p) if !p.0.is_empty() => std::mem::take(&mut p.0),
         _ => return,

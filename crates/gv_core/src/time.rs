@@ -116,11 +116,48 @@ pub struct SimControl {
     /// Prefetchers ([`App::add_prefetch`]): request what the current state references before
     /// the gates are read, so the gates also cover work nobody has asked for yet.
     pub prefetchers: Vec<Prefetcher>,
+    /// Set while one caller owns the simulation (an agent program, `agent.run`): real-time
+    /// ticking stops ([`App::update`](crate::App::update) and engine drivers run no ticks of their
+    /// own) and the control link refuses changes from every other caller
+    /// ([`App::handle_json`](crate::App::handle_json)), so the owner sees only its own steps.
+    pub hold: Option<Hold>,
+    /// The holder waits for content (an agent program waiting for loading): content that
+    /// arrives between frames may be applied now. See [`SimControl::content_may_apply`].
+    pub hold_admits_content: bool,
+}
+impl SimControl {
+    /// May content that arrives between frames (pending scene loads, the engine's content boot)
+    /// change the world now? Not while a holder works: it would land between two lines of an
+    /// agent program, at a point that depends on frame timing. Only while nobody holds the
+    /// simulation, or the holder waits for content.
+    pub fn content_may_apply(&self) -> bool {
+        self.hold.is_none() || self.hold_admits_content
+    }
 }
 impl Default for SimControl {
     fn default() -> Self {
-        SimControl { paused: false, timescale: 1.0, accumulator: 0.0, max_ticks_per_update: 8, gates: Vec::new(), prefetchers: Vec::new() }
+        SimControl {
+            paused: false,
+            timescale: 1.0,
+            accumulator: 0.0,
+            max_ticks_per_update: 8,
+            gates: Vec::new(),
+            prefetchers: Vec::new(),
+            hold: None,
+            hold_admits_content: false,
+        }
     }
+}
+
+/// See [`SimControl::hold`].
+#[derive(Clone, Copy, Debug)]
+pub struct Hold {
+    /// Who holds the simulation, named in refusals and `sim.status.held_by` (`"agent.run"`).
+    pub owner: &'static str,
+    /// Methods other callers may still use although they change something (cancel, quit).
+    pub allow: &'static [&'static str],
+    /// Added to refusals: how to wait for the holder or stop it.
+    pub hint: &'static str,
 }
 
 /// A named function that requests the simulation-critical assets the current state references

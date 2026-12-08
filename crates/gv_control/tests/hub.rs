@@ -26,6 +26,9 @@ struct LaterParams {
     frames: u32,
     #[serde(default)]
     value: Value,
+    /// Seconds it may stay pending (`Api::set_lifetime`, as `agent.run` does).
+    #[serde(default)]
+    lifetime: Option<f64>,
 }
 
 /// Deterministic motion + a deferred method completed by a Frame system.
@@ -69,6 +72,9 @@ impl Plugin for TestPlugin {
                 return Err(ApiError::invalid("frames must be >= 1").hint("pass frames: 1"));
             }
             app.world.runtime_mut::<Later>().unwrap().0.push((tok, p.frames, p.value));
+            if let Some(l) = p.lifetime {
+                app.api.set_lifetime(tok, l);
+            }
             Ok(())
         });
     }
@@ -233,6 +239,63 @@ fn deferred_timeout_sends_an_actionable_error() {
     assert!(r[0]["error"]["message"].as_str().unwrap().contains("test.later"));
     assert!(r[0]["error"]["data"]["hint"].is_string());
     assert_eq!(hub.stats().deferred_expired, 1);
+}
+
+/// The token of the one `test.later` request waiting.
+fn later_token(a: &App) -> ReplyToken {
+    let l = a.world.runtime::<Later>().unwrap();
+    assert_eq!(l.0.len(), 1);
+    l.0[0].0
+}
+
+#[test]
+fn a_deferred_request_whose_requester_left_is_abandoned() {
+    // Closed link: whoever works on the reply (an agent program) learns nobody will read it.
+    let mut a = app();
+    let (mut hub, peer) = hub_with(quiet(), None);
+    connect(&mut hub, &peer, &mut a);
+    peer.request(1, "test.later", json!({"frames": 100}));
+    hub.pump(&mut a);
+    let tok = later_token(&a);
+    assert!(!a.api.is_abandoned(tok));
+    peer.disconnect();
+    hub.pump(&mut a);
+    assert!(a.api.is_abandoned(tok), "a closed link abandons its pending requests");
+    a.api.complete(tok, Ok(json!(1)));
+    assert!(!a.api.is_abandoned(tok), "completing forgets it");
+
+    // A new connection abandons what the old one left (the bridge failed those already).
+    let mut a = app();
+    let (mut hub, peer) = hub_with(quiet(), None);
+    connect(&mut hub, &peer, &mut a);
+    peer.request(1, "test.later", json!({"frames": 100}));
+    hub.pump(&mut a);
+    let tok = later_token(&a);
+    peer.connect();
+    hub.pump(&mut a);
+    assert!(a.api.is_abandoned(tok));
+}
+
+#[test]
+fn a_request_may_stay_pending_longer_than_the_default_and_expiring_abandons_it() {
+    let mut a = app();
+    let (mut hub, peer) = hub_with(HubOptions { deferred_timeout: Duration::ZERO, ..quiet() }, None);
+    connect(&mut hub, &peer, &mut a);
+    peer.request(5, "test.later", json!({"frames": 100, "lifetime": 3600.0}));
+    hub.pump(&mut a);
+    let tok = later_token(&a);
+    hub.pump(&mut a);
+    hub.pump(&mut a);
+    assert!(replies(&peer).is_empty(), "its own lifetime, not the default, decides");
+    assert_eq!(hub.pending_deferred(), 1);
+    assert!(!a.api.is_abandoned(tok));
+    // Shorter than the default never shortens it; without one the default expires it.
+    a.api.set_lifetime(tok, 0.0);
+    hub.pump(&mut a);
+    let r = replies(&peer);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["error"]["code"], codes::BAD_STATE);
+    assert!(a.api.is_abandoned(tok), "an expired request is abandoned: its producer may stop");
 }
 
 #[test]

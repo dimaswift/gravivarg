@@ -1285,3 +1285,109 @@ fn huge_integer_params_work_on_every_platform() {
     app.call("log.tail", json!({"limit": 9999999999u64})).unwrap();
     app.call("snapshot.diff", json!({"max_changes": 9999999999u64})).unwrap();
 }
+
+// ------------------------------------------------------------------------- holds and claims
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NoParams {}
+
+/// A held simulation (an agent program owns it, `agent.run`) ticks only when its holder steps it,
+/// and the control link refuses changes from everyone else, before anything runs.
+#[test]
+fn a_held_simulation_runs_no_ticks_of_its_own_and_refuses_outside_changes() {
+    let mut app = demo_app();
+    app.control.hold = Some(gv_core::Hold { owner: "test.holder", allow: &["sim.pause"], hint: "wait for the holder" });
+    let rpc = |app: &mut App, method: &str, params: Value| -> Value {
+        let raw = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        serde_json::from_str(&app.handle_json(&raw).response.unwrap()).unwrap()
+    };
+    assert_eq!(app.update(1.0), 0, "no real-time ticks while held");
+    assert_eq!(app.world.tick, 0);
+
+    let r = rpc(&mut app, "sim.step", json!({"ticks": 3}));
+    assert_eq!(r["error"]["code"], codes::BAD_STATE, "{r}");
+    assert_eq!(r["error"]["data"]["held_by"], "test.holder");
+    assert_eq!(r["error"]["data"]["hint"], "wait for the holder");
+    assert_eq!(app.world.tick, 0);
+
+    // Reads pass; a batch with one change is refused before any of its calls runs.
+    assert!(rpc(&mut app, "world.stats", json!({}))["result"].is_object());
+    let n = app.world.entity_count();
+    let r = rpc(
+        &mut app,
+        "rpc.batch",
+        json!({"calls": [{"method": "entity.spawn", "params": {"name": "x"}}, {"method": "sim.step", "params": {}}]}),
+    );
+    assert!(r["error"]["message"].as_str().unwrap().contains("rpc.batch (its call 'entity.spawn')"), "{r}");
+    assert_eq!(app.world.entity_count(), n);
+    assert!(rpc(&mut app, "rpc.batch", json!({"calls": [{"method": "world.stats"}]}))["result"].is_object());
+
+    // The allow list passes; the holder (calls inside the engine) is not affected.
+    assert!(rpc(&mut app, "sim.pause", json!({}))["result"].is_object());
+    assert_eq!(app.call("sim.status", json!({})).unwrap()["held_by"], "test.holder");
+    app.call("sim.step", json!({"ticks": 2})).unwrap();
+    assert_eq!(app.world.tick, 2);
+
+    app.control.hold = None;
+    app.control.paused = false;
+    assert!(app.call("sim.status", json!({})).unwrap().get("held_by").is_none());
+    assert!(app.update(1.0) > 0, "released: real time ticks again");
+}
+
+#[test]
+fn claimed_replies_go_to_the_claimer_and_dropped_ones_to_nobody() {
+    let mut app = demo_app();
+    app.api.add_deferred("test.later", gv_core::spec("test", "reply later"), |_, _: NoParams, _| Ok(()));
+    let later = |app: &mut App| match app.dispatch("test.later", json!({}), true) {
+        gv_core::Reply::Deferred(t) => t,
+        gv_core::Reply::Now(r) => panic!("{r:?}"),
+    };
+    // Claimed: the reply waits for take_claimed and never reaches the control link.
+    let t = later(&mut app);
+    app.api.claim(t);
+    assert!(app.api.take_claimed(t).is_none(), "not there yet");
+    app.api.complete(t, Ok(json!(1)));
+    assert!(app.api.take_completed().is_empty());
+    assert_eq!(app.api.take_claimed(t).unwrap().unwrap(), json!(1));
+    assert!(app.api.take_claimed(t).is_none(), "taken once");
+    // Dropped before or after it arrives: nobody gets it, nothing is kept.
+    let t = later(&mut app);
+    app.api.claim(t);
+    app.api.drop_claim(t);
+    app.api.complete(t, Ok(json!(2)));
+    assert!(app.api.take_completed().is_empty() && app.api.take_claimed(t).is_none());
+    let t = later(&mut app);
+    app.api.claim(t);
+    app.api.complete(t, Ok(json!(3)));
+    app.api.drop_claim(t);
+    assert!(app.api.take_claimed(t).is_none());
+    // Not claimed: the control link gets it as before. Completing forgets lifetime and abandon.
+    let t = later(&mut app);
+    app.api.set_lifetime(t, 300.0);
+    app.api.abandon(t);
+    assert_eq!((app.api.lifetime(t), app.api.is_abandoned(t)), (Some(300.0), true));
+    app.api.complete(t, Ok(json!(4)));
+    assert_eq!((app.api.lifetime(t), app.api.is_abandoned(t)), (None, false));
+    let done = app.api.take_completed();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].1.as_ref().unwrap(), &json!(4));
+}
+
+/// A deferred method may reply inside its own handler; claiming it afterwards still takes the
+/// reply away from the control link (agent programs claim after dispatch).
+#[test]
+fn a_reply_that_came_before_its_claim_goes_to_the_claimer() {
+    let mut app = App::new();
+    app.api.add_deferred("test.sync", gv_core::spec("test", "replies at once"), |app, _: NoParams, tok| {
+        app.api.complete(tok, Ok(json!(7)));
+        Ok(())
+    });
+    let tok = match app.dispatch("test.sync", json!({}), true) {
+        gv_core::Reply::Deferred(t) => t,
+        gv_core::Reply::Now(r) => panic!("{r:?}"),
+    };
+    app.api.claim(tok);
+    assert_eq!(app.api.take_claimed(tok).unwrap().unwrap(), json!(7));
+    assert!(app.api.take_completed().is_empty());
+}

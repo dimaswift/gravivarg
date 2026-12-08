@@ -48,6 +48,17 @@ Extensions (additive):
   `Hub::target()` (redacted URL).
 - `register_api(&mut App)`: registers the `control.*` methods. The first `pump` calls it
   implicitly.
+- Deferred requests and agent programs (gv_core `Api`, [agent.md](agent.md)): when the link
+  closes, or a new connection replaces the old one, the hub **abandons** every pending request of
+  the old connection (`Api::abandon`), so whatever works on the reply can stop (an agent program
+  does). A request expires after `HubOptions::deferred_timeout` (120 s) unless it asked for longer
+  (`Api::set_lifetime`; `agent.run` asks for its timeout + 30 s); an expired request is abandoned
+  too. While an agent program holds the simulation (`SimControl::hold`), `App::handle_json`
+  refuses requests that would change anything (BAD_STATE, `data.held_by`), before dispatch, and
+  content that arrives between frames waits (`SimControl::content_may_apply`: pending scene loads,
+  the engine's content boot) unless the holder waits for it (`hold_admits_content`). A deferred
+  request the engine makes itself is *claimed* (`Api::claim`, `take_claimed`): its reply never
+  reaches the link, even when the handler replied before the claim.
 - `protocol::{ControlUrl, BridgeFile, find_bridge_file, read_bridge_file, notification, request}`
   and the `Link` / `LinkState` trait for transports.
 
