@@ -14,7 +14,7 @@ use crate::{
     layers,
     settings::Settings,
     shapes::{unit_dir, v2},
-    state::{BodyEntry, ColState, PhysicsRuntime, PhysicsState},
+    state::{BodyEntry, ColState, JointLoad, PhysicsRuntime, PhysicsState},
     sync,
 };
 use gv_core::{ApiError, App, Entity, JsonSchema, Stage, Time, Value, World, json, spec};
@@ -715,6 +715,9 @@ struct JointInfo {
     motor: Option<Motor>,
     /// Impulses of the last step along the axis (null: inactive or no axis).
     impulse: Option<AxisImpulse>,
+    /// The load it carried in the last tick it was solved in: the force (N, world) and the
+    /// torque about `anchors_world[1]` (N·m) it applied to `b` (null: inactive).
+    load: Option<JointLoad>,
     /// Anchor points on a and on b, world (null: inactive).
     anchors_world: Option<[[f32; 2]; 2]>,
     /// The two bodies still collide with each other.
@@ -1326,6 +1329,7 @@ fn joint_info(world: &World, j: Entity, spec: &Joint) -> JointInfo {
         limits,
         motor: spec.motor().cloned(),
         impulse,
+        load: st.joint_load(j),
         anchors_world: anchors,
         contacts_enabled: spec.contacts_enabled,
     }

@@ -159,6 +159,84 @@ A joint whose body is missing (entity without physics, despawned body, `a == b`,
 axis) is kept with an error (`physics.joint` → `active: false, error`; `physics.stats.joint_errors`)
 and becomes active as soon as the problem is fixed.
 
+### Joint load: the force and torque a joint carries
+
+`physics.step` measures what every joint did in the tick. Rust reads it with
+`PhysicsState::joint_load(joint_entity) -> Option<JointLoad>` (after Tick 500); the API shows
+it as `load` in `physics.joint`:
+
+```jsonc
+{"force": [0.0, 2.3544], "torque": 0.0706, "solved": true}
+```
+
+- **Convention.** It is the wrench the joint applied to its **second** body `b`. `force` is in
+  newtons along world x and y; body `a` got the opposite force. `torque` is in N·m,
+  counter-clockwise positive, taken about the joint's anchor on `b` where that anchor is in the
+  world (`anchors_world[1]`). So it is what the joint transmits besides a force through that
+  point: the bending moment of a weld, the torque of a motor or of an angle limit, the moment
+  of the rows that keep a slider from turning; zero for a free hinge and for a rope. A weld
+  that holds a beam up reads `force[1] > 0` with the beam as `b` and `< 0` with the wall as `b`.
+- **What is counted.** Every row of the joint: locked directions, limits, the motor, a rope's
+  pull. They are summed: a motor pushing against its own joint's limit cannot be told apart
+  from the limit.
+- **How.** rapier is vendored with one patch (`third_party/rapier2d/VENDORED.md`): when the
+  solver writes a joint's impulses back it also adds up, row by row, the linear and angular
+  impulse the row gave body 2. After each of the tick's `substeps` rapier steps gv_physics reads
+  that impulse, moves the angular part to the joint's anchor, and divides by the length of the
+  solver pass it covers, `dt / substeps / num_solver_iterations`. The load is the mean over the
+  steps of the tick in which the joint was solved. Nothing non-finite is ever stored. It is
+  simulation state (in `physics.World`): snapshots carry it.
+- **`solved`.** True when the solver worked on the joint in the last tick. A joint whose
+  bodies sleep (or are disabled) is skipped by the solver: the load keeps the last values
+  measured, with `solved: false`, until it wakes. A new joint reads zero, unsolved, until its
+  first step. `joint_load` is `None` (`load: null`) for a joint that is not in the physics
+  world (see the errors above).
+
+Measured against statics (`tests/joint_load.rs`, with the workshop's settings and with the
+defaults, natively and as wasm; each within 1 % of the load for forces and 2 % for torques):
+
+| scene | the joint reads |
+|---|---|
+| a beam (m, L) welded by its end to a fixed body | force m·g up, torque m·g·L/2; the same for each of 70 such beams, which rapier solves on its 4-wide rows |
+| a second beam welded to the tip of the first | the weld between them: m₂·g and m₂·g·L₂/2; the root weld: both weights and both moments |
+| a weight hanging on a hinge; on a rope | m·g, no torque; the rope's tension m·g |
+| a bar on a hinge at one end and a rope at the other | half the weight each, no torque |
+| a motor stalled against a load it cannot move | its `max_force` (below the limit: the torque its gain asks for, e.g. `damping` × speed error for the force model) |
+| a weight held on a vertical slider by a position motor | m·g along the axis, plus m·g × offset when the weight's centre is beside the slider's anchor |
+| a bar resting on a hinge's angle limit; a weight on a slider's limit | the weight and its moment |
+| a bar spinning about a hinge at its end, no gravity | m·ω²·L/2 towards the pivot, no torque |
+
+Limits of the number:
+
+- **It is what the solver applied, not a static load.** Joint rows also pull anchors back
+  together. After a teleport, a joint created with its anchors apart, a rope wound in, or
+  while a chain of joints settles, that correction is part of the force. Measured: a
+  cantilever of two welded beams under the default settings reads 7.6 % too much in its first
+  tick (2533 N for 2354 N), 0.007 % too little at tick 10 and the weight to 7 digits at tick
+  60; with the workshop's settings it is right to 6 digits from the first tick. Code that
+  breaks a joint on overload should look at more than one tick, and not at the ticks right
+  after it changed the joint.
+- **Several solver iterations.** With `num_solver_iterations` n > 1 rapier solves a step in n
+  passes that each start their rows from zero, and keeps the impulses of the last pass only. The
+  load is that of the last pass, 1/n of the step. A steady load reads exactly; a blow that an
+  earlier pass absorbed is not seen. Measured: an impulse of m·g × 1 s on a welded beam has to
+  read 61 times the beam's weight in its tick (m·g + J/dt at 60 Hz). It does with one iteration
+  (the workshop's settings, or the defaults with `num_solver_iterations: 1`); with the default
+  four the load stays at the weight. With one iteration every pass is measured, so impacts
+  are read in full.
+- **Sleeping joints** keep their last load (`solved: false`); it is not updated while they
+  sleep, whatever is done to them without waking them.
+- **A turning force is averaged.** The load is a mean over the tick: for a bar spinning at
+  3 rad/s (0.05 rad a tick) the force read after a tick is 0.03 rad (workshop settings) or
+  0.014 rad (defaults) off the line from the bar's centre to the pivot at that moment.
+- **Loads that the statics do not fix are the solver's choice.** Two hinges on one bar, or a
+  hinge and a stop with friction, can share a force along the bar any way: a bar of 5.65 N
+  lying on a hinge and a stop reads 0.9 N along the bar at the hinge, which the friction on
+  the stop balances. With a motor at its limit and the default four iterations of one sweep,
+  the forces of a bar held by two hinges wander by up to 0.4 % from tick to tick (the motor's
+  torque does not).
+- Joints on multibody links are not measured (gv_physics creates none).
+
 ### `physics.DepthLayer` — `{"index": 0}`
 
 The plane of interaction of the entity's body: an integer index (…, -1, 0, 1, …; adjacent
@@ -285,8 +363,9 @@ what it pushes); a gear dropped from 30 cm still rolls a few centimetres.
   another rapier version / format is not decoded: the world is rebuilt from the components at
   the next sync. The payload's layout is not part of the snapshot fingerprint, so a change to
   what it holds besides the rapier world (body/joint entries, removed colliders) must bump
-  `STATE_FORMAT` (now 4: a joint can be a rope; format 3: the body and collider values last
-  applied carry `soft_ccd` and `solid`; format 2 added the depth layer last applied; a world of an older format is rebuilt from
+  `STATE_FORMAT` (now 5: a joint entry holds its load, and a joint of the vendored rapier the
+  impulse it applied, which rapier's version string does not show; format 4: a joint can be a
+  rope; format 3: the body and collider values last applied carry `soft_ccd` and `solid`; format 2 added the depth layer last applied; a world of an older format is rebuilt from
   components like any foreign one). A test in `state.rs` pins that layout to the format number (the trace of
   `Payload<()>`, the payload with the rapier world left out), and a payload with bytes left over
   is refused as corrupt. Bodies keep their pose; only bodies with `physics.Velocity` keep their velocity
@@ -304,7 +383,7 @@ what it pushes); a gear dropped from 30 cm still rolls a few centimetres.
 | stage | order | name | what |
 |---|---|---|---|
 | Tick | 490 | `physics.sync` | ECS → rapier: create/update/remove bodies, colliders, mass, joints; `core.Transform2D` writes = teleport (`kinematic_position`: next target pose); `physics.Velocity` writes = new velocity; despawn cleanup; an edit re-enables a quarantined body; rapier bodies no entity owns are removed |
-| Tick | 500 | `physics.step` | `physics.Settings.substeps` rapier steps over `core.Time.dt` in all (a `kinematic_position` body moves an equal share of its way in each); the contact/sensor signals of all of them; perf span `physics.step`, gauges `physics.bodies/colliders/joints/awake` |
+| Tick | 500 | `physics.step` | `physics.Settings.substeps` rapier steps over `core.Time.dt` in all (a `kinematic_position` body moves an equal share of its way in each); the contact/sensor signals of all of them; the load of every joint (Joint load, above); perf span `physics.step`, gauges `physics.bodies/colliders/joints/awake` |
 | Tick | 510 | `physics.writeback` | rapier → `core.Transform2D` (+ `physics.Velocity` if present) for non-fixed bodies with a finite pose |
 | PostRestore | 0 | `physics.post_restore` | reset runtime stats; warn if the world was rebuilt |
 | – | – | `"physics"` prefetcher | not a system: `App::add_prefetch` runs `prefetch_collider_assets` (every asset collider, `Priority::Critical`, no sim state touched) before every gate check |
@@ -399,7 +478,7 @@ script's top-level chunk code has no world access at all, see scripting.md.)
 | `physics.set_gravity` | yes | `gravity` (default world `[0, -9.81]`; components ≤ 1e6 in magnitude); wakes sleeping bodies | `{gravity, previous}` |
 | `physics.settings` | yes | any `physics.Settings` field (omitted = unchanged), `reset` (false: start from rapier defaults); no field = read | `{settings, previous, changed, derived {prediction_distance, allowed_linear_error, max_corrective_velocity, contact_recycle_distance}}`; applied immediately (syncs) |
 | `physics.joint_motor` | yes | `joint`, `target_vel?`, `target_pos?`, `stiffness?`, `damping?`, `max_force?`, `model?`, `remove` (false) — edits the motor inside the `physics.Joint` component (creating one with defaults) and applies it immediately | same as `physics.joint` |
-| `physics.joint` | no | `joint` | `{joint, kind, a, b, active, error, position, velocity, limits, motor, impulse {motor, limit}, anchors_world, contacts_enabled}`; position = relative angle (revolute), translation along the axis (prismatic) or distance between the anchors (rope; `limits` = `[0, length]`) |
+| `physics.joint` | no | `joint` | `{joint, kind, a, b, active, error, position, velocity, limits, motor, impulse {motor, limit}, load {force, torque, solved}, anchors_world, contacts_enabled}`; position = relative angle (revolute), translation along the axis (prismatic) or distance between the anchors (rope; `limits` = `[0, length]`); `load` = the force (N, world) and torque (N·m, about `anchors_world[1]`) the joint applied to `b` in the last tick it was solved in (Joint load, above) |
 | `physics.contacts` | no | `entity?` (then it is always `a`), `include_sensors` (true), `limit` (256) | `{contacts: [{a, b, sensor, point, normal (a→b), impulse, points}], count, truncated}` |
 | `physics.overlaps` | no | `entity?` (then it is always `a`), `min_depth?` (m; default `tolerance`), `limit` (256) | `{overlaps: [{a, b, depth}] deepest first, count, deepest, min_depth, tolerance (2 × the solver's allowed penetration), truncated}`: solid bodies stuck inside each other, measured on the shapes where they are now (not read from the solver). Only pairs that push each other apart count: same depth layer or one of them on every layer, categories that meet, no joint with `contacts_enabled: false` between them |
 | `physics.body` | no | `entity` | kind, implicit, pos, angle, rot, linvel, angvel, sleeping, enabled, quarantined, quarantine_hint, mass, inertia, center_of_mass (world), local_center_of_mass, gravity_scale, damping, ccd, can_sleep, lock_rotation, depth_layer (null = every layer), collider {status ready\|pending\|error\|none, message, handle, sensor, aabb, mass, asset {path, built_generation, current_generation, stale, hint} \| null}, mass_props, joints, handles |
@@ -446,9 +525,13 @@ impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity with
 
 ## Determinism
 
-- rapier `enhanced-determinism`: libm math (no platform libm, no FMA differences), no SIMD, no
-  parallelism. gv_physics itself uses no trig in simulation code (angles go through rapier's
-  `Rot2`); the debug-outline code is not simulation.
+- rapier `enhanced-determinism`: libm math (no platform libm, no FMA differences), no
+  parallelism. rapier 0.36 solves large batches of contacts and joints four at a time
+  (`wide::f32x4`: NEON instructions natively, plain f32 in wasm); every lane is IEEE
+  arithmetic, and `tests/joint_load.rs` pins the state hash of a scene on the wide joint rows
+  (`59ece10ddb8c63b5`, natively and under wasm/node). gv_physics itself uses no trig in
+  simulation code (angles go through rapier's `Rot2`); the debug-outline code is not simulation.
+- Joint loads are computed from rapier's impulses with f32 `+ - * /` only, in entity order.
 - Everything is iterated in sorted order: candidate entities are sorted, bodies/joints live in
   `BTreeMap<Entity, _>` (looked up in sorted entity order), rapier objects are created in
   entity order. No `HashMap` anywhere.
@@ -466,7 +549,7 @@ impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity with
   limit, a convex_parts washer with a hole that one ball falls THROUGH while another rests on it,
   a captive ball inside a falling closed ring, a sensor, a kinematic pusher, plus scripted
   despawns, a teleport, a joint break, a gravity change, an impulse and a motor reversal) for 360
-  ticks; the state hash (components + rapier world + folded signal log) is `18f13017d2642b71`
+  ticks; the state hash (components + rapier world + folded signal log) is `07f22a113ad3600b`
   natively and under wasm/node.
 - Substeps: the kinematic share per substep is computed with rapier's own (libm) rotation
   maths; the signals of all substeps are delivered in the canonical pair order, in step order
@@ -546,8 +629,8 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 
 | ARGS | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
-| `--scene=core:/scenes/sandbox.scene.json --mode=nogpu --ticks=N --print-hash` (this showcase) | `ae2c61dfc5a1757f` | `b38b3bf3c076a03b` |
-| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `cd4b4c12a3a9f0d6` | `c676419167795edb` |
+| `--scene=core:/scenes/sandbox.scene.json --mode=nogpu --ticks=N --print-hash` (this showcase) | `ee79743dd5c068dd` | `d586b1edddcdd6ac` |
+| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `a9106ab9ddbaaff2` | `a40ef3eadc4d595d` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change. They
 are recorded here, not asserted by a test; the engine e2e goldens use no packages.
@@ -576,7 +659,7 @@ per tick, not for thousands. Snapshots are ≈ 1.3 KiB per body.
 
 | command | what |
 |---|---|
-| `cargo test -p gv_physics` | 42 API/behaviour tests (`tests/api.rs`) + 24 depth-layer tests (`tests/layers.rs`) + 11 stability tests (`tests/stability.rs`: soft CCD stops a fast body at a moving one and ignores what the body does not touch, substeps run that many steps and move kinematic bodies evenly, signals of every substep, contact frequency against sag, solid asset colliders, `physics.overlaps`, validation, snapshot continuation with substeps, a top speed slows only what is faster and keeps direction and spin) + 8 determinism tests (`tests/determinism.rs`) + 2 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting) + 3 unit tests (decode cache, payload pin, layer bits) |
+| `cargo test -p gv_physics` | 42 API/behaviour tests (`tests/api.rs`) + 24 depth-layer tests (`tests/layers.rs`) + 11 stability tests (`tests/stability.rs`: soft CCD stops a fast body at a moving one and ignores what the body does not touch, substeps run that many steps and move kinematic bodies evenly, signals of every substep, contact frequency against sag, solid asset colliders, `physics.overlaps`, validation, snapshot continuation with substeps, a top speed slows only what is faster and keeps direction and spin) + 8 determinism tests (`tests/determinism.rs`) + 19 joint-load tests (`tests/joint_load.rs`: the analytic loads of the table in Joint load on rapier's scalar rows and, with 70 joints of a kind, on its wide ones; both body orders, fixed and kinematic supports; sleeping keeps the last load; snapshot continuation with the same hash and loads; signs; a blow; no non-finite load; a golden hash of the wide rows) + 2 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting) + 5 unit tests (decode cache, payload pin, layer bits, two on box overlap depth) |
 | `cargo wtest -p gv_physics` | the same under wasm32/node; the golden hash must match |
 | `cargo test -p gv_physics --test perf --release -- --ignored --nocapture` | perf numbers above |
 | `cargo test -p gravivarg --test showcase` | the start scene as a machine over 1200 ticks (see Showcase); native only |
@@ -628,6 +711,8 @@ compact import, every error with a hint.
   entity order, so when it happens matters once entity indices are reused: two runs that
   differ only by a sync between two spawns can give the bodies their handles in another order
   (other state hashes; agent-friction.md #37).
+- Joint loads (`physics.joint` → `load`): what they do not tell is listed under Joint load
+  (position-correction spikes, only the last of several solver iterations, sleeping joints).
 - Only impulse joints (no multibody joints), no joint springs other than the motor's servo, no
   spring/distance joint (a `rope` holds a maximum distance only), no one-way platforms or contact modification hooks, no character
   controller, no per-collider contact-force events.

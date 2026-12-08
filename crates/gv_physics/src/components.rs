@@ -479,7 +479,8 @@ pub struct Motor {
     /// Gain toward `target_vel` (default 50).
     #[serde(default = "default_motor_damping", deserialize_with = "check::non_negative")]
     pub damping: f32,
-    /// Max torque (N·m, revolute) or force (N, prismatic) per tick. Omit for unlimited.
+    /// The most torque (N·m, revolute) or force (N, prismatic) the motor applies: a limit on
+    /// the torque or force itself, whatever the tick length. Omit for unlimited.
     #[serde(default, deserialize_with = "check::opt_positive")]
     pub max_force: Option<f32>,
     /// acceleration (default) | force.

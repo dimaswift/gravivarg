@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "tools/xtask", "tools/gv_cook"]
+# Vendored rapier is a plain dependency, not a member: no fmt, no clippy, no tests of ours on it,
+# and it keeps the dependency opt-level ("*" below). See third_party/rapier2d/VENDORED.md.
+exclude = ["third_party/rapier2d"]
 
 [workspace.package]
 version = "0.1.0"
@@ -44,6 +47,7 @@ log = { version = "0.4.35", features = ["std"] }
 
 # --- simulation ---
 # enhanced-determinism is REQUIRED: native and wasm must produce bit-identical state (ADR 0004).
+# The crate is the vendored copy in third_party/rapier2d ([patch.crates-io] below).
 rapier2d = { version = "=0.36.1", features = ["serde-serialize", "enhanced-determinism"] }
 mlua = { version = "=0.12.3", features = ["luau", "serde"] }
 
@@ -60,6 +64,11 @@ tokio = { version = "1.54", features = ["macros", "rt", "io-std", "net", "sync",
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 base64 = "0.23"
+
+# rapier2d 0.36.1 with one local patch (the impulse a joint applied, for gv_physics' joint load):
+# third_party/rapier2d/VENDORED.md lists the upstream version, the patch and how to update.
+[patch.crates-io]
+rapier2d = { path = "third_party/rapier2d" }
 
 # Dev builds: line tables only for workspace crates, dependencies optimised (fast tests and rebuilds).
 [profile.dev]

@@ -14,8 +14,12 @@
 //!   rapier world by the sync system whenever they differ (also after restores/imports).
 //! - Systems: `physics.sync` (Tick 490, ECS → rapier: create/update/remove, teleports, velocity
 //!   writes), `physics.step` (Tick 500, `core.Time.dt`, contact/sensor `core::Signal`s to both
-//!   entities), `physics.writeback` (Tick 510, `core.Transform2D` + `physics.Velocity`),
-//!   `physics.post_restore` (PostRestore); the "physics" prefetcher requests collider assets.
+//!   entities, the load of every joint), `physics.writeback` (Tick 510, `core.Transform2D` +
+//!   `physics.Velocity`), `physics.post_restore` (PostRestore); the "physics" prefetcher
+//!   requests collider assets.
+//! - Joint load: [`PhysicsState::joint_load`] is the force and torque a joint applied to its
+//!   second body in the last tick ([`JointLoad`]; `physics.joint` shows it). It needs the
+//!   vendored rapier (third_party/rapier2d/VENDORED.md).
 //! - API (`physics.*`): raycast, query_point, query_aabb, query_circle, snap_layer, apply_impulse,
 //!   set_velocity, set_gravity, settings, joint_motor, joint, contacts, body, stats, debug_shapes.
 //!
@@ -24,8 +28,9 @@
 //! `physics.World`, `physics.Settings`.
 //!
 //! Determinism: every iteration is over sorted entity lists / BTreeMaps; rapier is built with
-//! `enhanced-determinism` (libm math, no SIMD/parallelism); events are sorted canonically; the
-//! step uses the fixed `core.Time.dt`. Nothing reads wall-clock time except perf counters.
+//! `enhanced-determinism` (libm math, no parallelism; its 4-wide solver rows are per-lane IEEE
+//! arithmetic on every target); events are sorted canonically; the step uses the fixed
+//! `core.Time.dt`. Nothing reads wall-clock time except perf counters.
 pub mod api;
 pub mod components;
 mod debug;
@@ -40,7 +45,7 @@ pub use components::{
     Velocity,
 };
 pub use settings::Settings;
-pub use state::{PhysicsRuntime, PhysicsState, STATE_FORMAT};
+pub use state::{JointLoad, PhysicsRuntime, PhysicsState, STATE_FORMAT};
 pub use sync::{step, sync_world, writeback};
 
 use gv_core::{App, Plugin, Stage};

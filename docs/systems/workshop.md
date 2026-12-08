@@ -148,7 +148,7 @@ check is their box, not a circle around them.
 
 `golden_a_crane_on_wheels_lifts_a_load_and_drives_off_with_it` (tests/connect.rs) runs it: the
 load comes 3 cm off the floor, the crane drives 12 cm with it hanging and stays upright, nothing
-is inside anything, and the hash (`3663be2d25380c3e`) is the same natively and in wasm.
+is inside anything, and the hash (`f7692d5dd306a0a1`) is the same natively and in wasm.
 `a_parked_motor_holds_its_part_still_under_a_load` checks the parked wheels and drum, and
 `a_crane_parked_with_its_load_hanging_stays_put` #56's crane.
 
@@ -502,9 +502,9 @@ has nothing left to sync and leaves the state hash as it was.
   in entity order.
 - **Native == wasm**: the workshop tests run natively and as wasm under node
   (`cargo wtest -p gravivarg`, part of `cargo xtask check`), and five golden hashes must match
-  on both: a gear train built with the hand (`2e270422cfd026fc`), a two-player session
-  (`12f41b6902ffa549`), the workshop scene with a carried wheel (`ca7a9151f7147c38`), the
-  rover on a marble pile (`d245b86606e5bfb3`) and the crane on wheels (`3663be2d25380c3e`). Over
+  on both: a gear train built with the hand (`8b9b83c37b39347d`), a two-player session
+  (`8532db3cd59d28e7`), the workshop scene with a carried wheel (`e17511bfb3240a53`), the
+  rover on a marble pile (`7d814f4db1a16083`) and the crane on wheels (`f7692d5dd306a0a1`). Over
   MCP, `tools/agent/engine_e2e.py` runs a two-player session (two hands hold a gear each, mount
   them on a motor pin and an anchor pin, the train turns at the 12:20 ratio) on native nogpu,
   native headless and the wasm build under node, and requires equal state hashes. In Chrome (windowed web, WebGL2) the same calls give a world identical to native

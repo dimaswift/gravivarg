@@ -18,8 +18,10 @@ use std::collections::BTreeMap;
 
 /// Envelope format of the serialized resource. Bump on layout changes of [`Payload`]: the
 /// payload is postcard inside the resource's bytes, so the snapshot fingerprint does not see its
-/// layout (a test pins it to this number; the rapier world is guarded by the rapier version).
-pub const STATE_FORMAT: u32 = 4;
+/// layout (a test pins it to this number; the rapier world is guarded by the rapier version, and
+/// by this number where the vendored rapier's own layout changes without a version: format 5
+/// added the applied impulse of a joint, third_party/rapier2d/VENDORED.md).
+pub const STATE_FORMAT: u32 = 5;
 
 /// Collider build status of a body entry.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -57,6 +59,24 @@ pub(crate) struct BodyEntry {
     pub layer: Option<i32>,
 }
 
+/// The load a joint carried: the wrench (force and torque) it applied to its **second** body
+/// `b`, averaged over the physics steps of the last tick in which the solver worked on it.
+/// Body `a` got the opposite force. Signs are those of the world axes: a weld that holds a
+/// beam up reports `force[1] > 0`; a positive torque turns `b` counter-clockwise.
+///
+/// What is measured, and its limits: docs/systems/physics.md "Joint load".
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Default)]
+pub struct JointLoad {
+    /// Force on `b`, N: world x and y.
+    pub force: [f32; 2],
+    /// Torque on `b` about the joint's anchor on it (`anchor_b`, where it is in the world),
+    /// N·m, counter-clockwise positive.
+    pub torque: f32,
+    /// The solver worked on the joint in the last tick. False while a body of it sleeps (or
+    /// before its first step): `force` and `torque` are then the last values measured.
+    pub solved: bool,
+}
+
 /// Per-joint-entity bookkeeping.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct JointEntry {
@@ -68,6 +88,12 @@ pub(crate) struct JointEntry {
     pub bodies: Option<(RigidBodyHandle, RigidBodyHandle)>,
     /// Why the joint does not exist (shown by physics.joint / physics.stats).
     pub error: Option<String>,
+    /// Load of the last tick the joint was solved in (zero for a new rapier joint).
+    pub load: JointLoad,
+    /// `ImpulseJoint::applied.stamp` when the load was last sampled: rapier changes the stamp
+    /// whenever its solver rewrites the applied impulse, so another value after a step means
+    /// the joint was solved in it.
+    pub seen: u32,
 }
 
 /// Owner of a collider removed since the last step: its entity, and whether that collider sent
@@ -187,6 +213,14 @@ impl PhysicsState {
     }
     pub fn joint_handle(&self, e: Entity) -> Option<ImpulseJointHandle> {
         self.joints.get(&e).and_then(|j| j.handle)
+    }
+    /// The load the joint of entity `e` carried in the last tick it was solved in: the wrench it
+    /// applied to its second body ([`JointLoad`]). `None` for an entity without a joint in the
+    /// physics world (no `physics.Joint`, not synced yet, or a joint with an error). Read it
+    /// after `physics.step` (Tick 500).
+    pub fn joint_load(&self, e: Entity) -> Option<JointLoad> {
+        let j = self.joints.get(&e)?;
+        j.handle.map(|_| j.load)
     }
     /// Entities with a physics body, sorted.
     pub fn body_entities(&self) -> impl Iterator<Item = Entity> + '_ {
@@ -381,7 +415,7 @@ mod tests {
         let pin = (STATE_FORMAT, format!("{:016x}", gv_core::snapshot::fnv1a(t.text.as_bytes())));
         assert_eq!(
             pin,
-            (4, "3b3a5333a4ef91b4".to_string()),
+            (5, "c8f74d8b238a5562".to_string()),
             "physics.World payload layout changed: bump STATE_FORMAT and update this pin\n{}",
             t.text
         );

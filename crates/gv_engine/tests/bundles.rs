@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 const N: u64 = 40;
 /// State hash after N ticks booted with the `lib` bundle, natively and under node.
-const GOLDEN_BUNDLE_BOOT_HASH: &str = "99f672c71573eb14";
+const GOLDEN_BUNDLE_BOOT_HASH: &str = "3590796ab799e9df";
 
 const MAIN: &str = r#"
 api = {}

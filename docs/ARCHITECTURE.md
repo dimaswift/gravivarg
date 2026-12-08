@@ -45,6 +45,7 @@ packages/core           the base game package (assets, scripts, scenes, parts); 
 packages/test_mod       example mod (disabled by default): dependency, overrides, a demo scene
 third_party/sokol-rust  vendored sokol bindings (see VENDORED.md for rev + patches)
 third_party/imgui       vendored Dear ImGui v1.93.1, unmodified (VENDORED.md); only gv_ui builds it
+third_party/rapier2d    vendored rapier2d 0.36.1 with one patch: the impulse a joint applied (VENDORED.md)
 docs/                   this file, systems/*.md (one per subsystem), adr/*.md (decisions),
                         agent-friction.md (what got in agents' way, fixed and open)
 web/                    HTML shell for the wasm build, smoke.mjs (headless-Chrome smoke test)
@@ -171,7 +172,8 @@ CAD *front view* is the game view). CAD angle limits flip sign: `[lo, hi] → [-
 ## 6. Physics (gv_physics)
 
 rapier2d `=0.36.1` with `enhanced-determinism` (mandatory: native and wasm produce
-bit-identical state). The rapier world is the opaque resource `physics.World` (serialized with
+bit-identical state), built from the vendored copy in `third_party/rapier2d`, whose one patch
+lets gv_physics report the force and torque every joint carries. The rapier world is the opaque resource `physics.World` (serialized with
 snapshots, ~60 KB for 60 bodies). ECS components describe bodies/colliders/joints; sync systems
 create/update rapier objects, the step runs at fixed `core.Time.dt`, and write-back updates
 `core.Transform2D`. Writing a Transform2D from outside teleports the body. Colliders for CAD
