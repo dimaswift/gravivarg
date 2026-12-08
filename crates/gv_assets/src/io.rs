@@ -32,6 +32,9 @@ pub struct IoRequest {
     pub decode: Option<DecodeKind>,
     /// FNV-1a 64 the bytes must hash to (GVPK entries).
     pub expect_hash: Option<u64>,
+    /// `Some(raw_len)`: the (hash-checked) bytes are a DEFLATE stream to inflate into exactly
+    /// `raw_len` bytes (compressed GVPK v2 entries, [`crate::gvpk::unpack`]).
+    pub inflate: Option<u64>,
 }
 
 /// Modification stamp of a loose file (hot reload).
@@ -318,6 +321,25 @@ pub fn fs_read(location: &str, range: Option<(u64, u64)>, expect_hash: Option<u6
     Ok(buf)
 }
 
+/// Inflate what was read for `req` when it is a compressed archive entry (hash already checked).
+pub fn inflate_read(location: &str, bytes: Vec<u8>, inflate: Option<u64>) -> Result<Vec<u8>, IoError> {
+    if inflate.is_none() {
+        return Ok(bytes);
+    }
+    crate::gvpk::unpack(bytes, None, inflate).map_err(|e| IoError::Other(format!("read {location}: {e}")))
+}
+
+/// [`fs_read`] + [`inflate_read`]: the file bytes and how many bytes came from storage.
+fn read_req(req: &IoRequest) -> (Result<Vec<u8>, IoError>, usize) {
+    match fs_read(&req.location, req.range, req.expect_hash) {
+        Ok(b) => {
+            let n = b.len();
+            (inflate_read(&req.location, b, req.inflate), n)
+        }
+        Err(e) => (Err(e), 0),
+    }
+}
+
 fn check_hash(location: &str, buf: &[u8], expect: Option<u64>) -> Result<(), IoError> {
     match expect {
         Some(h) if fnv1a(buf) != h => {
@@ -357,8 +379,7 @@ impl IoBackend for SyncBackend {
     }
     fn poll(&mut self, out: &mut Vec<IoCompletion>) {
         while let Some((id, req)) = self.queue.pop_front() {
-            let r = fs_read(&req.location, req.range, req.expect_hash);
-            let bytes_read = r.as_ref().map_or(0, Vec::len);
+            let (r, bytes_read) = read_req(&req);
             out.push(IoCompletion { id, stamp: stamp_for(&req), bytes_read, result: r.map(IoPayload::Raw) });
         }
     }
@@ -426,8 +447,7 @@ mod pool {
                                     continue;
                                 }
                                 let stamp = stamp_for(&req);
-                                let r = fs_read(&req.location, req.range, req.expect_hash);
-                                let bytes_read = r.as_ref().map_or(0, Vec::len);
+                                let (r, bytes_read) = read_req(&req);
                                 let result = r.map(|bytes| match req.decode {
                                     Some(kind) => IoPayload::Decoded(crate::decode::decode_guarded(kind, bytes)),
                                     None => IoPayload::Raw(bytes),
@@ -456,8 +476,7 @@ mod pool {
         fn submit(&mut self, id: IoId, req: IoRequest) {
             if self.workers.is_empty() {
                 // No threads (spawn failed): degrade to inline reads so loads still complete.
-                let r = fs_read(&req.location, req.range, req.expect_hash);
-                let bytes_read = r.as_ref().map_or(0, Vec::len);
+                let (r, bytes_read) = read_req(&req);
                 let stamp = stamp_for(&req);
                 let result = r.map(|b| match req.decode {
                     Some(k) => IoPayload::Decoded(crate::decode::decode_guarded(k, b)),
@@ -632,7 +651,9 @@ mod web {
             for d in done {
                 let Some(req) = self.pending.remove(&d.id) else { continue };
                 let result = match d.status {
-                    0 | 200 | 206 => check_hash(&req.location, &d.bytes, req.expect_hash).map(|_| IoPayload::Raw(d.bytes)),
+                    0 | 200 | 206 => check_hash(&req.location, &d.bytes, req.expect_hash)
+                        .and_then(|_| inflate_read(&req.location, d.bytes, req.inflate))
+                        .map(IoPayload::Raw),
                     404 | -3 => Err(IoError::NotFound(req.location.clone())),
                     -2 => Err(IoError::Cancelled),
                     -1 => Err(IoError::Other(format!("network error fetching {}", req.location))),

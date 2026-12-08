@@ -14,6 +14,8 @@ Code: `crates/gv_assets`. API groups: `assets.*` and `scene.*`. Log target: `ass
 
 A package is either a folder `<root>/<id>/package.toml` or an archive `<root>/<id>.gvpk`. The
 base game is `packages/core`. Mods are sibling packages, for example `packages/test_mod`.
+**Asset bundles** (docs/systems/bundles.md) are package archives imported at run time from a
+file, base64 or a URL; they mount from memory under stricter rules (namespaced, no overrides).
 
 ```toml
 [package]
@@ -23,6 +25,7 @@ version = "0.1.0"            # MAJOR.MINOR.PATCH[-suffix]
 engine = ">=0.1"             # engine requirement (default "*")
 description = "..."
 authors = ["..."]
+readme = "README.md"         # optional: the package's instructions (bundle.info shows them)
 enabled = false              # default state; config / assets.enable_package override it
 load_after = ["other_mod"]   # soft order: after these *if* they are loaded
 
@@ -274,18 +277,29 @@ Decoders never panic on bad input; `decode_guarded` turns a panic into an error 
 The layout is designed for HTTP Range access:
 
 ```
-0   "GVPK"   u32 version=1   u64 index_offset   u64 index_len   u64 index_hash (FNV-1a of index)
+0   "GVPK"   u32 version (1 or 2)   u64 index_offset   u64 index_len   u64 index_hash (FNV-1a of index)
 32  entry data (contiguous)
     index: u32 count, per entry: u16 path_len, path (no leading '/'), u64 offset, u64 len,
-           u64 hash (FNV-1a of data), u32 flags (0 = stored)
+           [v2: u64 raw_len], u64 hash (FNV-1a of the stored data), u32 flags (0 stored, 1 deflate)
 ```
+
+- **v2** adds per-entry deflate (bundles are written this way): `len` is the stored size,
+  `raw_len` the size after inflating. `GvpkWriter::compressed()` deflates an entry
+  (miniz_oxide, level 9, deterministic) when that saves at least 1/8; `.png`, `.ogg` and `.qoa`
+  stay stored. `GvpkWriter::new()` still writes v1, so cooked output does not change.
+- A deflated entry is hash-checked as stored, then inflated into exactly `raw_len` bytes
+  (`gvpk::unpack`); `raw_len` is capped (`MAX_INFLATED_LEN`, 512 MiB, and a ratio of 1100,
+  deflate's maximum) before anything is allocated, and a stream that yields more or less is an
+  error. This works on every backend: the IO request carries `inflate`, and the sync, thread
+  pool and browser fetch backends inflate after their hash check.
 
 - Entries are sorted and unique. The archive must contain `package.toml`.
 - Mounting reads 32 bytes, then the index, then `package.toml`.
 - Each later asset read is one range request, checked against its hash.
 - Writing: `GvpkWriter::{new, add, finish}` and `gvpk::pack_dir(dir)`. This is what gv_cook
   uses, and the output is deterministic.
-- Reading in memory: `GvpkArchive::from_bytes(..).get(path)`.
+- Reading in memory: `GvpkArchive::from_bytes(..).get(path)` (borrowed for stored entries,
+  inflated for deflated ones).
 
 A corrupt archive fails its package with an error that names the problem, such as a hash
 mismatch. The header's `index_len` is capped at `gvpk::MAX_INDEX_LEN` (64 MiB), and every range
@@ -309,8 +323,8 @@ hostile header cannot size a multi-GiB read (or panic on wasm32).
  "components": {"core.Transform2D": {"pos": ["{{x}}", "{{y}}"]}}}
 ```
 
-- Components are given by NAME, so any registered component works, including Lua-declared mod
-  components. Unknown names fail with `similar`.
+- Components are given by NAME, so any registered component works (Lua cannot declare
+  components; a mod's state lives in `script.Script` vars). Unknown names fail with `similar`.
 - **`"@name"` references** in any string inside a component value become entity ids such as
   `"12v0"`. Instantiation has two passes: spawn every entity, then set the components, so
   forward references work. Lookup order is: names local to the prefab, then the scene's names,
@@ -393,6 +407,10 @@ hostile header cannot size a multi-GiB read (or panic on wasm32).
 | `scene.spawn {prefab, at?, name?, vars?}` | mutates | instantiate a prefab; returns `root` and every entity |
 | `scene.list {prefix?}` | read, host | scenes, prefabs (serving package, overrides, `redirected_to`), start scene, pending loads, recently failed loads (`failed_loads`: path, error, hint) |
 | `scene.prefab_info {prefab}` | read | a prefab's doc, vars (defaults; `null` = required), anchors, components and child entities; for a cooked part (`<pkg>:/parts/<stem>.part.json`) also its mass, anchors and design `parameters` (gear `N` teeth, `module`, pitch radius `rp`, ...). The part is omitted inside ticks (it may be a file created after mounting, which is not preloaded) |
+
+The `bundle.*` methods (new, write, export, import, download, list, info, read, remove) are
+listed in docs/systems/bundles.md. `assets.list` and `assets.info` report a bundle's files with
+`source: "bundle"` (imported) or `"draft"`.
 
 All parameter structs use `deny_unknown_fields`. Every error carries `data.hint`, and
 `data.similar` where it helps. `host` methods (IO state, files, package listings) are refused
@@ -480,6 +498,8 @@ Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --noc
       - the machine itself is tested in `apps/gravivarg/tests/showcase.rs`, see physics.md
         "Showcase";
     - the golden hash.
+  - **`tests/bundles.rs`** and **`tests/download.rs`** (native): asset bundles, see
+    docs/systems/bundles.md "Tests".
   - **`tests/web.rs`** (wasm only): the fetch backend through `gv_io.js`, covering async
     mounting through `index.json`, GVPK range reads, the gate, pending scene loads and a
     deleted-file error.
@@ -493,7 +513,8 @@ Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --noc
 
 ## Known limits
 
-- **No GVPK compression yet.** The per-entry `flags` field is reserved for it (0 = stored).
+- **GVPK compression is per entry** (v2, deflate): no solid compression across entries, so
+  many tiny files compress less well than one stream would.
 - **No mesh LODs or meshopt processing on `.glb` import.** That belongs to the cook step
   (gv_cook); the runtime decoder produces a single LOD.
 - **The browser cannot hot reload.** `assets.reload` re-fetches the data; there is no file

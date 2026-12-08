@@ -18,3 +18,8 @@ postcard.workspace = true
 # Deterministic sin/cos for prefab placement (`scene.spawn {at.rot}`): platform libm differs
 # between macOS and wasm (ARCHITECTURE §14). Already in the lockfile via rapier/glam.
 libm = "0.2.16"
+# Bundles (docs/systems/bundles.md): content hash, per-entry compression, base64 transport.
+# All three are already in the lockfile (gv_cook, png/flate2, the workspace).
+sha2 = "0.11.3"
+miniz_oxide = "0.9"
+base64.workspace = true

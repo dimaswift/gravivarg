@@ -541,13 +541,16 @@ dependencies = [
 name = "gv_assets"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "gv_core",
  "libm",
  "log",
+ "miniz_oxide 0.9.1",
  "postcard",
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "toml",
 ]
 

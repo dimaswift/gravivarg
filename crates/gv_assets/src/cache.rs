@@ -7,8 +7,9 @@
 //! Evicted entries disappear (state `Unknown`); their generation counter survives.
 use crate::{
     AssetId, AssetPath, LoadState, Priority,
+    bundle::{BundleError, store::BundleStore, store::is_store_location},
     decode::{AssetData, DecodeKind, decode_guarded},
-    io::{FileStamp, IoBackend, IoCompletion, IoError, IoId, IoPayload, IoRequest, RootListing, default_backend},
+    io::{FileStamp, IoBackend, IoCompletion, IoError, IoId, IoPayload, IoRequest, RootListing, default_backend, inflate_read},
     types::{Collider2D, MeshData, PartDef},
     version::Version,
     vfs::{self, MountCache, Need, ReadKey, ResolveError, Resolved, Vfs},
@@ -215,10 +216,15 @@ struct Decode {
 /// `app.world.runtime_mut::<gv_assets::Assets>()`.
 pub struct Assets {
     roots: Vec<String>,
-    io: Box<dyn IoBackend>,
+    pub(crate) io: Box<dyn IoBackend>,
     config: AssetsConfig,
-    vfs: Vfs,
+    pub(crate) vfs: Vfs,
     mount: Option<MountState>,
+    /// Listings and reads of the last complete mount of the roots: the bundle store remounts
+    /// from them without IO (`remount_store`), so an import mounts at once in the browser too.
+    last_scan: Option<MountCache>,
+    /// Imported bundles, drafts and downloads (docs/systems/bundles.md).
+    pub(crate) store: BundleStore,
     pub(crate) entries: BTreeMap<AssetId, Entry>,
     generations: BTreeMap<AssetId, u64>,
     queue: BTreeSet<(Reverse<Priority>, u64, AssetId)>,
@@ -255,6 +261,8 @@ impl Assets {
             config,
             vfs: Vfs::default(),
             mount: None,
+            last_scan: None,
+            store: BundleStore::default(),
             entries: BTreeMap::new(),
             generations: BTreeMap::new(),
             queue: BTreeSet::new(),
@@ -343,7 +351,8 @@ impl Assets {
     /// Scene to load at startup: `[scenes] start` of the topmost package that sets it,
     /// as a package-qualified path.
     pub fn start_scene(&self) -> Option<String> {
-        self.vfs.mounts.iter().rev().find_map(|m| {
+        // Bundles never pick the start scene (docs/systems/bundles.md).
+        self.vfs.mounts.iter().rev().filter(|m| !m.is_bundle()).find_map(|m| {
             let s = m.manifest.scenes.start.as_ref()?;
             Some(format!("{}:{}", m.id, crate::package::rel_path(s).ok()?))
         })
@@ -367,14 +376,41 @@ impl Assets {
         self.advance_mount();
     }
 
+    /// Remount after the bundle store changed. Sync backends rescan the roots (files written
+    /// since the last mount stay visible); async ones (the browser) reuse the last listings and
+    /// reads, so the bundle is mounted when this returns on every platform. While a full mount
+    /// is running it picks the store up when it completes.
+    pub(crate) fn remount_store(&mut self) {
+        if self.mount.is_some() {
+            return;
+        }
+        if self.io.is_sync() || self.last_scan.is_none() {
+            self.remount();
+            return;
+        }
+        let cache = self.last_scan.take().expect("checked");
+        let (mut needs, mut root_errors) = (Vec::new(), Vec::new());
+        match vfs::scan(&self.roots, &cache, &mut needs, &mut root_errors) {
+            Some(mut scanned) => {
+                scanned.extend(self.store.scanned());
+                self.vfs = vfs::build(&self.roots, scanned, &self.config.packages, &self.engine, root_errors);
+                self.last_scan = Some(cache);
+                self.after_mount();
+            }
+            None => self.remount(),
+        }
+    }
+
     fn advance_mount(&mut self) {
         loop {
             let Some(ms) = self.mount.as_mut() else { return };
             let mut needs = Vec::new();
             let mut root_errors = Vec::new();
-            if let Some(scanned) = vfs::scan(&self.roots, &ms.cache, &mut needs, &mut root_errors) {
+            if let Some(mut scanned) = vfs::scan(&self.roots, &ms.cache, &mut needs, &mut root_errors) {
+                scanned.extend(self.store.scanned());
                 let vfs = vfs::build(&self.roots, scanned, &self.config.packages, &self.engine, root_errors);
-                self.mount = None;
+                let ms = self.mount.take().expect("mounting");
+                self.last_scan = Some(ms.cache);
                 self.vfs = vfs;
                 self.after_mount();
                 return;
@@ -398,7 +434,7 @@ impl Assets {
                                 format!("{}/index.json", root.trim_end_matches('/'))
                             };
                             ms.pending.insert(id, MountRead::Index(root));
-                            self.io.submit(id, IoRequest { location, range: None, decode: None, expect_hash: None });
+                            self.io.submit(id, IoRequest { location, range: None, decode: None, expect_hash: None, inflate: None });
                         }
                     }
                     Need::Read(key) => {
@@ -409,7 +445,13 @@ impl Assets {
                         } else if !ms.pending.values().any(|p| matches!(p, MountRead::Read(k) if *k == key)) {
                             let id = self.next_io;
                             self.next_io += 1;
-                            let req = IoRequest { location: key.location.clone(), range: key.range, decode: None, expect_hash: None };
+                            let req = IoRequest {
+                                location: key.location.clone(),
+                                range: key.range,
+                                decode: None,
+                                expect_hash: None,
+                                inflate: None,
+                            };
                             ms.pending.insert(id, MountRead::Read(key));
                             self.io.submit(id, req);
                         }
@@ -481,7 +523,7 @@ impl Assets {
                         self.queue.insert((Reverse(e.priority), e.seq, id));
                     } else if e.state == LoadState::Ready && changed && !e.reloading {
                         log::info!(target: "assets", "'{}' now resolves to {} (packages changed); reloading", e.path, r.canonical);
-                        if sync && e.priority == Priority::Critical {
+                        if (sync || is_store_location(&r.location)) && e.priority == Priority::Critical {
                             load_sync.push(id);
                         } else {
                             Self::start_reload_entry(&mut self.queue, e);
@@ -490,7 +532,7 @@ impl Assets {
                         // A failed load is retried when the packages change what it resolves to
                         // (a mod providing a missing file), never on a plain re-request.
                         log::info!(target: "assets", "'{}' now resolves to {} (packages changed); retrying the failed load", e.path, r.canonical);
-                        if sync && e.priority == Priority::Critical {
+                        if (sync || is_store_location(&r.location)) && e.priority == Priority::Critical {
                             load_sync.push(id);
                         } else {
                             e.state = LoadState::Queued;
@@ -543,17 +585,22 @@ impl Assets {
     /// browser requests it, and the loading gate holds ticks until it is ready or failed.
     fn preload_packages(&mut self) {
         let t0 = now();
-        let files: Vec<String> = self
+        let files: Vec<(String, bool)> = self
             .vfs
             .mounts
             .iter()
-            .flat_map(|m| m.files.keys().filter(|p| is_preloaded_kind(p)).map(move |p| format!("{}:{p}", m.id)))
+            .flat_map(|m| m.files.keys().filter(|p| is_preloaded_kind(p)).map(move |p| (format!("{}:{p}", m.id), m.is_bundle())))
             .collect();
-        let sync = self.io.is_sync();
+        let io_sync = self.io.is_sync();
         let (mut failed, mut bytes) = (0, 0usize);
-        for path in &files {
+        for (path, from_store) in &files {
+            // Bundle store files are in memory: synchronous on every backend.
+            let sync = io_sync || *from_store;
             let Ok(p) = AssetPath::parse(path) else { continue };
-            let id = p.id();
+            let Ok(id) = self.checked_id(&p) else {
+                failed += 1;
+                continue;
+            };
             match self.entries.get_mut(&id) {
                 Some(e) => {
                     if e.memory {
@@ -586,7 +633,7 @@ impl Assets {
                 _ => {}
             }
         }
-        if sync {
+        if io_sync {
             log::info!(target: "assets", "preloaded {} simulation file(s) ({} KiB decoded, {failed} failed) in {:.1} ms",
                 files.len(), bytes / 1024, (now() - t0) * 1000.0);
         } else {
@@ -600,6 +647,14 @@ impl Assets {
             Ok(r) => r,
             Err(e) => return SyncRead { resolved: None, stamp: None, result: Err(e) },
         };
+        if let Some(read) = self.store_read(&r.location, r.range, r.hash, r.inflate) {
+            let result =
+                read.map_err(|e| AssetError::new(e.to_string(), "bundle.info shows the bundle; import it again")).and_then(|bytes| {
+                    decode_guarded(DecodeKind::for_path(&p.path), bytes)
+                        .map_err(|e| AssetError::new(format!("{p}: {e}"), "fix the file (bundle.write replaces a draft's file)"))
+                });
+            return SyncRead { resolved: Some(r), stamp: None, result };
+        }
         let stamp = if r.range.is_none() { self.io.stamp(&r.location) } else { None };
         let bytes = match self.io.read_now(&r.location, r.range) {
             Ok(b) => b,
@@ -615,6 +670,10 @@ impl Assets {
             return SyncRead { resolved: Some(r), stamp, result: Err(err) };
         }
         self.stats.bytes_read_total += bytes.len() as u64;
+        let bytes = match inflate_read(&r.location, bytes, r.inflate) {
+            Ok(b) => b,
+            Err(e) => return SyncRead { resolved: Some(r), stamp, result: Err(AssetError::new(e.to_string(), "re-pack the archive")) },
+        };
         let result = decode_guarded(DecodeKind::for_path(&p.path), bytes)
             .map_err(|e| AssetError::new(format!("{p}: {e}"), "fix the file; assets.info shows details, assets.reload {path} retries"));
         SyncRead { resolved: Some(r), stamp, result }
@@ -623,6 +682,19 @@ impl Assets {
     /// Create the entry for `p` (state `Queued`, in the queue) without starting IO. With
     /// [`AssetsConfig::preload`], simulation files ([`is_preloaded_kind`]) are always `Critical`
     /// whoever asks first (e.g. `load_now` for a stack path), so their reloads are gated too.
+    /// `p`'s id, refused when an entry of another path holds it (a 64-bit FNV-1a collision): the
+    /// cache never serves one path's bytes for another. A bundle could otherwise name a file so
+    /// that it collides with a root asset and is served in its place.
+    fn checked_id(&self, p: &AssetPath) -> Result<AssetId, String> {
+        let id = p.id();
+        match self.entries.get(&id) {
+            Some(e) if e.req != *p => {
+                Err(format!("'{p}' and '{}' have the same asset id ({:016x}); the cache keeps the first, so '{p}' is refused", e.req, id.0))
+            }
+            _ => Ok(id),
+        }
+    }
+
     fn ensure_entry(&mut self, p: &AssetPath, priority: Priority) -> AssetId {
         let id = p.id();
         if self.entries.contains_key(&id) {
@@ -717,7 +789,7 @@ impl Assets {
     /// preloaded) starts ready with the same data, so it never waits for IO.
     pub fn request(&mut self, path: &str, priority: Priority) -> Result<AssetId, String> {
         let p = AssetPath::parse(path)?;
-        let id = p.id();
+        let id = self.checked_id(&p)?;
         let clock = self.tick_clock();
         match self.entries.get_mut(&id) {
             Some(e) => {
@@ -748,7 +820,7 @@ impl Assets {
     fn alias_ready(&mut self, id: AssetId) {
         let Some(e) = self.entries.get(&id) else { return };
         let Ok(r) = self.vfs.resolve(&e.req) else { return };
-        let cid = r.canonical.id();
+        let Ok(cid) = self.checked_id(&r.canonical) else { return };
         if cid == id {
             return;
         }
@@ -895,11 +967,12 @@ impl Assets {
     pub fn load_now(&mut self, path: &str) -> Result<AssetId, AssetError> {
         let p = AssetPath::parse(path)
             .map_err(|e| AssetError::new(e, "paths look like 'core:/scenes/a.scene.json' or '/scenes/a.scene.json'"))?;
-        let id = p.id();
+        let id = self.checked_id(&p).map_err(|e| AssetError::new(e, "rename one of the two files"))?;
         if self.entries.get(&id).is_some_and(|e| e.state == LoadState::Ready) {
             return Ok(id);
         }
-        if !self.io.is_sync() {
+        let in_store = self.vfs.resolve(&p).is_ok_and(|r| is_store_location(&r.location));
+        if !self.io.is_sync() && !in_store {
             return Err(AssetError::new(
                 format!("cannot load '{path}' synchronously with the '{}' IO backend", self.io.name()),
                 "request it (assets.request {priority: critical}) and wait for the loading gate",
@@ -1011,7 +1084,7 @@ impl Assets {
 
     fn insert(&mut self, path: &str, data: AssetData) -> Result<AssetId, String> {
         let p = AssetPath::parse(path)?;
-        let id = p.id();
+        let id = self.checked_id(&p)?;
         if let Some(old) = self.entries.get(&id) {
             self.queue.remove(&(Reverse(old.priority), old.seq, id));
             if let Some(io) = old.io {
@@ -1130,10 +1203,12 @@ impl Assets {
         self.bytes(r.canonical.id())
     }
     /// Number of `Priority::Critical` assets still queued/loading/reloading, plus 1 while packages
-    /// are mounting. The engine must not tick while > 0 (the loading gate).
+    /// are mounting, plus bundle downloads not installed yet. The engine must not tick while > 0
+    /// (the loading gate).
     pub fn sim_pending(&self) -> usize {
         let mounting = usize::from(self.mount.is_some());
         mounting
+            + self.store.downloads.pending()
             + self
                 .entries
                 .values()
@@ -1202,6 +1277,7 @@ impl Assets {
     /// Called once per frame by the `assets.poll` system (Frame stage) and by `gv_assets::pump`.
     pub fn poll(&mut self) {
         self.stats.polls += 1;
+        self.store.downloads.poll();
         let mut done = Vec::new();
         self.io.poll(&mut done);
         for c in done {
@@ -1365,6 +1441,24 @@ impl Assets {
                     e.hint = Some(err.hint.clone());
                     self.finish(id, Err(err.message), None);
                 }
+                // The bundle store is memory: read and decode right here, on every backend.
+                Ok(r) if is_store_location(&r.location) => {
+                    if !e.reloading {
+                        e.state = LoadState::Loading;
+                    }
+                    e.started = now();
+                    let kind = e.kind;
+                    e.resolved = Some(r.clone());
+                    let result = match self.store_read(&r.location, r.range, r.hash, r.inflate) {
+                        Some(Ok(bytes)) => {
+                            self.stats.bytes_read_total += bytes.len() as u64;
+                            decode_guarded(kind, bytes)
+                        }
+                        Some(Err(e)) => Err(e.to_string()),
+                        None => Err(format!("{} is not in the bundle store", r.location)),
+                    };
+                    self.finish(id, result, None);
+                }
                 Ok(r) => {
                     let io = self.next_io;
                     self.next_io += 1;
@@ -1374,6 +1468,7 @@ impl Assets {
                         range: r.range,
                         decode: off_thread.then_some(e.kind),
                         expect_hash: r.hash,
+                        inflate: r.inflate,
                     };
                     if !e.reloading {
                         e.state = LoadState::Loading;
@@ -1515,10 +1610,23 @@ impl Assets {
                 "write to a package-qualified path, e.g. 'core:/scenes/x.scene.json'",
             ));
         }
+        if let Some(m) = self.vfs.mount(&p.package)
+            && let vfs::MountSource::Bundle { id, draft } = &m.source
+        {
+            if !*draft {
+                return Err(AssetError::new(
+                    format!("bundle '{id}' was imported and is read-only"),
+                    "write into a draft (bundle.new) or a folder package",
+                ));
+            }
+            let id = id.clone();
+            self.write_draft(&id, &p.path, Some(bytes.to_vec())).map_err(|e: BundleError| AssetError::new(e.message, e.hint))?;
+            return Ok(format!("{}{id}{}", crate::bundle::STORE_SCHEME, p.path));
+        }
         if !self.io.is_sync() {
             return Err(AssetError::new(
                 format!("cannot write files with the '{}' IO backend", self.io.name()),
-                "use dry_run to get the content, or run natively",
+                "use dry_run to get the content, run natively, or write into a draft bundle (bundle.new)",
             ));
         }
         let mi = self
@@ -1533,6 +1641,7 @@ impl Assets {
                     "save into a folder package",
                 ));
             }
+            vfs::MountSource::Bundle { .. } => unreachable!("handled above"),
         };
         let loc = format!("{dir}{}", p.path);
         // Stay inside the package folder: no hidden segments, never through a symlinked folder
@@ -1573,7 +1682,7 @@ impl Assets {
         // it) right away, so a following read sees the new content (generation bump).
         for key in [p.to_string(), p.path.clone()] {
             let Ok(ap) = AssetPath::parse(&key) else { continue };
-            let id = ap.id();
+            let Ok(id) = self.checked_id(&ap) else { continue };
             let Some(e) = self.entries.get(&id) else { continue };
             if e.memory || e.state != LoadState::Ready {
                 continue;
@@ -1593,5 +1702,29 @@ impl Assets {
             self.finish(id, decode_guarded(kind, bytes.to_vec()), stamp);
         }
         Ok(loc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review: entries are keyed by a 64-bit FNV-1a hash of the path and a hit never compared the
+    /// path, so a crafted bundle file name whose hash equals a root asset's was served for it.
+    /// A real collision costs ~2^32 work; the test moves an entry under another path's id.
+    #[test]
+    fn a_path_whose_id_another_path_holds_is_refused() {
+        let mut a = Assets::new(vec![]);
+        let ours = AssetPath::parse("evil:/x.json").unwrap();
+        let theirs = AssetPath::parse("core:/meshes/gear.gvmesh").unwrap();
+        a.insert_bytes("evil:/x.json", b"{}".to_vec()).unwrap();
+        let e = a.entries.remove(&ours.id()).unwrap();
+        a.entries.insert(theirs.id(), e);
+        for r in [a.request("core:/meshes/gear.gvmesh", Priority::Normal), a.insert_bytes("core:/meshes/gear.gvmesh", vec![1])] {
+            let err = r.unwrap_err();
+            assert!(err.contains("same asset id") && err.contains("evil:/x.json"), "{err}");
+        }
+        assert!(a.load_now("core:/meshes/gear.gvmesh").unwrap_err().message.contains("same asset id"));
+        assert!(a.request("evil:/y.json", Priority::Normal).is_ok(), "other paths are not affected");
     }
 }

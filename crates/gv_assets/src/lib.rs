@@ -15,6 +15,9 @@
 //! - **Decoders** ([`decode`]): `.gvmesh`, `.gvcol`, `.part.json`, `.glb` (SolidCraft), bytes.
 //! - **Scenes** ([`scene`]): `*.scene.json` / `*.prefab.json`, `"@name"` references,
 //!   `{{var}}` substitution; `scene.load|save|spawn|list`.
+//! - **Bundles** ([`bundle`], docs/systems/bundles.md): a package archive that travels between
+//!   engines as one untrusted file (`bundle.new|write|export|import|download`), mounted from
+//!   memory under bundle rules (namespaced, size-limited, integrity-checked).
 //!
 //! ## CONTRACT (other crates build against this — extend, don't break)
 //! - [`types`]: `AssetId`, `AssetPath`, `LoadState`, `Priority`, `Vertex`, `SubMesh`, `MeshData`,
@@ -34,6 +37,7 @@
 //! let gate_closed = gv_assets::sim_pending(&app) > 0;   // don't run ticks while true
 //! ```
 pub mod api;
+pub mod bundle;
 mod cache;
 pub mod decode;
 pub mod glb;
@@ -77,6 +81,7 @@ impl Plugin for AssetsPlugin {
         // Mounting, critical asset loads and pending scene loads hold API ticks (sim.step).
         app.add_loading_gate("assets", sim_pending);
         api::register(app);
+        bundle::api::register(app);
         scene::register(app);
     }
 }
@@ -86,6 +91,10 @@ impl Plugin for AssetsPlugin {
 pub fn pump(app: &mut App) {
     let Some(mut a) = app.world.runtime_mut::<Assets>() else { return };
     a.poll();
+    drop(a);
+    // Finished bundle downloads mount here, between ticks (docs/systems/bundles.md).
+    bundle::api::install_downloads(app);
+    let Some(a) = app.world.runtime::<Assets>() else { return };
     let s = a.stats();
     drop(a);
     scene::apply_pending(app);

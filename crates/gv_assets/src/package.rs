@@ -10,6 +10,8 @@
 //! authors = ["..."]
 //! enabled = false              # default enabled state (config / assets.enable_package override it)
 //! load_after = ["other_mod"]   # soft ordering: load after these *if* they are enabled
+//! readme = "README.md"         # instructions for users and agents (bundle.info shows them;
+//!                              # default README.md when the package has one)
 //!
 //! [dependencies]               # hard: must exist, be enabled and match the requirement
 //! core = ">=0.1"
@@ -65,6 +67,10 @@ pub struct PackageInfo {
     /// Soft ordering constraints: load after these packages when they are enabled.
     #[serde(default)]
     pub load_after: Vec<String>,
+    /// Package-relative Markdown file with instructions (`bundle.info` returns its text).
+    /// Default: `README.md` when the package has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readme: Option<String>,
 }
 fn any_req() -> String {
     "*".into()
@@ -138,6 +144,9 @@ impl Manifest {
         for a in &self.package.load_after {
             validate_id(a).map_err(|e| format!("[package] load_after: {e}"))?;
         }
+        if let Some(r) = &self.package.readme {
+            rel_path(r).map_err(|e| format!("[package] readme: {e}"))?;
+        }
         for (from, to) in &self.overrides {
             AssetPath::parse(from).map_err(|e| format!("[overrides] key: {e}"))?;
             rel_path(to).map_err(|e| format!("[overrides] value for '{from}': {e}"))?;
@@ -160,6 +169,8 @@ pub struct Candidate {
     /// Where it was found ("<root>/<dir>" or "<root>/<file>.gvpk").
     pub location: String,
     pub archive: bool,
+    /// From the bundle store (docs/systems/bundles.md): never shadows a package from a root.
+    pub bundle: bool,
     pub manifest: Result<Manifest, String>,
 }
 
@@ -184,6 +195,9 @@ pub struct PackageStatus {
     pub version: String,
     pub location: String,
     pub archive: bool,
+    /// Imported bundle or draft (bundle store), not a package from a root.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub bundle: bool,
     pub state: PackageState,
     /// Position in the load order (0 = bottom of the override stack) when loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +243,7 @@ pub fn resolve(cands: &[Candidate], config: &BTreeMap<String, bool>, engine: &Ve
                 version,
                 location: c.location.clone(),
                 archive: c.archive,
+                bundle: c.bundle,
                 state: PackageState::Loaded,
                 load_index: None,
                 error: None,
@@ -260,6 +275,16 @@ pub fn resolve(cands: &[Candidate], config: &BTreeMap<String, bool>, engine: &Ve
                 format!("rename the archive to '{}.gvpk' (an archive is named after the package it contains)", m.package.id),
             ),
             _ => {}
+        }
+    }
+    // 1b. a bundle never takes the id of a package from a root (it would shadow it)
+    for (i, c) in cands.iter().enumerate() {
+        if !c.bundle || st[i].state == PackageState::Failed {
+            continue;
+        }
+        if let Some(j) = cands.iter().position(|o| !o.bundle && o.manifest.as_ref().is_ok_and(|m| m.package.id == st[i].id)) {
+            let e = format!("package id '{}' belongs to the package at {}; a bundle cannot replace a package", st[i].id, cands[j].location);
+            fail(&mut st[i], e, "give the bundle another [package] id (bundle.remove it)".into());
         }
     }
     // 2. shadowing: the last candidate with a given id wins
@@ -424,7 +449,7 @@ mod tests {
         for (d, r) in deps {
             t.push_str(&format!("{d} = \"{r}\"\n"));
         }
-        Candidate { name: id.into(), location: format!("root/{id}"), archive: false, manifest: Manifest::parse(&t) }
+        Candidate { name: id.into(), location: format!("root/{id}"), archive: false, bundle: false, manifest: Manifest::parse(&t) }
     }
     fn ids(r: &Resolution, c: &[Candidate]) -> Vec<String> {
         r.order.iter().map(|&i| c[i].manifest.as_ref().unwrap().package.id.clone()).collect()
@@ -495,6 +520,22 @@ mod tests {
         assert_eq!(s[5].state, PackageState::Loaded);
         assert_eq!(ids(&r, &c), ["dup"]);
         assert_eq!(c[r.order[0]].manifest.as_ref().unwrap().package.version, "2.0.0");
+    }
+
+    #[test]
+    fn bundles_never_shadow_root_packages() {
+        let mut b = cand("core", "9.0.0", &[], "");
+        b.bundle = true;
+        b.location = "bundle://core".into();
+        let mut ok = cand("gadget", "1.0.0", &[("core", ">=0.1")], "");
+        ok.bundle = true;
+        let c = vec![cand("core", "0.1.0", &[], ""), b, ok];
+        let r = resolve(&c, &BTreeMap::new(), &eng());
+        assert_eq!(r.statuses[0].state, PackageState::Loaded);
+        assert_eq!(r.statuses[1].state, PackageState::Failed);
+        assert!(r.statuses[1].error.as_ref().unwrap().contains("cannot replace a package"), "{:?}", r.statuses[1]);
+        assert_eq!(ids(&r, &c), ["core", "gadget"]);
+        assert_eq!(c[r.order[0]].manifest.as_ref().unwrap().package.version, "0.1.0");
     }
 
     #[test]

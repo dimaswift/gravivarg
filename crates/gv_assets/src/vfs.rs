@@ -7,12 +7,16 @@
 //! 2. `"/x"` (no package): the **topmost** (last loaded) package that has `/x` provides it.
 //! 3. `"pkg:/x"`: that package must be loaded and contain `/x`.
 //!
+//! Bundles (imported or draft, [`MountSource::Bundle`]) are **namespaced**: they serve only
+//! `"<id>:/x"`, never stack paths, never appear in stack listings, and their `[overrides]` are
+//! ignored (docs/systems/bundles.md).
+//!
 //! Mounting is a pure function over a [`MountCache`] of listings and reads ([`scan`]), so the
 //! same code mounts synchronously (native: fill the cache with blocking reads) and
 //! asynchronously (web: request what [`scan`] reports missing, re-run when it arrives).
 use crate::{
     AssetPath,
-    gvpk::{GvpkEntry, GvpkHeader, GvpkIndex, HEADER_LEN},
+    gvpk::{GvpkEntry, GvpkHeader, GvpkIndex, HEADER_LEN, unpack},
     io::{FileStamp, RootListing},
     package::{Candidate, Manifest, PackageState, PackageStatus, Resolution, rel_path, resolve},
     version::Version,
@@ -37,6 +41,9 @@ pub enum MountSource {
     Dir { path: String },
     /// `<root>/<file>.gvpk`.
     Archive { path: String },
+    /// The asset cache's bundle store: an imported bundle (`draft: false`, its archive bytes in
+    /// memory) or a draft an agent is writing. Location `bundle://<id>`.
+    Bundle { id: String, draft: bool },
 }
 
 /// A loaded package.
@@ -49,16 +56,32 @@ pub struct Mount {
     pub files: BTreeMap<String, FileEntry>,
 }
 
+/// Where and how to read one file: `(location, range, expected FNV-1a hash, inflate to)`.
+pub type FileLocation = (String, Option<(u64, u64)>, Option<u64>, Option<u64>);
+
 impl Mount {
-    /// Where to read `rel` (`"/scenes/a.json"`): `(location, range, expected hash)`.
-    pub fn location(&self, rel: &str, f: &FileEntry) -> (String, Option<(u64, u64)>, Option<u64>) {
+    /// Where to read `rel` (`"/scenes/a.json"`): location, byte range, the hash the read bytes
+    /// must have, and `Some(raw_len)` when they are a DEFLATE stream (GVPK v2 entries).
+    pub fn location(&self, rel: &str, f: &FileEntry) -> FileLocation {
         match (&self.source, &f.pak) {
-            (MountSource::Archive { path }, Some(e)) => (path.clone(), Some((e.offset, e.len)), Some(e.hash)),
-            (MountSource::Dir { path }, _) | (MountSource::Archive { path }, None) => (format!("{path}{rel}"), None, None),
+            (MountSource::Archive { path }, Some(e)) => (path.clone(), Some((e.offset, e.len)), Some(e.hash), e.inflate()),
+            (MountSource::Bundle { id, draft: false }, Some(e)) => {
+                (format!("{}{id}", crate::bundle::STORE_SCHEME), Some((e.offset, e.len)), Some(e.hash), e.inflate())
+            }
+            // A draft's files are separate buffers: `bundle://<id>/<rel>`, the whole buffer.
+            (MountSource::Bundle { id, draft: true }, Some(e)) => {
+                (format!("{}{id}{rel}", crate::bundle::STORE_SCHEME), Some((0, e.len)), Some(e.hash), None)
+            }
+            (MountSource::Bundle { id, .. }, None) => (format!("{}{id}{rel}", crate::bundle::STORE_SCHEME), None, None, None),
+            (MountSource::Dir { path }, _) | (MountSource::Archive { path }, None) => (format!("{path}{rel}"), None, None, None),
         }
     }
     pub fn is_dir(&self) -> bool {
         matches!(self.source, MountSource::Dir { .. })
+    }
+    /// From the bundle store (namespaced: never serves stack paths).
+    pub fn is_bundle(&self) -> bool {
+        matches!(self.source, MountSource::Bundle { .. })
     }
     pub fn version(&self) -> &str {
         &self.manifest.package.version
@@ -86,6 +109,8 @@ pub struct Resolved {
     pub location: String,
     pub range: Option<(u64, u64)>,
     pub hash: Option<u64>,
+    /// `Some(raw_len)`: the bytes read are a DEFLATE stream (compressed archive entry).
+    pub inflate: Option<u64>,
     pub size: u64,
     pub stamp: Option<FileStamp>,
     /// Override hops applied, e.g. `["core:/a -> mod:/b (override by mod)"]`.
@@ -147,7 +172,7 @@ impl Vfs {
         for _ in 0..8 {
             let mut rule = self.overrides.get(&cur.to_string());
             if cur.package.is_empty() {
-                let top = self.mounts.iter().rposition(|m| m.files.contains_key(&cur.path));
+                let top = self.mounts.iter().rposition(|m| !m.is_bundle() && m.files.contains_key(&cur.path));
                 // Load order wins for bare "/x" rules too: a rule declared by a package below
                 // the topmost provider of "/x" does not beat that package's own file.
                 if let (Some(r), Some(t)) = (rule, top)
@@ -172,16 +197,28 @@ impl Vfs {
         }
         if cur.package.is_empty() {
             for (mi, m) in self.mounts.iter().enumerate().rev() {
+                if m.is_bundle() {
+                    continue;
+                }
                 if let Some(f) = m.files.get(&cur.path) {
                     return Ok(self.make(mi, &cur.path, f, via));
                 }
             }
-            let all: Vec<&str> = self.mounts.iter().flat_map(|m| m.files.keys().map(String::as_str)).collect();
-            return Err(ResolveError {
-                message: format!("no loaded package provides '{}'", cur.path),
-                hint: "assets.list {\"prefix\": \"/<dir>/\"} shows available files; check spelling and that the package is enabled".into(),
-                similar: gv_core::registry::similar(&cur.path, all.into_iter()),
-            });
+            let all: Vec<&str> = self.mounts.iter().filter(|m| !m.is_bundle()).flat_map(|m| m.files.keys().map(String::as_str)).collect();
+            let in_bundles: Vec<String> = self
+                .mounts
+                .iter()
+                .filter(|m| m.is_bundle() && m.files.contains_key(&cur.path))
+                .map(|m| format!("{}:{}", m.id, cur.path))
+                .collect();
+            let mut similar = gv_core::registry::similar(&cur.path, all.into_iter());
+            let hint = if in_bundles.is_empty() {
+                "assets.list {\"prefix\": \"/<dir>/\"} shows available files; check spelling and that the package is enabled".to_string()
+            } else {
+                format!("bundles are namespaced: name the bundle, e.g. '{}'", in_bundles[0])
+            };
+            similar.splice(0..0, in_bundles);
+            return Err(ResolveError { message: format!("no loaded package provides '{}'", cur.path), hint, similar });
         }
         let Some(mi) = self.mount_index(&cur.package) else {
             let st = self.statuses.iter().rev().find(|s| s.id == cur.package);
@@ -217,26 +254,27 @@ impl Vfs {
 
     fn make(&self, mi: usize, rel: &str, f: &FileEntry, via: Vec<String>) -> Resolved {
         let m = &self.mounts[mi];
-        let (location, range, hash) = m.location(rel, f);
+        let (location, range, hash, inflate) = m.location(rel, f);
         Resolved {
             canonical: AssetPath { package: m.id.clone(), path: rel.to_string() },
             mount: mi,
             location,
             range,
             hash,
+            inflate,
             size: f.size,
             stamp: f.stamp,
             via,
         }
     }
 
-    /// Packages that contain `rel`, bottom first.
+    /// Packages that serve stack path `rel`, bottom first (bundles never do).
     pub fn providers(&self, rel: &str) -> Vec<String> {
-        self.mounts.iter().filter(|m| m.files.contains_key(rel)).map(|m| m.id.clone()).collect()
+        self.mounts.iter().filter(|m| !m.is_bundle() && m.files.contains_key(rel)).map(|m| m.id.clone()).collect()
     }
 
     /// Files visible through the stack whose path starts with `prefix`. A `pkg:/x` prefix lists
-    /// only that package's files (including shadowed ones).
+    /// only that package's files (including shadowed ones). Bundles are listed only that way.
     pub fn list(&self, prefix: &str) -> Vec<VfsFile> {
         if let Some((pkg, rest)) = prefix.split_once(":/") {
             let want = format!("/{rest}");
@@ -262,7 +300,7 @@ impl Vfs {
                 .unwrap_or_default();
         }
         let mut out: BTreeMap<&str, VfsFile> = BTreeMap::new();
-        for m in &self.mounts {
+        for m in self.mounts.iter().filter(|m| !m.is_bundle()) {
             for (p, f) in m.files.range(prefix.to_string()..) {
                 if !p.starts_with(prefix) {
                     break;
@@ -390,7 +428,7 @@ pub fn scan(roots: &[String], cache: &MountCache, needs: &mut Vec<Need>, root_er
                 }
             }
             out.push(Scanned {
-                cand: Candidate { name: d.dir.clone(), location: dir.clone(), archive: false, manifest },
+                cand: Candidate { name: d.dir.clone(), location: dir.clone(), archive: false, bundle: false, manifest },
                 source: MountSource::Dir { path: dir },
                 files,
             });
@@ -399,7 +437,7 @@ pub fn scan(roots: &[String], cache: &MountCache, needs: &mut Vec<Need>, root_er
             let path = join(root, a);
             let name = a.trim_end_matches(".gvpk").rsplit('/').next().unwrap_or(a).to_string();
             let fail = |e: String| Scanned {
-                cand: Candidate { name: name.clone(), location: path.clone(), archive: true, manifest: Err(e) },
+                cand: Candidate { name: name.clone(), location: path.clone(), archive: true, bundle: false, manifest: Err(e) },
                 source: MountSource::Archive { path: path.clone() },
                 files: BTreeMap::new(),
             };
@@ -434,16 +472,12 @@ pub fn scan(roots: &[String], cache: &MountCache, needs: &mut Vec<Need>, root_er
                 continue;
             };
             let manifest = mb
-                .and_then(|b| {
-                    if gv_core::snapshot::fnv1a(&b) != me.hash {
-                        return Err("package.toml hash mismatch (corrupt archive)".to_string());
-                    }
-                    String::from_utf8(b).map_err(|_| "package.toml is not UTF-8".to_string())
-                })
+                .and_then(|b| unpack(b, Some(me.hash), me.inflate()).map_err(|e| format!("package.toml: {e}")))
+                .and_then(|b| String::from_utf8(b).map_err(|_| "package.toml is not UTF-8".to_string()))
                 .and_then(|t| Manifest::parse(&t));
-            let files = index.entries.iter().map(|(p, e)| (p.clone(), FileEntry { size: e.len, stamp: None, pak: Some(*e) })).collect();
+            let files = index.entries.iter().map(|(p, e)| (p.clone(), FileEntry { size: e.raw_len, stamp: None, pak: Some(*e) })).collect();
             out.push(Scanned {
-                cand: Candidate { name, location: path.clone(), archive: true, manifest },
+                cand: Candidate { name, location: path.clone(), archive: true, bundle: false, manifest },
                 source: MountSource::Archive { path },
                 files,
             });
@@ -466,6 +500,10 @@ pub fn build(roots: &[String], scanned: Vec<Scanned>, config: &BTreeMap<String, 
     let mut overrides = BTreeMap::new();
     let mut warnings = Vec::new();
     for m in &mounts {
+        if m.is_bundle() && !m.manifest.overrides.is_empty() {
+            warnings.push(format!("bundle '{}': [overrides] ignored (bundles cannot redirect other packages' files)", m.id));
+            continue;
+        }
         for (from, to) in &m.manifest.overrides {
             let (Ok(from_p), Ok(rel)) = (AssetPath::parse(from), rel_path(to)) else { continue };
             if !m.files.contains_key(&rel) {

@@ -379,6 +379,8 @@ pub fn source_kind(s: &MountSource) -> &'static str {
     match s {
         MountSource::Dir { .. } => "dir",
         MountSource::Archive { .. } => "archive",
+        MountSource::Bundle { draft: false, .. } => "bundle",
+        MountSource::Bundle { draft: true, .. } => "draft",
     }
 }
 
