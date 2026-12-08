@@ -298,7 +298,9 @@ fn quoted_after<'a>(msg: &'a str, prefix: &str) -> Option<&'a str> {
 
 /// Parse typed params. On failure the error names the offending top-level field (`data.field`):
 /// an unknown field gets `data.similar` and the full `params_schema` (to see what exists); a
-/// known field gets only its own schema (`data.field_schema`); otherwise the full schema.
+/// known field gets only its own schema (`data.field_schema`); otherwise the full schema. A value
+/// that fits none of an untagged enum's forms is explained by the form it came closest to
+/// ([`closest_form`]).
 pub(crate) fn parse_params<P: DeserializeOwned + JsonSchema>(name: &str, params: Value) -> Result<P, ApiError> {
     let params = if params.is_null() { json!({}) } else { params };
     let e = match serde_json::from_value::<P>(params.clone()) {
@@ -306,6 +308,11 @@ pub(crate) fn parse_params<P: DeserializeOwned + JsonSchema>(name: &str, params:
         Err(e) => e.to_string(),
     };
     let schema = schema_of::<P>();
+    if e.contains("did not match any variant of untagged enum")
+        && let Some(err) = closest_form(name, &params, &schema)
+    {
+        return Err(err);
+    }
     let props = schema.get("properties").and_then(Value::as_object);
     let err = ApiError::invalid(format!("{name}: {e}"));
     let hint = format!("fix params to match the schema (rpc.discover {{\"method\":\"{name}\"}} shows all of it)");
@@ -346,6 +353,32 @@ pub(crate) fn parse_params<P: DeserializeOwned + JsonSchema>(name: &str, params:
         }
         _ => Err(err.with("params_schema", schema).hint(hint)),
     }
+}
+
+/// A value of an untagged enum (a field that takes one of several forms: `[x, y]` or `{at,
+/// body}`) that fits none of them, for which serde says only "data did not match any variant":
+/// which form it came closest to (`data.closest`: its schema; `form` of `forms`) and what is
+/// wrong with it there (`data.path`), from checking the params against their schema.
+fn closest_form(name: &str, params: &Value, schema: &Value) -> Option<ApiError> {
+    let wrong = crate::conform::mismatches(schema, params, false);
+    let u = wrong.iter().find_map(|m| m.union.clone())?;
+    let there: Vec<&crate::conform::Mismatch> =
+        wrong.iter().filter(|m| m.union.as_ref().is_some_and(|x| x.path == u.path && x.closest == u.closest)).collect();
+    let field = u.path.split(['.', '[']).next().unwrap_or_default().to_string();
+    let what = there.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+    let of = u.name.as_deref().map_or(String::new(), |n| format!(" of {n}"));
+    Some(
+        ApiError::invalid(format!("{name}: {}, which fails at {what}", u.describe()))
+            .with("field", json!(field))
+            .with("path", json!(there[0].path))
+            .with("form", json!(u.closest))
+            .with("forms", json!(u.forms))
+            .with("closest", u.schema)
+            .hint(format!(
+                "make `{}` fit form {} (data.closest) or another form{of} (rpc.discover {{\"method\":\"{name}\"}} shows them all)",
+                u.path, u.closest
+            )),
+    )
 }
 
 impl Api {

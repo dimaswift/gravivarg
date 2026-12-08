@@ -602,6 +602,44 @@ fn help_declares_what_methods_return() {
     assert_eq!(r["result"][1], json!("core.Name"), "{r}");
 }
 
+/// A point that is a pair or a point on a body (an untagged enum, like the workshop's RopePoint).
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+#[allow(dead_code)]
+enum Spot {
+    /// [x, y].
+    At([f32; 2]),
+    /// A point on a body.
+    On {
+        at: [f32; 2],
+        #[serde(default)]
+        body: Option<gv_core::Entity>,
+    },
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct TieParams {
+    from: Spot,
+}
+
+/// Friction #55 in programs: a value that fits none of an untagged enum's forms is explained by
+/// the form it came closest to, which a program reads as a Luau type (`data.closest`).
+#[test]
+fn a_value_that_fits_no_form_names_the_closest_as_a_luau_type() {
+    let mut app = app();
+    app.api.add("test.tie", spec("test", "Tie"), |_, _: TieParams| Ok(json!({})));
+    let e = err(&mut app, "test.tie{from = {at = {0, 1}, entity = '3v0'}}");
+    let api = &e.data["api_error"];
+    let msg = api["message"].as_str().unwrap();
+    assert!(msg.contains("`from` fits none of the 2 forms of Spot; the closest is form 2 (A point on a body)"), "{api}");
+    assert!(msg.ends_with("from.entity: unknown field `entity` (known: at, body)"), "{api}");
+    let closest = api["data"]["closest"].as_str().unwrap();
+    assert!(closest.ends_with("type Entity = string\n\n{at: {number}, body: Entity?}"), "{closest}");
+    assert!(api["hint"].as_str().unwrap().contains("help(\"test.tie\")"), "{api}");
+}
+
 #[test]
 fn print_shows_tables_as_json_and_gv_json_encodes_values() {
     let mut app = app();

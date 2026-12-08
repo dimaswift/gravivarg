@@ -640,9 +640,10 @@ fn through_both(app: &mut App, at: [f32; 2], (a, la): (Entity, i32), (b, lb): (E
     at
 }
 
-/// A point of a rope: where it is, and optionally the body it is on.
+/// A point of a rope: where it is, and optionally the body it is on. A misspelt field is refused
+/// (it would otherwise be dropped, and the rope tied to whatever is at the point).
 #[derive(Deserialize, JsonSchema, Clone, Copy, Debug)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum RopePoint {
     /// [x, y] in metres: the topmost body there (the bench and boards too), else the board.
     At([f32; 2]),

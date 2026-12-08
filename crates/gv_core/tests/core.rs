@@ -1391,3 +1391,58 @@ fn a_reply_that_came_before_its_claim_goes_to_the_claimer() {
     assert_eq!(app.api.take_claimed(tok).unwrap().unwrap(), json!(7));
     assert!(app.api.take_completed().is_empty());
 }
+
+/// A point that is a pair or a point on a body (an untagged enum, like the workshop's RopePoint).
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+#[allow(dead_code)]
+enum Spot {
+    /// [x, y].
+    At([f32; 2]),
+    /// A point on a body.
+    On {
+        at: [f32; 2],
+        #[serde(default)]
+        body: Option<Entity>,
+    },
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct TieParams {
+    from: Spot,
+    #[serde(default)]
+    via: Vec<Spot>,
+}
+
+/// Friction #55: a value that fits none of an untagged enum's forms used to say only "data did
+/// not match any variant of untagged enum Spot". It names the form it came closest to, where that
+/// form fails, and gives the form's schema.
+#[test]
+fn untagged_enum_errors_name_the_closest_form() {
+    let mut app = demo_app();
+    app.api.add("test.tie", gv_core::spec("test", "Tie"), |_, _: TieParams| Ok(json!({})));
+    assert!(app.call("test.tie", json!({"from": [0.0, 1.0], "via": [{"at": [1.0, 1.0], "body": "1v0"}]})).is_ok());
+
+    let e = app.call("test.tie", json!({"from": {"at": [0.0, 1.0], "entity": "3v0"}})).unwrap_err();
+    assert_eq!(e.code, codes::INVALID_PARAMS);
+    assert!(!e.message.contains("did not match any variant"), "{e:?}");
+    assert_eq!(
+        e.message,
+        "test.tie: `from` fits none of the 2 forms of Spot; the closest is form 2 (A point on a body), which fails at from.entity: unknown field `entity` (known: at, body)"
+    );
+    assert_eq!((e.data["field"].clone(), e.data["path"].clone()), (json!("from"), json!("from.entity")), "{e:?}");
+    assert_eq!((e.data["form"].clone(), e.data["forms"].clone()), (json!(2), json!(2)), "{e:?}");
+    assert_eq!(e.data["closest"]["required"], json!(["at"]), "the closest form's schema: {e:?}");
+    assert!(e.data["closest"]["$defs"]["Entity"].is_object(), "it stands alone: {e:?}");
+    assert!(e.hint_text().unwrap().contains("rpc.discover {\"method\":\"test.tie\"}"), "{e:?}");
+
+    // Too short a pair is closest to the pair; a body without `at`, in a list, to the other form.
+    let e = app.call("test.tie", json!({"from": [0.5]})).unwrap_err();
+    assert!(e.message.ends_with("the closest is form 1 ([x, y]), which fails at from: expected 2 items, got 1"), "{e:?}");
+    let e = app.call("test.tie", json!({"from": [0.0, 0.0], "via": [[0.0, 0.0], {"body": "1v0", "pos": [1, 2]}]})).unwrap_err();
+    assert_eq!((e.data["field"].clone(), e.data["path"].clone()), (json!("via"), json!("via[1].at")), "{e:?}");
+    assert!(e.message.contains("`via[1]` fits none of the 2 forms of Spot"), "{e:?}");
+    assert!(e.message.ends_with("via[1].at: missing field `at`; via[1].pos: unknown field `pos` (known: at, body)"), "{e:?}");
+}

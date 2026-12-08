@@ -147,3 +147,27 @@ fn discover_shows_the_result_type() {
     let r = call(&mut e.app, "rpc.discover", json!({"method": "rpc.batch"}));
     assert!(r["methods"][0].get("result").is_none(), "{r}");
 }
+
+/// Friction #55: a rope point that fits neither form (`[x, y]` or `{at, body}`) used to be refused
+/// with only "data did not match any variant of untagged enum RopePoint" (or, with a misspelt
+/// field next to `at`, taken without it). The error names the closest form and what is wrong there.
+#[test]
+fn a_rope_point_that_fits_no_form_names_the_closest_one() {
+    let mut e = engine();
+    let app = &mut e.app;
+    let f = fixture(app);
+    let rod = f.ids[0].1;
+    let e = app.call("build.rope", json!({"from": {"at": [0.0, 0.1], "entity": rod}, "to": [0.1, 0.05]})).unwrap_err();
+    assert_eq!(e.code, gv_core::codes::INVALID_PARAMS);
+    assert!(
+        e.message.starts_with("build.rope: `from` fits none of the 2 forms of RopePoint; the closest is form 2 (The point on a given body"),
+        "{e:?}"
+    );
+    assert!(e.message.ends_with("which fails at from.entity: unknown field `entity` (known: at, body)"), "{e:?}");
+    assert_eq!((e.data["field"].clone(), e.data["form"].clone()), (json!("from"), json!(2)), "{e:?}");
+    assert_eq!(e.data["closest"]["required"], json!(["at"]), "{e:?}");
+    let e = app.call("build.rope", json!({"from": [0.0, 0.1], "via": [[0.1]], "to": [0.1, 0.05]})).unwrap_err();
+    assert!(e.message.ends_with("the closest is form 1 ([x, y] in metres: the topmost body there (the bench and boards too), else the board), which fails at via[0]: expected 2 items, got 1"), "{e:?}");
+    // Both forms still work.
+    call(app, "build.rope", json!({"from": {"at": [0.0, 0.1]}, "to": {"at": [0.1, 0.05], "body": rod}}));
+}

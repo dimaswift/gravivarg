@@ -136,8 +136,11 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 - Errors are structured (`code`, `message`, `data.hint`, `data.similar`): an agent can always
   tell what to do next. Unknown names get "did you mean". A params error names the field
   (`data.field`) with only its schema (`data.field_schema`); an unknown field gets `similar` and
-  the whole `data.params_schema`. A NOT_FOUND for a dead entity id suggests the live entity with
-  the same index.
+  the whole `data.params_schema`. A value that fits none of the forms of an untagged enum (a
+  rope point `[x, y]` or `{at, body}`) names the closest form and every place it fails
+  (`data.form`, `forms`, `path`; `data.closest` is that form's schema, with its `$defs`) in
+  place of serde's "did not match any variant". A NOT_FOUND for a dead entity id suggests the
+  live entity with the same index.
 - `rpc.batch {calls, stop_on_error, atomic}` (typed like every method). Nested batches and
   deferred methods are refused before anything runs, and so are `no_rollback` methods in an
   atomic batch. `atomic` snapshots first; if a call fails it restores the world and puts back

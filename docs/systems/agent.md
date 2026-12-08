@@ -61,7 +61,9 @@ named `run#N` (N counts programs since the VM was made), so errors and traceback
 - **Errors read like the program's own API**: hints that would send a caller to
   `rpc.discover {"method":"m"}` say `help("m")` instead, and a parameter error carries the
   method's Luau declaration (`data.declaration`) in place of its JSON schema (`params_schema`).
-  This holds for errors inside an `rpc.batch` reply too.
+  A value that fits none of the forms of a field (`build.rope{from = {at = {0, 1}, entity =
+  b}}`) names the closest form and where it fails, and `data.closest` is that form as a Luau
+  type (`{at: {number}, body: Entity?}`). This holds for errors inside an `rpc.batch` reply too.
 - **Refused inside a program**: `agent.*` (a program cannot start, stop or reset programs),
   `control.*` and `engine.quit`. An `rpc.batch` that holds one of these, even in a nested batch, is
   refused as a whole before any call in it runs. So is a batch with `sim.step` or
