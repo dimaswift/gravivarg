@@ -231,3 +231,52 @@ errors that #49–#55 address. What it ran into is #49–#60 above.
     engine.md quotes the current e2e goldens (native == wasm) and its headless limits describe
     the Metal offscreen path (`--screenshot` exits 3 only when no GPU is available).
 17. ~~**docs/systems/persistence.md mentions `sim.hash`**~~ — fixed: it now says `snapshot.hash`.
+
+## Open: asset bundles (December 2026)
+
+What got in the way while building bundles (docs/systems/bundles.md) and the clockwork use case
+(tools/agent/clockwork/, `tools/agent/bundle_e2e.py`).
+
+61. ~~**A wasm test binary that did not use downloads failed to link**~~ — fixed: `undefined
+    symbol: gv_bundle_fetch` in `cargo wtest -p gv_script`, because the fetch glue was always
+    referenced and only binaries that link `crates/*/js/*.js` provide it. Downloads in wasm are
+    now opt-in (`bundle::net::enable_web_downloads()`, gv_engine calls it); without it a
+    download fails at once with `unsupported` and a hint. Test `wasm_downloads_are_opt_in`.
+62. ~~**`--bundle=<file>#sha256=<hex>` exited 4 under node**~~ — fixed: the "is it a file?"
+    check looked at the path with its `#sha256=` pin, so wasm took it for a URL. Tests in
+    `export_to_file_and_import_from_file` and `golden_engines_boot_with_a_bundle_file` (node).
+63. **The gravivarg MCP server timed out at connect in this session** (CONNECT_TIMEOUT after
+    30 s: gv-mcp builds the engine on first use while other sessions held the cargo lock). The
+    use case drove gv-mcp through `tools/agent/gvmcp.py` instead, the same tools. Proposal:
+    gv-mcp answers `initialize` before it builds anything (it may already) and builds on the
+    first `engine_launch`; or `.mcp.json` points at a prebuilt binary.
+64. **Lua cannot read a bundle's data files** (JSON tables, text): `bundle.read` and
+    `assets.read` are host methods, refused in hooks. A machine's tuning table has to live in
+    its code or in prefab vars. Proposal: a read-only `gv.read(path)` for the script's own
+    package (the hook budget counts the bytes).
+65. **No image textures**: the renderer draws procedural `pm/` materials only, so a bundle's PNG
+    (the clock's dial) is carried and documented but not drawn. Proposal: a `pm/image?src=` material
+    (or a decal component) that samples a package image, cooked to a GPU texture on load.
+66. **No Lua-declared components**: a mod's state lives in `script.Script` vars of the entities
+    it drives; assets.md still mentioned "Lua-declared mod components" (fixed in this change).
+    Proposal: `gv.component{name, schema}` for mods, by name under the mod's package.
+67. ~~**`bundle.export` warned about a scene that was in the bundle**~~ — fixed: the reference
+    lint took the period ending a sentence ("... --scene=clockwork:/scenes/clock.scene.json.") as
+    part of the path. Test `a_reference_at_the_end_of_a_sentence_ends_before_the_period`.
+68. **Shared cargo target dir: builds of several sessions queue on one lock** ("Blocking waiting
+    for file lock on build directory"), so a one-crate test took minutes while another session
+    built wasm. Proposal: none without more disk (the rule is one target dir); run long builds in
+    the background and batch test runs.
+69. **Two test runs at once (two sessions, one target dir) break each other's tests**: gv_assets
+    integration tests write fixed directories under `CARGO_TARGET_TMPDIR`
+    (`tmp_dir("gate_corrupt")`), so a second `cargo xtask check` running at the same time
+    rewrote and deleted them; `gate.rs` failed 3 tests ("No such file", a corrupt fixture read
+    as ready) and passed alone. Proposal: `tmp_dir` adds the process id and removes the
+    directory when the test ends (a guard), so runs never share files and nothing accumulates.
+70. **`ui_load_reads_edited_and_new_panel_files` (gv_engine e2e) fails under CPU load**: it
+    failed 2 of 5 runs of the whole e2e binary while a wasm build ran, and passes alone.
+    `ui.load` re-reads a panel with `Assets::reload`, which for a `Priority::Normal` entry
+    reads on an IO thread; the test then runs 5 frames without waiting, so a slow thread leaves
+    the old text. Proposal: on sync backends `ui.load` re-reads synchronously (as `load_now`
+    does for the first read), so the reply already reflects the edit; or the test steps frames
+    until the text changes, with a deadline.
