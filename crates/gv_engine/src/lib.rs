@@ -50,6 +50,8 @@ pub fn build_app(cfg: &EngineConfig) -> App {
         ));
     }
     app.add_plugin(gv_assets::AssetsPlugin { roots: cfg.package_roots.clone() });
+    // wasm: bundle downloads through js/gv_bundle.js (linked by web_link_args.rs).
+    gv_assets::bundle::net::enable_web_downloads();
     if let Some(mut a) = app.world.runtime_mut::<gv_assets::Assets>() {
         let mut c = a.config().clone();
         c.hot_reload = cfg.hot_reload();

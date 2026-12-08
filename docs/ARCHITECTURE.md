@@ -121,8 +121,8 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 (`app.call`) and the CLI call the same named methods. Params are serde structs deriving
 `JsonSchema` with `deny_unknown_fields`; `rpc.discover` is generated from the code.
 - Names: `<group>.<verb>` (engine, app, sim, world, entity, snapshot, log, perf, physics,
-  script, assets, scene, save, settings, render, audio, input, control) plus the built-ins
-  `rpc.discover` and `rpc.batch`: 107 methods in the game build (`rpc.discover` is
+  script, assets, scene, bundle, save, settings, render, audio, input, control) plus the built-ins
+  `rpc.discover` and `rpc.batch`: 184 methods in the game build (`rpc.discover` is
   authoritative).
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `host` (reads or writes
   host state: wall clock and timings, files, saves, settings, platform, runtime diagnostics;
@@ -367,6 +367,13 @@ generic png, serde and postcard code is instantiated there (docs/agent-friction.
   requirement, dependencies, load order, overrides, scripts, scenes). The base game is
   `packages/core`; mods are sibling packages. Asset paths are `"<pkg>:/<path>"`; later packages
   can override earlier paths; `"/<path>"` resolves through the override stack.
+- **Asset bundles** (docs/systems/bundles.md) are package archives (GVPK v2, per-entry deflate,
+  SHA-256) made and shipped at run time: `bundle.new/write/export` in one engine,
+  `bundle.import/download` (or `--bundle=<file|url>`) in any other, native or web. They mount
+  from memory as untrusted packages: namespaced (`"<id>:/x"` only, no overrides, never a root
+  package's id), size and ratio limited, file kinds allowlisted, Lua in the usual sandbox. A
+  download holds the loading gate and mounts between ticks, so network timing never changes
+  results. A mod's `api` table is how other Lua (`gv.import`) and agents (`script.call`) drive it.
 - Async IO through one completion-queue backend, polled once per frame, with priorities,
   streaming budgets, hot reload (native) and `generation` counters for consumers. Backends:
   native = thread pool that reads and decodes off the main thread; browser = `fetch` + HTTP

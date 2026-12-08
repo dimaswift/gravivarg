@@ -232,6 +232,10 @@ pub struct Engine {
     boot_scene: Option<String>,
     /// `gv_assets::scene::SceneErrors::total` already handled.
     scene_errors_seen: u64,
+    /// `--bundle=` imports were started (once the packages are mounted).
+    bundles_started: bool,
+    /// `--bundle=<url>` downloads content boot waits for: (download id, source).
+    boot_downloads: Vec<(u64, String)>,
     frames: u64,
     /// `perf::now()` at the start of the last frame (None before the first).
     last_frame: Option<f64>,
@@ -290,6 +294,8 @@ impl Engine {
             scene,
             boot_scene: None,
             scene_errors_seen: 0,
+            bundles_started: false,
+            boot_downloads: Vec::new(),
             frames: 0,
             last_frame: None,
             finished: None,
@@ -518,6 +524,46 @@ impl Engine {
         Ok(())
     }
 
+    /// `--bundle=`: once the packages are mounted, import the files and start the downloads;
+    /// then collect the downloads as they are installed (`gv_assets::pump`, between ticks).
+    /// Content boot waits until none is left, so the bundles' mods load with the packages' and
+    /// their prefabs are there for the start scene. A bundle that cannot be read, downloaded or
+    /// verified ends the run (`exit::LOADING`), like a package root that cannot be read.
+    fn boot_bundles(&mut self) -> Option<i32> {
+        if !self.bundles_started {
+            self.bundles_started = true;
+            for src in self.cfg.bundles.clone() {
+                match gv_assets::bundle::api::import_at_boot(&mut self.app, &src) {
+                    Ok(v) => match v["download"].as_u64() {
+                        Some(id) => self.boot_downloads.push((id, src)),
+                        None => log::info!(target: "engine", "bundle {} {} imported from {src} ({})", v["id"], v["version"], v["sha256"]),
+                    },
+                    Err(e) => {
+                        log::error!(target: "engine", "--bundle={src}: {e}{}", e.hint_text().map(|h| format!(" (hint: {h})")).unwrap_or_default());
+                        return Some(exit::LOADING);
+                    }
+                }
+            }
+        }
+        let mut a = self.app.world.runtime_mut::<gv_assets::Assets>()?;
+        let mut i = 0;
+        while i < self.boot_downloads.len() {
+            match a.take_download_outcome(self.boot_downloads[i].0) {
+                None => i += 1,
+                Some(Ok(v)) => {
+                    let (_, src) = self.boot_downloads.remove(i);
+                    log::info!(target: "engine", "bundle {} {} downloaded from {src} ({})", v["id"], v["version"], v["sha256"]);
+                }
+                Some(Err(e)) => {
+                    let src = &self.boot_downloads[i].1;
+                    log::error!(target: "engine", "--bundle={src}: {e}{}", e.hint_text().map(|h| format!(" (hint: {h})")).unwrap_or_default());
+                    return Some(exit::LOADING);
+                }
+            }
+        }
+        None
+    }
+
     /// Pending scene loads that failed since the last frame (`gv_assets::scene::SceneErrors`):
     /// the start scene failing ends every run (`exit::LOADING`, as a synchronous failure does);
     /// another scene ends a non-interactive run nobody is attached to. Otherwise the failure is
@@ -587,8 +633,14 @@ impl Engine {
             return Step::Exit(code);
         }
         self.app.startup();
+        if !self.booted()
+            && packages_mounted(&self.app)
+            && let Some(code) = self.boot_bundles()
+        {
+            return Step::Exit(code);
+        }
         // Content boot changes the world: never in the middle of an agent program's work.
-        if !self.booted() && packages_mounted(&self.app) && self.app.control.content_may_apply() {
+        if !self.booted() && packages_mounted(&self.app) && self.boot_downloads.is_empty() && self.app.control.content_may_apply() {
             if let Some(mut c) = self.app.world.runtime_mut::<EngineCtl>() {
                 c.booted = true;
             }

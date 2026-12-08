@@ -77,6 +77,11 @@ pub struct EngineConfig {
     pub scene: Option<String>,
     /// `--mods=false`: don't run packages' `[scripts] main` mod scripts at boot (default true).
     pub mods: bool,
+    /// `--bundle=<file|url>[,…]` (env `GV_BUNDLES`; repeatable): asset bundles imported once the
+    /// packages are mounted, before mods and the start scene (docs/systems/bundles.md). A URL is
+    /// downloaded (boot waits for it); `#sha256=<hex>` pins the content. One that cannot be read,
+    /// downloaded or verified ends the run with `exit::LOADING`.
+    pub bundles: Vec<String>,
     /// `--control[=<ws url>|auto]`, `--control-token=<t>`, `--control-name=<name>` (env
     /// `GV_CONTROL_URL` / `GV_CONTROL_TOKEN` / `GV_CONTROL_NAME`). A bare `--control` means
     /// `auto`; an explicit URL wins over `auto` whatever the order (the web shell resolves
@@ -134,6 +139,7 @@ impl Default for EngineConfig {
             msaa: 4,
             log: None,
             hot_reload: None,
+            bundles: Vec::new(),
             args: Vec::new(),
         }
     }
@@ -175,6 +181,11 @@ const OPTS: &[Opt] = &[
     },
     Opt { name: "mods", value: Some("true|false"), doc: "run packages' [scripts] main mod scripts at boot (default true)" },
     Opt { name: "packages", value: Some("DIR[,DIR…]"), doc: "package roots (default packages; env GV_PACKAGES)" },
+    Opt {
+        name: "bundle",
+        value: Some("FILE|URL[,…]"),
+        doc: "import asset bundles (.gvpk) at boot, before mods and the scene; URL#sha256=HEX pins one (repeatable; env GV_BUNDLES)",
+    },
     Opt {
         name: "control",
         value: Some("URL|auto"),
@@ -301,9 +312,14 @@ impl EngineConfig {
         let mut cfg = EngineConfig::default();
         // environment first, arguments override
         let mut pairs: Vec<(String, Option<String>, &'static str)> = Vec::new();
-        for (var, key) in
-            [("GV_MODE", "mode"), ("GV_SEED", "seed"), ("GV_PACKAGES", "packages"), ("GV_LOG", "log"), ("GV_HOT_RELOAD", "hot-reload")]
-        {
+        for (var, key) in [
+            ("GV_MODE", "mode"),
+            ("GV_SEED", "seed"),
+            ("GV_PACKAGES", "packages"),
+            ("GV_LOG", "log"),
+            ("GV_HOT_RELOAD", "hot-reload"),
+            ("GV_BUNDLES", "bundle"),
+        ] {
             if let Some(v) = env(var).filter(|v| !v.trim().is_empty()) {
                 pairs.push((key.to_string(), Some(v), "env"));
             }
@@ -353,7 +369,9 @@ impl EngineConfig {
             pairs.push((key, value, "arg"));
         }
         let (mut control_url, mut control_auto, mut control_token, mut control_name) = (None, false, None, None);
-        for (key, value, _src) in pairs {
+        // --bundle accumulates; arguments replace GV_BUNDLES rather than add to it
+        let mut bundle_args = false;
+        for (key, value, src) in pairs {
             let v = value.clone().unwrap_or_default();
             let flag_on = value.as_deref() != Some("false");
             match key.as_str() {
@@ -370,6 +388,13 @@ impl EngineConfig {
                         "false" | "0" | "off" => false,
                         _ => return Err(bad(format!("--mods={v}: expected true or false"))),
                     }
+                }
+                "bundle" => {
+                    if src == "arg" && !bundle_args {
+                        bundle_args = true;
+                        cfg.bundles.clear();
+                    }
+                    cfg.bundles.extend(v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from));
                 }
                 "packages" => {
                     cfg.package_roots = v.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
@@ -505,6 +530,17 @@ mod tests {
         assert_eq!(c.mode, RunMode::Windowed);
         assert_eq!(c.audio_mode(), AudioMode::Device);
         assert!(!c.fast());
+    }
+
+    #[test]
+    fn bundles_accumulate_and_arguments_replace_the_env() {
+        let c = parse(&["--bundle=a.gvpk", "--bundle", "http://h/b.gvpk#sha256=00, c.gvpk"]).unwrap();
+        assert_eq!(c.bundles, ["a.gvpk", "http://h/b.gvpk#sha256=00", "c.gvpk"]);
+        let env = |k: &str| (k == "GV_BUNDLES").then(|| "e.gvpk,f.gvpk".to_string());
+        assert_eq!(EngineConfig::from_args_and_env(&[], &env).unwrap().bundles, ["e.gvpk", "f.gvpk"]);
+        assert_eq!(EngineConfig::from_args_and_env(&["--bundle=x.gvpk".into()], &env).unwrap().bundles, ["x.gvpk"]);
+        assert!(parse(&["--bundle"]).unwrap_err().message.contains("needs a value"));
+        assert!(parse(&["--bundles=x"]).unwrap_err().message.contains("did you mean --bundle"));
     }
 
     #[test]

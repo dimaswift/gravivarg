@@ -35,10 +35,11 @@ EngineConfig::from_env() / from_args(&[String]) / from_args_and_env(args, &env) 
 
 ```
 --mode=windowed|headless|nogpu   --ticks=N   --print-hash   --seed=N   --scene=PATH   --packages=DIR[,DIR…]   --mods=true|false
+--bundle=FILE|URL[,…]
 --control[=URL|auto]  --control-token=TOKEN  --control-name=NAME   --width=PX --height=PX   --screenshot=FILE.png
 --exit-after=SECONDS  --timescale=X  --paused   --audio=device|virtual|off   --title=TEXT  --fullscreen  --msaa=1|2|4|8
 --log=LEVEL|off  --hot-reload=on|off
-env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_HOT_RELOAD, GV_CONTROL_URL, GV_CONTROL_TOKEN, GV_CONTROL_NAME (explicit args win)
+env: GV_MODE, GV_SEED, GV_PACKAGES, GV_BUNDLES, GV_LOG, GV_HOT_RELOAD, GV_CONTROL_URL, GV_CONTROL_TOKEN, GV_CONTROL_NAME (explicit args win)
 ```
 
 - Options can be written `--k=v` or `--k v`, and flags also accept `=false`.
@@ -55,6 +56,15 @@ env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_HOT_RELOAD, GV_CONTROL_URL, GV_CO
   (discover gv-mcp through `.gravivarg/bridge.json`). An explicit URL wins over `auto` whatever
   the order, so the web shell's resolved `--control=ws://…` beats the page's own `?control=auto`.
 - `--mods=false` skips the packages' `[scripts] main` mod scripts at boot (default: run them).
+- `--bundle=<file|url>` imports an asset bundle (`.gvpk`, docs/systems/bundles.md) once the
+  packages are mounted, before the mods and the start scene: its mod loads with the others and
+  `--scene=<id>:/scenes/x.scene.json` may start one of its scenes. Repeat it or separate values
+  with commas; `GV_BUNDLES` is used when no `--bundle` is given. A URL is downloaded (the
+  `"boot"` and `"assets"` gates hold ticks meanwhile, so the run starts at tick 0 with the same
+  state however slow the network is); `#sha256=<hex>` pins the content. In the browser,
+  `?bundle=<url>` (percent-encoded) does the same, and a value that is not a file is fetched
+  relative to the page. A bundle that cannot be read, downloaded or verified ends the run with
+  code 4.
 - `--control-name` / `GV_CONTROL_NAME` is the name agents see (`engine_list`); default
   `gravivarg-native` / `gravivarg-web`.
 - `--log` (or `GV_LOG`) sets the stderr echo level before anything else in `Engine::new`, so
@@ -68,7 +78,7 @@ env: GV_MODE, GV_SEED, GV_PACKAGES, GV_LOG, GV_HOT_RELOAD, GV_CONTROL_URL, GV_CO
 | 0 | OK |
 | 2 | configuration error |
 | 3 | screenshot failed |
-| 4 | loading failed: a package root that cannot be read (missing directory, wrong working directory, HTTP error; `--packages=` with no roots is fine); `--scene` without `scene.load`; the start scene failed (read or content error, also when its load was pending); another pending scene load failed in a run that ends by itself (`--ticks` fast, `--exit-after`) with no agent connected; or critical assets pending for more than 60 s in fast mode |
+| 4 | loading failed: a package root that cannot be read (missing directory, wrong working directory, HTTP error; `--packages=` with no roots is fine); a `--bundle` that cannot be read, downloaded or verified; `--scene` without `scene.load`; the start scene failed (read or content error, also when its load was pending); another pending scene load failed in a run that ends by itself (`--ticks` fast, `--exit-after`) with no agent connected; or critical assets pending for more than 60 s in fast mode |
 | 101 | panic: a run that ends by itself (`--ticks` fast or `--exit-after`) was paused by a panic: at once when no agent is connected to resume it, else when it reaches its end with the panic unresolved (`sim.resume` clears it) |
 | other | the code passed to `engine.quit {code}` (0..=125; larger or negative codes are refused, since the OS keeps 8 bits and shells read 126+ as signals) |
 
@@ -470,7 +480,7 @@ All measurements are on an Apple Silicon Mac with debug builds.
 ## Tests
 
 ```
-cargo test  -p gv_engine     # unit (config, input folding/queue/advance, player changes, camera projection) + e2e (tests/e2e.rs, tests/input_regressions.rs, tests/players.rs) + loading (tests/loading.rs) + driver (tests/driver.rs) + layouts (tests/layouts.rs)
+cargo test  -p gv_engine     # unit (config, input folding/queue/advance, player changes, camera projection) + e2e (tests/e2e.rs, tests/input_regressions.rs, tests/players.rs) + loading (tests/loading.rs) + bundles (tests/bundles.rs) + driver (tests/driver.rs) + layouts (tests/layouts.rs)
 cargo wtest -p gv_engine     # same under node; same golden hashes
 ```
 
@@ -519,6 +529,11 @@ error, so a layout change in a saved type refuses old saves instead of misreadin
 acceptance test, a corrupt collider, exit 101 for a panic on the last tick and in a real-time
 `--exit-after` run, exit 4 for a failed start scene and a failed pending scene with
 asynchronous IO, the same state through asynchronous IO, and the `--hot-reload` defaults.
+
+`tests/bundles.rs` covers `--bundle`: an engine drafts, tries and exports a bundle through the
+API; engines booted with it (file, pinned or not) load its mod at tick 0 and run its scene to a
+golden state hash (native and node); a slow local download (native) gives the same state; a
+wrong `#sha256`, a missing or corrupt file and an unreachable server exit 4.
 
 Manual checks:
 
