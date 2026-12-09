@@ -171,8 +171,8 @@ pub fn what(world: &World, e: Entity) -> Option<&'static str> {
     if world.has::<Cable>(e) {
         return Some("rope");
     }
-    if let Some(p) = world.get::<Part>(e) {
-        return Some(if build::kind(&p.kind).is_some_and(|k| k.tool) { "tool" } else { "part" });
+    if world.has::<Part>(e) {
+        return Some(if build::is_tool(world, e) { "tool" } else { "part" });
     }
     if world.has::<build::Anchor>(e) {
         return Some("pin");
@@ -625,14 +625,9 @@ fn target(app: &App, entity: Option<Entity>, method: &str) -> Result<Entity, Api
     Ok(e)
 }
 
-fn kind_room(k: &build::Kind) -> f32 {
-    let bar = k.bar.map_or(0.0, |(x0, x1, r)| (x1 - x0).abs() * 0.5 + r);
-    k.radius.max(bar).max(0.004)
-}
-
 /// Places to try for a new `kind` near `near`: `near` itself, then rings around it.
-fn spots(kind: &build::Kind, near: [f32; 2]) -> Vec<[f32; 2]> {
-    let step = kind_room(kind);
+fn spots(kind: &build::KindDef, near: [f32; 2]) -> Vec<[f32; 2]> {
+    let step = kind.spread();
     let mut tries = vec![near];
     for ring in 1..=SPAWN_RINGS {
         let n = 6 * ring;
@@ -646,14 +641,14 @@ fn spots(kind: &build::Kind, near: [f32; 2]) -> Vec<[f32; 2]> {
 }
 
 /// A free spot for a new `kind` near `near` on `layer` (its shape touches nothing there).
-pub fn free_spot(app: &mut App, kind: &build::Kind, near: [f32; 2], rot: f32, layer: i32) -> Option<[f32; 2]> {
+pub fn free_spot(app: &mut App, kind: &build::KindDef, near: [f32; 2], rot: f32, layer: i32) -> Option<[f32; 2]> {
     spots(kind, near).into_iter().find(|p| build::spawn_blockers(app, kind, *p, rot, layer).is_empty())
 }
 
 /// Move the just-spawned `es` (first = the part), spawned at `tries[0]`, to the first of `tries`
 /// where the editor's check finds it clear too, so that it can be moved and turned at once (a
 /// spot clear for its shape may be inside another's box). False when there is none.
-fn clear_for_check(app: &mut App, kind: &build::Kind, es: &[Entity], tries: &[[f32; 2]], rot: f32, layer: i32, check: Check) -> bool {
+fn clear_for_check(app: &mut App, kind: &build::KindDef, es: &[Entity], tries: &[[f32; 2]], rot: f32, layer: i32, check: Check) -> bool {
     let (Some(&e), Some(&at)) = (es.first(), tries.first()) else { return false };
     if check == Check::None {
         return true;
@@ -690,7 +685,8 @@ fn view_centre(app: &App, layer: i32) -> [f32; 2] {
 /// Spawn a catalog `kind` at a free spot near `near` (default: the middle of the view) and
 /// select it.
 pub fn spawn_near(app: &mut App, kind_name: &str, layer: i32, near: Option<[f32; 2]>, rot: f32) -> Result<Value, ApiError> {
-    let k = build::kind(kind_name).ok_or_else(|| build::unknown_kind("editor.spawn", kind_name))?;
+    let k = build::kind(app, "editor.spawn", kind_name)?;
+    let k = &*k;
     if !(MIN_LAYER..=MAX_LAYER).contains(&layer) {
         return Err(ApiError::invalid(format!("editor.spawn: layer {layer} is outside {MIN_LAYER}..={MAX_LAYER}"))
             .hint("layer 0 is nearest the board"));
@@ -841,8 +837,8 @@ fn duplicate(app: &mut App, e: Entity) -> Result<Value, ApiError> {
     };
     let t = build::pose(&app.world, e).unwrap_or_default();
     let layer = layer_of(&app.world, e).unwrap_or(0);
-    let k = build::kind(&kind).ok_or_else(|| build::unknown_kind("editor.duplicate", &kind))?;
-    let near = [t.pos[0] + kind_room(k) * 2.0, t.pos[1]];
+    let k = build::kind(app, "editor.duplicate", &kind)?;
+    let near = [t.pos[0] + k.spread() * 2.0, t.pos[1]];
     spawn_near(app, &kind, layer, Some(near), t.rot)
 }
 

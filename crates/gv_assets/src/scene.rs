@@ -20,6 +20,8 @@
 //!   then a unique `core.Name` in the world. `"@@x"` is the literal string `"@x"`.
 //! - `"{{var}}"` (whole string) is replaced by the var's JSON value (numbers stay numbers);
 //!   inside longer strings it is interpolated as text. Unknown vars are errors.
+//! - A prefab's optional `"meta": {...}` is free JSON for whoever reads the prefab (a game's
+//!   catalog, a tool): the engine never interprets it, `scene.prefab_info` returns it.
 //! - A scene's optional `"resources": {"<plugin>.<Type>": <json>}` merge-patches (RFC 7386)
 //!   registered, JSON-inspectable resources by NAME (sorted), e.g. `{"physics.Settings":
 //!   {"length_unit": 0.05}}`; unknown names fail with `similar`.
@@ -94,6 +96,11 @@ pub struct PrefabFile {
     /// instantiated): e.g. the hole centres of a cooked part, to place `physics.Joint` anchors.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub anchors: BTreeMap<String, [f64; 2]>,
+    /// Free JSON for whoever reads the prefab (a game's catalog entry, a tool's notes). The
+    /// engine never interprets it and nothing of it is instantiated; `scene.prefab_info` returns
+    /// it. Every other key of a prefab file is checked (unknown ones are errors).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub meta: Map<String, Value>,
 }
 
 /// Where to place a prefab instance: the root's pose; child poses are transformed with it.
@@ -161,6 +168,7 @@ fn fetch(app: &App, path: &str, in_tick: bool) -> Result<Option<Arc<[u8]>>, ApiE
 
 // ------------------------------------------------------------------------------------------ expansion
 
+#[derive(Clone, Debug)]
 struct Spec {
     name: Option<String>,
     components: Map<String, Value>,
@@ -168,10 +176,18 @@ struct Spec {
     label: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct Scope {
     names: BTreeMap<String, Vec<usize>>,
     parent: Option<usize>,
+}
+
+/// What a prefab file says about itself beside its entities.
+#[derive(Default)]
+struct Header {
+    doc: Option<String>,
+    meta: Map<String, Value>,
+    anchors: BTreeMap<String, [f64; 2]>,
 }
 
 struct Builder<'a> {
@@ -180,6 +196,10 @@ struct Builder<'a> {
     specs: Vec<Spec>,
     scopes: Vec<Scope>,
     pending: Vec<String>,
+    /// Every prefab file asked for (read, still loading or failed), in the order of first use.
+    files: Vec<String>,
+    /// The outermost prefab file's header (for [`resolve_prefab`]).
+    top: Option<Header>,
 }
 
 impl Builder<'_> {
@@ -233,11 +253,17 @@ impl Builder<'_> {
             return Err(ApiError::invalid(format!("{label}: prefabs nested deeper than 8 levels (recursive prefab?)")));
         }
         parse_path(path)?;
+        if !self.files.iter().any(|f| f == path) {
+            self.files.push(path.to_string());
+        }
         let Some(bytes) = fetch(self.app, path, self.in_tick)? else {
             self.pending.push(path.to_string());
             return Ok(None);
         };
         let pf: PrefabFile = serde_json::from_slice(&bytes).map_err(|e| file_err(path, "not a prefab", e))?;
+        if self.top.is_none() {
+            self.top = Some(Header { doc: pf.doc.clone(), meta: pf.meta.clone(), anchors: pf.anchors.clone() });
+        }
         if !pf.entities.is_empty() && (!pf.components.is_empty() || pf.name.is_some()) {
             return Err(ApiError::invalid(format!(
                 "{path}: use either 'name'+'components' (one entity) or 'entities' (several), not both"
@@ -551,7 +577,7 @@ pub fn load_scene(app: &mut App, path: &str, clear: bool) -> Result<SceneLoad, A
         return Ok(SceneLoad::Pending(vec![path.to_string()]));
     };
     let scene: SceneFile = serde_json::from_slice(&bytes).map_err(|e| file_err(path, "not a scene", e))?;
-    let mut b = Builder { app, in_tick: tick, specs: Vec::new(), scopes: Vec::new(), pending: Vec::new() };
+    let mut b = Builder { app, in_tick: tick, specs: Vec::new(), scopes: Vec::new(), pending: Vec::new(), files: Vec::new(), top: None };
     let root = b.new_scope(None);
     b.entities(&scene.entities, root, path, 0)?;
     if !b.pending.is_empty() {
@@ -675,7 +701,7 @@ pub fn spawn_prefab(
     vars: &Map<String, Value>,
 ) -> Result<Option<Spawned>, ApiError> {
     let tick = in_tick(app);
-    let mut b = Builder { app, in_tick: tick, specs: Vec::new(), scopes: Vec::new(), pending: Vec::new() };
+    let mut b = Builder { app, in_tick: tick, specs: Vec::new(), scopes: Vec::new(), pending: Vec::new(), files: Vec::new(), top: None };
     let top = b.new_scope(None);
     let root = b.prefab(path, vars, name, &Map::new(), top, "scene.spawn", 1)?;
     if !b.pending.is_empty() {
@@ -686,6 +712,105 @@ pub fn spawn_prefab(
     };
     let (specs, scopes) = (b.specs, b.scopes);
     spawn_specs(app, specs, &scopes, Some((at.unwrap_or_default(), root)), &[]).map(Some)
+}
+
+/// An entity of a [`ResolvedPrefab`].
+#[derive(Clone, Debug)]
+pub struct ResolvedEntity {
+    /// Its `core.Name` (after `{{vars}}`), if the file gives it one.
+    pub name: Option<String>,
+    /// Component NAME -> value, as an instantiation would set them: nested prefabs expanded,
+    /// `{{vars}}` substituted, patches merged. `"@name"` references are still names.
+    pub components: Map<String, Value>,
+}
+
+/// A prefab expanded into the entities an instantiation makes, without making them
+/// ([`resolve_prefab`]): for code that needs to know what a prefab is before (or instead of)
+/// spawning it, e.g. a game's catalog of spawnable things. [`spawn_resolved`] instantiates it.
+#[derive(Clone, Debug)]
+pub struct ResolvedPrefab {
+    /// The prefab file, as it was asked for.
+    pub path: String,
+    /// The file's `doc`.
+    pub doc: Option<String>,
+    /// The file's `meta`: free JSON the engine does not interpret.
+    pub meta: Map<String, Value>,
+    /// The file's `anchors`.
+    pub anchors: BTreeMap<String, [f64; 2]>,
+    /// The entities in spawn order, the root first.
+    pub entities: Vec<ResolvedEntity>,
+    /// Every prefab file it was read from (this one first, then nested ones as they are named
+    /// in the files).
+    pub files: Vec<String>,
+    /// Where each entity's `"@name"` references are looked up (parallel to `entities`).
+    scope_of: Vec<usize>,
+    labels: Vec<String>,
+    scopes: Vec<Scope>,
+}
+
+/// Expand a prefab (nested prefabs and `{{vars}}` included) into its entities without spawning
+/// anything. `Ok(None)` = one of its files is still loading (it was requested with priority
+/// critical: ask again later). Reads files like [`spawn_prefab`] does: inside a tick only what is
+/// already loaded.
+pub fn resolve_prefab(app: &App, path: &str, vars: &Map<String, Value>) -> Result<Option<ResolvedPrefab>, ApiError> {
+    resolve_prefab_reading(app, path, vars, &mut Vec::new())
+}
+
+/// [`resolve_prefab`] that also says which prefab files it went through: `files` receives every
+/// one it asked for, in the order of first use, also when it fails or a file is still loading.
+/// For a caller that keeps the result and wants to know when to ask again: when one of these
+/// files is read again (`Assets::generation`), the answer may be another, an error included.
+pub fn resolve_prefab_reading(
+    app: &App,
+    path: &str,
+    vars: &Map<String, Value>,
+    files: &mut Vec<String>,
+) -> Result<Option<ResolvedPrefab>, ApiError> {
+    let tick = in_tick(app);
+    let mut b = Builder { app, in_tick: tick, specs: Vec::new(), scopes: Vec::new(), pending: Vec::new(), files: Vec::new(), top: None };
+    let top = b.new_scope(None);
+    let root = b.prefab(path, vars, None, &Map::new(), top, "prefab", 1);
+    files.clone_from(&b.files);
+    let root = root?;
+    if !b.pending.is_empty() {
+        return Ok(None);
+    }
+    if root.is_none() {
+        return Err(ApiError::invalid(format!("prefab {path} has no entities")));
+    }
+    let Header { doc, meta, anchors } = b.top.unwrap_or_default();
+    let (mut entities, mut scope_of, mut labels) = (Vec::new(), Vec::new(), Vec::new());
+    for s in b.specs {
+        entities.push(ResolvedEntity { name: s.name, components: s.components });
+        scope_of.push(s.scope);
+        labels.push(s.label);
+    }
+    Ok(Some(ResolvedPrefab { path: path.to_string(), doc, meta, anchors, entities, files: b.files, scope_of, labels, scopes: b.scopes }))
+}
+
+/// Instantiate a [`ResolvedPrefab`] as [`spawn_prefab`] would the file it came from, with the
+/// components its entities have now (the caller may have changed them): the same entities in the
+/// same order, placed by `at`. `name` names the root (`core.Name`); `"@name"` references inside
+/// the prefab keep resolving by the names in its files. All-or-nothing, like every instantiation.
+pub fn spawn_resolved(app: &mut App, prefab: &ResolvedPrefab, at: Option<Placement>, name: Option<String>) -> Result<Spawned, ApiError> {
+    let mut specs: Vec<Spec> = prefab
+        .entities
+        .iter()
+        .enumerate()
+        .map(|(i, e)| Spec {
+            name: e.name.clone(),
+            components: e.components.clone(),
+            scope: prefab.scope_of.get(i).copied().unwrap_or(0),
+            label: prefab.labels.get(i).cloned().unwrap_or_else(|| format!("prefab {} entities[{i}]", prefab.path)),
+        })
+        .collect();
+    let Some(root) = specs.first_mut() else {
+        return Err(ApiError::invalid(format!("prefab {} has no entities", prefab.path)));
+    };
+    if name.is_some() {
+        root.name = name;
+    }
+    spawn_specs(app, specs, &prefab.scopes, Some((at.unwrap_or_default(), 0)), &[])
 }
 
 /// Pending scene loads (async backends), applied by [`apply_pending`]. Control-plane state:
@@ -1082,6 +1207,7 @@ fn prefab_info(app: &App, path: &str) -> Result<PrefabInfo, ApiError> {
         required_vars: required,
         name: pf.name,
         anchors: pf.anchors,
+        meta: pf.meta,
         components: pf.components.keys().cloned().collect(),
         entities: children,
         part: None,
@@ -1234,6 +1360,9 @@ struct PrefabInfo {
     name: Option<String>,
     /// Named points in the root's frame, [x, y] m (e.g. a part's holes).
     anchors: BTreeMap<String, [f64; 2]>,
+    /// The file's `meta`: free JSON for whoever reads the prefab (the engine does not interpret
+    /// it), `{}` when it has none.
+    meta: Map<String, Value>,
     /// The root's component names.
     components: Vec<String>,
     /// Its other entities.

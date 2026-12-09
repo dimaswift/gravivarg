@@ -160,6 +160,11 @@ server.
   cached data.
 - **Generations.** A counter is bumped every time an asset's data is replaced, by a load,
   reload or insert. Consumers such as GPU uploads compare it to decide whether to re-upload.
+  `mount_generation()` counts the mounts: it changes whenever the set of mounted packages (or
+  what they provide) may have changed (first mount, `assets.reload {}`, a package enabled or
+  disabled, a bundle imported) and at no other time. What is derived from the list of files
+  rather than from one asset compares it: the workshop's part catalog is built again when it
+  changes.
 - **Hot reload.** This is native only. It runs on sync backends with `hot_reload` on (the
   `AssetsConfig` default is on in debug builds; gv_engine sets it from `--hot-reload`, which
   is off unless a person runs the game interactively, see engine.md). Every
@@ -319,6 +324,7 @@ hostile header cannot size a multi-GiB read (or panic on wasm32).
     "components": {"core.Transform2D": {"rot": 0.5}}}]}
 // *.prefab.json: one entity (name + components) or several ("entities", root first)
 {"vars": {"x": 0, "y": 0, "label": "marker"},     // defaults; null = required
+ "meta": {"mymod": {"shelf": 3}},                 // optional: free JSON for whoever reads the file
  "name": "{{label}}",
  "components": {"core.Transform2D": {"pos": ["{{x}}", "{{y}}"]}}}
 ```
@@ -339,6 +345,26 @@ hostile header cannot size a multi-GiB read (or panic on wasm32).
 - A prefab may list **`"anchors"`**: `{"<name>": [x, y]}`, points in the root entity's local
   frame (metres). They are informational and not instantiated; cooked part prefabs use them for
   hole centres, which are the anchors of `physics.Joint`s between parts.
+- A prefab may carry **`"meta"`**: a JSON object the engine never interprets. It is neither
+  instantiated nor checked, `{{vars}}` are not substituted in it, and `scene.prefab_info` returns
+  it as it stands (`{}` when the file has none). It is where a game keeps what it needs to know
+  about a prefab beside its entities, each reader under a key of its own: the workshop reads
+  `meta.kind` of its kind files (docs/systems/workshop.md, "The catalog is data"). Every other
+  top-level field of a prefab file is still closed: an unknown one is an error that names it,
+  so a typo is not silently ignored; only inside `meta` is anything allowed.
+- **Resolving without spawning** (Rust). `scene::resolve_prefab(app, path, vars)` expands a
+  prefab (nested prefabs, merge patches and vars) into a `ResolvedPrefab`: its `entities`
+  (`name` and `components` as JSON, root first), the outermost file's `doc`, `meta` and
+  `anchors`, and `files`, every prefab file that was read. Nothing is spawned and no component
+  is checked; `Ok(None)` means a file is still loading (it was requested as Critical).
+  `scene::spawn_resolved(app, &resolved, at, name)` instantiates one as `scene.spawn` would the
+  file, with the components its entities have then, so a caller can look at a prefab (or change
+  it) once and spawn it many times without reading files again.
+  `scene::resolve_prefab_reading(app, path, vars, &mut files)` is the same and also says which
+  prefab files it went through when it fails or waits (the broken or missing one included), for
+  a caller that keeps the answer and asks again when one of them is read again
+  (`Assets::generation`). `World::check_json(name, value)` (gv_core) tells whether a component
+  of that name would take a value, without an entity.
 - **Scene resources.** The optional top-level `"resources": {"<plugin>.<Type>": <json>}` sets
   resources by NAME when the scene is instantiated. Each value is a JSON **merge patch** (RFC
   7386) onto the resource's current JSON: given fields are set, `null` deletes (the field's
@@ -406,7 +432,7 @@ hostile header cannot size a multi-GiB read (or panic on wasm32).
 | `scene.save {path, with?, exclude?, resources?, dry_run?, include_referenced?}` | mutates, host | write entities (and chosen resources) as a scene into a package folder; reports `dangling` raw-id references |
 | `scene.spawn {prefab, at?, name?, vars?}` | mutates | instantiate a prefab; returns `root` and every entity |
 | `scene.list {prefix?}` | read, host | scenes, prefabs (serving package, overrides, `redirected_to`), start scene, pending loads, recently failed loads (`failed_loads`: path, error, hint) |
-| `scene.prefab_info {prefab}` | read | a prefab's doc, vars (defaults; `null` = required), anchors, components and child entities; for a cooked part (`<pkg>:/parts/<stem>.part.json`) also its mass, anchors and design `parameters` (gear `N` teeth, `module`, pitch radius `rp`, ...). The part is omitted inside ticks (it may be a file created after mounting, which is not preloaded) |
+| `scene.prefab_info {prefab}` | read | a prefab's doc, vars (defaults; `null` = required), anchors, `meta` (the file's free JSON, `{}` when none), components and child entities; for a cooked part (`<pkg>:/parts/<stem>.part.json`) also its mass, anchors and design `parameters` (gear `N` teeth, `module`, pitch radius `rp`, ...). The part is omitted inside ticks (it may be a file created after mounting, which is not preloaded) |
 
 The `bundle.*` methods (new, write, export, import, download, list, info, read, remove) are
 listed in docs/systems/bundles.md. `assets.list` and `assets.info` report a bundle's files with
@@ -498,6 +524,15 @@ Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --noc
       - the machine itself is tested in `apps/gravivarg/tests/showcase.rs`, see physics.md
         "Showcase";
     - the golden hash.
+  - **`tests/scene_api.rs`:** `scene.save` with references outside the saved set;
+    `scene.prefab_info` of cooked parts; a prefab's `meta` comes back from `scene.prefab_info`
+    as written (`{}` when there is none), is not instantiated, and a misspelt top-level field
+    or a `meta` that is not an object is still an error; `resolve_prefab` gives the entities of
+    a nested prefab with its patches and vars without spawning anything, and `spawn_resolved`
+    makes the same world as a spawn of the file (state hash and components), names its root,
+    and undoes the whole instance on a bad component; `resolve_prefab_reading` names the files
+    it went through also when a nested one is broken or missing; `mount_generation` moves with
+    a mount and with nothing else.
   - **`tests/bundles.rs`** and **`tests/download.rs`** (native): asset bundles, see
     docs/systems/bundles.md "Tests".
   - **`tests/web.rs`** (wasm only): the fetch backend through `gv_io.js`, covering async

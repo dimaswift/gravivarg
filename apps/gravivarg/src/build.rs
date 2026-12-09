@@ -10,12 +10,17 @@
 //!   that changes layer together ([`shift`]).
 //! - Tool items (`screw`, `anchor`, `motor`, `welder`) are parts; [`use_item`] applies one where
 //!   it is.
+//! - What a part kind is (its body, sockets and room) is data: a prefab file per kind, read into
+//!   the catalog (`crate::catalog`). What the workshop does with every part is here: [`spawn`]
+//!   puts it on its depth layer, marks it `build.Part` and hardens it; snapping, locking, tools
+//!   and the rope's chain are code.
 //!
 //! Everything here is simulation state (components) changed by tick systems or `build.*` API
 //! calls: deterministic, snapshotted, replayable. Angles use libm sin/cos (the platform's differ
 //! between native and wasm).
+pub use crate::catalog::{Catalog, KindDef, Room as KindRoom, RoomShape, Source, catalog, known as known_catalog};
 use crate::hand::Hand;
-use gv_assets::scene::{Placement, spawn_prefab};
+use gv_assets::scene::{Placement, spawn_resolved};
 use gv_core::{ApiError, App, Component, Deserialize, Entity, JsonSchema, Plugin, Serialize, Stage, Transform2D, Value, World, json, spec};
 use gv_physics::layers::{self, CircleQuery};
 use gv_physics::{
@@ -95,15 +100,9 @@ pub const SOFT_CCD: f32 = 0.085;
 /// that hit its neighbour faster ended up inside it for good. Falls, throws and motors stay far
 /// below it (a fall from the ceiling: 2.4 m/s; a rod_11 at 100 rad/s: 5.5 m/s at its tip).
 pub const MAX_PART_SPEED: f32 = 8.0;
-/// Radius of a marble (m).
-pub const MARBLE_RADIUS: f32 = 0.008;
-/// Radius of a rope drum (m): a turn winds 2π × 9 mm = 57 mm of rope.
+/// Radius a rope winds at on a drum (m): a turn winds 2π × 9 mm = 57 mm of rope. (The drum's
+/// body, 1.5 mm wider, is in its kind file.)
 pub const DRUM_RADIUS: f32 = 0.009;
-/// Half extents of a block and of a weight (m).
-pub const BLOCK_HALF: [f32; 2] = [0.012, 0.012];
-pub const WEIGHT_HALF: [f32; 2] = [0.01, 0.008];
-/// Half extents of the welder item, a square (m).
-pub const WELDER_HALF: [f32; 2] = [0.004, 0.004];
 /// How deep a new part may go into what it rests on (m): the room check lets it touch.
 pub const SPAWN_TOUCH: f32 = 0.0002;
 /// Rope: segment count, spacing (m), capsule radius (m) and segment mass (kg).
@@ -258,133 +257,16 @@ impl Component for Kit {
 
 // ------------------------------------------------------------------------------------ catalog
 
-/// One spawnable kind.
-pub struct Kind {
-    pub name: &'static str,
-    pub doc: &'static str,
-    /// Cooked part stem ("core:/prefabs/parts/<stem>.prefab.json"); none = built in code.
-    pub cooked: Option<&'static str>,
-    pub sockets: &'static [[f32; 2]],
-    /// Bounding radius about the origin (m).
-    pub radius: f32,
-    /// Long parts: `(x0, x1, r)`, a bar of half-width `r` along local X from `x0 - r` to
-    /// `x1 + r`. The room `build.spawn` needs is this bar, else the bounding circle.
-    pub bar: Option<(f32, f32, f32)>,
-    /// Box-shaped parts: half extents (m). The room `build.spawn` needs is this box, so it may
-    /// rest on what it touches.
-    pub boxed: Option<[f32; 2]>,
-    /// Tool item (`build.use` / a hand's `use` applies it).
-    pub tool: bool,
+/// The kind `name` of the complete catalog, for `method`: the error says that the catalog is
+/// still loading, or that there is no such kind (with the ones there are).
+pub fn kind(app: &App, method: &str, name: &str) -> Result<std::sync::Arc<KindDef>, ApiError> {
+    let cat = catalog(app, method)?;
+    cat.get(name).cloned().ok_or_else(|| cat.unknown(method, name))
 }
 
-const BORE: &[[f32; 2]] = &[[0.0, 0.0]];
-const HOLES_5: &[[f32; 2]] = &[[-0.02, 0.0], [-0.01, 0.0], [0.0, 0.0], [0.01, 0.0], [0.02, 0.0]];
-const HOLES_7: &[[f32; 2]] = &[[-0.03, 0.0], [-0.02, 0.0], [-0.01, 0.0], [0.0, 0.0], [0.01, 0.0], [0.02, 0.0], [0.03, 0.0]];
-const HOLES_11: &[[f32; 2]] = &[
-    [-0.05, 0.0],
-    [-0.04, 0.0],
-    [-0.03, 0.0],
-    [-0.02, 0.0],
-    [-0.01, 0.0],
-    [0.0, 0.0],
-    [0.01, 0.0],
-    [0.02, 0.0],
-    [0.03, 0.0],
-    [0.04, 0.0],
-    [0.05, 0.0],
-];
-const CRANK: &[[f32; 2]] = &[[0.0, 0.0], [0.04, 0.0]];
-
-const fn part(name: &'static str, doc: &'static str, cooked: Option<&'static str>, sockets: &'static [[f32; 2]], radius: f32) -> Kind {
-    Kind { name, doc, cooked, sockets, radius, bar: None, boxed: None, tool: false }
-}
-/// A rod with holes from `-half` to `half` (m): 10 mm wide, round ends.
-const fn rod(name: &'static str, doc: &'static str, cooked: &'static str, sockets: &'static [[f32; 2]], half: f32) -> Kind {
-    Kind { name, doc, cooked: Some(cooked), sockets, radius: half + 0.006, bar: Some((-half, half, 0.0055)), boxed: None, tool: false }
-}
-/// A box-shaped part without sockets: `half` its half extents, `radius` its half-diagonal (m).
-const fn block(name: &'static str, doc: &'static str, half: [f32; 2], radius: f32) -> Kind {
-    Kind { name, doc, cooked: None, sockets: &[], radius, bar: None, boxed: Some(half), tool: false }
-}
-const fn tool(name: &'static str, doc: &'static str, radius: f32) -> Kind {
-    Kind { name, doc, cooked: None, sockets: &[], radius, bar: None, boxed: None, tool: true }
-}
-
-/// Everything `build.spawn` makes, in toolbox order.
-pub const CATALOG: &[Kind] = &[
-    part("gear_12", "Spur gear, 12 teeth, module 2 mm (pitch radius 12 mm); socket: bore", Some("spur_gear_z12"), BORE, 0.0145),
-    part("gear_20", "Spur gear, 20 teeth, module 2 mm (pitch radius 20 mm); socket: bore", Some("spur_gear"), BORE, 0.0225),
-    part("gear_32", "Spur gear, 32 teeth, module 2 mm (pitch radius 32 mm); socket: bore", Some("spur_gear_z32"), BORE, 0.0345),
-    rod("rod_5", "Perforated rod, 5 holes at 10 mm pitch; sockets: the holes", "perforated_beam_5", HOLES_5, 0.02),
-    rod("rod_7", "Perforated rod, 7 holes at 10 mm pitch; sockets: the holes", "perforated_beam", HOLES_7, 0.03),
-    rod("rod_11", "Perforated rod, 11 holes at 10 mm pitch; sockets: the holes", "perforated_beam_11", HOLES_11, 0.05),
-    Kind {
-        name: "crank",
-        doc: "Crank arm, 40 mm throw; sockets: pivot [0, 0] and crank pin [0.04, 0]",
-        cooked: Some("crank_arm"),
-        sockets: CRANK,
-        radius: 0.047,
-        bar: Some((0.0, 0.037, 0.0095)),
-        boxed: None,
-        tool: false,
-    },
-    part("wheel", "Rubber wheel, radius 20 mm; socket: hub", None, BORE, 0.02),
-    part("marble", "Glass marble, radius 8 mm; no sockets", None, &[], MARBLE_RADIUS),
-    part(
-        "drum",
-        "Rope drum, radius 9 mm: a rope tied to it (build.rope) winds on as it turns counter-clockwise and off clockwise; put it on a motor axle for a winch; socket: hub",
-        None,
-        BORE,
-        DRUM_RADIUS + 0.0015,
-    ),
-    block(
-        "block",
-        "Wooden block, 24 x 24 mm, 6 g: a load, a spacer, a cab; no sockets (an axle or a fixing goes where you point)",
-        BLOCK_HALF,
-        0.017,
-    ),
-    block("weight", "Steel weight, 20 x 16 mm, 40 g: a counterweight or a load; no sockets", WEIGHT_HALF, 0.013),
-    part(
-        "rope",
-        "Chain rope: 12 linked segments (each a part), 96 mm along X; sockets: the outer end of the first and of the last segment. A rope that winds on a drum is made with the Rope tool (build.rope)",
-        None,
-        &[],
-        0.05,
-    ),
-    tool("screw", "Tool item. Use it above two bodies on adjacent layers: fixes them together where it is", 0.003),
-    tool(
-        "anchor",
-        "Tool item. Use it above a body (or the bare board): leaves a pin there; parts snapped onto the pin's layer lock on it",
-        0.004,
-    ),
-    tool("motor", "Tool item. Like an anchor, but its pin drives the part locked on it", 0.006),
-    // A box: its corners reach 5.7 mm, and the room it needs is that box, not a circle.
-    Kind {
-        name: "welder",
-        doc: "Tool item (not used up). Use it between two bodies on its own layer: welds them together",
-        cooked: None,
-        sockets: &[],
-        radius: 0.0057,
-        bar: None,
-        boxed: Some(WELDER_HALF),
-        tool: true,
-    },
-];
-
-pub fn kind(name: &str) -> Option<&'static Kind> {
-    CATALOG.iter().find(|k| k.name == name)
-}
-
-pub fn unknown_kind(method: &str, name: &str) -> ApiError {
-    let names: Vec<&str> = CATALOG.iter().map(|k| k.name).collect();
-    ApiError::invalid(format!("{method}: unknown kind '{name}'"))
-        .hint("build.catalog lists the kinds with what they are")
-        .with("similar", json!(gv_core::registry::similar(name, names.iter().copied())))
-        .with("kinds", json!(names))
-}
-
-fn is_tool(world: &World, e: Entity) -> bool {
-    world.get::<Part>(e).is_some_and(|p| kind(&p.kind).is_some_and(|k| k.tool))
+/// Is `e` a tool item (a part whose kind is one)?
+pub(crate) fn is_tool(world: &World, e: Entity) -> bool {
+    world.get::<Part>(e).is_some_and(|p| known_catalog(world).get(&p.kind).is_some_and(|k| k.item))
 }
 
 /// Can connectors (screws, welds, anchors) attach to `e`? Any body that is not a hand or a tool.
@@ -473,8 +355,18 @@ struct BodySpec {
     material: &'static str,
 }
 
+/// A body made in code (a rope segment).
 #[allow(clippy::too_many_arguments)]
-fn spawn_body(app: &mut App, name: &str, kind: &Kind, pos: [f32; 2], rot: f32, layer: i32, sockets: Vec<[f32; 2]>, b: BodySpec) -> Entity {
+fn spawn_body(
+    app: &mut App,
+    name: &str,
+    kind: &KindDef,
+    pos: [f32; 2],
+    rot: f32,
+    layer: i32,
+    sockets: Vec<[f32; 2]>,
+    b: BodySpec,
+) -> Entity {
     let e = named(app, name, pos, rot);
     app.world
         .insert(e, RigidBody { linear_damping: b.damping.0, angular_damping: b.damping.1, soft_ccd: SOFT_CCD, ..RigidBody::default() });
@@ -485,88 +377,59 @@ fn spawn_body(app: &mut App, name: &str, kind: &Kind, pos: [f32; 2], rot: f32, l
     app.world.insert(e, MassProps { mass: b.mass, center: Some([0.0, 0.0]), inertia: None, mode: MassMode::Replace });
     app.world.insert(e, DepthLayer { index: layer });
     app.world.insert(e, Visual { mesh: b.mesh, material: b.material.into(), z: layer_z(layer), ..Default::default() });
-    app.world.insert(e, Part { kind: kind.name.into(), sockets });
+    app.world.insert(e, Part { kind: kind.name.clone(), sockets });
     e
 }
 
-const ALL: (u32, u32) = (1, u32::MAX);
 /// Rope segments are in category 2 and ignore it: a rope never collides with rope.
 const ROPE_BITS: (u32, u32) = (2, !2);
 
 /// Circles (centre, radius) a new `kind` at `pos` must find empty: they cover its collider.
-pub fn footprint(k: &Kind, pos: [f32; 2], rot: f32) -> Vec<([f32; 2], f32)> {
-    if k.name == "rope" {
-        return (0..ROPE_SEGMENTS).map(|i| (rope_point(pos, rot, i), ROPE_PITCH * 0.5 + ROPE_RADIUS)).collect();
-    }
-    let Some((x0, x1, r)) = k.bar else { return vec![(pos, k.radius)] };
-    // Circles at most 0.9 r apart leave no gap worth a part along the bar's edges.
-    let n = ((x1 - x0) / (0.9 * r)).ceil().max(1.0) as usize;
-    (0..=n)
-        .map(|i| {
-            let p = rotate([x0 + (x1 - x0) * i as f32 / n as f32, 0.0], rot);
-            ([pos[0] + p[0], pos[1] + p[1]], r)
-        })
-        .collect()
-}
-
-/// The room a kind needs, for error hints.
-fn room_text(k: &Kind) -> String {
-    let mm = |m: f32| format!("{:.1}", m * 1000.0);
-    match (k.boxed, k.bar) {
-        (Some(h), _) => format!("its {} x {} mm box clear; it may rest on a surface", mm(2.0 * h[0]), mm(2.0 * h[1])),
-        (None, Some((_, _, r))) => format!("{} mm clear on each side of its middle line", mm(r)),
-        (None, None) => format!("{} mm clear around its centre", mm(k.radius)),
-    }
+pub fn footprint(k: &KindDef, pos: [f32; 2], rot: f32) -> Vec<([f32; 2], f32)> {
+    k.footprint(pos, rot)
 }
 
 /// Centre of rope segment `i` of a rope centred on `pos`.
 fn rope_point(pos: [f32; 2], rot: f32, i: usize) -> [f32; 2] {
-    let x = (i as f32 - (ROPE_SEGMENTS as f32 - 1.0) * 0.5) * ROPE_PITCH;
-    let r = rotate([x, 0.0], rot);
-    [pos[0] + r[0], pos[1] + r[1]]
+    crate::catalog::chain_point(pos, rot, i, ROPE_SEGMENTS, ROPE_PITCH)
 }
 
-/// What is in the way of a new `kind` at `pos` on `layer` (colliders on that layer or on every
-/// layer), in entity order.
-pub fn spawn_blockers(app: &mut App, k: &Kind, pos: [f32; 2], rot: f32, layer: i32) -> Vec<Entity> {
+/// What is in the way of a new `kind` at `pos` on `layer` (colliders on the layer of each of
+/// its bodies or on every layer), in entity order.
+pub fn spawn_blockers(app: &mut App, k: &KindDef, pos: [f32; 2], rot: f32, layer: i32) -> Vec<Entity> {
     sync_world(&mut app.world);
     let st = app.world.resource::<PhysicsState>();
-    let q = CircleQuery { layer: Some(layer), layered_only: false, mask: None, exclude: &[], sensors: false };
     let mut out = BTreeSet::new();
-    if let Some(half) = k.boxed {
-        out.extend(layers::box_hits(&st, pos, half, rot, SPAWN_TOUCH, &q));
-        return out.into_iter().collect();
-    }
-    for (c, r) in footprint(k, pos, rot) {
-        out.extend(layers::circle_hits(&st, c, r, &q).into_iter().map(|h| h.entity));
+    for room in &k.rooms {
+        let q = CircleQuery { layer: Some(layer + room.layer), layered_only: false, mask: None, exclude: &[], sensors: false };
+        match &room.shape {
+            RoomShape::Box { center, half } => {
+                // The box turns with the part, about the part's origin.
+                let at = if *center == [0.0, 0.0] {
+                    pos
+                } else {
+                    let c = rotate(*center, rot);
+                    [pos[0] + c[0], pos[1] + c[1]]
+                };
+                out.extend(layers::box_hits(&st, at, *half, rot, SPAWN_TOUCH, &q));
+            }
+            _ => {
+                for (c, r) in k.footprint(pos, rot) {
+                    out.extend(layers::circle_hits(&st, c, r, &q).into_iter().map(|h| h.entity));
+                }
+            }
+        }
     }
     out.into_iter().collect()
 }
 
-/// Density of the workshop's gears: POM, an acetal plastic (kg/m³).
-pub const GEAR_DENSITY: f32 = 1410.0;
-/// Density of the workshop's rods: steel strip (kg/m³).
-pub const ROD_DENSITY: f32 = 7850.0;
-
-/// How much heavier (or lighter) the workshop makes a cooked part than its CAD design: the
-/// workshop's gears are POM, not the design's steel ([`GEAR_DENSITY`]), and its rods steel, not
-/// the cooked aluminium ([`ROD_DENSITY`]). Inertia scales with the mass. A steel gear_32 was 147 g
-/// against 3.3 g for a rod_5: dropped onto the rod it pressed it through the bench (the solver
-/// cannot hold a part 44 times heavier on a light one in one tick), and a gear_20 lying on a
-/// rod rocked for ever. Now they are 26 g and 9.6 g.
-pub fn material_scale(kind: &str) -> f32 {
-    const STEEL: f32 = 7850.0;
-    const ALUMINIUM: f32 = 2700.0;
-    match kind {
-        "gear_12" | "gear_20" | "gear_32" => GEAR_DENSITY / STEEL,
-        "rod_5" | "rod_7" | "rod_11" => ROD_DENSITY / ALUMINIUM,
-        _ => 1.0,
-    }
-}
-
-/// Make a cooked part safe to throw around: contacts predicted along its motion
-/// ([`SOFT_CCD`]) and a collider without holes (its holes only take pins).
-fn harden(app: &mut App, e: Entity) {
+/// What the workshop makes of every body of a part, whatever its kind file says: it is on its
+/// depth layer and drawn there, it is a `build.Part` of its kind, and it is safe to throw
+/// around: contacts predicted along its motion ([`SOFT_CCD`]) and a collider without holes (the
+/// holes of a cooked part only take pins).
+fn dress(app: &mut App, e: Entity, kind: &KindDef, sockets: Vec<[f32; 2]>, layer: i32) {
+    app.world.insert(e, DepthLayer { index: layer });
+    app.world.insert(e, Part { kind: kind.name.clone(), sockets });
     if let Some(mut rb) = app.world.get_mut::<RigidBody>(e) {
         rb.soft_ccd = SOFT_CCD;
     }
@@ -574,6 +437,9 @@ fn harden(app: &mut App, e: Entity) {
         && let Shape::Asset { solid, .. } = &mut c.shape
     {
         *solid = true;
+    }
+    if let Some(mut v) = app.world.get_mut::<Visual>(e) {
+        v.z = layer_z(layer);
     }
 }
 
@@ -592,7 +458,7 @@ pub enum Room {
 
 /// Spawn a catalog part at `pos` on `layer`. Returns its entities (the root first; a rope has
 /// one per segment). Refuses when something is in the way (see [`Room`]), outside the workshop
-/// ([`BOUNDS`]) and when the workshop is full ([`MAX_PARTS`]).
+/// ([`BOUNDS`]), when the workshop is full ([`MAX_PARTS`]) and while the catalog is loading.
 pub fn spawn(
     app: &mut App,
     kind_name: &str,
@@ -602,7 +468,7 @@ pub fn spawn(
     name: Option<&str>,
     room: Room,
 ) -> Result<Vec<Entity>, ApiError> {
-    let k = kind(kind_name).ok_or_else(|| unknown_kind("build.spawn", kind_name))?;
+    let k = kind(app, "build.spawn", kind_name)?;
     if !finite2(pos) || !rot.is_finite() {
         return Err(ApiError::invalid(format!("build.spawn: pos {pos:?} / rot {rot} must be finite"))
             .hint("pos is [x, y] in metres, rot in radians"));
@@ -615,7 +481,7 @@ pub fn spawn(
         return Err(ApiError::invalid(format!("build.spawn: layer {layer} is outside {MIN_LAYER}..={MAX_LAYER}"))
             .hint("layer 0 is the one nearest the board"));
     }
-    let (have, more) = (app.world.store::<Part>().len(), if kind_name == "rope" { ROPE_SEGMENTS } else { 1 });
+    let (have, more) = (app.world.store::<Part>().len(), k.bodies);
     if have + more > MAX_PARTS {
         return Err(ApiError::bad_state(format!("build.spawn: the workshop is full ({have} of {MAX_PARTS} parts)"))
             .hint("delete parts first (build.delete, a hand's delete); a rope is 12 parts")
@@ -623,12 +489,12 @@ pub fn spawn(
             .with("max_parts", json!(MAX_PARTS)));
     }
     if room != Room::Authored {
-        let blocked = spawn_blockers(app, k, pos, rot, layer);
+        let blocked = spawn_blockers(app, &k, pos, rot, layer);
         if room == Room::Clear && !blocked.is_empty() {
             return Err(ApiError::bad_state(format!("build.spawn: no room for a {kind_name} at {pos:?} on layer {layer}"))
                 .hint(format!(
                     "move what is in the way (blocked_by) or pick another spot or layer: a {kind_name} needs {} (force: true puts it into them)",
-                    room_text(k)
+                    k.room_text()
                 ))
                 .with("blocked_by", json!(blocked)));
         }
@@ -642,149 +508,25 @@ pub fn spawn(
             .with("max_forced_overlap", json!(MAX_FORCED_OVERLAP)));
         }
     }
-    let name = name.unwrap_or(k.name);
-    if let Some(stem) = k.cooked {
-        let path = format!("core:/prefabs/parts/{stem}.prefab.json");
-        let sp =
-            spawn_prefab(app, &path, Some(Placement { pos, rot }), Some(name.to_string()), &serde_json::Map::new())?.ok_or_else(|| {
-                ApiError::bad_state(format!("build.spawn: {path} is still loading")).hint("call engine.wait_ready, then try again")
-            })?;
-        let root =
-            sp.entities.first().map(|s| s.entity).ok_or_else(|| ApiError::internal(format!("build.spawn: {path} spawned nothing")))?;
-        app.world.insert(root, DepthLayer { index: layer });
-        app.world.insert(root, Part { kind: k.name.into(), sockets: k.sockets.to_vec() });
-        harden(app, root);
-        let scale = material_scale(k.name);
-        if scale != 1.0
-            && let Some(mut m) = app.world.get_mut::<MassProps>(root)
-        {
-            m.mass *= scale;
-            m.inertia = m.inertia.map(|i| i * scale);
+    let name = name.unwrap_or(&k.name);
+    match &k.source {
+        // What the kind file says the part is, then what the workshop makes of every part.
+        Source::Prefab { path, prefab, .. } => {
+            let sp = spawn_resolved(app, prefab, Some(Placement { pos, rot }), Some(name.to_string()))?;
+            let root =
+                sp.entities.first().map(|s| s.entity).ok_or_else(|| ApiError::internal(format!("build.spawn: {path} spawned nothing")))?;
+            dress(app, root, &k, k.sockets.clone(), layer);
+            Ok(sp.entities.iter().map(|s| s.entity).collect())
         }
-        if let Some(mut v) = app.world.get_mut::<Visual>(root) {
-            v.z = layer_z(layer);
-        }
-        return Ok(sp.entities.iter().map(|s| s.entity).collect());
+        Source::BuiltIn => match k.name.as_str() {
+            "rope" => Ok(spawn_rope(app, name, &k, pos, rot, layer)),
+            other => Err(ApiError::internal(format!("build.spawn: kind '{other}' has no builder"))),
+        },
     }
-    let cyl = |r: f32, h: f32| format!("builtin:/prim/cylinder?r={r}&h={h}&seg=32&bevel=0.0004");
-    let one = |app: &mut App, b: BodySpec| vec![spawn_body(app, name, k, pos, rot, layer, k.sockets.to_vec(), b)];
-    Ok(match k.name {
-        "wheel" => one(
-            app,
-            BodySpec {
-                shape: Shape::Circle { radius: 0.02 },
-                mass: 0.03,
-                friction: 1.0,
-                bits: ALL,
-                damping: (0.0, 0.0),
-                mesh: cyl(0.02, 0.006),
-                material: "pm/rubber",
-            },
-        ),
-        "marble" => one(
-            app,
-            BodySpec {
-                shape: Shape::Circle { radius: MARBLE_RADIUS },
-                mass: 0.0054,
-                friction: 0.4,
-                bits: ALL,
-                damping: (0.0, 0.0),
-                mesh: format!("builtin:/prim/sphere?r={MARBLE_RADIUS}"),
-                material: "pm/glass",
-            },
-        ),
-        "drum" => one(
-            app,
-            BodySpec {
-                shape: Shape::Circle { radius: DRUM_RADIUS + 0.0015 },
-                mass: 0.008,
-                friction: 0.6,
-                bits: ALL,
-                damping: (0.0, 0.0),
-                // Eight flats, so it is seen to turn.
-                mesh: format!("builtin:/prim/tube?r={}&inner={}&h=0.007&seg=8", DRUM_RADIUS + 0.0015, PIN_RADIUS + 0.0005),
-                material: "pm/brass",
-            },
-        ),
-        "block" => one(
-            app,
-            BodySpec {
-                shape: Shape::Cuboid { half_extents: BLOCK_HALF },
-                mass: 0.006,
-                friction: 0.7,
-                bits: ALL,
-                damping: (0.0, 0.0),
-                mesh: "builtin:/prim/box?w=0.024&h=0.024&d=0.007&bevel=0.0008".into(),
-                material: "pm/wood",
-            },
-        ),
-        "weight" => one(
-            app,
-            BodySpec {
-                shape: Shape::Cuboid { half_extents: WEIGHT_HALF },
-                mass: 0.04,
-                friction: 0.6,
-                bits: ALL,
-                damping: (0.0, 0.0),
-                mesh: "builtin:/prim/box?w=0.02&h=0.016&d=0.007&bevel=0.0008".into(),
-                material: "pm/steel_painted?tint=#3c4046",
-            },
-        ),
-        "screw" => one(
-            app,
-            BodySpec {
-                shape: Shape::Circle { radius: 0.003 },
-                mass: 0.002,
-                friction: 0.5,
-                bits: ALL,
-                damping: (0.0, 0.0),
-                mesh: cyl(0.003, 0.005),
-                material: "pm/steel_brushed",
-            },
-        ),
-        "anchor" => one(
-            app,
-            BodySpec {
-                shape: Shape::Circle { radius: 0.004 },
-                mass: 0.004,
-                friction: 0.5,
-                bits: ALL,
-                damping: (0.0, 0.0),
-                mesh: cyl(0.004, 0.007),
-                material: "pm/brass",
-            },
-        ),
-        "motor" => one(
-            app,
-            BodySpec {
-                shape: Shape::Circle { radius: 0.006 },
-                mass: 0.02,
-                friction: 0.5,
-                bits: ALL,
-                damping: (0.0, 0.0),
-                mesh: cyl(0.006, 0.007),
-                material: "pm/steel_painted?tint=#d0731a",
-            },
-        ),
-        "welder" => one(
-            app,
-            BodySpec {
-                shape: Shape::Cuboid { half_extents: WELDER_HALF },
-                mass: 0.02,
-                friction: 0.5,
-                bits: ALL,
-                damping: (0.0, 0.0),
-                mesh: "builtin:/prim/box?w=0.008&h=0.008&d=0.006&bevel=0.0008".into(),
-                material: "pm/steel_painted?tint=#c8382c",
-            },
-        ),
-        "rope" => spawn_rope(app, name, k, pos, rot, layer),
-        other => return Err(ApiError::internal(format!("build.spawn: kind '{other}' has no builder"))),
-    })
 }
 
 /// A chain of capsule segments along +X of `rot`, joined end to end by revolute links.
-fn spawn_rope(app: &mut App, name: &str, k: &Kind, pos: [f32; 2], rot: f32, layer: i32) -> Vec<Entity> {
+fn spawn_rope(app: &mut App, name: &str, k: &KindDef, pos: [f32; 2], rot: f32, layer: i32) -> Vec<Entity> {
     let half = ROPE_PITCH * 0.5;
     // Capsules lie along local Y: a quarter turn back puts local +Y on the rope's +X.
     let seg_rot = rot - std::f32::consts::FRAC_PI_2;
@@ -1925,7 +1667,12 @@ pub fn connector_near(app: &App, pos: [f32; 2], layer: i32) -> Option<Entity> {
 // ------------------------------------------------------------------------------------ systems
 
 /// Replace scene placeholders (`build.Kit`) by their parts. Returns how many there were.
+/// While the catalog is loading they stay as they are: a placeholder is never thrown away
+/// because its kind is not in yet.
 pub(crate) fn expand_kits(app: &mut App) -> usize {
+    if catalog(app, "build.Kit").is_err() {
+        return 0;
+    }
     let kits: Vec<(Entity, Kit)> = app.world.store::<Kit>().iter().map(|(e, k)| (e, k.clone())).collect();
     for (e, k) in &kits {
         let t = pose(&app.world, *e).unwrap_or_default();
@@ -2120,25 +1867,27 @@ fn register_api(app: &mut App) {
     let api = &mut app.api;
     api.add(
         "build.catalog",
-        spec("build", "Kinds build.spawn makes: parts and tool items, with sockets and the room they need (radius, bar, box, rope); the limits")
-            .returns::<crate::results::Catalog>()
-            .example(json!({})),
-        |_, _: NoParams| {
-            let kinds: Vec<Value> = CATALOG
-                .iter()
-                .map(|k| {
-                    // A rope's sockets are on its end segments (segment-local), not on one origin.
-                    let rope = (k.name == "rope").then(|| json!({"segments": ROPE_SEGMENTS, "pitch": ROPE_PITCH, "radius": ROPE_RADIUS}));
-                    json!({"kind": k.name, "doc": k.doc, "tool": k.tool, "sockets": k.sockets, "radius": k.radius, "bar": k.bar, "box": k.boxed, "rope": rope})
-                })
-                .collect();
-            Ok(json!({
+        spec(
+            "build",
+            "Kinds build.spawn makes: parts and tool items, with sockets, the room they need (radius, bar, box, rope) and the file each comes from; the limits",
+        )
+        .returns::<crate::results::Catalog>()
+        .example(json!({})),
+        |app, _: NoParams| {
+            let cat = catalog(app, "build.catalog")?;
+            let kinds: Vec<Value> = cat.kinds().iter().map(|k| crate::catalog::kind_json(k)).collect();
+            let mut reply = json!({
                 "kinds": kinds,
                 "max_parts": MAX_PARTS,
                 "max_connectors": MAX_CONNECTORS,
                 "max_forced_overlap": MAX_FORCED_OVERLAP,
                 "bounds": BOUNDS,
-            }))
+            });
+            // Kind files that are not kinds, with why (each was logged once).
+            if !cat.skipped().is_empty() {
+                reply["skipped"] = cat.skipped().iter().map(|s| json!({"file": s.file, "reason": s.reason})).collect();
+            }
+            Ok(reply)
         },
     );
     api.add(
@@ -2275,15 +2024,8 @@ impl Plugin for BuildPlugin {
         app.add_system(Stage::Tick, "build.prepare", 180, prepare);
         app.add_system(Stage::Tick, "build.top_speed", 495, top_speed);
         app.add_system(Stage::Tick, "build.follow", 520, follow);
-        // Collider files of cooked parts: requested up front, so a spawn never waits for one.
-        app.add_prefetch("build", |app| {
-            let Some(mut assets) = app.world.runtime_mut::<gv_assets::Assets>() else { return };
-            for k in CATALOG {
-                if let Some(stem) = k.cooked {
-                    let _ = assets.request(&format!("core:/colliders/{stem}.gvcol"), gv_assets::Priority::Critical);
-                }
-            }
-        });
+        // The part catalog: kind files of the packages, critical content behind the "build" gate.
+        crate::catalog::register(app);
         register_api(app);
     }
 }

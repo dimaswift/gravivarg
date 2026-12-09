@@ -1,0 +1,14 @@
+{
+  "doc": "Tool item. Like an anchor, but its pin drives the part locked on it",
+  "meta": {"kind": {"order": 160, "item": true, "radius": 0.006}},
+  "components": {
+    "build.Part": {"sockets": []},
+    "physics.Collider": {"shape": {"circle": {"radius": 0.006}}, "friction": 0.5, "layer": 1, "mask": 4294967295},
+    "physics.MassProps": {"mass": 0.02, "center": [0.0, 0.0]},
+    "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+    "render.Visual": {
+      "mesh": "builtin:/prim/cylinder?r=0.006&h=0.007&seg=32&bevel=0.0004",
+      "material": "pm/steel_painted?tint=#d0731a"
+    }
+  }
+}

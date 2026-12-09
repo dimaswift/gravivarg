@@ -1446,3 +1446,38 @@ fn untagged_enum_errors_name_the_closest_form() {
     assert!(e.message.contains("`via[1]` fits none of the 2 forms of Spot"), "{e:?}");
     assert!(e.message.ends_with("via[1].at: missing field `at`; via[1].pos: unknown field `pos` (known: at, body)"), "{e:?}");
 }
+
+/// `World::check_json` answers what `set_json` would, for typed and runtime-defined components,
+/// without an entity and without changing the world.
+#[test]
+fn check_json_validates_a_component_without_touching_the_world() {
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    #[serde(deny_unknown_fields)]
+    struct Load {
+        kg: f32,
+    }
+    impl Component for Load {
+        const NAME: &'static str = "test.Load";
+        fn check_invariants(&self) -> Result<(), String> {
+            if self.kg >= 0.0 { Ok(()) } else { Err(format!("kg must be >= 0, got {}", self.kg)) }
+        }
+    }
+    let mut app = demo_app();
+    app.world.register::<Load>("a load");
+    app.world.register_dynamic("mod.Tag", "a tag", json!({"type": "object"})).unwrap();
+    let h = app.state_hash_hex();
+    let w = &app.world;
+    assert!(w.check_json("test.Load", json!({"kg": 2.5})).is_ok());
+    assert!(w.check_json("core.Transform2D", json!({"pos": [1.0, 2.0]})).is_ok());
+    assert!(w.check_json("mod.Tag", json!({"any": ["thing"]})).is_ok());
+    let e = w.check_json("test.Load", json!({"kg": "heavy"})).unwrap_err();
+    assert!(matches!(e, gv_core::ReflectError::Deserialize { .. }), "{e:?}");
+    let e = w.check_json("test.Load", json!({"kg": 1.0, "lb": 2.0})).unwrap_err();
+    assert!(matches!(e, gv_core::ReflectError::Deserialize { .. }), "{e:?}");
+    let e = w.check_json("test.Load", json!({"kg": -1.0})).unwrap_err();
+    assert!(matches!(&e, gv_core::ReflectError::Invalid { msg, .. } if msg.contains(">= 0")), "{e:?}");
+    let e = w.check_json("test.Laod", json!({"kg": 1.0})).unwrap_err();
+    assert!(matches!(&e, gv_core::ReflectError::UnknownComponent { similar, .. } if similar.contains(&"test.Load".to_string())), "{e:?}");
+    assert_eq!(app.world.count_named("test.Load").unwrap(), 0, "nothing was inserted");
+    assert_eq!(app.state_hash_hex(), h, "the world did not change");
+}

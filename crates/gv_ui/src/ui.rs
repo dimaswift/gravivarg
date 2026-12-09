@@ -366,6 +366,9 @@ pub fn frame_system(app: &mut App) {
     }
 }
 
+/// Frames between reads of an `every: 0` data source whose last read failed.
+pub(crate) const FAILED_SOURCE_RETRY: u64 = 30;
+
 /// Read data sources, expand the shown panels into views and, with `draw`, run the backend.
 /// Returns the events the backend reported.
 pub(crate) fn refresh(app: &mut App, draw: bool) -> Vec<UiEvent> {
@@ -394,8 +397,11 @@ pub(crate) fn refresh(app: &mut App, draw: bool) -> Vec<UiEvent> {
                 let due = match ui.data.get(&p.name).and_then(|m| m.get(&d.name)) {
                     None => true,
                     Some(f) => {
+                        // A source read once that failed (content still loading when the panel
+                        // came up) is asked again now and then, until it answers.
+                        let retry = f.error.is_some() && ui.frame.saturating_sub(f.frame) >= FAILED_SOURCE_RETRY;
                         f.params != params
-                            || (d.every == 0 && ui.dirty)
+                            || (d.every == 0 && (ui.dirty || retry))
                             || (d.every > 0 && ui.frame.saturating_sub(f.frame) >= d.every as u64)
                     }
                 };

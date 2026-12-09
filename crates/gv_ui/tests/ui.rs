@@ -206,6 +206,51 @@ fn data_sources_only_read() {
     assert!(e.message.contains("not a data source"), "{e}");
 }
 
+/// A source read once (`every: 0`) that failed is asked again every 30 frames until it answers,
+/// then no more: a panel that came up before the content its source reads was loaded fills in.
+#[test]
+fn a_read_once_source_that_failed_is_asked_again_until_it_answers() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    #[derive(serde::Deserialize, gv_core::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct NoParams {}
+    let mut app = app(BackendKind::None);
+    let (calls, ready) = (Rc::new(Cell::new(0u32)), Rc::new(Cell::new(false)));
+    let (c, r) = (calls.clone(), ready.clone());
+    app.api.add("test.list", gv_core::spec("test", "A list that is not there at first"), move |_, _: NoParams| {
+        c.set(c.get() + 1);
+        if r.get() {
+            Ok(json!({"items": ["a", "b"]}))
+        } else {
+            Err(gv_core::ApiError::bad_state("the list is still loading").hint("call engine.wait_ready"))
+        }
+    });
+    let doc = json!({"name": "late", "data": {"list": {"call": "test.list", "every": 0}},
+        "root": {"type": "window", "children": [{"type": "text", "id": "n", "text": "{len(list.items)}"}]}});
+    call(&mut app, "ui.define", json!({"doc": doc}));
+    // Without a drawing backend the views are built on demand: every ui.tree is a UI frame.
+    let ui_frames = |app: &mut App, n: usize| {
+        for _ in 0..n {
+            call(app, "ui.tree", json!({}));
+        }
+    };
+    ui_frames(&mut app, 1);
+    assert_eq!(calls.get(), 1, "asked when the panel came up");
+    assert!(call(&mut app, "ui.list", json!({}))["panels"][0]["data_errors"]["list"].as_str().unwrap().contains("still loading"));
+    ui_frames(&mut app, 20);
+    assert_eq!(calls.get(), 1, "not every frame");
+    ui_frames(&mut app, 45);
+    assert!((2..=3).contains(&calls.get()), "asked again every 30 frames: {} calls", calls.get());
+    ready.set(true);
+    ui_frames(&mut app, 31);
+    let n = calls.get();
+    assert_eq!(view(&mut app, "n")["text"], 2, "the list is in");
+    assert!(call(&mut app, "ui.list", json!({}))["panels"][0].get("data_errors").is_none_or(|e| e.get("list").is_none()));
+    ui_frames(&mut app, 90);
+    assert_eq!(calls.get(), n, "an answered read-once source is not asked again");
+}
+
 #[test]
 fn pausing_is_not_done_by_a_data_source() {
     let mut app = app(BackendKind::None);

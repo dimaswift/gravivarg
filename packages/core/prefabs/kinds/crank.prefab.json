@@ -1,0 +1,10 @@
+{
+  "doc": "Crank arm, 40 mm throw; sockets: pivot [0, 0] and crank pin [0.04, 0]",
+  "meta": {"kind": {"order": 70, "radius": 0.047, "bar": [0.0, 0.037, 0.0095]}},
+  "entities": [
+    {
+      "prefab": "core:/prefabs/parts/crank_arm.prefab.json",
+      "components": {"build.Part": {"sockets": [[0.0, 0.0], [0.04, 0.0]]}}
+    }
+  ]
+}

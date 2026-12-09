@@ -588,6 +588,17 @@ impl World {
     pub fn set_json(&mut self, e: Entity, name: &str, v: Value) -> Result<(), ReflectError> {
         self.set_dyn(e, name, &mut <dyn erased_serde::Deserializer>::erase(v))
     }
+    /// Would [`World::set_json`] take `v` as component `name`? Checks what it checks (the name is
+    /// registered, the value deserializes, the type's invariants hold) and changes nothing: for
+    /// content that is validated before anything is spawned from it (a catalog of prefabs).
+    pub fn check_json(&self, name: &str, v: Value) -> Result<(), ReflectError> {
+        let i = self.idx_by_name(name)?;
+        let mut scratch = (self.registry.components[i].new_store)();
+        scratch.set_dyn(Entity { index: 0, generation: 0 }, &mut <dyn erased_serde::Deserializer>::erase(v)).map_err(|err| match err {
+            SetError::Deserialize(msg) => ReflectError::Deserialize { name: name.into(), msg },
+            SetError::Invalid(msg) => ReflectError::Invalid { name: name.into(), msg },
+        })
+    }
     /// Set one field: `patch_json(e, "core.Transform2D", "/pos/0", json!(5.0))` (RFC 6901 pointer).
     pub fn patch_json(&mut self, e: Entity, name: &str, pointer: &str, v: Value) -> Result<(), ReflectError> {
         let mut cur = self.get_json(e, name)?;

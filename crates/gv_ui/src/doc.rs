@@ -426,7 +426,9 @@ pub struct DataSource {
     /// May use `state` and `ui` (`{"filter": "{state.browser.filter}"}`); the source is read
     /// again whenever they evaluate differently.
     pub params: Template,
-    /// Call it every this many frames (1 = every frame). 0 = once, and again after any UI action.
+    /// Call it every this many frames (1 = every frame). 0 = once, and again after any UI action
+    /// (and every 30 frames while it fails, so a source that was asked before the content it
+    /// reads was loaded fills in).
     pub every: u32,
 }
 

@@ -792,7 +792,9 @@ fn the_room_a_spawn_keeps_clear_covers_the_collider() {
     assert_eq!(stuck(app).0, 0);
     // Every kind, straight and turned: each point of its collider is in the room checked.
     let at = [0.3f32, 0.2f32];
-    for k in gravivarg::build::CATALOG.iter().filter(|k| k.name != "rope") {
+    let catalog = gravivarg::build::catalog(app, "test").unwrap();
+    assert_eq!(catalog.kinds().len(), 17);
+    for k in catalog.kinds().iter().filter(|k| k.name != "rope") {
         for rot in [0.0f32, 0.7] {
             let before = app.snapshot().unwrap();
             let part = ent(&call(app, "build.spawn", json!({"kind": k.name, "pos": at, "rot": rot, "layer": 6}))["entity"]);
@@ -807,10 +809,10 @@ fn the_room_a_spawn_keeps_clear_covers_the_collider() {
                         continue;
                     }
                     inside += 1;
-                    let covered = match k.boxed {
-                        Some(h) => {
+                    let covered = match k.room_box() {
+                        Some((c, h)) => {
                             let l = gravivarg::build::rotate([q[0] - at[0], q[1] - at[1]], -rot);
-                            l[0].abs() <= h[0] + 1e-4 && l[1].abs() <= h[1] + 1e-4
+                            (l[0] - c[0]).abs() <= h[0] + 1e-4 && (l[1] - c[1]).abs() <= h[1] + 1e-4
                         }
                         None => gravivarg::build::footprint(k, at, rot).iter().any(|(c, rr)| dist(q, *c) <= rr + 1e-4),
                     };
@@ -1216,15 +1218,23 @@ fn the_workshop_scene_boots_with_a_starter_kit() {
 fn catalog_sockets_match_the_cooked_parts() {
     let mut e = space();
     let app = &mut e.app;
-    for k in gravivarg::build::CATALOG {
-        let Some(stem) = k.cooked else { continue };
+    let catalog = gravivarg::build::catalog(app, "test").unwrap();
+    let mut cooked = Vec::new();
+    for k in catalog.kinds() {
+        // The kinds made of a cooked part: their kind file nests its prefab.
+        let Some(stem) =
+            k.prefab_files().iter().find_map(|f| f.strip_prefix("core:/prefabs/parts/").and_then(|f| f.strip_suffix(".prefab.json")))
+        else {
+            continue;
+        };
+        cooked.push(k.name.as_str());
         let info = call(app, "scene.prefab_info", json!({"prefab": format!("core:/prefabs/parts/{stem}.prefab.json")}));
         let anchors: Vec<[f32; 2]> = info["anchors"].as_object().unwrap().values().map(|v| [f(&v[0]), f(&v[1])]).collect();
-        for s in k.sockets {
+        for s in &k.sockets {
             assert!(anchors.iter().any(|a| dist(*a, *s) < 1e-6), "{}: socket {s:?} is not an anchor of {stem}: {anchors:?}", k.name);
         }
         // The room a spawn asks for covers the collider, closely.
-        let e = spawn(app, k.name, [0.0, 0.0], 3);
+        let e = spawn(app, &k.name, [0.0, 0.0], 3);
         step(app, 1);
         let aabb = body(app, e)["collider"]["aabb"].clone();
         let bounds = [f(&aabb["min"][0]), f(&aabb["min"][1]), f(&aabb["max"][0]), f(&aabb["max"][1])];
@@ -1243,6 +1253,7 @@ fn catalog_sockets_match_the_cooked_parts() {
         }
         call(app, "build.delete", json!({"entity": e}));
     }
+    assert_eq!(cooked, ["gear_12", "gear_20", "gear_32", "rod_5", "rod_7", "rod_11", "crank"], "every cooked kind was looked at");
 }
 
 // ------------------------------------------------------------------------------------ regressions
@@ -1821,13 +1832,15 @@ fn a_fast_marble_stops_on_a_rod() {
     step(app, 60);
     let top = pos(app, rod)[1];
     let marble = spawn(app, "marble", [0.01, 0.3], 0);
+    let marble_radius = gravivarg::build::kind(app, "test", "marble").unwrap().radius;
+    assert_eq!(marble_radius, 0.008);
     call(app, "physics.set_velocity", json!({"entity": marble, "linvel": [0.0, -15.0]}));
     let mut lowest = f32::MAX;
     for _ in 0..30 {
         step(app, 1);
         lowest = lowest.min(pos(app, marble)[1]);
     }
-    assert!(lowest > top + gravivarg::build::MARBLE_RADIUS - 0.002, "it went {lowest} deep; the rod's middle is at {top}");
+    assert!(lowest > top + marble_radius - 0.002, "it went {lowest} deep; the rod's middle is at {top}");
     step(app, 120);
     assert_eq!(stuck(app).0, 0);
 }
@@ -1942,7 +1955,7 @@ fn a_motor_turns_a_light_part_against_its_weight() {
     let app = &mut e.app;
     let at = [0.0, 0.2];
     let motor = world_pin(app, "motor", at, 0);
-    let end = gravivarg::build::CATALOG.iter().find(|k| k.name == "rod_11").unwrap().sockets[0];
+    let end = gravivarg::build::kind(app, "test", "rod_11").unwrap().sockets[0];
     let rod = spawn(app, "rod_11", [at[0] - end[0], at[1] - end[1]], 1);
     assert_eq!(call(app, "build.snap", json!({"entity": rod, "delta": -1}))["locked"], json!([motor]));
     step(app, 30);

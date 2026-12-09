@@ -34,8 +34,26 @@ pub struct CatalogKind {
     /// A box-shaped part: half extents, m (the room it needs).
     #[serde(rename = "box")]
     pub boxed: Option<[f32; 2]>,
+    /// Where that box's centre is in the part's frame, [x, y] m, when it is not the origin (a
+    /// room derived from an off-centre collider).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub box_center: Option<[f32; 2]>,
     /// A rope: its segments.
     pub rope: Option<CatalogRope>,
+    /// Where the kind comes from: its kind file ("core:/prefabs/kinds/gear_20.prefab.json";
+    /// `scene.prefab_info` describes it), or "builtin" for a kind made in code (the rope).
+    pub source: String,
+    /// The package of that file (null for a built-in kind).
+    pub package: Option<String>,
+}
+
+/// A kind file that is not a kind (`build.catalog`).
+#[derive(JsonSchema)]
+pub struct CatalogSkipped {
+    /// The file.
+    pub file: String,
+    /// Why it was skipped.
+    pub reason: String,
 }
 
 /// `build.catalog`.
@@ -51,6 +69,10 @@ pub struct Catalog {
     pub max_forced_overlap: usize,
     /// Parts stay within ±bounds m.
     pub bounds: f32,
+    /// Kind files that were skipped (malformed, no body, a missing nested prefab, numbers out
+    /// of range), each with why; left out when there are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<Vec<CatalogSkipped>>,
 }
 
 /// `build.spawn`.

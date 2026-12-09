@@ -1,0 +1,693 @@
+//! The part catalog: the kinds `build.spawn` makes, read from the packages
+//! (docs/systems/workshop.md, "The catalog is data").
+//!
+//! A kind is a prefab file, `<package>:/prefabs/kinds/<name>.prefab.json`: the file's stem is the
+//! kind's name, its `doc` the kind's doc, its one entity the part's body, `build.Part.sockets`
+//! on that body its sockets, and `meta.kind` what the workshop needs to know beside the body
+//! (toolbox order, tool item or not, the room a new one needs). Adding a kind is adding a file.
+//! The rope, twelve bodies and their links, is still made in code and is in the same catalog as
+//! a built-in kind.
+//!
+//! The catalog is a runtime registry, like `gv_assets::Assets`: derived from the mounted
+//! packages, not simulation state and not in the state hash. It is built once the packages are
+//! mounted and every kind file (with the prefabs and collider files it names) is loaded, and
+//! again when the packages are mounted again or one of those files is read again; in between it
+//! does not change. Until it is complete the "build" loading gate holds ticks, and
+//! `build.catalog` / `build.spawn` answer that it is still loading.
+use crate::build::{ROPE_PITCH, ROPE_RADIUS, ROPE_SEGMENTS, rotate};
+use gv_assets::scene::{ResolvedPrefab, resolve_prefab_reading};
+use gv_assets::{AssetId, AssetPath, Assets, Priority};
+use gv_core::{ApiError, App, Deserialize, Stage, Transform2D, Value, World, json};
+use gv_physics::{BodyKind, Collider, NoBox, RigidBody, Shape, collider_box};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// The folder of every package whose prefabs are kinds.
+pub const KINDS_DIR: &str = "/prefabs/kinds/";
+const KIND_SUFFIX: &str = ".prefab.json";
+/// No kind reaches further than this from its origin (m): its collider, its sockets and the
+/// room it states. Ten times the workshop's longest part; a file that says more is skipped.
+pub const MAX_KIND_REACH: f32 = 1.0;
+/// Most sockets of a kind.
+pub const MAX_SOCKETS: usize = 64;
+/// Most circles the room check of a bar is made of (a rod_11's is 21): a bar thousands of
+/// times longer than it is wide is refused instead of checked circle by circle.
+const MAX_BAR_CIRCLES: f32 = 256.0;
+/// A room derived from a collider is at least this thick (m): a segment has no thickness.
+const MIN_ROOM_HALF: f32 = 0.0005;
+
+/// The shape that must be free for a new body, in the part's frame.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoomShape {
+    /// A circle about the origin.
+    Circle { radius: f32 },
+    /// A bar of half-width `r` along local X from `x0 - r` to `x1 + r` (a rod).
+    Bar { x0: f32, x1: f32, r: f32 },
+    /// A box, half extents `half` about `center`: it may rest on what it touches.
+    Box { center: [f32; 2], half: [f32; 2] },
+    /// `count` circles of `radius`, `pitch` apart along local X, centred on the origin (a rope).
+    Chain { count: usize, pitch: f32, radius: f32 },
+}
+
+/// The room one body of a kind needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Room {
+    /// Depth layer of the body relative to the layer the kind is spawned on (0 for every kind
+    /// of one body; a machine's bodies will sit on several).
+    pub layer: i32,
+    pub shape: RoomShape,
+}
+
+/// Where a kind comes from.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// A kind file of a package, resolved (nested prefabs and vars) and checked: what a spawn
+    /// instantiates. `build.Part` is taken out: the spawn writes it.
+    Prefab {
+        /// The file, package-qualified ("core:/prefabs/kinds/gear_20.prefab.json").
+        path: String,
+        /// The package the file is in.
+        package: String,
+        prefab: Arc<ResolvedPrefab>,
+    },
+    /// Made in code (the rope).
+    BuiltIn,
+}
+
+/// One spawnable kind.
+#[derive(Clone, Debug)]
+pub struct KindDef {
+    pub name: String,
+    pub doc: String,
+    pub source: Source,
+    /// Part-local points that lock onto pins.
+    pub sockets: Vec<[f32; 2]>,
+    /// Bounding radius about the origin (m).
+    pub radius: f32,
+    /// The room a new one needs: one entry per body.
+    pub rooms: Vec<Room>,
+    /// Tool item (`build.use` / a hand's `use` applies it).
+    pub item: bool,
+    /// `build.Part` entities a spawn makes (a rope: one per segment).
+    pub bodies: usize,
+    /// Place in the toolbox (`meta.kind.order`); kinds without one come last, by name.
+    pub order: Option<i64>,
+}
+
+impl KindDef {
+    fn shape(&self) -> Option<&RoomShape> {
+        self.rooms.first().map(|r| &r.shape)
+    }
+    /// A long part: `(x0, x1, r)` of its bar.
+    pub fn bar(&self) -> Option<(f32, f32, f32)> {
+        match self.shape() {
+            Some(RoomShape::Bar { x0, x1, r }) => Some((*x0, *x1, *r)),
+            _ => None,
+        }
+    }
+    /// A box-shaped part: `(center, half extents)` of its box in the part's frame.
+    pub fn room_box(&self) -> Option<([f32; 2], [f32; 2])> {
+        match self.shape() {
+            Some(RoomShape::Box { center, half }) => Some((*center, *half)),
+            _ => None,
+        }
+    }
+    /// A chain of bodies (a rope): `(count, pitch)`.
+    pub fn chain(&self) -> Option<(usize, f32)> {
+        match self.shape() {
+            Some(RoomShape::Chain { count, pitch, .. }) => Some((*count, *pitch)),
+            _ => None,
+        }
+    }
+    /// The kind file ("core:/prefabs/kinds/gear_20.prefab.json"), or "builtin".
+    pub fn source_path(&self) -> &str {
+        match &self.source {
+            Source::Prefab { path, .. } => path,
+            Source::BuiltIn => "builtin",
+        }
+    }
+    /// The package of the kind file; none for a built-in kind.
+    pub fn package(&self) -> Option<&str> {
+        match &self.source {
+            Source::Prefab { package, .. } => Some(package),
+            Source::BuiltIn => None,
+        }
+    }
+    /// Every prefab file the kind is made of: its own, then the ones it nests (a cooked part).
+    pub fn prefab_files(&self) -> &[String] {
+        match &self.source {
+            Source::Prefab { prefab, .. } => &prefab.files,
+            Source::BuiltIn => &[],
+        }
+    }
+
+    /// Circles (centre, radius) a new one at `pos` must find empty: they cover its collider.
+    /// (A box-shaped kind is checked as its box, see `build::spawn_blockers`; here it is its
+    /// bounding circle.)
+    pub fn footprint(&self, pos: [f32; 2], rot: f32) -> Vec<([f32; 2], f32)> {
+        match self.shape() {
+            Some(RoomShape::Chain { count, pitch, radius }) => {
+                (0..*count).map(|i| (chain_point(pos, rot, i, *count, *pitch), *radius)).collect()
+            }
+            Some(RoomShape::Bar { x0, x1, r }) => {
+                let (x0, x1, r) = (*x0, *x1, *r);
+                // Circles at most 0.9 r apart leave no gap worth a part along the bar's edges.
+                let n = ((x1 - x0) / (0.9 * r)).ceil().max(1.0) as usize;
+                (0..=n)
+                    .map(|i| {
+                        let p = rotate([x0 + (x1 - x0) * i as f32 / n as f32, 0.0], rot);
+                        ([pos[0] + p[0], pos[1] + p[1]], r)
+                    })
+                    .collect()
+            }
+            _ => vec![(pos, self.radius)],
+        }
+    }
+
+    /// The room it needs, for error hints.
+    pub fn room_text(&self) -> String {
+        let mm = |m: f32| format!("{:.1}", m * 1000.0);
+        match self.shape() {
+            Some(RoomShape::Box { half: h, .. }) => {
+                format!("its {} x {} mm box clear; it may rest on a surface", mm(2.0 * h[0]), mm(2.0 * h[1]))
+            }
+            Some(RoomShape::Bar { r, .. }) => format!("{} mm clear on each side of its middle line", mm(*r)),
+            _ => format!("{} mm clear around its centre", mm(self.radius)),
+        }
+    }
+
+    /// How far it reaches from its origin: to the left, to the right, and up / down (m). Where
+    /// a hand puts a new one beside itself.
+    pub fn reach(&self) -> (f32, f32, f32) {
+        match self.shape() {
+            Some(RoomShape::Bar { x0, x1, r }) => (r - x0, x1 + r, *r),
+            // A rope lies along X: as long as its radius, 2 mm thick.
+            Some(RoomShape::Chain { .. }) => (self.radius, self.radius, 0.002),
+            _ => (self.radius, self.radius, self.radius),
+        }
+    }
+
+    /// How far apart the editor tries places for a new one (m).
+    pub fn spread(&self) -> f32 {
+        let bar = self.bar().map_or(0.0, |(x0, x1, r)| (x1 - x0).abs() * 0.5 + r);
+        self.radius.max(bar).max(0.004)
+    }
+}
+
+/// Centre of body `i` of a chain of `count`, `pitch` apart, centred on `pos`.
+pub(crate) fn chain_point(pos: [f32; 2], rot: f32, i: usize, count: usize, pitch: f32) -> [f32; 2] {
+    let x = (i as f32 - (count as f32 - 1.0) * 0.5) * pitch;
+    let r = rotate([x, 0.0], rot);
+    [pos[0] + r[0], pos[1] + r[1]]
+}
+
+/// A kind file that is not in the catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skipped {
+    pub file: String,
+    pub reason: String,
+}
+
+/// Every kind, in toolbox order.
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    kinds: Vec<Arc<KindDef>>,
+    index: BTreeMap<String, usize>,
+    skipped: Vec<Skipped>,
+    /// Collider files of the kinds (kept requested, so a spawn never waits for one).
+    colliders: Vec<String>,
+}
+
+impl Catalog {
+    fn new(mut kinds: Vec<KindDef>, skipped: Vec<Skipped>, colliders: Vec<String>) -> Self {
+        // Toolbox order: by `order`, kinds without one last, then by name (names are unique).
+        kinds.sort_by(|a, b| (a.order.is_none(), a.order, &a.name).cmp(&(b.order.is_none(), b.order, &b.name)));
+        let index = kinds.iter().enumerate().map(|(i, k)| (k.name.clone(), i)).collect();
+        Catalog { kinds: kinds.into_iter().map(Arc::new).collect(), index, skipped, colliders }
+    }
+    /// The kinds made in code alone.
+    fn builtin() -> Self {
+        Self::new(builtin_kinds(), Vec::new(), Vec::new())
+    }
+    /// In toolbox order.
+    pub fn kinds(&self) -> &[Arc<KindDef>] {
+        &self.kinds
+    }
+    pub fn get(&self, name: &str) -> Option<&Arc<KindDef>> {
+        self.index.get(name).map(|&i| &self.kinds[i])
+    }
+    /// Kind files that were skipped, with why.
+    pub fn skipped(&self) -> &[Skipped] {
+        &self.skipped
+    }
+    /// The error for a kind that is not in it.
+    pub fn unknown(&self, method: &str, name: &str) -> ApiError {
+        let names: Vec<&str> = self.kinds.iter().map(|k| k.name.as_str()).collect();
+        let mut e = ApiError::invalid(format!("{method}: unknown kind '{name}'"))
+            .hint("build.catalog lists the kinds with what they are")
+            .with("similar", json!(gv_core::registry::similar(name, names.iter().copied())))
+            .with("kinds", json!(names));
+        // A kind file by that name that was skipped: say why it is not a kind.
+        let file = format!("{KINDS_DIR}{name}{KIND_SUFFIX}");
+        if let Some(s) = self.skipped.iter().find(|s| s.file.ends_with(&file)) {
+            e = e.with("skipped", json!({"file": s.file, "reason": s.reason}));
+        }
+        e
+    }
+}
+
+/// The kinds made in code. Their names are taken: a kind file cannot replace them.
+fn builtin_kinds() -> Vec<KindDef> {
+    vec![KindDef {
+        name: "rope".into(),
+        doc: "Chain rope: 12 linked segments (each a part), 96 mm along X; sockets: the outer end of the first and of the last segment. A rope that winds on a drum is made with the Rope tool (build.rope)".into(),
+        source: Source::BuiltIn,
+        // A rope's sockets are on its end segments (segment-local), not on one origin.
+        sockets: Vec::new(),
+        radius: 0.05,
+        rooms: vec![Room { layer: 0, shape: RoomShape::Chain { count: ROPE_SEGMENTS, pitch: ROPE_PITCH, radius: ROPE_PITCH * 0.5 + ROPE_RADIUS } }],
+        item: false,
+        bodies: ROPE_SEGMENTS,
+        // Between the weight (120) and the screw (140) of the core package.
+        order: Some(130),
+    }]
+}
+
+// ------------------------------------------------------------------------------------ the registry
+
+/// The catalog as it was last built, and what it was built from.
+pub(crate) struct Registry {
+    current: Arc<Catalog>,
+    /// A complete catalog was built at least once.
+    built: bool,
+    /// `Assets::mount_generation` of `current`.
+    mounted: Option<u64>,
+    /// The files `current` was read from, with their `Assets::generation` then: one that was
+    /// read again since (hot reload, `assets.reload`) makes the catalog stale. Kind files, the
+    /// prefabs they nest and their collider files; those of skipped files too, so that a
+    /// mended file makes its kind.
+    sources: Vec<(AssetId, u64)>,
+    /// Skipped files already warned about (one warning per file and reason).
+    warned: Vec<Skipped>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Registry { current: Arc::new(Catalog::builtin()), built: false, mounted: None, sources: Vec::new(), warned: Vec::new() }
+    }
+}
+
+fn in_tick(app: &App) -> bool {
+    app.running_stage().is_some_and(|s| s != Stage::Frame)
+}
+
+/// The catalog as it was last built: complete unless the packages are being mounted (again),
+/// and the built-in kinds alone before the first build. For what asks about a part that exists
+/// (is it a tool item?); what makes parts asks [`catalog`].
+pub fn known(world: &World) -> Arc<Catalog> {
+    world.runtime::<Registry>().map_or_else(|| Arc::new(Catalog::builtin()), |r| r.current.clone())
+}
+
+/// Is the catalog not the one the mounted packages give (they are still loading, were mounted
+/// again, or a file it was read from was read again)? Reads only: the "build" loading gate.
+pub(crate) fn stale(app: &App) -> bool {
+    let Some(reg) = app.world.runtime::<Registry>() else { return false };
+    if in_tick(app) {
+        return !reg.built;
+    }
+    let Some(assets) = app.world.runtime::<Assets>() else { return false };
+    !up_to_date(&reg, &assets)
+}
+
+fn up_to_date(reg: &Registry, assets: &Assets) -> bool {
+    assets.is_mounted()
+        && reg.built
+        && reg.mounted == Some(assets.mount_generation())
+        && reg.sources.iter().all(|(id, generation)| assets.generation(*id) == *generation)
+}
+
+/// The complete catalog, or the error that it is still loading (`method` names the caller).
+pub fn catalog(app: &App, method: &str) -> Result<Arc<Catalog>, ApiError> {
+    if refresh(app) {
+        Ok(known(&app.world))
+    } else {
+        Err(ApiError::bad_state(format!("{method}: the part catalog is still loading (the kind files of the packages)"))
+            .hint("call engine.wait_ready, then try again")
+            .with("loading", json!({"build": 1})))
+    }
+}
+
+/// Bring the catalog up to date with the mounted packages. True when it is complete; false
+/// while packages are mounting or a kind's files are still loading (they are requested with
+/// priority critical, so the loading gates see them). Never builds inside a tick: there the
+/// catalog is the one the tick started with.
+pub(crate) fn refresh(app: &App) -> bool {
+    let (mounted, files, warned) = {
+        let Some(mut reg) = app.world.runtime_mut::<Registry>() else { return true };
+        if in_tick(app) {
+            return reg.built;
+        }
+        let Some(assets) = app.world.runtime::<Assets>() else {
+            // No packages at all: the built-in kinds are the catalog.
+            reg.built = true;
+            return true;
+        };
+        if up_to_date(&reg, &assets) {
+            return true;
+        }
+        if !assets.is_mounted() {
+            return false;
+        }
+        (assets.mount_generation(), kind_files(&assets), reg.warned.clone())
+    };
+    // No borrow of the registry is held while files are read and colliders are built.
+    let reserved: Vec<String> = builtin_kinds().into_iter().map(|k| k.name).collect();
+    let (mut kinds, mut skipped, mut pending) = (builtin_kinds(), files.bad, false);
+    let (mut sources, mut colliders) = (BTreeSet::new(), BTreeSet::new());
+    for (name, candidates) in files.by_name {
+        // The topmost package's file is the kind; one that cannot be used is skipped, and the
+        // kind of the same name below it (if any) stays.
+        for (path, package) in candidates.iter().rev() {
+            sources.insert(path.clone());
+            if reserved.contains(&name) {
+                skipped.push(Skipped { file: path.clone(), reason: format!("'{name}' is a kind made in code: a file cannot replace it") });
+                continue;
+            }
+            // What it went through is followed whether it is a kind or not: a skipped kind's
+            // file that is mended (a nested prefab, a collider file) makes the kind.
+            let mut read = Vec::new();
+            let loaded = load_kind(app, &name, path, package, &mut read);
+            sources.extend(read);
+            match loaded {
+                Ok(Some(loaded)) => {
+                    colliders.extend(loaded.collider);
+                    kinds.push(loaded.kind);
+                    break;
+                }
+                Ok(None) => {
+                    pending = true;
+                    break;
+                }
+                Err(reason) => skipped.push(Skipped { file: path.clone(), reason }),
+            }
+        }
+    }
+    if pending {
+        return false;
+    }
+    let generations: Vec<(AssetId, u64)> = {
+        let Some(assets) = app.world.runtime::<Assets>() else { return false };
+        if !assets.is_mounted() || assets.mount_generation() != mounted {
+            return false;
+        }
+        // Each file under the path it was asked by and under the one it resolves to: either
+        // entry may be the one that is read again.
+        let mut ids = BTreeSet::new();
+        for path in &sources {
+            let Ok(p) = AssetPath::parse(path) else { continue };
+            ids.insert(p.id());
+            if let Ok(r) = assets.vfs().resolve(&p) {
+                ids.insert(r.canonical.id());
+            }
+        }
+        ids.into_iter().map(|id| (id, assets.generation(id))).collect()
+    };
+    for s in skipped.iter().filter(|s| !warned.contains(s)) {
+        log::warn!(target: "build", "kind file {} skipped: {}", s.file, s.reason);
+    }
+    let cat = Catalog::new(kinds, skipped.clone(), colliders.into_iter().collect());
+    log::info!(target: "build", "part catalog: {} kind(s), {} file(s) skipped", cat.kinds.len(), skipped.len());
+    let Some(mut reg) = app.world.runtime_mut::<Registry>() else { return true };
+    reg.sources = generations;
+    reg.warned = skipped;
+    reg.current = Arc::new(cat);
+    reg.built = true;
+    reg.mounted = Some(mounted);
+    true
+}
+
+/// Keep the collider files of the kinds requested (critical): a spawn never waits for one.
+pub(crate) fn request_colliders(app: &App) {
+    let cat = known(&app.world);
+    let Some(mut assets) = app.world.runtime_mut::<Assets>() else { return };
+    for path in &cat.colliders {
+        let _ = assets.request(path, Priority::Critical);
+    }
+}
+
+#[derive(Default)]
+struct KindFiles {
+    /// Kind name -> `(file, package)` of every package that has it, in mount order (the last
+    /// one is on top).
+    by_name: BTreeMap<String, Vec<(String, String)>>,
+    /// Files in the kinds folder whose name is not a kind name.
+    bad: Vec<Skipped>,
+}
+
+/// The kind files of the mounted packages. Imported bundles (untrusted content, namespaced)
+/// add none: like UI panels, the toolbox is not theirs to change.
+fn kind_files(assets: &Assets) -> KindFiles {
+    let mut out = KindFiles::default();
+    for m in assets.vfs().mounts.iter().filter(|m| !m.is_bundle()) {
+        for rel in m.files.range(KINDS_DIR.to_string()..).map(|(p, _)| p).take_while(|p| p.starts_with(KINDS_DIR)) {
+            let Some(stem) = rel[KINDS_DIR.len()..].strip_suffix(KIND_SUFFIX) else { continue };
+            let path = format!("{}:{rel}", m.id);
+            let ok =
+                !stem.is_empty() && stem.len() <= 64 && stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if ok {
+                out.by_name.entry(stem.to_string()).or_default().push((path, m.id.clone()));
+            } else {
+                out.bad.push(Skipped {
+                    file: path,
+                    reason: format!(
+                        "'{stem}' is not a kind name: lower-case letters, digits and underscores (at most 64), directly in {KINDS_DIR}"
+                    ),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// `meta.kind` of a kind file: what the workshop needs to know beside the body.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct KindMeta {
+    /// Place in the toolbox; kinds without one come last, by name.
+    #[serde(default)]
+    order: Option<i64>,
+    /// A tool item.
+    #[serde(default)]
+    item: bool,
+    /// Bounding radius about the origin (m): the room a new one needs, unless `bar` or `box`.
+    #[serde(default)]
+    radius: Option<f32>,
+    /// `[x0, x1, r]`: the room is a bar of half-width r along local X.
+    #[serde(default)]
+    bar: Option<[f32; 3]>,
+    /// `[hx, hy]`: the room is this box about the origin.
+    #[serde(default, rename = "box")]
+    boxed: Option<[f32; 2]>,
+}
+
+/// `build.Part` as a kind file states it (the spawn writes `kind`).
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PartSpec {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    sockets: Vec<[f32; 2]>,
+}
+
+struct Loaded {
+    kind: KindDef,
+    /// Its collider file, if it has one.
+    collider: Option<String>,
+}
+
+fn length(what: &str, v: f32) -> Result<f32, String> {
+    if v.is_finite() && v > 0.0 && v <= MAX_KIND_REACH {
+        Ok(v)
+    } else {
+        Err(format!("{what} must be a length in metres, > 0 and <= {MAX_KIND_REACH}, got {v}"))
+    }
+}
+
+/// Is `v` (m) further from the origin than a kind may reach (or no number at all)?
+fn too_far(v: f32) -> bool {
+    !v.is_finite() || v > MAX_KIND_REACH
+}
+
+fn within(what: &str, v: f32) -> Result<f32, String> {
+    if v.is_finite() && v.abs() <= MAX_KIND_REACH { Ok(v) } else { Err(format!("{what} must be within ±{MAX_KIND_REACH} m, got {v}")) }
+}
+
+/// Read one kind file. `Ok(None)` = one of its files is still loading; `Err` = why it is not a
+/// kind. `read` receives every file it went through, whatever the outcome: the prefab files
+/// and the collider file.
+fn load_kind(app: &App, name: &str, path: &str, package: &str, read: &mut Vec<String>) -> Result<Option<Loaded>, String> {
+    let resolved = resolve_prefab_reading(app, path, &serde_json::Map::new(), read);
+    let mut prefab = match resolved {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(e.message),
+    };
+    match prefab.entities.len() {
+        1 => {}
+        0 => return Err("it has no entity: a kind is one body".into()),
+        n => {
+            return Err(format!(
+                "it makes {n} entities and a kind is one body for now: machine kinds (several bodies and their joints) arrive with the machine plugin"
+            ));
+        }
+    }
+    let meta: KindMeta = match prefab.meta.get("kind") {
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("meta.kind: {e}"))?,
+        None => KindMeta::default(),
+    };
+    let body = &mut prefab.entities[0];
+    // What the file states of build.Part; the spawn writes the component.
+    let part: PartSpec = match body.components.remove("build.Part") {
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("build.Part: {e}"))?,
+        None => PartSpec::default(),
+    };
+    if part.kind.as_deref().is_some_and(|k| k != name) {
+        return Err(format!(
+            "build.Part.kind is '{}' and the file is the kind '{name}': leave it out (the file's name is the kind)",
+            part.kind.unwrap_or_default()
+        ));
+    }
+    if part.sockets.len() > MAX_SOCKETS {
+        return Err(format!("build.Part.sockets: {} sockets, {MAX_SOCKETS} at most", part.sockets.len()));
+    }
+    for s in &part.sockets {
+        within("a socket's x", s[0])?;
+        within("a socket's y", s[1])?;
+    }
+    // A placeholder would be replaced by its kind in the next tick, for ever if that is this one.
+    if body.components.contains_key("build.Kit") {
+        return Err("its body has build.Kit: a kind is a part, not a placeholder for one".into());
+    }
+    // Every component is one the engine knows and takes: a spawn of a registered kind does not
+    // fail on its content.
+    for (c, v) in &body.components {
+        app.world.check_json(c, v.clone()).map_err(|e| e.to_string())?;
+    }
+    let typed = |c: &str| body.components.get(c).cloned();
+    let (Some(rb), Some(col)) = (typed("physics.RigidBody"), typed("physics.Collider")) else {
+        return Err("it has no body: its entity needs physics.RigidBody and physics.Collider".into());
+    };
+    let rb: RigidBody = serde_json::from_value(rb).map_err(|e| format!("physics.RigidBody: {e}"))?;
+    if rb.kind != BodyKind::Dynamic {
+        return Err("its body must be dynamic (physics.RigidBody.kind): a part is something hands carry".into());
+    }
+    let mut collider: Collider = serde_json::from_value(col).map_err(|e| format!("physics.Collider: {e}"))?;
+    if let Some(t) = typed("core.Transform2D") {
+        let t: Transform2D = serde_json::from_value(t).map_err(|e| format!("core.Transform2D: {e}"))?;
+        if t.pos != [0.0, 0.0] || t.rot != 0.0 {
+            return Err(format!(
+                "its body is at {:?} turned {} in the file: a kind's body sits at the prefab's origin (build.spawn's pos is the part's origin; move the collider and the mesh instead)",
+                t.pos, t.rot
+            ));
+        }
+    }
+    // Its collider, as a spawn hardens it: the file is there (critical content) and the shape
+    // can be built.
+    let mut collider_file = None;
+    if let Shape::Asset { path: file, solid } = &mut collider.shape {
+        *solid = true;
+        collider_file = Some(file.clone());
+        read.push(file.clone());
+        if let Some(mut assets) = app.world.runtime_mut::<Assets>() {
+            if assets.has_sync_io() && assets.is_mounted() {
+                let _ = assets.load_now(file);
+            }
+            let _ = assets.request(file, Priority::Critical);
+        }
+    }
+    let [lo, hi] = match collider_box(&app.world, &collider, &Transform2D::default()) {
+        Ok(b) => b,
+        Err(NoBox::Loading(_)) => return Ok(None),
+        Err(NoBox::Invalid(why)) => return Err(format!("its collider cannot be built: {why}")),
+    };
+    // How far the collider reaches from the origin: the far corner of its box.
+    let reach = [lo[0].abs().max(hi[0].abs()), lo[1].abs().max(hi[1].abs())];
+    let corner = (reach[0] * reach[0] + reach[1] * reach[1]).sqrt();
+    if too_far(corner) {
+        return Err(format!("its collider reaches {corner} m from its origin, and a kind reaches {MAX_KIND_REACH} m at most"));
+    }
+    // The room a new one needs, and how far that reaches: as stated, else the collider's own box.
+    let (shape, room_reach) = match (meta.bar, meta.boxed) {
+        (Some(_), Some(_)) => return Err("meta.kind states both bar and box: a kind's room is one of them".into()),
+        (Some([x0, x1, r]), None) => {
+            let (x0, x1, r) = (within("meta.kind.bar x0", x0)?, within("meta.kind.bar x1", x1)?, length("meta.kind.bar r", r)?);
+            if x0 > x1 {
+                return Err(format!("meta.kind.bar is [x0, x1, r] with x0 <= x1, got [{x0}, {x1}, {r}]"));
+            }
+            if (x1 - x0) / (0.9 * r) > MAX_BAR_CIRCLES {
+                return Err(format!("meta.kind.bar [{x0}, {x1}, {r}] is more than {MAX_BAR_CIRCLES} times longer than it is wide"));
+            }
+            (RoomShape::Bar { x0, x1, r }, x0.abs().max(x1.abs()) + r)
+        }
+        (None, Some([hx, hy])) => {
+            let half = [length("meta.kind.box hx", hx)?, length("meta.kind.box hy", hy)?];
+            (RoomShape::Box { center: [0.0, 0.0], half }, (half[0] * half[0] + half[1] * half[1]).sqrt())
+        }
+        (None, None) => match meta.radius {
+            Some(r) => (RoomShape::Circle { radius: length("meta.kind.radius", r)? }, r),
+            None => {
+                let center = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+                let half = [((hi[0] - lo[0]) * 0.5).max(MIN_ROOM_HALF), ((hi[1] - lo[1]) * 0.5).max(MIN_ROOM_HALF)];
+                (RoomShape::Box { center, half }, corner.max(MIN_ROOM_HALF))
+            }
+        },
+    };
+    if too_far(room_reach) {
+        return Err(format!("its room reaches {room_reach} m from its origin, and a kind reaches {MAX_KIND_REACH} m at most (meta.kind)"));
+    }
+    // The bounding radius: as stated, else how far the room reaches.
+    let radius = match meta.radius {
+        Some(r) => length("meta.kind.radius", r)?,
+        None => room_reach,
+    };
+    let kind = KindDef {
+        name: name.to_string(),
+        doc: prefab.doc.clone().unwrap_or_default(),
+        sockets: part.sockets,
+        radius,
+        rooms: vec![Room { layer: 0, shape }],
+        item: meta.item,
+        bodies: 1,
+        order: meta.order,
+        source: Source::Prefab { path: path.to_string(), package: package.to_string(), prefab: Arc::new(prefab) },
+    };
+    Ok(Some(Loaded { kind, collider: collider_file }))
+}
+
+/// One kind as `build.catalog` lists it.
+pub(crate) fn kind_json(k: &KindDef) -> Value {
+    let rope = k.chain().map(|(segments, pitch)| json!({"segments": segments, "pitch": pitch, "radius": ROPE_RADIUS}));
+    let mut v = json!({
+        "kind": k.name, "doc": k.doc, "tool": k.item, "sockets": k.sockets, "radius": k.radius,
+        "bar": k.bar(), "box": k.room_box().map(|(_, half)| half), "rope": rope,
+        "source": k.source_path(), "package": k.package(),
+    });
+    // A box that is not about the origin (a room derived from an off-centre collider).
+    if let Some((center, _)) = k.room_box().filter(|(c, _)| *c != [0.0, 0.0]) {
+        v["box_center"] = json!(center);
+    }
+    v
+}
+
+pub(crate) fn register(app: &mut App) {
+    app.world.insert_runtime(Registry::default());
+    // The kind files and what they name are critical content: requested here, every frame
+    // and before every API tick, so the loading gates cover them; the "build" gate itself holds
+    // ticks until the catalog is the one the mounted packages give.
+    app.add_prefetch("build", |app| {
+        refresh(app);
+        request_colliders(app);
+    });
+    app.add_loading_gate("build", |app| usize::from(stale(app)));
+}

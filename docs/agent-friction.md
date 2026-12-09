@@ -291,3 +291,16 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     either quarantine such a body or hold `physics.apply_impulse` to `MAX_SPEED` like
     `physics.set_velocity` (today it only refuses a result that is not finite, because tests
     and tools use impulses up to 1e30 N·s on purpose).
+73. **"Async IO" tests that swap the backend after the engine is built read almost nothing
+    asynchronously** (gv_assets / gv_engine tests): `Engine::new` mounts the packages and
+    preloads every scene, prefab, script and collider through the default synchronous backend
+    before the game closure runs, and `Assets::set_io_backend` keeps what is cached. Counted on
+    the workshop content: after the swap only `index.json`, the manifests and the meshes went
+    through the asynchronous backend, so a test written that way (the `AsyncFs` pattern of
+    crates/gv_engine/tests/loading.rs) passes with content that is already there. Found while
+    testing that the part catalog is complete before the first tick: the scene's placeholders
+    were never seen waiting. apps/gravivarg/tests/catalog.rs replaces the `Assets` by a new one
+    (`Assets::with_backend`, an empty cache, as `gv_engine::build_app` does for the browser)
+    and holds the kind files back. Proposal: a test helper in gv_engine that builds an engine
+    on a given backend from the first read on (or `EngineConfig` taking a backend), and the
+    loading tests moved onto it.

@@ -459,7 +459,12 @@ fn scene_list_and_start_scene() {
     let l = app.call("scene.list", json!({})).unwrap();
     assert_eq!(l["start_scene"], "core:/scenes/sandbox.scene.json");
     let prefabs: Vec<&str> = l["prefabs"].as_array().unwrap().iter().map(|p| p["path"].as_str().unwrap()).collect();
-    assert_eq!(prefabs[..2], ["/prefabs/marker.prefab.json", "/prefabs/pair.prefab.json"]);
+    // The workshop's kind files (prefabs/kinds/, docs/systems/workshop.md) are prefabs like any
+    // other and sort before these two.
+    let kinds = prefabs.iter().filter(|p| p.starts_with("/prefabs/kinds/")).count();
+    assert!(kinds >= 16 && prefabs[..kinds].iter().all(|p| p.starts_with("/prefabs/kinds/")), "{prefabs:?}");
+    assert!(prefabs.contains(&"/prefabs/kinds/gear_20.prefab.json"), "{prefabs:?}");
+    assert_eq!(prefabs[kinds..kinds + 2], ["/prefabs/marker.prefab.json", "/prefabs/pair.prefab.json"]);
     // gv_cook writes one prefab per cooked part (they parse as prefabs; spawning them needs the
     // physics and render plugins).
     for part in ["crank_arm", "perforated_beam_11", "spur_gear_z12", "spur_gear_z32"] {

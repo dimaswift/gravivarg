@@ -240,6 +240,8 @@ pub struct Assets {
     stats: AssetStats,
     last_hot_check: f64,
     engine: Version,
+    /// Completed mounts so far ([`Assets::mount_generation`]).
+    mount_generation: u64,
 }
 
 fn now() -> f64 {
@@ -276,6 +278,7 @@ impl Assets {
             stats: AssetStats::default(),
             last_hot_check: now(),
             engine: Version::parse(gv_core::ENGINE_VERSION).unwrap_or(Version::new(0, 0, 0)),
+            mount_generation: 0,
         };
         a.remount();
         a
@@ -329,6 +332,13 @@ impl Assets {
     }
     pub fn vfs(&self) -> &Vfs {
         &self.vfs
+    }
+    /// How many mounts have completed: it changes whenever the mounted packages or their file
+    /// lists may have (start, `remount`, a package enabled or disabled, a bundle imported or
+    /// removed), and never in between. What is derived from the set of package files (a game's
+    /// catalog read from a folder of every package) compares it to know when to read again.
+    pub fn mount_generation(&self) -> u64 {
+        self.mount_generation
     }
     /// `(id, version)` of loaded packages, load order (save headers).
     pub fn package_versions(&self) -> Vec<(String, String)> {
@@ -489,6 +499,7 @@ impl Assets {
     }
 
     fn after_mount(&mut self) {
+        self.mount_generation += 1;
         let loaded = self.vfs.mounts.len();
         log::info!(target: "assets", "mounted {loaded} package(s) via {}: {}", self.io.name(),
             self.vfs.mounts.iter().map(|m| format!("{}@{}", m.id, m.version())).collect::<Vec<_>>().join(", "));

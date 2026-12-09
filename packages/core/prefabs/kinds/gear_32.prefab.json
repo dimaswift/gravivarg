@@ -1,0 +1,16 @@
+{
+  "doc": "Spur gear, 32 teeth, module 2 mm (pitch radius 32 mm); socket: bore",
+  "meta": {
+    "kind": {"order": 30, "radius": 0.0345},
+    "note": "POM (1410 kg/m3), not the design's steel: mass and inertia are the cooked part's x 1410/7850."
+  },
+  "entities": [
+    {
+      "prefab": "core:/prefabs/parts/spur_gear_z32.prefab.json",
+      "components": {
+        "build.Part": {"sockets": [[0.0, 0.0]]},
+        "physics.MassProps": {"mass": 0.026457401, "inertia": 1.3768017e-05}
+      }
+    }
+  ]
+}

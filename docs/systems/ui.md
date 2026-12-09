@@ -57,7 +57,9 @@ expression functions. Mistakes are reported when the panel is defined, with thei
 - `data`: name → `{call, params, every}`. The method must read (no `mutates`, not deferred, not
   `ui.*`). `params` may use `state` and `ui`; the source is read again when they evaluate
   differently. `every`: frames between reads (default 1); 0 = once, and again after any UI
-  action (lists that change only when the user acts).
+  action (lists that change only when the user acts). A read-once source whose read failed is
+  asked again every 30 frames until it answers: a panel that comes up while the content its
+  source reads is still loading (`build.catalog` before the part kinds are in) fills in.
 - `state`: defaults merged into the UI state when the panel is defined (existing values win).
   The state is shared by all panels (`state.dialog.kind` set in one is read in another).
 - `order`: panels draw in ascending order; later ones are in front.
@@ -181,7 +183,8 @@ also `control_only` (agents and tests, not scripts: they stand in for the user).
 ## Tests
 
 - `cargo test -p gv_ui` (and `cargo wtest -p gv_ui`): documents, expressions, views, actions,
-  themes, the ImGui backend (draw data, input, capture).
+  themes, the ImGui backend (draw data, input, capture); a read-once data source that failed
+  is asked again until it answers, and not after.
 - `cargo test -p gv_gfx`: the `ui.png` golden image (panels drawn over a scene).
 - `cargo test -p gv_engine`: input routing (`ui_input`), `ui.load` reading edited and new files.
 - `cargo test -p gravivarg --test editor`: the shipped panels load without problems, their ids

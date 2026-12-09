@@ -1,0 +1,11 @@
+{
+  "doc": "Tool item. Use it above a body (or the bare board): leaves a pin there; parts snapped onto the pin's layer lock on it",
+  "meta": {"kind": {"order": 150, "item": true, "radius": 0.004}},
+  "components": {
+    "build.Part": {"sockets": []},
+    "physics.Collider": {"shape": {"circle": {"radius": 0.004}}, "friction": 0.5, "layer": 1, "mask": 4294967295},
+    "physics.MassProps": {"mass": 0.004, "center": [0.0, 0.0]},
+    "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+    "render.Visual": {"mesh": "builtin:/prim/cylinder?r=0.004&h=0.007&seg=32&bevel=0.0004", "material": "pm/brass"}
+  }
+}

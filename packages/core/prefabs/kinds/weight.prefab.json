@@ -1,0 +1,19 @@
+{
+  "doc": "Steel weight, 20 x 16 mm, 40 g: a counterweight or a load; no sockets",
+  "meta": {"kind": {"order": 120, "radius": 0.013, "box": [0.01, 0.008]}},
+  "components": {
+    "build.Part": {"sockets": []},
+    "physics.Collider": {
+      "shape": {"cuboid": {"half_extents": [0.01, 0.008]}},
+      "friction": 0.6,
+      "layer": 1,
+      "mask": 4294967295
+    },
+    "physics.MassProps": {"mass": 0.04, "center": [0.0, 0.0]},
+    "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+    "render.Visual": {
+      "mesh": "builtin:/prim/box?w=0.02&h=0.016&d=0.007&bevel=0.0008",
+      "material": "pm/steel_painted?tint=#3c4046"
+    }
+  }
+}

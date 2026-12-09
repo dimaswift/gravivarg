@@ -375,7 +375,7 @@ fn snap(app: &mut App, e: Entity, h: &mut Hand, delta: i32) {
 }
 
 fn use_tool(app: &mut App, e: Entity, h: &mut Hand) {
-    let held_tool = h.grip.filter(|g| app.world.get::<build::Part>(g.target).is_some_and(|p| build::kind(&p.kind).is_some_and(|k| k.tool)));
+    let held_tool = h.grip.filter(|g| build::is_tool(&app.world, g.target));
     match held_tool {
         Some(g) => match build::use_item(app, g.target) {
             Ok(u) => {
@@ -397,18 +397,21 @@ fn use_tool(app: &mut App, e: Entity, h: &mut Hand) {
 /// it, whichever is free first): close enough to grab.
 fn spawn_at_hand(app: &mut App, e: Entity, h: &mut Hand, kind: &str) {
     let at = pos_of(&app.world, e);
-    let Some(k) = build::kind(kind) else {
+    let k = match build::catalog(app, "spawn") {
+        Ok(cat) => cat.get(kind).cloned(),
+        Err(_) => {
+            h.note = "spawn: the part catalog is still loading".into();
+            return;
+        }
+    };
+    let Some(k) = k else {
         h.note = format!("spawn: unknown kind '{kind}'");
         return;
     };
     let spots: Vec<[f32; 2]> = if h.solid {
         let gap = HAND_RADIUS + 0.002;
         // Extent of the part from its origin: left, right, and up / down.
-        let (left, right, half) = match k.bar {
-            Some((x0, x1, r)) => (r - x0, x1 + r, r),
-            None if k.name == "rope" => (0.05, 0.05, 0.002),
-            None => (k.radius, k.radius, k.radius),
-        };
+        let (left, right, half) = k.reach();
         vec![[at[0], at[1] - half - gap], [at[0], at[1] + half + gap], [at[0] + left + gap, at[1]], [at[0] - right - gap, at[1]]]
     } else {
         vec![at]
@@ -894,9 +897,7 @@ fn register_api(app: &mut App) {
         "hand.spawn",
         input("Spawn a catalog part or tool item at the hand, on its layer").example(json!({"kind": "gear_20"})),
         |app, p: SpawnParams| {
-            if build::kind(&p.kind).is_none() {
-                return Err(build::unknown_kind("hand.spawn", &p.kind));
-            }
+            build::kind(app, "hand.spawn", &p.kind)?;
             send_action(app, p.player, "spawn", 0.0, &p.kind)
         },
     );

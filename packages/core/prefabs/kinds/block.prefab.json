@@ -1,0 +1,16 @@
+{
+  "doc": "Wooden block, 24 x 24 mm, 6 g: a load, a spacer, a cab; no sockets (an axle or a fixing goes where you point)",
+  "meta": {"kind": {"order": 110, "radius": 0.017, "box": [0.012, 0.012]}},
+  "components": {
+    "build.Part": {"sockets": []},
+    "physics.Collider": {
+      "shape": {"cuboid": {"half_extents": [0.012, 0.012]}},
+      "friction": 0.7,
+      "layer": 1,
+      "mask": 4294967295
+    },
+    "physics.MassProps": {"mass": 0.006, "center": [0.0, 0.0]},
+    "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+    "render.Visual": {"mesh": "builtin:/prim/box?w=0.024&h=0.024&d=0.007&bevel=0.0008", "material": "pm/wood"}
+  }
+}

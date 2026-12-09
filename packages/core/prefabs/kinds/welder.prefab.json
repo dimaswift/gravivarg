@@ -1,0 +1,19 @@
+{
+  "doc": "Tool item (not used up). Use it between two bodies on its own layer: welds them together",
+  "meta": {"kind": {"order": 170, "item": true, "radius": 0.0057, "box": [0.004, 0.004]}},
+  "components": {
+    "build.Part": {"sockets": []},
+    "physics.Collider": {
+      "shape": {"cuboid": {"half_extents": [0.004, 0.004]}},
+      "friction": 0.5,
+      "layer": 1,
+      "mask": 4294967295
+    },
+    "physics.MassProps": {"mass": 0.02, "center": [0.0, 0.0]},
+    "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+    "render.Visual": {
+      "mesh": "builtin:/prim/box?w=0.008&h=0.008&d=0.006&bevel=0.0008",
+      "material": "pm/steel_painted?tint=#c8382c"
+    }
+  }
+}

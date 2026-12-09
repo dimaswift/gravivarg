@@ -178,10 +178,10 @@ is inside anything, and the hash (`e3a9a6bea9c296c3`) is the same natively and i
 
 | Name | On | Fields |
 |---|---|---|
-| `build.Part` | a carried thing (gear, rod, wheel, rope segment, tool item) | `kind` (catalog), `sockets`: part-local points that lock onto a pin |
+| `build.Part` | a carried thing (gear, rod, wheel, rope segment, tool item) | `kind` (catalog; written by the spawn from the kind's name), `sockets`: part-local points that lock onto a pin |
 | `build.Anchor` | a pin entity | `host` (body it is fixed to; none = the world, the pin is then a fixed body), `local` (pin position in the host's frame), `layer` (the layer it sticks into: host layer + 1), `motor` `{on, speed, max_torque}`, `lock` `{part, joint, socket}` |
 | `build.Fastener` | a `physics.Joint` entity | `kind`: `screw` (adjacent layers), `weld` (one layer), `link` (rope segments) |
-| `build.Kit` | a scene placeholder | `kind`, `layer`: replaced by the catalog part at its `core.Transform2D` on the first tick |
+| `build.Kit` | a scene placeholder | `kind`, `layer`: replaced by the catalog part at its `core.Transform2D` on the first tick (in stasis: in the first frame after loading). Never before the catalog is complete |
 | `build.Cable` | a rope's `physics.Joint` entity (`build.rope`) | `ties` `[{body, local, board}]` (where it starts, the points it runs over, where it ends; `board`: a point of the board made for it), `length` (rope out, m), `drum` `{radius, angle}` (its start winds on a drum), `segments` (the entities that draw it) |
 | `hand.Hand` | a player's hand | `player`, `layer`, `solid`, `blocked`, `angle`, `grip` `{target, joint, pin, mass, inertia}`, `note` |
 | `hand.Scroll` | a wheel gesture in progress on a hand (only while it lasts) | `tick` of its last movement |
@@ -207,10 +207,131 @@ is inside anything, and the hash (`e3a9a6bea9c296c3`) is the same natively and i
 Gears, rods and the crank are the cooked SolidCraft parts (`core:/prefabs/parts/*`); a test checks
 the catalog's sockets against the cooked `*.part.json`, and another that the room `build.spawn`
 keeps clear covers every kind's collider. The cooked parts are steel; the workshop makes its gears
-plastic and its rods steel (`material_scale`: the mass and inertia times `GEAR_DENSITY` 1410 or
-`ROD_DENSITY` 7850 over the cooked density). A 147 g steel gear on a 3.3 g aluminium rod (45 to 1)
-was more than the solver could hold apart: dropped on a rod, a gear_32 pushed it through the bench
-(Stability).
+plastic and its rods steel: the kind files of the gears and rods state the mass and inertia (the
+cooked part's times 1410 / 7850 for POM gears, times 7850 / 2700 for steel rods cooked as
+aluminium). A 147 g steel gear on a 3.3 g aluminium rod (45 to 1) was more than the solver could
+hold apart: dropped on a rod, a gear_32 pushed it through the bench (Stability).
+
+## The catalog is data
+
+A part kind is a **prefab file**. Every `<package>:/prefabs/kinds/<name>.prefab.json` of a
+mounted package is a kind called `<name>`; the sixteen kinds above that are one body are the
+files in `packages/core/prefabs/kinds/`. Adding a kind is adding a file: no Rust, no rebuild.
+
+```json
+// packages/core/prefabs/kinds/gear_20.prefab.json: a kind made of a cooked part
+{"doc": "Spur gear, 20 teeth, module 2 mm (pitch radius 20 mm); socket: bore",
+ "meta": {"kind": {"order": 20, "radius": 0.0225}},
+ "entities": [{"prefab": "core:/prefabs/parts/spur_gear.prefab.json",
+   "components": {"build.Part": {"sockets": [[0.0, 0.0]]},
+                  "physics.MassProps": {"mass": 0.0099476045, "inertia": 2.0942884e-06}}}]}
+
+// packages/core/prefabs/kinds/block.prefab.json: a kind that is all in its file
+// (shortened here: the file also writes out the collider bits and the damping)
+{"doc": "Wooden block, 24 x 24 mm, 6 g: a load, a spacer, a cab; no sockets (...)",
+ "meta": {"kind": {"order": 110, "radius": 0.017, "box": [0.012, 0.012]}},
+ "components": {
+   "build.Part": {"sockets": []},
+   "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.012, 0.012]}}, "friction": 0.7},
+   "physics.MassProps": {"mass": 0.006, "center": [0.0, 0.0]},
+   "physics.RigidBody": {"kind": "dynamic"},
+   "render.Visual": {"mesh": "builtin:/prim/box?w=0.024&h=0.024&d=0.007&bevel=0.0008", "material": "pm/wood"}}}
+```
+
+- **The file's name is the kind's name**: lower-case letters, digits and underscores, at most
+  64, directly in `prefabs/kinds/`. `build.Part.kind` is written by the spawn from it (a file
+  that states another kind there is refused).
+- **`doc`** of the prefab is the kind's doc (the parts panel's tooltip, `build.catalog`).
+- **The body**: a kind is ONE entity, with a dynamic `physics.RigidBody` and a
+  `physics.Collider`, at the prefab's origin (no `core.Transform2D`, or the identity:
+  `build.spawn`'s `pos` is the part's origin; an off-centre shape uses the collider's `offset`).
+  It may nest another prefab and patch it, as the cooked kinds do. Every component is checked
+  when the catalog is built, so a spawn of a kind that is in the catalog does not fail on its
+  content. A file with several entities is skipped with a warning: machine kinds (several
+  bodies and their joints) arrive with the machine plugin (ADR 0009); the catalog already
+  keeps the room per body, each on a layer relative to the spawn's.
+- **`build.Part.sockets`** on the body are the kind's sockets (part-local points, at most 64).
+- **`meta.kind`** (all optional; an unknown field is an error) is what the workshop needs to
+  know beside the body:
+
+  | Field | |
+  |---|---|
+  | `order` | place in the toolbox (`build.catalog`, the parts panel); kinds without one come last, by name. Core's are 10, 20, ... 170 (the rope, made in code, is 130), so a mod can put its kinds between them |
+  | `item` | `true`: a tool item (`tool` in `build.catalog`). What using one does is code, by name: `screw`, `anchor`, `motor`, `welder` |
+  | `radius` | bounding radius about the origin, m: the room a new one needs is this circle, unless `bar` or `box` |
+  | `bar` | `[x0, x1, r]`: the room is a bar of half-width `r` along local X from `x0 - r` to `x1 + r` (a rod) |
+  | `box` | `[hx, hy]`: the room is this box about the origin, and the part may rest on what it touches (0.2 mm) |
+
+  Lengths are metres, greater than 0 and at most 1 (`MAX_KIND_REACH`: the collider, the sockets
+  and the room of a kind all lie within 1 m of its origin).
+- **A kind that states no room gets one from its collider**: `gv_physics::collider_box` of its
+  own collider at the origin (holes filled, as a spawn hardens it), i.e. `box` with the
+  collider's half extents, turned with the part; when the collider is off-centre so is the box
+  (`box_center` in `build.catalog`). Its `radius` is then the distance of the box's far corners
+  from the origin. A file that states neither `meta` nor `build.Part` is a complete kind.
+- **A later package replaces a kind of the same name** (load order: a mod after what it
+  depends on). When the later file cannot be used, it is skipped and the kind below it stays.
+  Kinds made in code (`rope`) cannot be replaced by a file. Imported bundles (bundles.md) add
+  no kinds: like UI panels, the toolbox is not theirs to change.
+- **A file that is not a kind is skipped**, with one warning (target `build`) that names the
+  file and says why: not JSON, no body, several entities, a nested prefab or collider file that
+  does not exist, a component the engine does not take (or `build.Kit`: a kind is not a
+  placeholder), numbers that are not finite or out of range, a name that is not a kind name.
+  It never panics, never holds up loading and never takes another kind with it.
+  `build.catalog` lists them in `skipped` (`{file, reason}`), and `build.spawn` of such a name
+  says `unknown kind` with `data.skipped`.
+
+**How to add a kind.** Write `prefabs/kinds/<name>.prefab.json` into a package (core, or a mod
+with `[dependencies] core`), start the game (or `assets.reload {}` in a running one: a new file
+needs a rescan; an edited one is picked up by hot reload or `assets.reload {path}`), and read
+`build.catalog`: the kind is there with its `source`, or its file is in `skipped` with the
+reason. `scene.prefab_info {prefab: <source>}` shows the file. `build.spawn {kind}`, the parts
+panel, `hand.spawn`, `editor.spawn`, `build.Kit` placeholders in scenes and
+`editor.duplicate` all take it from the catalog.
+
+**What stays in code** (apps/gravivarg/src/build.rs, catalog.rs):
+
+- What the workshop makes of every part, whatever its file says (`build::spawn`): it puts the
+  body on the spawn's depth layer (`physics.DepthLayer`), draws it there (`render.Visual.z`),
+  writes `build.Part` (`kind` from the kind's name, `sockets` from the file), and hardens it:
+  soft CCD (`SOFT_CCD`) and an asset collider without holes (`solid`).
+- The checks of a spawn: bounds, layer range, the part limit, the room.
+- The rope: twelve bodies and their links are built by `spawn_rope`, registered as the built-in
+  kind `rope` (`source: "builtin"`).
+- Behaviour that goes by a kind's name: tool items (`use_item`: `screw`, `anchor`, `motor`,
+  `welder`), gear meshing (`gear_12`, `gear_20`, `gear_32` and their pitch radii), the drum
+  (`drum` winds ropes at `DRUM_RADIUS`), the local player's spawn keys (`SPAWN_KEYS`). A mod
+  that replaces one of these kinds keeps that behaviour; a new kind is a plain part (or, with
+  `item`, something a hand carries as a tool without a use of its own).
+
+**The registry** (`catalog::Catalog`, reached with `build::catalog(app, method)`; Rust) holds
+the kinds in toolbox order with a name index: name, doc, source (the resolved prefab or
+built-in), package, sockets, the room per body, the item flag and the number of bodies. It is a
+runtime resource like `gv_assets::Assets`: derived from the mounted packages, **not simulation
+state and not in the state hash** (a snapshot or a save does not carry it; what they carry is
+the parts, with their `build.Part.kind`).
+
+- It is built when the packages are mounted and every kind file, with the prefabs and collider
+  files it names, is loaded; and again when the packages are mounted again
+  (`Assets::mount_generation`: a package enabled or disabled, `assets.reload {}`) or one of the
+  files it was read from is read again (hot reload, `assets.reload {path}`): the kind files,
+  the prefabs they nest and their collider files, those of skipped files too, so a kind whose
+  nested prefab or collider file was broken appears when that file is mended. (A broken edit
+  of a collider file keeps the version before it, assets.md "Hot reload", so the kind stays
+  what it was; a broken edit of a prefab file takes the kind away until it is mended.) In
+  between it does not change; inside a tick it never does.
+- **Loading.** The kind files and what they reference are requested as critical content, and
+  the `build` loading gate is closed while the catalog is not the one the mounted packages
+  give. So no tick runs, and no `build.Kit` placeholder is expanded, before the catalog is
+  complete: with synchronous IO it is built in the first frame, or by the first call that
+  needs it; with asynchronous IO (the browser) the first tick waits for it like for any other
+  content (`engine.wait_ready`).
+  Until then `build.catalog`, `build.spawn`, `editor.spawn`, `editor.duplicate` and
+  `hand.spawn` answer BAD_STATE "the part catalog is still loading" with the hint to call
+  `engine.wait_ready`. The parts panel asks again by itself (ui.md, "Panel documents": a
+  read-once data source whose read failed is asked again).
+- The catalog is the same natively and in wasm: the same kinds in the same order with the same
+  numbers (the derived rooms are plain f32 arithmetic on the collider's box).
 
 ## Stability: nothing gets stuck in anything
 
@@ -473,8 +594,8 @@ has nothing left to sync and leaves the state hash as it was.
 
 | Method | Params | |
 |---|---|---|
-| `build.catalog` | | kinds with `sockets` and the room they need (`radius`, `bar`, `box`: the half size of a block or weight, whose room check is that box, `rope`); `max_parts`, `max_connectors`, `max_forced_overlap`, `bounds` |
-| `build.spawn` | `kind`, `pos`, `layer` 0, `rot` 0, `name?`, `force` false | refuses when something is in the way (`blocked_by`, and the hint says the room the kind needs; with `force` only when more than 8 bodies are), outside the workshop, or when it is full. A block or weight may touch what it rests on (0.2 mm) |
+| `build.catalog` | | kinds in toolbox order with `doc`, `tool`, `sockets`, the room they need (`radius`, `bar`, `box`: the half size of a block or weight, whose room check is that box, with `box_center` when it is not about the origin, `rope`) and where each comes from (`source`: its kind file, or `builtin`; `package`); `max_parts`, `max_connectors`, `max_forced_overlap`, `bounds`; `skipped` `[{file, reason}]` when kind files were skipped. BAD_STATE while the catalog is loading |
+| `build.spawn` | `kind`, `pos`, `layer` 0, `rot` 0, `name?`, `force` false | refuses when something is in the way (`blocked_by`, and the hint says the room the kind needs; with `force` only when more than 8 bodies are), outside the workshop, when it is full, or while the catalog is loading. A block or weight may touch what it rests on (0.2 mm) |
 | `build.use` | `item` | apply a tool item where it is → `{made, entity, bodies, consumed}`; refused when the workshop is full of connectors or the two bodies are already screwed together there |
 | `build.snap` | `entity`, `delta: ±1` | move a body and its group one layer (seats and locks) → `{moved, locked, released, nudged}` (`nudged`: pins that moved to let gears mesh); not a hand (`hand.hop`) |
 | `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?` | sets what is given and returns the pin; with no field it only reads (`build.state` lists motors too). A parked motor (on, speed 0) locks its part; one that stays parked keeps the angle it holds |
@@ -492,6 +613,10 @@ has nothing left to sync and leaves the state hash as it was.
 | 495 | `build.top_speed` | no part goes faster than `MAX_PART_SPEED` (8 m/s) into the physics step |
 | 500–510 | physics | |
 | 520 | `build.follow` | pins and fastener marks follow their bodies; ropes are drawn along their ties; visuals at their layer's depth |
+
+Between ticks: the `build` prefetcher brings the part catalog up to date with the mounted
+packages and keeps the kinds' collider files requested; the `build` loading gate is closed
+while the catalog is stale (The catalog is data).
 
 ## Determinism
 
@@ -574,6 +699,33 @@ has nothing left to sync and leaves the state hash as it was.
   the next body made by a forced spawn or by `entity.spawn` on a reused entity index); the room
   `build.spawn` keeps clear covers every kind's collider (the welder's square); a part is in the
   physics state when `build.spawn` returns.
+- `apps/gravivarg/tests/kinds.rs` (native and wasm): the catalog against what it made before
+  it was data. `tests/data/kinds_v0.json` was recorded from the Rust catalog (`CATALOG` and its
+  builders, before they were removed) by the ignored test `record_kinds_v0`: for each of the 17
+  kinds every component of every entity of three spawns (a turned one, a named one, one at a
+  pose of negative zeros) with the state hash after each, the hash 3 ticks later, hash and pose
+  after a 90-tick fall onto a floor; the `build.catalog` reply; and `build::spawn_blockers` of
+  every kind on a 49 × 17 grid over the workshop's start scene at three rotations on two
+  layers, with that scene's state hash (its `build.Kit` placeholders expanded). The tests make
+  all of it again and compare as JSON text (which tells -0.0 from 0.0): `build.catalog` must
+  be the recorded reply plus `source` and `package`.
+- `apps/gravivarg/tests/catalog.rs` (native and wasm), with packages written into a temporary
+  folder: a kind file with no `meta` and no `build.Part` is in `build.catalog` (last, with the
+  box of its off-centre collider, the numbers as literals), spawns as a part on its layer,
+  hardened, is refused where its box reaches into a block and accepted where a box about its
+  origin would not be, turned with the part, is spawned, picked up, carried and dropped by a
+  hand; a later package replaces a kind (room and collider of the new one), a broken file of
+  its leaves the kind below alone, enabling and disabling packages rebuilds the catalog; 31
+  files that are not kinds are each skipped with one warning that says why, the other kinds
+  are all there, the workshop loads to its usual state hash and runs; a kind follows its file,
+  the prefab it nests and its collider file when they are read again, a broken one takes the
+  kind away and a mended one brings it back, also when it was broken from the start (a broken
+  edit of a collider file keeps the kind as it was); with asynchronous IO that keeps the kind
+  files back (an asset cache that starts empty, as in the browser) nothing ticks, the
+  placeholders of the scene wait and `build.catalog` / `build.spawn` / `editor.spawn` /
+  `hand.spawn` say "still loading" with the `engine.wait_ready` hint, then the catalog and the
+  world are those of synchronous IO (the start scene's recorded hash; the same hash after a run
+  of 45 ticks with `--ticks`); without packages the catalog is the rope.
 - `apps/gravivarg/tests/connect.rs` (native and wasm): the scale (a marble falls 10 cm in
   √10 times the ticks at scale 10, measured against scale 1); an axle through a wheel on a rod
   turns it, a motor drives it; an axle through a rod's hole and on the board when nothing is
@@ -682,6 +834,18 @@ has nothing left to sync and leaves the state hash as it was.
   has no entity in the workshop, but it must move to `input.Players` before the showcase is
   played over a network.
 - A part cannot span two layers (one collider per body); build it from two bodies and a screw.
+- **A kind is one body** (the rope, made in code, is the exception). A kind file with several
+  entities is skipped; machine kinds come with the machine plugin (ADR 0009).
+- **What a kind does is still code, by name**: a new kind file gives a new part (or a tool item
+  a hand can carry), not a new tool, a new gear tooth count that meshes, or a new drum (The
+  catalog is data, "What stays in code").
+- **A new kind file in a running game needs `assets.reload {}`** (a rescan of the packages);
+  edits of a file that is already a kind are picked up by hot reload or `assets.reload {path}`.
+  The parts panel reads the catalog once and after its own actions, so it shows a changed
+  catalog after the next click in it.
+- **Parts outlive their kind.** A part whose kind left the catalog (a mod disabled) stays a
+  part with its `build.Part.kind`; it is no tool item any more, and `editor.duplicate` of it
+  says `unknown kind`.
 - Seating applies to a single part sent alone whose free sockets are over one pin (the nearest
   socket is seated). A part over two pins is not seated: it locks on both when the second pin
   is within 2 mm of its hole (the pin gives), and the locks pull it onto them over the next
