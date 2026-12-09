@@ -504,6 +504,7 @@ dependencies = [
  "gv_audio",
  "gv_core",
  "gv_engine",
+ "gv_gfx",
  "gv_persist",
  "gv_physics",
  "gv_platform",

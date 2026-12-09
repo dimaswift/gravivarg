@@ -477,3 +477,50 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     it, the hold is heard a frame late). Nothing checks either. Proposal: a named constant for
     the order (`gv_audio::HOLD_BEFORE`), and a warning, once, for a key that is held in one
     frame and not in the next more than a few times in a row.
+100. **A drive on a part's speed finds no component** (effect / physics): the kinds of the
+    catalog have no `physics.Velocity` component (physics writes velocities back only where
+    one is), so `effect.Stream {drive: {component: "physics.Velocity", pointer: "/angvel"}}`
+    on a gear reads nothing until the component is set on the part
+    (`entity.set {components: {"physics.Velocity": {...}}}`). The stream says so
+    (`effect.streams`: `drive.fault: "the entity has no physics.Velocity"`, one warning),
+    which is how it was found. Proposal: the motor of stage 6 writes its speed into a
+    component of its own (`power.Motor.speed`), which is what a hum should follow anyway.
+101. **A paused engine takes 64 `effect.emit` calls between two frames** (effect, stage 2's
+    rule): a test that emitted 600 bursts in a row found 64 particle records and nothing
+    that said why, because `effect.emit` answers `{emitted: true}` whatever happens (a
+    script must not branch on runtime data); only `effect.stats.total.dropped` shows it.
+    What works: a frame after every 64 emits. Proposal: say it in the description of
+    `effect.emit` in `rpc.discover` ("at most 64 wait for a frame").
+102. **Additive sprites over a light background burn out or vanish** (gv_gfx, listed under
+    render.md's limits): light is added to finished, tone-mapped colour, so the glint of a
+    shattering marble was a flat white disc of 3 cm on the workshop's backboard and its
+    thin additive shards could not be seen at all. The content was retuned around it (half
+    the shards are alpha-blended, the glint is faint). Proposal: blend sprites into the
+    linear picture before the tone map.
+103. **An engine in a test has no `user` package** (gv_assets): `scene.save {path:
+    "user:/x.scene.json"}` fails with "package 'user' is not loaded", so a test that wants
+    a scene file with a stream in it writes the JSON into a package of its own by hand.
+    Proposal: a `--user=<dir>` argument the test harnesses pass, or `scene.save {to:
+    "value"}` that returns the document.
+104. **`Engine::frame(1.0 / 60.0)` is not a frame of one tick** (gv_engine): the world's
+    tick is an f32 (1/60 as f32 is a hair longer than 1/60 as f64), so a frame of 1/60 s in
+    f64 is a hair short of a tick: the first one of a running simulation runs no tick.
+    Tests that need "one tick a frame" (loops are held by the frames of a running
+    simulation) pass `(1.0f32 / 60.0) as f64` and assert that the tick moved by one.
+    Proposal: `Engine::frame_ticks(n)`, or export the constant.
+105. **Looking at an effect takes a program of its own**: a paused headless engine, an
+    emit, steps to the age wanted, a camera moved to the place, the panels hidden (items
+    60 and 92), a screenshot; times three ages, two strengths and two zooms for each of
+    thirteen effects. The ignored test `look_at_every_effect` (tests/effect_look.rs,
+    `GV_LOOK=arc GV_LOOK_DIR=<folder>`) makes those sheets. Proposal: `effect.preview
+    {name, strength, ages, zoom}` as a control-only method that returns the sheet, so
+    tuning content does not need a test binary.
+106. **The golden picture of the effects has the workshop's panels in it** (items 60 and
+    92): tests/golden/effects_seen.png is rendered from the real path, panels included, so
+    a change of a panel's layout changes this golden too. Left: hiding the panels from the
+    test would be a workaround for the missing switch.
+107. **The effect systems are measured at opt-level 0** (item 86 again): 4 096 particles
+    take 1.3 ms a frame in the test profile; what they take in the game as shipped was not
+    measured, because that is another build profile and the disk was short. Proposal as in
+    86: `opt-level = 1` for the game crate in the dev and test profiles, so the numbers of
+    tests/perf.rs are near what a player gets.

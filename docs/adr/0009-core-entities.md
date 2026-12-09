@@ -216,6 +216,57 @@ than the text above, it stands):
   to report the speed a pair closed at);
   and a hit closing at under 0.143 m/s can go unreported by physics (1 of 100 at 0.13 m/s).
 
+**As built in stage 3** (sight, streams, loops; docs/systems/effect.md is the reference, and
+where it is more specific than the text above, it stands):
+
+- **Particles are records, not particles.** A tick keeps one record for a burst whose recipe
+  has particles (recipe, place, layer, direction, strength, tick, a seed from the tick and
+  the burst's place in it); the Frame system `effect.particles` (-10, before
+  `render.extract`) draws every particle from its record and its age in closed form (the
+  solution of dv/dt = g - k v in f64 with `libm`) and feeds gv_render's sprites. The clock
+  is the picture's (the tick and the alpha the parts are drawn at; 1 while paused), so
+  paused is frozen and the same tick gives the same picture in two engines. Without a
+  renderer nothing is computed per particle and the counts are the same in every mode.
+- A recipe got `from` (the strength a burst needs for it) and `surface: none | slide` (the
+  particles of a hit start on the open side of the plane through the burst's place across
+  its direction and slide along it when gravity brings them back; all in closed form).
+  `stretch` is a time in hundredths of a second for every shape (a dot becomes a chip that
+  flies end on), and a particle's alpha falls to nothing over the last fifth of its life
+  whatever its colours say.
+- **Both bursts of a hit have one direction**: along the normal, out of the heavier body
+  (stage 2 gave each its own way; nothing read it then), so the glints of a marble and the
+  dust of the bench both fly up.
+- **Bounds chosen**: 512 live records of the bursts of streams and 512 of all other bursts,
+  the oldest giving way in each half (not "about 512, the weakest first": with one pool
+  ranked by strength twenty arcs took every record and a hit made no spark; a test showed
+  it); 4 096 particles drawn in a frame, every record thinned by the same factor when more
+  are alive (not the oldest dropped: a flood then loses whole bursts).
+- **`effect.Stream`** is `{effect, on, strength, pitch, rate, offset, dir, drive?}` with
+  `drive: {component, pointer, scale, pitch: [at 0, at 1], volume: [at 0, at 1]}`. The
+  PostTick system `effect.streams` (920: after the scripts and `body.remove`) emits
+  floor((t + 1) r dt + phase) - floor(t r dt + phase) bursts in tick t, the phase from the
+  entity; it has no accumulator and never writes the component. An emission makes
+  particles only and is counted, not listed; in the tick's cap of 64 the emissions give
+  way before anything else, so a hit is never dropped for a stream.
+- **Loops are keyed by the entity** (not by entity, effect and sound: gv_audio cross-fades a
+  key whose sound changes) and held by the Frame system `effect.loops` (-940) from state in
+  every frame; nothing is reconciled or stopped by this plugin. They are not held while the
+  simulation is paused. `EffectDef.loop` is `{ref, volume, pitch, bus, fade_in, fade_out}`.
+- **A level budget for loops** was added (0.75 for the sum of volume × gain of the 16
+  loudest; over it all are held quieter by one factor): loops of one sound that start in
+  one frame are in phase, and twenty arcs flattened the limiter without it.
+- **"Seen to turn on"** is a memory of the pool (the streams that were on in the last
+  tick), primed with the streams that are on when a world is restored or replaces another:
+  those play no start sound. The start is a burst of its own (source `stream_start`).
+- **The drive is read in frames only**, for the 32 loudest loops in earshot (before their
+  drives), at 0.64 µs each in the test profile; a drive that reads no number is level 0,
+  counted, with one warning per (component, pointer).
+- **No method switches a stream** (`entity.set` / `entity.patch` do); `effect.streams`
+  (host) lists them with what their loops do and would do.
+- **No golden hash changed**: the new component type is in no registry recording and on no
+  shipped part or scene. New goldens: tests/golden/effects_seen.png and the pinned counts
+  and render hash of tests/effect_seen.rs and tests/effect_loops.rs.
+
 ## 5. Machine (`machine` plugin)
 
 A **machine** is the set of bodies bound together by joints: the unit a player moves, turns,
@@ -373,7 +424,10 @@ None of them is a line of Rust of its own.
    the plugin). It added state (the materials' effect names, `body.Body.impact_threshold`,
    the colliders' thresholds), so the golden hashes changed; motion did not (effect.md,
    "Determinism"). Particle recipes are read, checked and counted only.
-3. Effects, sight: the sprite pipeline (gv_render, gv_gfx), particles, streams and loops.
+3. Effects, sight: the sprite pipeline (gv_render, gv_gfx), held loops (gv_audio), then
+   particles, streams and loops in the `effect` plugin. Done in three commits. It added one
+   component, `effect.Stream`, and no golden hash changed; the content (sparks, dust,
+   shards, the arc) was tuned by looking at headless renders (effect.md, "Content").
 4. `joint`: the connector vocabulary and `connected_set`, `joint.make`, stress and breaking;
    then bending.
 5. `machine`: gv_assets capture of an entity list, the gv_script relay; tracking, roots,
@@ -401,11 +455,24 @@ None of them is a line of Rust of its own.
   it under 1.5 %). The 0.3 % that was added is the memory of how the bodies moved when the
   tick began, which the whole-hit rule needs; it goes when gv_physics reports the speed a
   pair closed at (effect.md, "Cost"; agent-friction.md 80).
+- Streams and particles (stage 3), measured in the test profile with the game's own code
+  unoptimized (effect.md, "Cost"): a tick without streams costs what it did (1.2 % of the
+  rover scene's tick for all effect systems; `effect.streams` finds out in 0.3 µs that none
+  is on); fifty streams at 60 a second add 0.05 ms to a tick (1 µs a burst, 6.6 to 7.1 % of
+  that scene's tick; no budget was set, the test holds it under 0.1 ms); 4 096 particles
+  take 1.3 ms of a frame; 32 driven loops 0.043 ms of a frame.
+- Twenty loops at their level budget with the loudest heap of stage 2 on top peak at 0.710,
+  0.04 under the knee of the limiter: the budgets of the one-shots (0.9 a frame) and of the
+  loops (0.75) are separate, and their sum is left to the limiter.
 - The hop changes for a held host: its pins and what sits on them come along.
 - Left for later, with the seam in place: bounce (restitution above 0), ropes that part,
   sockets that take bodies (magnets), a linear `power.Motor` (solenoid), a moving collider
   surface (conveyor belt), latching switches, series circuits, particle effects that scale
-  anything but count and volume.
+  anything but count and volume, **light cast by effects** (an arc glows as sprites and
+  lights nothing; the seam is a light derived from the live records or the streams in the
+  frame, never state), **particles that collide with the world** (a particle knows only
+  the plane of its own burst: pieces fall through the bench; the seam is the record, which
+  could carry more planes found when the burst is kept, still in closed form).
 
 ## 11. What the review changed
 

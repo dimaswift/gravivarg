@@ -12,8 +12,10 @@ of **depth layers**, each with a **ghost hand**, out of parts and connection too
 - `apps/gravivarg/src/hand.rs` (`hand` plugin): one hand per player.
 - `apps/gravivarg/src/body.rs` (`body` plugin): what every part is made of, and from that its
   mass, friction and look: [body.md](body.md).
-- `apps/gravivarg/src/effect.rs` (`effect` plugin): what is heard: a part that hits something
-  and a body that is destroyed sound as their materials say: [effect.md](effect.md).
+- `apps/gravivarg/src/effect/` (`effect` plugin): what is heard and seen: a part that hits
+  something and a body that is destroyed sound and look as their materials say (sparks,
+  dust, shards: particles drawn as sprites), and an `effect.Stream` on an entity is an
+  effect that runs (an arc that burns, a motor that hums): [effect.md](effect.md).
 - `packages/core/scenes/workshop.scene.json`: the scene the game boots (bench, pegboard, a
   starter kit).
 - The editor on top (`editor` and `project` plugins): hand mode (running) and stasis mode
@@ -188,6 +190,7 @@ is inside anything, and the hash (`63c58f1af2ad5ba9`) is the same natively and i
 | `build.Kit` | a scene placeholder | `kind`, `layer`: replaced by the catalog part at its `core.Transform2D` on the first tick (in stasis: in the first frame after loading). Never before the catalog is complete |
 | `build.Cable` | a rope's `physics.Joint` entity (`build.rope`) | `ties` `[{body, local, board}]` (where it starts, the points it runs over, where it ends; `board`: a point of the board made for it), `length` (rope out, m), `drum` `{radius, angle}` (its start winds on a drum), `segments` (the entities that draw it) |
 | `body.Body` | every part, rope segment and fixture | `material`, `volume?`, `friction?`, `restitution?`, `look?`, `impact_threshold?`: what it is made of; its collider's friction, its mass, its look and how hard a hit must be to be heard follow ([body.md](body.md)) |
+| `effect.Stream` | any entity that should run an effect (none of the shipped parts or scenes has one yet) | `effect`, `on`, `strength`, `pitch`, `rate`, `offset`, `dir`, `drive?` `{component, pointer, scale, pitch, volume}`: while it is on, every tick emits the effect's particles at the entity's pose and every frame holds the effect's loop there; the only state of the `effect` plugin, read and never written by it ([effect.md](effect.md), "Streams") |
 | `hand.Hand` | a player's hand | `player`, `layer`, `solid`, `blocked`, `angle`, `grip` `{target, joint, pin, mass, inertia}`, `note` |
 | `hand.Scroll` | a wheel gesture in progress on a hand (only while it lasts) | `tick` of its last movement |
 
@@ -651,7 +654,7 @@ and its end with a signal: [body.md](body.md). `build.delete` is the silent remo
 | 500–510 | physics | |
 | 520 | `build.follow` | pins and fastener marks follow their bodies; ropes are drawn along their ties; visuals at their layer's depth |
 | PostTick 890, 910 | `body.announce`, `body.remove` | bodies marked by `body.destroy`: the `destroyed` signal, then (after the scripts, 900) the removal through `build::delete` (body.md) |
-| PostTick 880, 895, last; Frame -950 | `effect.impacts`, `effect.destroyed`, `effect.collect`; `effect.sounds` | the tick's hits and destroyed bodies become bursts of their materials' effects; a frame starts their sounds (effect.md). They write no state |
+| PostTick 880, 895, 920, last; Frame -950, -940, -10 | `effect.impacts`, `effect.destroyed`, `effect.streams`, `effect.collect`; `effect.sounds`, `effect.loops`, `effect.particles` | the tick's hits and destroyed bodies become bursts of their materials' effects, and every `effect.Stream` that is on emits at its entity's pose; a frame starts their sounds, holds the loops of the streams and feeds the particles to the renderer as sprites (effect.md). They write no state: the stream system reads its component and never writes it |
 
 Between ticks: the `build` prefetcher brings the part catalog up to date with the mounted
 packages and keeps the kinds' collider files requested; the `build` loading gate is closed
@@ -671,7 +674,9 @@ while the catalog is stale (The catalog is data).
   rover on a marble pile (`db1c15156b21b05e`) and the crane on wheels (`63c58f1af2ad5ba9`).
   (They changed when every part got a `body.Body` and the world its materials table, and
   again when the materials named their effects and every part's collider got its impact
-  threshold; the motion did not: body.md, "Determinism", and effect.md, "Determinism".) Over
+  threshold; the motion did not: body.md, "Determinism", and effect.md, "Determinism".
+  Stage 3 of the effects, particles, streams and loops, changed none of them: no shipped
+  part or scene has an `effect.Stream`, and nothing drawn or heard is state.) Over
   MCP, `tools/agent/engine_e2e.py` runs a two-player session (two hands hold a gear each, mount
   them on a motor pin and an anchor pin, the train turns at the 12:20 ratio) on native nogpu,
   native headless and the wasm build under node, and requires equal state hashes. In Chrome (windowed web, WebGL2) the same calls give a world identical to native

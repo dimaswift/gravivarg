@@ -390,6 +390,9 @@ pub struct EffectRow {
     pub variants: usize,
     /// How many particle recipes it has.
     pub particles: usize,
+    /// The sound of its loop, as a canonical key (null: it has none; only a stream plays it).
+    #[serde(rename = "loop")]
+    pub looped: Option<String>,
 }
 
 /// `effect.list`.
@@ -421,8 +424,11 @@ pub struct EffectInfo {
     pub package: String,
     /// Its sound, the variants by their canonical keys (null: silent).
     pub sound: Option<crate::effect::SoundDef>,
-    /// Its particle recipes (counted, not drawn yet).
+    /// Its particle recipes, in the order they are drawn (the last one on top).
     pub particles: Vec<crate::effect::ParticleDef>,
+    /// Its loop, the sound by its canonical key (null: none). Only an `effect.Stream` plays it.
+    #[serde(rename = "loop")]
+    pub looped: Option<crate::effect::LoopDef>,
     /// The materials of this world that name it, as `<material>.<event>` ("steel.impact").
     pub used_by: Vec<String>,
     /// What it did so far.
@@ -491,7 +497,9 @@ pub struct BurstRecord {
     pub pitch: f32,
     /// Its direction, a unit vector ([0, 0]: none).
     pub dir: [f32; 2],
-    /// What emitted it: impact | destroyed | api, or the name game code gave.
+    /// What emitted it: impact | destroyed | api | stream_start (a stream seen to turn on: the
+    /// sound of its effect, once), or the name game code gave. The emissions of running
+    /// streams are not listed here (`effect.streams` counts them).
     pub source: String,
     /// The entity it is about (the part that hit, the body destroyed).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -501,7 +509,11 @@ pub struct BurstRecord {
     pub other: Option<Entity>,
     /// The table had the effect when it was emitted.
     pub known: bool,
-    /// What became of it.
+    /// The particles it made: for every particle recipe whose `from` its strength reaches,
+    /// count × strength, rounded up (0: its effect has none, its strength is under the `from`
+    /// of every recipe, it is a hit of a scene that settles, or it is a stream's start).
+    pub particles: u32,
+    /// What became of its sound.
     pub outcome: BurstOutcome,
     /// The sound chosen for it (canonical key), once a frame decided.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -536,13 +548,14 @@ pub struct EffectRecent {
 }
 
 /// Counters of bursts. Every burst that was emitted is counted once under exactly one of the
-/// others, except the ones still waiting for a frame.
+/// others (`particles` aside), except the ones still waiting for a frame.
 #[derive(Serialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EffectCounters {
     /// Bursts emitted.
     pub emitted: u64,
-    /// Not kept: more than 64 in one tick (the strongest are kept), more than 64 waiting
-    /// between ticks, or still waiting for a frame when the world was restored or replaced.
+    /// Not kept: more than 64 in one tick (the emissions of streams give way first, then the
+    /// weakest), more than 64 waiting between ticks, or still waiting for a frame when the
+    /// world was restored or replaced.
     pub dropped: u64,
     /// Hits of the ticks a scene's parts settle in after it was loaded: not played.
     pub settling: u64,
@@ -566,7 +579,11 @@ pub struct EffectCounters {
     pub unknown: u64,
     /// The mixer did not take the sound.
     pub failed: u64,
-    /// Particles its recipes would have made (count × strength, rounded up; drawn from stage 3).
+    /// Emissions of running streams: particles only, never a sound of their own (what a stream
+    /// sounds like is its loop), and not listed in `effect.recent`.
+    pub streamed: u64,
+    /// Particles its bursts made: counted when a burst is kept, in a tick or between ticks, so
+    /// the same with and without frames.
     pub particles: u64,
 }
 
@@ -597,6 +614,10 @@ pub struct EffectStats {
     pub effects: BTreeMap<String, EffectCounters>,
     /// What the hits came to.
     pub impacts: ImpactCounters,
+    /// The particles: records alive, made, drawn in the last frame.
+    pub particles: ParticleStats,
+    /// The streams: how many, how many are on, their emissions.
+    pub streams: StreamStats,
     /// Bursts whose sound the next frame decides.
     pub waiting: usize,
     /// Bursts `effect.recent` holds.
@@ -609,4 +630,177 @@ pub struct EffectStats {
     pub max_bursts_per_tick: usize,
     /// Sounds started per frame, loudest first.
     pub max_sounds_per_frame: usize,
+}
+
+/// The particles of `effect.stats`. `records`, `made`, `records_made` and `records_dropped` are
+/// counted in ticks (the same with and without frames, natively and in wasm); `drawn`,
+/// `thinned` and `frames` are what the frames did.
+#[derive(Serialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParticleStats {
+    /// Records alive now: bursts whose particles a frame at this tick could still draw.
+    pub records: usize,
+    /// Of them, records of the bursts of streams.
+    pub stream_records: usize,
+    /// Most records alive at once in each half of the pool: this many of the bursts of
+    /// streams and this many of all other bursts. In each the oldest gives way.
+    pub max_records: usize,
+    /// Particles made since the start (the sum of `particles` over the bursts).
+    pub made: u64,
+    /// Records made since the start: bursts that made particles.
+    pub records_made: u64,
+    /// Records that gave way while they were alive (more than `max_records` in their half).
+    pub records_dropped: u64,
+    /// Sprites the last frame that drew particles fed to the renderer.
+    pub drawn: usize,
+    /// Particles that frame left out to stay within `max_drawn` (every record is thinned by
+    /// the same factor).
+    pub thinned: usize,
+    /// Most particles a frame draws.
+    pub max_drawn: usize,
+    /// Frames that drew particles (0 without a renderer: nothing per particle is computed).
+    pub frames: u64,
+}
+
+/// The streams of `effect.stats`.
+#[derive(Serialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamStats {
+    /// Entities with an `effect.Stream`.
+    pub streams: usize,
+    /// Of them, on.
+    pub on: usize,
+    /// Emissions since the start (each a burst of particles; the same number in every mode).
+    pub emissions: u64,
+    /// Emissions left out because a stream would have made more than 4 in one tick.
+    pub over_rate: u64,
+    /// Streams seen to turn on since the start (each played the sound of its effect once).
+    pub started: u64,
+    /// Readings of a drive that found no number (an unknown component, a pointer that leads
+    /// nowhere or to something that is not a number): the level counted as 0. Counted by the
+    /// frames that hold loops.
+    pub drive_faults: u64,
+}
+
+/// What the loop of a stream does (`effect.streams`).
+#[derive(Serialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopState {
+    /// The stream is not on.
+    Off,
+    /// The simulation is paused: loops are not held (they fade out, and come back when it runs).
+    Paused,
+    /// The entity has no `core.Transform2D`: it is nowhere.
+    Unplaced,
+    /// Beyond the listener's range.
+    OutOfEarshot,
+    /// Its volume is 0 (the stream's strength, the loop's volume or the drive's).
+    Silent,
+    /// More loops in earshot than are played: the louder ones are (16 voices; the drive is read
+    /// for the 32 loudest before it).
+    Capped,
+    /// Held, and no voice sounds for it yet: the next frame starts it, or its sound is loading.
+    Waiting,
+    /// A voice sounds for it.
+    Held,
+    /// No audio, or its output is suspended.
+    NoAudio,
+}
+
+/// The drive of a stream as it reads now (`effect.streams`).
+#[derive(Serialize, JsonSchema, Clone, Debug)]
+pub struct DriveRow {
+    /// The component it reads, by name.
+    pub component: String,
+    /// The JSON pointer of the number in it.
+    pub pointer: String,
+    /// |the number| × scale, kept within 0..1 (0 when there is no number).
+    pub level: f32,
+    /// Why there is no number, when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fault: Option<String>,
+}
+
+/// The loop of a stream (`effect.streams`).
+#[derive(Serialize, JsonSchema, Clone, Debug)]
+pub struct LoopRow {
+    /// Its sound (canonical key).
+    pub sound: String,
+    /// What it does now.
+    pub state: LoopState,
+    /// What it would do with the simulation running and the audio on, by what the state says:
+    /// off | unplaced | out_of_earshot | silent | capped | held.
+    pub would: LoopState,
+    /// The volume it is held at: loop volume × the stream's strength × the drive's volume,
+    /// and for a loop that asks for a voice × what the level budget leaves (`budget / asked`
+    /// when the loops ask for more than the budget).
+    pub volume: f32,
+    /// The pitch it is held at: loop pitch × the stream's pitch × the drive's pitch.
+    pub pitch: f32,
+    /// The gain the listener's distance gives, 0..1.
+    pub gain: f32,
+    /// The mixer voice that sounds for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<u32>,
+}
+
+/// One stream of `effect.streams`.
+#[derive(Serialize, JsonSchema, Clone, Debug)]
+pub struct StreamRow {
+    /// The entity that has the `effect.Stream`.
+    pub entity: Entity,
+    /// Its effect.
+    pub effect: String,
+    /// The table has that effect.
+    pub known: bool,
+    /// It is on.
+    pub on: bool,
+    /// Its strength, 0..1.
+    pub strength: f32,
+    /// Its pitch.
+    pub pitch: f32,
+    /// Its emissions a second.
+    pub rate: f32,
+    /// Where it emits, world [x, y] m: the entity's pose with the offset (null: the entity has
+    /// no `core.Transform2D`).
+    pub pos: Option<[f32; 2]>,
+    /// Its direction in the world, a unit vector ([0, 0]: none).
+    pub dir: [f32; 2],
+    /// Its depth layer.
+    pub layer: i32,
+    /// Its emissions since the pool was last emptied (a restore, a scene that replaced the world).
+    pub emissions: u64,
+    /// Its drive as it reads now (absent: it has none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveRow>,
+    /// Its loop (absent: its effect has none, or the table lacks the effect).
+    #[serde(rename = "loop", skip_serializing_if = "Option::is_none")]
+    pub looped: Option<LoopRow>,
+}
+
+/// `effect.streams`.
+#[derive(Serialize, JsonSchema)]
+pub struct EffectStreams {
+    /// The streams, by entity.
+    pub streams: Vec<StreamRow>,
+    /// Entities with an `effect.Stream` (the list holds `limit` at most).
+    pub total: usize,
+    /// Of them, on.
+    pub on: usize,
+    /// Loops a voice sounds for now.
+    pub held: usize,
+    /// The simulation is paused: no loop is held.
+    pub paused: bool,
+    /// on | suspended | absent: whether loops can sound.
+    pub audio: String,
+    /// Most loops that sound at once (gv_audio's held voices).
+    pub max_held: usize,
+    /// Most loops whose drive a frame reads: the loudest in earshot before the drive.
+    pub max_driven: usize,
+    /// What the loops that can have a voice ask for together: the sum of volume × gain over
+    /// the `max_held` loudest, before the budget.
+    pub asked: f32,
+    /// What they may add up to. Over it, every loop is held quieter by the same factor
+    /// (`budget / asked`).
+    pub budget: f32,
+    /// The world's tick now.
+    pub tick: u64,
 }

@@ -187,13 +187,14 @@ fn an_agent_discovers_lists_drops_defines_and_destroys() {
             want("effect.list", false, false, true, false),
             want("effect.recent", false, false, true, false),
             want("effect.stats", false, false, true, false),
+            want("effect.streams", false, false, true, false),
         ]
     );
 
-    // The effects: the 11 of the base game and the one of the package above it.
+    // The effects: the 13 of the base game and the one of the package above it.
     let list = call(app, "effect.list", json!({}));
     let all = names(&list);
-    assert_eq!(all.len(), 12, "{all:?}");
+    assert_eq!(all.len(), 14, "{all:?}");
     let chime = list["effects"].as_array().unwrap().iter().find(|r| r["name"] == "chime").unwrap();
     assert_eq!((chime["package"].as_str(), chime["file"].as_str()), (Some("revpack"), Some("revpack:/tables/effects.json")));
     assert!(list.get("skipped").is_none(), "{list}");

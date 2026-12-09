@@ -2,39 +2,56 @@
 
 ## Purpose
 
-What is heard (and, from stage 3, seen) when something happens. An **effect** is a named
-recipe: a sound, one of a few variants, and particle recipes. `effect::emit` puts an effect at
-a place with a strength: a **burst**. Two systems make the workshop audible with it: a part
-that hits something is heard, and a destroyed body is heard, each as its material says
-(`body.Materials`: `effects.impact`, `effects.destroy`). Stage 2 of
-[ADR 0009](../adr/0009-core-entities.md) §4.
+What is heard and seen when something happens, and what runs. An **effect** is a named
+recipe: a sound (one of a few variants), particle recipes and a loop. `effect::emit` puts an
+effect at a place with a strength: a **burst**, heard once and seen as its particles. An
+**`effect.Stream`** on an entity is an effect that runs for as long as it is on: it emits
+bursts of particles at the entity's pose and holds the effect's loop there. Two systems make
+the workshop physical with it: a part that hits something and a destroyed body are heard and
+seen, each as its material says (`body.Materials`: `effects.impact`, `effects.destroy`).
+Stages 2 (sound) and 3 (sight, streams, loops) of [ADR 0009](../adr/0009-core-entities.md) §4.
 
-`apps/gravivarg/src/effect.rs`. Tests, natively and in wasm: `apps/gravivarg/tests/effect.rs`
-(the rules), `effect_sound.rs` (what it sounds like, in numbers), `effect_state.rs` (state,
-bounds, hostile input) and `effect_rules.rs` (the project's rules); cost in `tests/perf.rs`.
-Content: `packages/core/tables/effects.json`.
+`apps/gravivarg/src/effect/`: `mod.rs` (the table, bursts, the pool, sounds, impacts, the
+API), `particles.rs` (what a burst looks like), `stream.rs` (`effect.Stream`, its emissions
+and its loop). Tests, natively and in wasm: `apps/gravivarg/tests/effect.rs` (the rules),
+`effect_sound.rs` (what it sounds like, in numbers), `effect_state.rs` (state, bounds, hostile
+input), `effect_rules.rs` (the project's rules), `effect_seen.rs` (particles and streams:
+state, counts, closed forms, bounds, hostile input) and `effect_loops.rs` (what a stream
+sounds like, in numbers); `effect_look.rs` (the golden picture, macOS GPU only); cost in
+`tests/perf.rs`. Content: `packages/core/tables/effects.json`.
 
-**Effects are presentation.** Nothing here writes simulation state: the table is runtime data,
-bursts are tick-local events and a runtime pool, and the state hash of a session is the same
-with the shipped table, with an empty one and without audio. Particles are read, checked and
-counted in this stage; they are drawn from stage 3 on.
+**Effects are presentation.** Nothing here writes simulation state but the one component that
+says a stream is on: the table is runtime data, bursts are tick-local events and a runtime
+pool, particles are records in that pool and sprites of a frame, loops are voices of the
+mixer. The state hash of a session is the same with the shipped table, with an empty one,
+without audio, with a frame after every tick, with none, and with a renderer that draws.
 
 **Nobody who built this could hear it.** Every claim below about a sound is a number: an
 offline render (`audio.render_offline`: peak, rms, hash), a counter, a measured length or
-spectrum.
+spectrum. **What is seen was looked at**: every shipped effect was rendered headless at three
+ages, at a weak and a full strength, close and at the workshop's camera, and retuned until it
+read as what it is ("Content" says what each looks like).
 
 ## Quick start (what an agent sends)
 
 ```
-call effect.list {}                                   # 11 effects, the impact settings, table files left out
-call effect.info {name: "impact_glass"}               # 3 clink variants, volume 0.37, used_by ["glass.impact"]
-call effect.emit {effect: "impact_metal", pos: [0, 0.05], strength: 0.6}   # {emitted: true}, whatever the name
+call effect.list {}                                   # 13 effects (variants, particles, loop), the impact settings
+call effect.info {name: "impact_glass"}               # 3 clink variants, volume 0.37, 1 particle recipe (from 0.45), used_by ["glass.impact"]
+call effect.emit {effect: "impact_metal", pos: [0, 0.05], strength: 0.6, dir: [0, 1]}   # {emitted: true}, whatever the name
 call build.spawn {kind: "marble", pos: [0, 0.2], layer: 1}
 step 120
-call effect.recent {limit: 8}                         # impact_glass + impact_wood at the contact, strength about 0.4
-call effect.stats {}                                  # emitted / played / merged / capped / too_old ..., impacts
+call effect.recent {limit: 8}                         # impact_glass + impact_wood at the contact, strength about 0.4, particles 0 and 3
+call effect.stats {}                                  # emitted / played / merged ..., impacts, particles, streams
 call audio.render_offline {seconds: 0.5}              # what was started, in numbers (peak, rms, hash)
 call effect.define {name: "ping", sound: {ref: "synth:clink?freq=3200", volume: 0.5}}   # control only
+
+# an effect that runs: a component, switched like any other (from a script too: gv.call("entity.patch", ...))
+call entity.spawn {name: "weld", components: {"core.Transform2D": {pos: [0.1, 0.05]}, "physics.DepthLayer": {index: 1},
+                   "effect.Stream": {effect: "arc", on: true, rate: 60, dir: [-0.5, 1]}}}
+step 30
+call effect.streams {}                                # on, emissions 30, loop {state: "paused", would: "held", volume 0.5, pitch 1}
+screenshot                                            # the glow, the sparks, the smoke (headless, windowed, web)
+call entity.patch {entity: <weld>, component: "effect.Stream", pointer: "/on", value: false}
 ```
 
 ## The table (`tables/effects.json`)
@@ -67,13 +84,17 @@ order through the override stack, with the rules of `tables/materials.json` (bod
     "impact_glass": {
       "doc": "Glass hits something: a clink.",
       "sound": { "ref": ["synth:clink?freq=2600&seed=13", "synth:clink?freq=2850&seed=14"], "volume": 0.37, "jitter": 0.05 },
-      "particles": [ { "count": 6, "life": 0.3, "speed": 0.4, "shape": "spark", "blend": "add" } ]
+      "particles": [ { "count": 4, "from": 0.45, "life": 0.14, "speed": 0.22, "shape": "puff", "blend": "add", "surface": "slide" } ]
+    },
+    "motor_hum": {
+      "doc": "An electric motor that turns: a hum.",
+      "loop": { "ref": "synth:hum?freq=100&harmonics=0.6", "volume": 0.3, "fade_in": 0.08, "fade_out": 0.25 }
     }
   }
 }
 ```
 
-`EffectDef { doc (≤ 400 bytes), sound?, particles: [..8] }`, unknown fields refused.
+`EffectDef { doc (≤ 400 bytes), sound?, particles: [..8], loop? }`, unknown fields refused.
 
 | `sound` field | Range (default) | Meaning |
 |---|---|---|
@@ -83,12 +104,27 @@ order through the override stack, with the rules of `tables/materials.json` (bod
 | `jitter` | 0..0.5 (0) | the pitch varies by a factor 1 ± jitter from burst to burst |
 | `bus` | sfx \| ui \| music \| master (sfx) | mixer bus |
 
-A particle recipe: `count` 1..256 (8; a burst makes count × strength, rounded up), `life`
-0.01..10 s (0.4), `speed` 0..100 m/s (0.5), `spread` 0..2π rad (2π), `gravity` -10..10 (1),
-`drag` 0..100 1/s (0), `size: [from, to]` 0..1 m ([0.002, 0]), `color: [from, to]` linear
-rgba, each 0..16 (white fading out), `blend: add | alpha` (alpha), `shape: spark | puff | dot`
-(dot), `stretch` 0..100 (0). Checked when read; this stage only counts them (`particles` in
-the counters).
+| particle recipe field | Range (default) | Meaning ("Particles" below) |
+|---|---|---|
+| `count` | 1..256 (8) | particles at strength 1; a burst makes count × its strength, rounded up |
+| `from` | 0..1 (0) | the strength a burst needs for this recipe to take part (0.3: sparks for hard hits only) |
+| `life` | 0.01..10 s (0.4) | how long one lives at most (each 0.6..1 of it) |
+| `speed` | 0..100 m/s (0.5) | its starting speed at most (each 0.5..1 of it) |
+| `spread` | 0..2π rad (2π) | the angle the directions are spread over, around the burst's direction |
+| `gravity` | -10..10 (1) | how much of the world's gravity pulls it (0 floats, below 0 rises) |
+| `drag` | 0..100 1/s (0) | how fast it loses speed |
+| `size: [from, to]` | 0..1 m ([0.002, 0]) | across, over its life (each 0.75..1 of it) |
+| `color: [from, to]` | linear rgba; rgb 0..16, a 0..1 (white fading out) | over its life; above 1 glows when added. Whatever it says, a particle fades to nothing over the last fifth of its life |
+| `blend` | add \| alpha (alpha) | light (sparks, glows) or paint (dust, chips, smoke) |
+| `shape` | spark \| puff \| dot (dot) | gv_render's sprite shapes: a streak with a head, a soft disc, a crisp disc |
+| `stretch` | 0..100 (0) | drawn out along its velocity: its length is its speed × this hundredths of a second |
+| `surface` | none \| slide (none) | what it does at the surface its burst came from |
+
+`loop: { ref, volume 0..4 (1), pitch 0.05..8 (1), bus (sfx), fade_in 0..10 s (0.03), fade_out
+0..10 s (0.08) }`: the one sound an `effect.Stream` of the effect holds while it is on,
+played as a loop whatever it is (`synth:arc`, `synth:hum` and `synth:motor` are made to
+loop; audio.md). A one-shot burst of such an effect ignores the loop. Everything is checked
+when the file is read, like the sound.
 
 `impact` is one settings object for the impact rule below; a file that states it replaces the
 settings from that package on, and what it leaves out is the default. Ranges: `min_speed`
@@ -107,10 +143,12 @@ effect::emit(app, Emit { effect: "impact_metal", pos, layer, strength, dir, pitc
 
 - `strength` is kept within 0..1, `pitch` within 0.05..8, `dir` as a unit vector ([0, 0]:
   none). `source` says who emitted: `Api`, `Impact {entity, other}`, `Destroyed(entity)`,
-  `Game(name, entity?)`.
+  `Game(name, entity?)`, and from the stream system `Stream(entity)` (an emission) and
+  `Started(entity)` (a stream seen to turn on).
 - **Inside a tick** it queues a tick-local event `effect::Burst` (`app.events::<Burst>()`).
-  A tick keeps its **64 strongest** bursts (ties in the order they were emitted); the rest is
-  counted `dropped`.
+  A tick keeps **64** bursts: the emissions of streams give way first (a hit is never dropped
+  for them), then the weakest (ties in the order they were emitted); the rest is counted
+  `dropped`. A tick without streams is cut as it was in stage 2.
 - **Between ticks** (an agent's `effect.emit`, a tool) it goes straight to the presentation
   pool: nothing is queued that a snapshot would miss. 64 wait there at most, the strongest.
 - An **unknown effect name is ordinary input**: counted (`unknown`), plays nothing, and the
@@ -128,9 +166,15 @@ effect::emit(app, Emit { effect: "impact_metal", pos, layer, strength, dir, pitc
 | `effect.motion` | Tick 496 | how every awake body moves as the tick begins is remembered (after `physics.sync`, 490, and `build.top_speed`, 495; before `physics.step`, 500): what a slow hit is weighed with |
 | `effect.impacts` | PostTick 880 | the tick's `physics.Impact`s become bursts |
 | `effect.destroyed` | PostTick 895 | the bodies `body.announce` (890) announced become bursts, before the scripts (900) |
-| `effect.collect` | PostTick, last (after `audio.emitters`; only the clearing of the tick's events follows) | the tick's bursts go to the pool with their tick and their place in it (strongest first), and into the list of the last 256 (`effect.recent`) |
+| `effect.streams` | PostTick 920 | every `effect.Stream` that is on emits this tick's bursts at its entity's pose (final: `physics.writeback` 510 and `build.follow` 520 are Tick systems; the scripts, 900, and `body.remove`, 910, ran); one seen to turn on plays its effect's sound |
+| `effect.collect` | PostTick, last (after `audio.emitters`; only the clearing of the tick's events follows) | the tick's bursts go to the pool with their tick and their place in it (strongest first), and into the list of the last 256 (`effect.recent`); a burst with particles leaves one record |
 | `effect.sounds` | Frame -950 | the sounds of the waiting bursts are started (before `audio.update`, -900) |
-| `effect.forget` | PostRestore | the pool is emptied |
+| `effect.loops` | Frame -940 | the loops of the streams that are on are held (before `audio.update`, -900) |
+| `effect.particles` | Frame -10 | the live particle records become the frame's sprites (before `render.extract`, 0) |
+| `effect.forget` | PostRestore | the pool is emptied: waiting bursts, particle records, what was remembered of the streams |
+
+(The orders are stated in one place: the constants `ORDER_*` at the top of `effect/mod.rs`,
+`stream.rs` and `particles.rs`, and the table in the module doc of `mod.rs`.)
 
 A frame decides every waiting burst once (`outcome` in `effect.recent`, the counters of
 `effect.stats`):
@@ -168,8 +212,161 @@ counted and dropped and nothing panics.
 A restore (`snapshot.load`, a loaded save or project, a failed atomic batch: the PostRestore
 stage), a scene that replaced the world (`scene.load {clear: true}`, `project.new`; the pool
 sees it in `gv_assets::scene::SceneLoads`) and a world whose tick went back empty the pool:
-the waiting bursts (counted `dropped`, so the counters add up), the recent list, the memory
-of the chatter rule and of the bodies' motion. The counters stay.
+the waiting bursts (counted `dropped`, so the counters add up), the recent list, the particle
+records (nothing of the world before is drawn), the memory of the chatter rule, of the
+bodies' motion and of which streams were on. The counters stay.
+
+## Particles (what a burst looks like)
+
+Presentation, runtime, never state (`effect/particles.rs`).
+
+- **A tick does nothing per particle.** For a burst whose effect has particle recipes,
+  `effect.collect` keeps one **record**: the recipe, the place, the depth layer, the
+  direction, the strength, the tick, and a seed from (tick, place in the tick) by integer
+  mixing, never `core.Rng`. A burst emitted between ticks leaves its record at once.
+- **How many**: for every recipe whose `from` the burst's strength reaches, count × strength,
+  rounded up. Counted when the burst is kept (`particles` of a burst in `effect.recent`, of
+  an effect and in total in `effect.stats`), so the counts are the same with and without
+  frames, with and without a GPU, natively and in wasm. The hits of a scene that settles
+  ("Impacts") make none.
+- **A frame draws.** `effect.particles` (Frame -10, before `render.extract`) turns the live
+  records into sprites for gv_render (feeder `effect` in `render.stats`; render.md,
+  "Sprites"). Every particle is a closed form of its record and its age:
+  - **its start** from a hash of (seed, recipe, index): a direction within `spread` around
+    the burst's direction (a burst without one counts as pointing up), 0.5..1 of `speed`,
+    0.6..1 of `life`, 0.75..1 of `size`;
+  - **its place** from the solution of dv/dt = g - k v, with k = `drag` and g = the world's
+    gravity × `gravity`. With x = k t: p = v0 t (1 - e^-x)/x + g t² (x - 1 + e^-x)/x² and
+    v = v0 e^-x + g t (1 - e^-x)/x; without drag that is the parabola v0 t + g t²/2, which
+    the quotients tend to (summed as series under x = 0.001). Computed in f64 with
+    `libm::exp`, sines and cosines from `libm`: the same bits natively and in wasm;
+  - **its size and colour** run from `from` to `to` over its life, and whatever the colours
+    say its alpha falls to nothing over the last fifth of its life: nothing pops out;
+  - **`stretch`** draws it out along its velocity: its length is its speed × stretch
+    hundredths of a second, never less than its size and never more than the way it has
+    come (its tail does not reach back behind the place it started from). The particle is
+    the head. A `spark` becomes a streak; a `dot` a chip or a splinter that flies end on;
+  - **its depth**: the plane of the burst's depth layer plus 4 mm towards the camera (half
+    the spacing of the layers). The parts are 7 mm deep about their layer's plane, so a
+    particle shows in front of the parts of its own layer (+3.5 mm) and behind the parts of
+    the next nearer layer (their backs are at +4.5 mm).
+- **The clock is the picture's**: the world's tick and the alpha `render.extract` draws the
+  parts at (1 while paused). A burst of tick T is at age 0 when the picture shows the world
+  as T left it. So a **paused world is a frozen picture**; stepped by an agent, **the same
+  tick gives the same sprites** (two engines that ran the same session take the same
+  screenshot: the golden picture is compared with 0 pixels of difference between two runs);
+  and a spark appears in the frame in which the interpolated part visibly reaches the
+  surface, not a frame before it.
+- **The surface** (`surface: slide`, for what a hit throws): the plane through the burst's
+  place, across its direction. A particle starts on the open side (a start into the surface
+  is mirrored) and never shows beyond it: one that gravity brings back to the plane stays
+  on it and goes on along it, and a streak's tail is cut at the plane. All of it in closed
+  form (the flight is linear, so its parts across and along the plane do not depend on each
+  other). `none` (the default) has no such plane: smoke, the pieces of a destroyed body. A
+  burst without a direction has no surface either.
+- **Bounds.** The pool keeps **512 records of the bursts of streams and 512 of all other
+  bursts**; in each half the oldest gives way to a new one (counted `records_dropped`). Two
+  halves, because streams fill theirs (an arc at 60 a second has 79 records alive, seven
+  arcs fill it) and must not take the sparks of a hit, nor a flood of hits the arc. A frame
+  draws **4 096 particles** at most: when more are alive, every record draws the same share
+  of its particles (`thinned` counts the rest), so a flood thins evenly instead of losing
+  its oldest bursts. A record is let go at the tick after which no frame can draw any of it.
+- **A fast-forward does no particle work** and leaves only the records that are alive:
+  10 000 ticks with two arcs at 60 a second and a stream of glass shatters at 6 a second
+  make 21 000 records and 141 000 particles on the counters and end with 163 or 164 records
+  (the arcs' last 79 ticks, the shatters' last 55) and nothing drawn. Without a renderer
+  (nogpu) no frame computes anything per particle (`frames: 0`, `drawn: 0`).
+- **A restore or a replaced world** clears the records with the pool.
+- Particles collide with nothing but the plane of their own burst ("Known limits").
+
+## Streams (`effect.Stream`: an effect that runs)
+
+`effect.Stream` is a component, and **the only state of this plugin** (`effect/stream.rs`):
+
+```json
+{ "effect": "arc", "on": true, "strength": 1, "pitch": 1, "rate": 60, "offset": [0, 0], "dir": [0, 1],
+  "drive": { "component": "physics.Velocity", "pointer": "/angvel", "scale": 0.1, "pitch": [0.6, 1.6], "volume": [0.4, 1] } }
+```
+
+| Field | Range (default) | Meaning |
+|---|---|---|
+| `effect` | a name, 1..64 bytes | the effect (`effect.list`); one the table lacks does nothing and is counted |
+| `on` | bool (false) | it runs |
+| `strength` | 0..1 (1) | scales the particles of an emission and the volume of the loop |
+| `pitch` | 0.05..8 (1) | pitch factor of its loop and of its start sound |
+| `rate` | 0..60 a second (0) | emissions; 0: none, the loop sounds all the same; 60 renews a glow in every tick |
+| `offset` | [x, y] m in the entity's frame, each ±100 ([0, 0]) | where it emits and sounds |
+| `dir` | [x, y] in the entity's frame ([0, 1]) | the direction of its emissions; turns with the entity, kept as a unit vector ([0, 0]: none) |
+| `drive` | optional | what moves its loop: `component` (1..128 bytes), `pointer` (a JSON pointer, ≤ 256 bytes), `scale` (±1e9, 1), `pitch: [at 0, at 1]` (0.05..8 each, [1, 1]), `volume: [at 0, at 1]` (0..4 each, [1, 1]) |
+
+Every range is enforced when the component is read (`entity.spawn` / `entity.set` /
+`entity.patch`, scene files, kind files, snapshots): a value out of range, a NaN, a wrong
+type or an unknown field is INVALID_PARAMS with the rule and a hint (`effect.Stream:
+strength must be 0..=1, got 2e0`), a scene with such a stream does not load, a kind with one
+is left out of the catalog with the reason. **There is no method that switches a stream**:
+`entity.patch {entity, component: "effect.Stream", pointer: "/on", value: true}` (or
+`entity.set`) is the way, from a script too (`gv.call("entity.patch", {...})`).
+
+**Emissions** (`effect.streams`, PostTick 920). For every stream that is on, in tick t:
+
+```
+n = floor((t + 1) × rate × dt + phase) - floor(t × rate × dt + phase)      in f64, at most 4 a tick
+```
+
+with the phase (0..1) from the entity by integer mixing, so two streams of one rate are not
+in step. **There is no accumulator and the system never writes the component**: a machine
+with running streams writes no state (the version of the component's store does not move in
+600 ticks). Each emission is a burst (source: the stream's entity) at the entity's pose with
+`offset`, with `dir` turned with the entity, on its depth layer, at the stream's strength.
+**An emission makes particles only**: what a stream sounds like is its loop. Emissions share
+the tick's 64 bursts with everything else and give way first; they are **not listed** in
+`effect.recent` (twenty running streams would drown the hits there) but counted: `streamed`
+per effect, `emissions` per stream in `effect.streams`. A stream without a
+`core.Transform2D` is nowhere and emits nothing.
+
+**The start sound.** The effect's `sound` is played once when a stream is **seen to turn
+on**: it is on in this tick and was not on in the tick before. "Seen" is a memory of the
+pool (which streams were on when the last tick looked), never state. After a restore
+(`snapshot.load`, a loaded save, a failed atomic batch) or a scene that replaced the world,
+the streams that are on in the world that came **were not seen to turn on**: the pool is
+primed with them, so nothing is heard twice or out of nowhere (their loops are heard again:
+they are derived from state). A stream switched off and on again plays it again; an entity
+spawned with a stream that is on, or one that comes on in a scene loaded into the world
+without `clear`, is new there and plays it. The start is a burst like any other (listed in
+`effect.recent` with source `stream_start`, no particles of its own: the emissions make
+them).
+
+**The loop** (`effect.loops`, Frame -940). Every frame holds, through gv_audio's held loops
+(audio.md; the key is made from the entity), the loop of every stream that is on and whose
+effect has one, at the entity's place with `offset`:
+
+```
+volume = loop volume × strength × the drive's volume × the budget's factor
+pitch  = loop pitch × the stream's pitch × the drive's pitch
+```
+
+- It is **derived from state in every frame**: a restore, a skipped frame, a scene load or a
+  despawned entity needs no bookkeeping. gv_audio starts the voice, fades it in over the
+  loop's `fade_in`, follows the place, the volume and the pitch, and fades it out over
+  `fade_out` when a frame no longer holds it.
+- **While the simulation is paused no loop is held**: the loops fade out and come back when
+  it runs (an engine that is stepped while paused holds none; `effect.streams` says `state:
+  paused` and `would: held`, so an agent can check without ears).
+- **The cap**: gv_audio gives 16 held loops a voice, the loudest; the others are `capped`.
+- **The level budget**: when the 16 loudest ask for more than **0.75** together (the sum of
+  volume × the listener's gain), every loop is held quieter by the same factor (0.75 / the
+  sum; `asked` and `budget` in `effect.streams`). Loops of one sound that start in one frame
+  are in phase and add up like one louder loop; without the budget twenty streams flattened
+  the limiter (peak 1.000). One loop, or two that ask for 0.75, are left as they are.
+- **`drive`**: level = clamp(|the number at `pointer` in this entity's component
+  `component`| × |scale|, 0, 1); the pitch and volume factors are the linear mix of their
+  two ends at that level. It is read **only here, in a frame, never in a tick**, for the
+  **32 loudest loops in earshot** (before their drives; twice the voices, so that the mixer
+  chooses among them by what they sound like driven): reading a component by name and JSON
+  pointer writes the component out as JSON ("Cost"). An unknown component, one the entity
+  does not have, a pointer that leads nowhere or to something that is not a number: level
+  0, counted (`drive_faults`), **one warning** per (component, pointer) in the log, and the
+  reason in `effect.streams` (`drive.fault`).
 
 ## Impacts
 
@@ -208,8 +405,12 @@ pitch = (pitch_mass / mass) ^ pitch_power, within 0.88..1.14  10 g sounds at pit
   apart, so two parts of different materials are told apart whatever they weigh ("Told
   apart" below). What has no known mass (the bench) sounds at 0.88.
 - **Each of the two entities** emits the `impact` effect of its material at the contact point,
-  on its own layer, along the normal (each its own way), pitched by **its own** mass; both
-  have the strength of the hit. An entity without a `body.Body` is made of the default
+  on its own layer, pitched by **its own** mass; both have the strength of the hit and one
+  direction, **the way the hit throws things**: along the normal, out of the heavier of the
+  two towards the lighter (what has no known mass, the bench, is the heaviest; between
+  equals from a to b). So the glints of a marble and the dust of the bench both fly up, out
+  of the bench. (Stage 2 gave each burst its own way along the normal; nothing read the
+  direction then.) An entity without a `body.Body` is made of the default
   material; a hand emits nothing of its own; a material that names no `impact` effect is mute.
 - **Chatter.** A pair that made a burst fewer than `refractory_ticks` (6) ticks ago makes
   another only when it hits at least twice as strong.
@@ -284,8 +485,71 @@ signal (900) and the body is removed (910). `build.delete` announces nothing and
 | wood | `impact_wood` (thud) | `destroy_wood` (snap) |
 | glass | `impact_glass` (clink) | `destroy_glass` (shatter) |
 
-Every effect has three variants (seeds and a few percent of frequency apart) and a jitter of
-0.04..0.07. None states particles yet.
+Every one of these has three variants (seeds and a few percent of frequency apart) and a
+jitter of 0.04..0.07. Two more effects run (`effect.Stream`) and have a loop instead of a
+sound: `arc` and `motor_hum`.
+
+**What each looks like.** Parts are centimetres across, particles are millimetres and live
+tenths of a second; the workshop's gravity (0.981 m/s²) pulls a free particle 5 mm in 0.1 s.
+Judged on headless renders at three ages (3, 14 and 36 ticks for what breaks; 2, 6 and 14
+for hits), at strength 0.5 and 1, with a part filling a third of the picture and at the
+workshop's own camera. Particles at strength 0.1 / 0.5 / 1 are the sums over the recipes
+(`the_shipped_effects_show_nothing_at_a_tap` pins them).
+
+| Effect | Particles at 0.1 / 0.5 / 1 | Recipes | As it looks |
+|---|---|---|---|
+| `impact_metal` | 0 / 3 / 5 | 5 sparks from strength 0.3: additive, orange-white (5, 2.6, 0.7 cooling to 2.5, 0.5, 0.05), 1.6 mm, 0.2 s, 0.38 m/s, drag 6, stretched, `slide` | three to five short yellow-orange streaks that fan up from the contact, 1 to 2 cm long; a few tiny ones up to 5 cm out a tenth of a second later; gone in a fifth of a second |
+| `impact_metal_bright` | 0 / 3 / 6 | 6 sparks from 0.3, yellower and whiter (6, 4.2, 1.8), 0.18 s, 0.4 m/s | the same fan, whiter and a little wider; told from steel by colour |
+| `impact_wood` | 0 / 3 / 6 | 6 puffs from 0.2: tan (0.78, 0.68, 0.52), alpha 0.45 fading out, growing from 6 to 20 mm, 0.55 s, 0.09 m/s, drag 5, nearly weightless, `slide` | a small tan puff at the contact, about a centimetre wide, that spreads along the surface and thins to a haze in half a second; subtle at the workshop's camera |
+| `impact_glass` | 0 / 2 / 4 | 4 additive glints from 0.45: blue-white, 2.8 mm shrinking, 0.14 s, 0.22 m/s, `slide` | one to three tiny white glints at the contact for a few frames; a hard hit only |
+| `impact_plastic` | 0 / 0 / 2 | 2 cream dots from 0.7, 1.6 mm, 0.3 s | next to nothing: two cream specks at a full-strength hit |
+| `impact_rubber` | 0 / 0 / 2 | 2 black dots from 0.8, 1.6 mm, 0.3 s | next to nothing: two black crumbs of 3 to 4 pixels at a full-strength hit, hard to see |
+| `destroy_glass` | 5 / 21 / 41 | a glint (one additive puff, 2 to 4 cm, 0.1 s, faint); 20 bright shards (additive sparks, blue-white, 2.2 mm, stretched); 20 pale-blue pieces (alpha dots, 2.6 mm, stretched); both 0.9 s, 0.28 m/s, drag 2.5, falling | a short pale glow, then white streaks and pale-blue pieces flying out all round and falling; scattered specks at a quarter of a second, gone from a close view after 0.6 s |
+| `destroy_wood` | 3 / 12 / 24 | 8 dust puffs (tan, 12 to 40 mm, nearly weightless, 0.9 s); 16 splinters (brown dots stretched 2.5, 1.6 mm, 0.38 m/s, falling) | a tan cloud that hangs where the block was and thins to a haze, thin tan splinters flying out of it end on and falling; one to three splinters left after 0.6 s |
+| `destroy_metal` | 3 / 12 / 24 | 10 dark chips (grey-black dots, 3.2 mm, 0.9 s, 0.3 m/s, falling); 14 sparks (as an impact's, 0.3 s, 0.5 m/s) | orange-yellow streaks radiating for a moment with dark chips among them; then only the chips, falling |
+| `destroy_plastic` | 2 / 7 / 14 | 14 cream chips (dots stretched 1.5, 3 mm, 0.9 s, 0.34 m/s, falling) | cream capsule-shaped chips flying out and falling; two or three left at a quarter of a second |
+| `destroy_rubber` | 2 / 7 / 14 | 14 black crumbs (round dots, 3 mm, 0.9 s, 0.3 m/s, falling) | black round crumbs that spread and fall |
+| `arc` (a stream at 60 a second) | 4 / 4 / 5 an emission | a core (additive puff, 9 mm, white-blue 3, 4, 6, two ticks); a halo (additive puff, 26 to 30 mm, blue at 0.3, two ticks); 2 sparks (additive, cream to orange, 1.4 mm, 0.25 s, 0.4 m/s, within 1.3 rad of the stream's direction, falling); 1 smoke puff (grey, alpha 0.12, 8 to 35 mm, 1.3 s, rising) | a white core about 1 cm across in a blue halo of 2.5 cm, steady because every tick renews it; thin cream-to-orange sparks spraying along the direction to about 3 cm and arcing down; a faint grey smoke that rises and thins |
+| `motor_hum` | 0 | none | nothing: a hum is heard, not seen |
+
+A tap shows nothing: at strength 0.1 no impact effect makes a particle (the lowest `from` is
+0.2, the dust of wood), and a marble let go from 2 cm (strength 0.22) raises two puffs of
+dust and no glint.
+
+**The loops**, each alone at the listener, strength 1, pitch 1, offline (48 kHz);
+`cargo test -p gravivarg --test effect_loops measure_ -- --ignored --nocapture` prints them,
+`a_loop_is_heard_within_its_fade_in_and_silent_after_its_fade_out` holds the levels:
+
+| Effect | Loop | Volume | Peak | Rms | Strongest line | Rises over | Then within | Silent after |
+|---|---|---|---|---|---|---|---|---|
+| `arc` | `synth:arc` (3 s: buzz, hiss, crackle) | 0.5 | 0.207..0.214 | 0.049 | 100 Hz (centroid 1678 Hz) | 0.03 s (0.19, 0.50, 0.87 of its level by 10 ms steps) | 0.99..1.01 of its level by tenth of a second | 0.12 s, to the sample |
+| `motor_hum` | `synth:hum?freq=100&harmonics=0.6` (2 s, beats once a loop) | 0.3 | 0.098 | 0.047 | 100 Hz | 0.08 s (0.06 to 0.82) | 0.87..1.11 (the beat of the hum) | 0.25 s, to the sample |
+
+- The two are set to about the same rms (0.047..0.049), a quarter of an impact's peak: a
+  loop is a background, a hit stands out of it.
+- **The start sound** (a defined effect with the arc's loop and a steel clank at volume 0.5
+  as its sound): the first 0.1 s has rms 0.0943 with it and 0.0356 without; the second
+  after that is the same to the bit, and a stream that goes on running plays it no more.
+- **A drive** (`pitch: [0.5, 2]` on a stream of pitch 1.2, `volume: [0.4, 1]`, `motor_hum`):
+  the strongest line is at 60.1 / 104.7 / 150.2 / 240.2 Hz at level 0 / 0.25 / 0.5 / 1
+  (100 Hz × 1.2 × the mix), the rms 0.0188 / 0.0319 / 0.0467 at 0 / 0.5 / 1. A gear on a
+  motor whose stream reads `physics.Velocity` `/angvel`: 84.2 Hz at 2 rad/s, 156.0 Hz at
+  8 rad/s.
+- **Paused**: rms 0.0490 before, 0 while paused (once the fade-out is over), 0.0492 after
+  `sim.resume`; nothing was seen to turn on. **Restored**: 0.0489 before the snapshot,
+  0.0493 after the restore, one start sound in all.
+- **Twenty streams** (15 arcs, 5 hums) ask for 7.12 and are held at 0.75: sixteen have a
+  voice, four hums are `capped`; peak 0.268, rms 0.0636 (without the budget: peak 1.000,
+  rms 0.556, the limiter flat out). With marbles hitting the bench and one destroyed on
+  top: peak 0.469, no sample clipped. Thirty mixed parts dropped at once under twenty
+  streams peak at 0.563 (alone, in the same test: 0.492); thirty weights one after the
+  other at **0.710** (alone 0.656): 0.04 under the knee of the limiter (0.75), which is
+  where twenty loops at their budget and the loudest heap end up ("Known limits").
+- `golden_render_of_running_streams`: a second and a half of the workshop with an arc
+  switched on at frame 10 and off at frame 60 and a hum whose drive rises from frame 20; a
+  frame and 1/60 s of the offline mixer each. The hash over the 90 renders
+  (`2a197c346dcb2520`), 90 frames with sound in them and the peak 0.2273 are the same
+  natively and in wasm.
 
 **Levels.** Each variant rendered alone, offline (48 kHz), at the listener, pitch 1: the peak
 at three strengths for the first variant, then the range over the three variants at strength
@@ -367,30 +631,50 @@ Typed params and results (`rpc.discover {group: "effect"}`); results are declare
 | Method | Flags | Params | Result |
 |---|---|---|---|
 | `effect.emit` | scriptable, not mutating | `{effect, pos: [x, y], layer?, strength? (0..1, 1), dir?, pitch? (0.05..8, 1)}` | `{emitted: true}`: the same whatever the effect is |
-| `effect.list` | host | `{}` | `{effects: [{name, doc, file, package, variants, particles}], impact, max_effects, skipped?: [{file, reason}]}` |
-| `effect.info` | host | `{name}` | `{name, doc, file, package, sound?, particles, used_by: ["glass.impact"], stats}` |
+| `effect.list` | host | `{}` | `{effects: [{name, doc, file, package, variants, particles, loop}], impact, max_effects, skipped?: [{file, reason}]}` |
+| `effect.info` | host | `{name}` | `{name, doc, file, package, sound?, particles: [recipes, with from and surface], loop?, used_by: ["glass.impact"], stats}` |
 | `effect.recent` | host | `{limit? (1..256, 32), after?}` | `{bursts: [...], next, missed, waiting, tick}` |
-| `effect.stats` | host | `{}` | `{total, refused, effects: {name: counters}, impacts, waiting, recent, pairs, audio: on \| suspended \| absent, max_bursts_per_tick, max_sounds_per_frame}` |
-| `effect.define` | control only, no rollback | `{name, sound?, particles?, doc?}` | `{replaced, effect: <effect.info>}` |
+| `effect.stats` | host | `{}` | `{total, refused, effects: {name: counters}, impacts, particles, streams, waiting, recent, pairs, audio: on \| suspended \| absent, max_bursts_per_tick, max_sounds_per_frame}` |
+| `effect.streams` | host | `{entity?, limit? (1..1024, 256)}` | `{streams: [...], total, on, held, paused, audio, max_held, max_driven, asked, budget, tick}` |
+| `effect.define` | control only, no rollback | `{name, sound?, particles?, loop?, doc?}` | `{replaced, effect: <effect.info>}` |
 
 - `effect.emit` is the one method a script may call (`gv.call("effect.emit", ...)`): inside a
   tick it queues a burst of that tick, between ticks it goes to the pool. It reads no runtime
   data into its reply, so a script cannot branch on the table. Parameters out of range are
   INVALID_PARAMS with a hint (a name of 0 or more than 64 bytes, a position or direction that
   is no number or beyond ±1e6, a strength outside 0..1, a pitch outside 0.05..8).
-- The four readers are `host`: they read runtime data (the table, the pool), so scripts
-  cannot call them.
+- The five readers are `host`: they read runtime data (the table, the pool, the mixer), so
+  scripts cannot call them.
+- **There is no method that switches a stream.** `effect.Stream` is a component:
+  `entity.set` / `entity.patch` (scriptable) switch it, `entity.get` reads it.
+- A stream of `effect.streams`: `{entity, effect, known, on, strength, pitch, rate, pos (null:
+  no `core.Transform2D`), dir, layer, emissions, drive?: {component, pointer, level, fault?},
+  loop?: {sound, state, would, volume, pitch, gain, voice?}}`. `loop.state`: `off` |
+  `paused` | `unplaced` | `out_of_earshot` | `silent` (volume 0) | `capped` | `waiting` (held,
+  the next frame starts it or its sound is loading) | `held` (a voice sounds for it) |
+  `no_audio`. `loop.would` is what it would be with the simulation running and the audio on,
+  derived from state the way the frame does it, so an agent that steps a paused engine reads
+  `state: paused, would: held` and knows. `volume` and `pitch` are what it is held at (the
+  drive and the budget in). `asked` is what the loops ask for together, `budget` (0.75)
+  what they may add up to. `{entity}` asks for one stream (NOT_FOUND with a hint when the
+  entity has none).
+- `effect.stats.particles`: `{records, stream_records, max_records (512, in each half), made,
+  records_made, records_dropped, drawn, thinned, max_drawn (4096), frames}`; the first six
+  are counted in ticks (the same in every mode), `drawn`, `thinned` and `frames` are what
+  the frames did (0 without a renderer). `effect.stats.streams`: `{streams, on, emissions,
+  over_rate, started, drive_faults}`.
 - A burst of `effect.recent`: `{seq, tick, effect, pos, layer, strength, pitch, dir, source:
-  impact | destroyed | api | <name>, entity?, other?, known, outcome, sound?, volume?,
-  played_pitch?, gain?, voice?}`. `outcome`: `pending` (the next frame decides) | `played` |
+  impact | destroyed | api | stream_start | <name>, entity?, other?, known, particles,
+  outcome, sound?, volume?, played_pitch?, gain?, voice?}`. `particles` is how many it made.
+  The emissions of streams are not listed. `outcome`: `pending` (the next frame decides) | `played` |
   `loading` | `merged` | `capped` | `too_old` | `no_audio` | `inaudible` | `silent` |
   `unknown` | `failed` | `dropped` | `settling`. Pass `next` as `after` to read on; `missed`
   counts what the list of 256 no longer holds.
 - Counters: every emitted burst ends under exactly one of `dropped`, `played`, `loading`,
   `merged`, `capped`, `too_old`, `no_audio`, `inaudible`, `silent`, `unknown`, `failed`,
   `settling` (those still waiting for a frame excepted; one that still waited when the world
-  was restored or replaced is `dropped`); `particles` counts what the recipes would have
-  made. The effects of the table are counted by name; the rows follow the table (an effect
+  was restored or replaced is `dropped`), or `streamed` (an emission of a stream that was
+  kept: particles only); `particles` counts the particles its bursts made. The effects of the table are counted by name; the rows follow the table (an effect
   it no longer has loses its row when the table is read again).
 - `effect.define` adds or replaces one effect in the runtime table (file `api`), checked like
   a table file (`unknown synth kind` with the hint of `audio.synths`). It is not state: no
@@ -407,6 +691,35 @@ Typed params and results (`rpc.discover {group: "effect"}`); results are declare
   one scripted session (drops, a destroy, a script that emits) with the shipped table, with
   audio that never gets a frame, with a suspended output, without the audio runtime, without
   core's `effects.json` and with an empty table: one hash.
+- **Seen or not, the state is the same.** `golden_the_state_of_a_session_does_not_depend_on_who_watches`
+  runs one scripted session in the workshop (streams switched from Luau and through the
+  API: on, off, rate, strength, a whole new component, numbers that are none; an arc on a
+  marble that falls and is destroyed; a hum driven by the speed of a gear; a stream of an
+  effect nobody has and one whose drive reads nothing; drops, emits, a snapshot loaded in
+  the middle) and takes the state hash seven times on the way: the seven hashes are the
+  same with a frame after every tick, with no frame, with a frame every seventh tick, with
+  a renderer's flag set so the frames compute the particles, without the audio runtime,
+  with the simulation running under frames of a tick's length, and over an effects table
+  that has no effect at all. What the ticks
+  counted (bursts, particles, emissions, starts) is the same however it is watched, and
+  pinned natively and in wasm. The golden picture's scene has one state hash with Metal and
+  without a GPU (tests/effect_look.rs).
+- **`effect.Stream` is the only state the plugin has**, and the stream system never writes
+  it: emissions come from the tick, the rate and the entity (no accumulator), the loop from
+  the component in every frame, "seen to turn on" from a memory of the pool. A snapshot
+  taken while streams run restores exactly; the pool forgets its particles with the restore.
+- **What is seen is deterministic**: a record's seed comes from (tick, place in the tick),
+  a particle's start from (seed, recipe, index) by integer mixing and `libm`, its flight
+  from an f64 closed form with `libm::exp`, the clock from the world's tick and the
+  picture's alpha. The same tick and alpha give the same sprite list, bit for bit, in two
+  runs (`the_picture_clock_freezes_and_repeats`). The place of a hit in its tick does not
+  depend on the streams of that tick (their emissions are ranked after everything else), so
+  which variant a hit plays does not either.
+- **What stage 3 added to the state**: the component type `effect.Stream`, on no shipped
+  part or scene. **No golden hash changed**: the registry recording
+  (tests/data/registry_v1.txt) holds the catalog and the materials, not the component
+  types, and every golden of a world (tests/workshop.rs, body_state.rs, kinds.rs,
+  effect.rs, effect_state.rs) is what it was.
 - **A method called between ticks queues nothing a snapshot would miss**
   (`an_emit_between_ticks_queues_nothing_a_snapshot_would_miss`,
   `a_script_emits_inside_a_tick`): "emit, snapshot, step" ends where "restore, step" ends.
@@ -440,13 +753,19 @@ Measured by `tests/perf.rs` (`cargo test -p gravivarg --test perf -- --ignored -
 perf_effect perf_the_thresholds`; test profile: the game's own code unoptimized, dependencies
 at opt-level 3; Apple M-series):
 
-| Scene | Tick | `effect.motion` + `.impacts` + `.destroyed` + `.collect` | Share of the tick |
+| Scene | Tick | `effect.motion` + `.impacts` + `.destroyed` + `.streams` + `.collect` | Share of the tick |
 |---|---|---|---|
-| rover on the marble pile, 300 ticks (392 bursts, 89 bodies awake) | 0.735..0.739 ms | 0.0024 + 0.0042 + 0.0002 + 0.0019 ms | 1.13..1.20 % over two runs of five, medians 1.19 % and 1.17 % |
-| 85 ropes on a floor (1021 bodies, falling asleep) | 1.41 ms | 0.0018 + 0.0008 + 0.0003 + 0.0009 ms | 0.26..0.35 %, medians 0.26 % and 0.28 % |
+| rover on the marble pile, 300 ticks (392 bursts, 89 bodies awake) | 0.716..0.724 ms | 0.0021 + 0.0038 + 0.0002 + 0.0003 + 0.0022 ms | 1.12..1.23 % over two runs of five, medians 1.20 % and 1.18 % |
+| 85 ropes on a floor (1021 bodies, falling asleep) | 1.40..1.42 ms | 0.0014 + 0.0006 + 0.0002 + 0.0004 + 0.0008 ms | 0.24..0.29 %, medians 0.28 % and 0.26 % |
+
+(Stage 2, without `effect.streams` and without particle records: 0.0024 + 0.0042 + 0.0002 +
+0.0019 ms, medians 1.19 % and 1.17 % on the rover scene. **A tick without streams costs
+what it did**: `effect.streams` finds out in 0.3..0.4 µs that no stream is on, and
+`effect.collect` keeps a record for the 43 of the 392 bursts that make particles.)
 
 **The limit is 1.5 % of the tick in this profile** (`perf_effect_systems_share_of_the_tick`
-asserts it for the median of five runs). It was 1 % when the stage was planned, and the rover
+asserts it for the median of five runs, with `effect.streams` counted in since stage 3). It
+was 1 % when stage 2 was planned, and the rover
 scene is over that: the limit was moved, on purpose, when the hits came to be weighed whole,
 because the number is judged with the game's own code unoptimized against an optimized
 physics step (agent-friction.md 86) and the whole tick got faster in the same change. Where
@@ -462,6 +781,34 @@ queue, in unoptimised game code. The way back under 1 % is not here: gv_physics 
 pair closes at in hand when their contact starts (before the solver brakes them), and would
 have to report it with the impact; then nothing is walked in every tick (an estimate: the
 four without the memory are 6.3 µs, 0.85 %).
+
+**Streams, particles and loops** (stage 3; the same profile, `perf_fifty_streams_on_the_rover_scene`,
+`perf_particles_of_a_frame`, `perf_loops_of_a_frame`, and the fast-forward of
+tests/effect_seen.rs):
+
+| What | Measured | Of what |
+|---|---|---|
+| 50 streams at 60 a second on the rover scene (3 000 bursts a second; 64 of the tick's 100 are kept, the streams' half of the pool is full) | +0.048..0.050 ms a tick over four runs (`effect.streams` 0.033 ms, `effect.collect` 0.020 ms): **0.96..1.00 µs a burst** | 6.6..7.1 % of the scene's 0.71..0.75 ms tick; 0.3 % of a frame of 16.7 ms |
+| 10 000 ticks without frames, two arcs at 60 a second and a shatter stream at 6 | 57..62 µs a tick with the table's particle recipes, 52.5..52.7 µs with the recipes taken out | 2 to 4.5 µs for each of the 2.1 records a tick; nothing per particle |
+| `effect.particles`, 4 096 particles alive in 16 records of 256 sparks (`slide`, stretched) | 1.26..1.31 ms a frame | **0.31..0.32 µs a particle**; 8 % of a frame, in unoptimized game code |
+| the same in 1 024 records of 4 (both halves of the pool full) | 1.38..1.44 ms a frame | |
+| 131 072 alive in 512 records, thinned to 4 096 | 1.34..1.40 ms a frame | the cap holds the cost |
+| `effect.loops`, 32 loops held (16 voices) | 0.022..0.023 ms a frame | 0.7 µs a loop |
+| the same with a drive each (`physics.Velocity`, `/angvel`) | 0.043 ms a frame | **a drive costs 0.63..0.64 µs** a frame (the component written out as JSON, the pointer followed) |
+| 500 streams with drives (32 are read) | 0.154..0.155 ms a frame | 0.24 µs for a stream that is only ranked |
+
+- No budget was set for fifty streams before it was measured; the test holds what was
+  measured with a margin of two (under 0.1 ms a tick) and says so. Where the microsecond a
+  burst goes: a `Burst` owns the name of its effect (one allocation), is counted by name
+  and ranked with the tick's other bursts, and 36 of every 100 are then dropped by the
+  tick's cap. A stream system that did not queue what the cap will drop would be cheaper;
+  it is not done because fifty arcs at once are not a scene of this game yet.
+- The particle numbers are for the game's own code at opt-level 0 (the test profile): the
+  frame computes a sine, a cosine and a hash for every particle, and one exponential for
+  every recipe of every record. gv_render's own cost for 4 096 small sprites is 0.09 ms of
+  extraction and about 0.06 ms of drawing in a release build (render.md).
+- The bounds of the three tests are about twice what was measured (2.5 ms, 0.1 ms and
+  0.35 ms) and are there to show a regression, not to state a budget.
 
 **The thresholds cost more than the brief allowed** (3 %): with a threshold on every dynamic
 body, `physics.step` takes about 5 % longer, and `perf_the_thresholds_of_the_bodies` asserts
@@ -524,6 +871,62 @@ kind, bounds (3 000 defined effects, megabytes of input, a megabyte of name answ
 bundle is written; the `audio` results are declared; `effect.collect` is the last system of
 PostTick; bundles.md states the bundle rule.
 
+`tests/effect_seen.rs` (particles and streams; the pinned counts are the same in wasm):
+
+- **State**: the session above, one hash however it is watched (`GOLDEN_SESSION`: 302
+  bursts, 228 of them emissions, 973 particles in 222 records, 6 streams seen to turn on);
+  a snapshot while streams run restores exactly; a stream never writes its component.
+- **Emissions**: over 600 ticks at rates 0, 1, 7.5, 30 and 60 a second a stream emits rate
+  × 10, within one (`GOLDEN_EMISSIONS`: 0, 10, 75, 300 and 600; 1 at 0.1 and 599 at 59.9),
+  in every tick what the formula says for that tick alone, never two in a tick; six
+  streams of 7.5 a second start in at least three different ticks, two of 1 a second are
+  not in step; a burst is made at the entity's pose with the offset, the direction turned,
+  on its layer.
+- **Counts**: count × strength from `from`; the shipped table at strength 0.1, 0.5 and 1.
+- **Bounds**: a flood of 64 bursts of 256 particles in every tick for 600 ticks (512
+  records, 4 096 drawn, 9 830 400 made, 37 888 records given way, every record thinned
+  alike); the oldest gives way; streams and other bursts do not take each other's records
+  (a hit among twenty arcs makes its three particles; before the two halves: none);
+  streams give way to a hit in the tick's cap (a hundred streams, 36 emissions dropped a
+  tick, the hit kept); a fast-forward of 10 000 ticks, timed with and without the recipes.
+- **Closed forms**: `flight` against RK4 at 0.1 ms for drags 0 to 100, with and against
+  gravity, up to 10 s: the worst error is 1.9e-6 of the distance and 2.6e-6 of the speed
+  (asserted: 2e-5, and 2 µm); the sprites of a burst against the numeric flight of each
+  particle's own start: 5.2e-8 m at worst (asserted: 20 µm), sizes and colours between
+  their ends, invisible at the end; frozen while paused, not drawn before the picture
+  reaches the end of the tick, the same list for the same tick and alpha in two runs.
+- **The surface**: 200 particles of a `slide` recipe under three times gravity never show
+  beyond the plane, streaks included; without it, or without a direction, they do. A
+  marble's hit throws the glints and the dust up.
+- **Hostile input**: every field of `effect.Stream` (NaN, infinities, negatives, 1e38,
+  wrong types, a pointer of 100 000 bytes, a component of 100 000 bytes, one that does not
+  exist, unknown fields) through `entity.spawn`, `entity.set`, `entity.patch` (1 180
+  refused with a structured error and a hint or a schema, 80 taken and then stepped,
+  listed and snapshot exactly), from a script inside a tick, in scene files and kind
+  files; the table's new fields (`from`, `surface`, `loop` and its fields) in table files
+  (left out whole, one warning) and through `effect.define`.
+
+`tests/effect_loops.rs` (what a stream sounds like, through `audio.render_offline`; the
+numbers of "The loops" above): heard within the fade-in and silent after the fade-out; ends
+with its stream (despawned, component removed, effect changed, out of earshot) and follows
+its entity; the start sound once; the drive raises pitch and level (with one warning per
+component and pointer for a drive that reads nothing); a gear that turns faster hums
+higher; paused is silent and says why; a restored stream is heard again without a second
+start sound; twenty streams keep the cap and the budget; heaps under twenty streams stay
+under the knee; the budget leaves a few loops alone; the golden render.
+
+`tests/effect_look.rs` (macOS with a GPU; skipped elsewhere like gv_gfx's goldens):
+`golden_what_effects_look_like` renders one picture from the real path (the shipped table,
+the workshop, ticks, a frame; 640 × 360, compared with `tests/golden/effects_seen.png` under
+the tolerance rules of gv_gfx's golden test), at tick 156: a glass marble destroyed five
+ticks ago at the left, a marble thrown at the bench that hit it four ticks ago in the
+middle (strength over 0.5: 4 glints, 6 puffs of dust), an arc stream that has burnt for 36
+ticks at the right. Two runs give the same pixels (0 differ) and the same
+counters, and the scene's state hash is the same without a GPU. `look_at_every_effect`
+(ignored) is the tool the content was tuned with: a sheet of every effect at three ages
+and two strengths, close and at the workshop's camera (`GV_LOOK=arc,impact_wood`,
+`GV_LOOK_DIR=<folder>`).
+
 ## Known limits
 
 - **A hit that closes at under 0.143 m/s can go unreported.** A hit whose two physics steps
@@ -557,4 +960,44 @@ PostTick; bundles.md states the bundle rule.
   physics derives from its collider gets no threshold of its own and sounds at pitch 0.88.
 - **Tuned by numbers, not by ear.** Levels, lengths and spectra are measured; whether a clank
   sounds like steel is for a listener to say.
-- No particles are drawn, no loops or streams exist yet (stage 3).
+- **Particles do not collide with the world.** The only thing a particle knows is the plane
+  of its own burst (`surface: slide`). The pieces of a destroyed body fall through the
+  bench and through other parts (in front of them, by their depth), the smoke of an arc
+  rises through whatever is above it, and a spark thrown at a wall flies on. (Left for
+  later with the seam in place: ADR 0009 §10.)
+- **Effects cast no light.** An arc glows as sprites; the parts next to it are lit as they
+  were (ADR 0009 §10).
+- **Additive particles need something darker behind them.** Light is added to finished
+  (tone-mapped) colour (render.md): over the workshop's light backboard a white glint
+  burns out to a flat white disc and thin additive shards vanish. That is why half the
+  shards of `destroy_glass` are alpha-blended pale-blue pieces and its glint is faint, and
+  why sparks read best against the parts and the bench.
+- **Rubber and plastic hits are all but invisible**, on purpose (two specks at full
+  strength); black crumbs of 3 px are hard to see at the workshop's camera.
+- **A stream's strength changes how many particles an emission makes, not how bright they
+  are.** An arc at strength 0.1 still has its full core and halo (4 particles of 5).
+- **Streams of one effect that turn on in one frame are in phase**: their loops add up
+  like one louder loop. The level budget bounds the sum; a different `pitch` on each makes
+  them a chorus.
+- **The loop budget is not the limiter.** Twenty loops at their budget (0.75) with the
+  loudest heap of stage 2 on top peak at 0.710, 0.04 under the knee; anything louder on
+  top of twenty loops is left to the limiter.
+- **More than 16 loops in earshot**: the quietest are not heard at all (`capped`), and the
+  drive is read for the 32 loudest before their drives only, so a loop that its drive
+  would make the loudest can be missed when more than 32 are in earshot.
+- **Loops are held by frames of a running simulation.** An engine that is stepped while
+  paused holds none (`state: paused`); a drive's faults are counted by those frames only.
+  With `--audio=off` voices advance only through `audio.render_offline`.
+- **A drive reads a component the entity has.** The kinds of the catalog have no
+  `physics.Velocity` component (physics writes velocities back only where one is), so a
+  hum that follows a wheel's speed needs the component set on the part first
+  (`drive.fault`: "the entity has no physics.Velocity"; agent-friction.md).
+- **A tick over the cap drops emissions.** More than 64 emissions in a tick (65 streams at
+  60 a second) lose the rest, counted `dropped`; hits are kept first.
+- **Seven arcs fill the streams' half of the pool** (512 records; an arc's smoke lives
+  1.3 s): with more, the oldest smoke goes early.
+- **At most 64 `effect.emit` calls between two frames are taken** (stage 2's rule for
+  bursts emitted between ticks): an agent that floods a paused engine sees 64 bursts and
+  the rest counted `dropped` until a frame lets the next ones in.
+- **Tuned by looking at stills.** Every effect was judged on headless renders at three
+  ages; nobody watched them move.

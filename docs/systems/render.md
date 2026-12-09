@@ -204,7 +204,9 @@ translucent batches and before the debug lines.
 
 **The source and its feeders.** The `Sprites` runtime resource holds the sprites of the coming
 frame. A feeder (a particle system, a marker system) gives its sprites again in every frame,
-from a `Frame` system that runs before `render.extract` (order < 0), under its own name:
+from a `Frame` system that runs before `render.extract` (order < 0), under its own name (the
+game's particles are the feeder `effect`, from `effect.particles` at order -10: effect.md,
+"Particles"):
 
 ```rust
 app.add_system(Stage::Frame, "mygame.sparks", -10, |app| {

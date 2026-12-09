@@ -513,8 +513,12 @@ fn perf_the_thresholds_of_the_bodies() {
 /// The most the effect systems may take of a tick ([`perf_effect_systems_share_of_the_tick`]).
 const EFFECT_SHARE_LIMIT: f64 = 0.015;
 
-/// What the effect systems cost: `effect.motion` (Tick), `effect.impacts`, `effect.destroyed`
-/// and `effect.collect` (PostTick) as a share of the whole tick, timed by the engine's own
+/// The effect systems of a tick: `effect.motion` (Tick), then `effect.impacts`,
+/// `effect.destroyed`, `effect.streams` and `effect.collect` (PostTick).
+const EFFECT_SYSTEMS: [&str; 5] = ["effect.motion", "effect.impacts", "effect.destroyed", "effect.streams", "effect.collect"];
+
+/// What the effect systems cost: `effect.motion` (Tick), `effect.impacts`, `effect.destroyed`,
+/// `effect.streams` and `effect.collect` (PostTick) as a share of the whole tick, timed by the engine's own
 /// per-system clock over real ticks, on the rover driving over the marble pile (about 100
 /// bursts a second) and on the part limit in ropes. Together they must stay under 1.5 % of the
 /// tick (docs/systems/effect.md, "Cost"): 1.13..1.20 % is measured on the rover scene in this
@@ -540,7 +544,7 @@ fn perf_effect_systems_share_of_the_tick() {
             let tick = app.perf.tick.clone();
             let mut total = 0.0;
             let mut parts = Vec::new();
-            for system in ["effect.motion", "effect.impacts", "effect.destroyed", "effect.collect"] {
+            for system in EFFECT_SYSTEMS {
                 let s = app.perf.systems.get(system).unwrap_or_else(|| panic!("{system} ran")).clone();
                 assert_eq!(s.count, ticks);
                 total += s.total_ms;
@@ -569,4 +573,219 @@ fn perf_effect_systems_share_of_the_tick() {
         }
     }
     assert!(over.is_empty(), "{}", over.join("\n"));
+}
+
+/// The most fifty streams at 60 a second may add to a tick, milliseconds
+/// ([`perf_fifty_streams_on_the_rover_scene`]). No budget was set for this before it was
+/// measured: 0.048 to 0.050 ms is measured in this profile (1 µs a burst, the game's own code
+/// unoptimized), which is 6.6 to 7.1 % of the rover scene's 0.72 ms tick and 0.3 % of a frame;
+/// the bound is twice the measurement and is there to show a regression.
+const STREAMS_COST_LIMIT_MS: f64 = 0.1;
+
+/// What streams cost a tick: the rover scene as it is, and with 50 arcs at 60 a second added
+/// (3000 bursts a second, each a record of five particles; the streams' half of the pool is
+/// full after 11 ticks). The effect systems of the tick, timed by the engine's per-system
+/// clock, median of 5 runs of 300 ticks. The state of the two is not the same (the streams
+/// are entities), the physics is: nothing of a stream touches a body.
+#[test]
+#[ignore]
+fn perf_fifty_streams_on_the_rover_scene() {
+    let mut rows = Vec::new();
+    for streams in [0usize, 50] {
+        let mut runs = Vec::new();
+        let mut line = String::new();
+        for _ in 0..5 {
+            let mut e = rover_scene();
+            let app = &mut e.app;
+            for i in 0..streams {
+                let c = json!({
+                    "core.Transform2D": {"pos": [-0.24 + 0.01 * i as f32, 0.15 + 0.01 * (i % 5) as f32], "rot": 0.0},
+                    "physics.DepthLayer": {"index": 1},
+                    "effect.Stream": {"effect": "arc", "on": true, "rate": 60.0, "dir": [0.3, 1.0]},
+                });
+                call(app, "entity.spawn", json!({"name": "arc", "components": c}));
+            }
+            step(app, 30);
+            app.perf.reset();
+            let ticks = 300;
+            step(app, ticks);
+            let tick = app.perf.tick.total_ms / ticks as f64;
+            let mut total = 0.0;
+            let mut parts = Vec::new();
+            for system in EFFECT_SYSTEMS {
+                let s = app.perf.systems.get(system).unwrap_or_else(|| panic!("{system} ran")).clone();
+                total += s.total_ms / ticks as f64;
+                parts.push(format!("{system} {:.5}", s.total_ms / ticks as f64));
+            }
+            let st = call(app, "effect.stats", json!({}));
+            assert_eq!(st["streams"]["on"], streams);
+            if streams > 0 {
+                assert_eq!(st["streams"]["emissions"], 50 * 330, "{}", st["streams"]);
+                assert_eq!(
+                    (&st["particles"]["stream_records"], &st["particles"]["frames"]),
+                    (&json!(512), &json!(0)),
+                    "{}",
+                    st["particles"]
+                );
+            }
+            line = format!("{} ms; particles {}", parts.join(", "), st["particles"]);
+            runs.push((total, tick));
+        }
+        runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (effects, tick) = runs[2];
+        eprintln!(
+            "PERF [debug (deps opt-level 3)] rover on the marble pile with {streams} streams at 60/s, 300 ticks: the effect systems {effects:.5} ms of a {tick:.3} ms tick ({:.3} %; best {:.5}, worst {:.5}): {line}",
+            100.0 * effects / tick,
+            runs[0].0,
+            runs[4].0
+        );
+        rows.push((effects, tick));
+    }
+    let added = rows[1].0 - rows[0].0;
+    let share = added / rows[0].1;
+    eprintln!(
+        "PERF fifty streams add {added:.5} ms to the effect systems of a tick: {:.3} % of the tick without them ({:.3} µs a burst)",
+        100.0 * share,
+        1000.0 * added / 50.0
+    );
+    assert!(added < STREAMS_COST_LIMIT_MS, "fifty streams add {added:.4} ms to a tick, the bound is {STREAMS_COST_LIMIT_MS} ms");
+}
+
+/// What a frame's particles cost: `effect.particles` (Frame) with a renderer's flag set (no
+/// GPU: what is timed is the closed forms and the feed, not the draw), paused, 200 frames
+/// each, the median frame. Three pools:
+/// - 16 records of 256 sparks that slide and are drawn out: 4 096 particles alive, all drawn;
+/// - 1 024 records of 4 (both halves of the pool full): 4 096 alive, all drawn;
+/// - 512 records of 256: 131 072 alive, thinned to 4 096.
+#[test]
+#[ignore]
+fn perf_particles_of_a_frame() {
+    let mut e = engine(Some("none"));
+    gv_render::set_renderer_active(&mut e.app, "test");
+    let spark = |count: u32| json!({"count": count, "life": 10.0, "speed": 0.3, "spread": 3.0, "gravity": 1.0, "drag": 2.0, "size": [0.002, 0.001], "shape": "spark", "blend": "add", "stretch": 2.0, "surface": "slide"});
+    call(&mut e.app, "effect.define", json!({"name": "many", "particles": [spark(256)]}));
+    call(&mut e.app, "effect.define", json!({"name": "few", "particles": [spark(4)]}));
+    for i in 0..64 {
+        let c = json!({"core.Transform2D": {"pos": [0.01 * i as f32, 0.0]}, "effect.Stream": {"effect": "few", "on": true, "rate": 60.0}});
+        call(&mut e.app, "entity.spawn", json!({"components": c}));
+    }
+    let image = e.app.snapshot().unwrap();
+    let emit = |e: &mut Engine, effect: &str, n: usize| {
+        for i in 0..n {
+            call(&mut e.app, "effect.emit", json!({"effect": effect, "pos": [0.001 * i as f32, 0.1], "dir": [0.0, 1.0]}));
+            if i % 64 == 63 {
+                assert_eq!(e.frame(DT), Step::Continue);
+            }
+        }
+    };
+    for (name, effect, bursts, with_streams, alive, records) in [
+        ("16 records of 256", "many", 16usize, false, 4096u64, 16u64),
+        ("1024 records of 4", "few", 512, true, 4096, 1024),
+        ("512 records of 256", "many", 512, false, 131_072, 512),
+    ] {
+        // A restore empties the pool; the streams of the snapshot fill their half in one tick.
+        e.app.restore(&image).unwrap();
+        if !with_streams {
+            let streams: Vec<Entity> = e.app.world.store::<gravivarg::effect::Stream>().entities().to_vec();
+            for s in streams {
+                call(&mut e.app, "entity.despawn", json!({"entity": s}));
+            }
+        }
+        emit(&mut e, effect, bursts);
+        // 64 bursts of a tick are kept: 8 ticks fill the streams' half.
+        step(&mut e.app, 8);
+        for _ in 0..20 {
+            assert_eq!(e.frame(DT), Step::Continue);
+        }
+        e.app.perf.reset();
+        let mut frames = Vec::new();
+        for _ in 0..200 {
+            assert_eq!(e.frame(DT), Step::Continue);
+            frames.push(e.app.perf.systems["effect.particles"].last_ms);
+        }
+        frames.sort_by(|a, b| a.total_cmp(b));
+        let p = call(&mut e.app, "effect.stats", json!({}))["particles"].clone();
+        eprintln!(
+            "PERF [debug (deps opt-level 3)] effect.particles, {name}: {:.4} ms a frame (median of 200; best {:.4}, worst {:.4}); {p}",
+            frames[100], frames[0], frames[199]
+        );
+        assert_eq!(
+            (p["records"].as_u64(), p["drawn"].as_u64(), p["drawn"].as_u64().unwrap() + p["thinned"].as_u64().unwrap()),
+            (Some(records), Some(4096), alive),
+            "{p}"
+        );
+        // A sixtieth of a second is 16.7 ms. 4 096 particles take 1.1 to 1.3 ms of it in this
+        // profile (the game's own code unoptimized: 0.3 µs a particle); the bound is twice
+        // that and is there to show a regression.
+        assert!(frames[100] < 2.5, "{name}: {} ms a frame", frames[100]);
+    }
+}
+
+/// What a frame's loops cost: `effect.loops` (Frame) with the simulation running, 300 frames
+/// each, the median frame. The drive of a stream is a component read by name and a JSON
+/// pointer into it (the component is written out as JSON for it), in frames only and for the
+/// 32 loudest loops at most:
+/// - 32 streams of `motor_hum` without a drive, and 32 whose drive reads `/angvel` of their
+///   `physics.Velocity`: the difference is 32 drives;
+/// - 500 streams with drives: 32 of them are read, the others cost what finding the loudest
+///   costs.
+#[test]
+#[ignore]
+fn perf_loops_of_a_frame() {
+    let mut rows = Vec::new();
+    for (name, streams, driven) in [("32 loops", 32usize, false), ("32 driven loops", 32, true), ("500 driven loops", 500, true)] {
+        let mut e = engine(Some("none"));
+        for i in 0..streams {
+            let mut stream = json!({"effect": "motor_hum", "on": true, "strength": 0.5 + 0.001 * (i % 400) as f32});
+            if driven {
+                stream["drive"] =
+                    json!({"component": "physics.Velocity", "pointer": "/angvel", "scale": 0.1, "pitch": [0.5, 2.0], "volume": [0.4, 1.0]});
+            }
+            let c = json!({
+                "core.Transform2D": {"pos": [0.0, 0.01 * (i % 20) as f32]},
+                "physics.Velocity": {"linvel": [0.0, 0.0], "angvel": 0.01 * i as f32},
+                "effect.Stream": stream,
+            });
+            call(&mut e.app, "entity.spawn", json!({"components": c}));
+        }
+        call(&mut e.app, "sim.resume", json!({}));
+        for _ in 0..30 {
+            assert_eq!(e.frame(DT), Step::Continue);
+        }
+        let mut frames = Vec::new();
+        for _ in 0..300 {
+            assert_eq!(e.frame(DT), Step::Continue);
+            frames.push(e.app.perf.systems["effect.loops"].last_ms);
+        }
+        frames.sort_by(|a, b| a.total_cmp(b));
+        let r = call(&mut e.app, "effect.streams", json!({"limit": 1}));
+        let st = call(&mut e.app, "effect.stats", json!({}));
+        let audio = call(&mut e.app, "audio.status", json!({}));
+        eprintln!(
+            "PERF [debug (deps opt-level 3)] effect.loops, {name}: {:.4} ms a frame (median of 300; best {:.4}, worst {:.4}); on {}, voices {}, asked {:.2} of {}, drive faults {}",
+            frames[150],
+            frames[0],
+            frames[299],
+            r["on"],
+            audio["held"]["voices"],
+            r["asked"].as_f64().unwrap(),
+            r["budget"],
+            st["streams"]["drive_faults"]
+        );
+        assert_eq!(
+            (r["on"].as_u64(), audio["held"]["voices"].as_u64(), st["streams"]["drive_faults"].as_u64()),
+            (Some(streams as u64), Some(16), Some(0)),
+            "{r} {audio}"
+        );
+        rows.push(frames[150]);
+    }
+    eprintln!(
+        "PERF a drive costs {:.2} µs a frame ((32 driven - 32 plain) / 32); 468 more streams that are not read cost {:.4} ms",
+        1000.0 * (rows[1] - rows[0]) / 32.0,
+        rows[2] - rows[1]
+    );
+    // A sixtieth of a second is 16.7 ms. Measured in this profile (the game's own code
+    // unoptimized): 0.043 ms for 32 driven loops and 0.154 ms for 500 (docs/systems/effect.md,
+    // "Cost"); the bounds are a little over twice that and are there to show a regression.
+    assert!(rows[1] < 0.1 && rows[2] < 0.35, "{rows:?}");
 }

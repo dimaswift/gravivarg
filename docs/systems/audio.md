@@ -186,7 +186,8 @@ without them.
 
 A sound that lasts as long as something lasts (a weld burning, a charger that is on, a motor
 that turns) is **held**: a game system says in every frame what should be sounding now, and
-`audio.update` makes it so.
+`audio.update` makes it so. (The game's holder is `effect.loops`, Frame -940: the loop of
+every `effect.Stream` that is on, keyed by its entity; effect.md, "Streams".)
 
 ```rust
 // from a Frame system that runs before `audio.update` (order -900), in every frame

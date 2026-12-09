@@ -1,5 +1,5 @@
 {
-  "doc": "The effects of the base game (docs/systems/effect.md): what a material names for `impact` and `destroy`, and what effect.emit plays. sound.ref is one sound or up to 8 variants (synth:<kind>?k=v, audio.synths; or a sound file of a package); a burst plays one of them at volume x its strength, pitch x its own pitch x (1 +- jitter). particles are read and counted, drawn from stage 3 on. A package above this one adds or replaces effects with its own tables/effects.json.",
+  "doc": "The effects of the base game (docs/systems/effect.md): what a material names for `impact` and `destroy`, what effect.emit plays and what an effect.Stream runs. sound.ref is one sound or up to 8 variants (synth:<kind>?k=v, audio.synths; or a sound file of a package); a burst plays one of them at volume x its strength, pitch x its own pitch x (1 +- jitter). particles are what a burst looks like: each recipe makes count x strength of them (none under its `from`), drawn in closed form from the burst and their age. loop is the sound an effect.Stream of the effect holds while it is on. A package above this one adds effects or replaces one whole under the same name.",
   "impact": {
     "min_speed": 0.1,
     "full_energy": 0.006,
@@ -19,7 +19,24 @@
         ],
         "volume": 0.28,
         "jitter": 0.06
-      }
+      },
+      "particles": [
+        {
+          "count": 5,
+          "from": 0.3,
+          "life": 0.2,
+          "speed": 0.38,
+          "spread": 2.4,
+          "gravity": 1.0,
+          "drag": 6.0,
+          "size": [0.0016, 0.0008],
+          "color": [[5.0, 2.6, 0.7, 1.0], [2.5, 0.5, 0.05, 1.0]],
+          "blend": "add",
+          "shape": "spark",
+          "stretch": 2.5,
+          "surface": "slide"
+        }
+      ]
     },
     "impact_metal_bright": {
       "doc": "Brass, copper or aluminium hits something: higher and brighter than steel.",
@@ -31,7 +48,24 @@
         ],
         "volume": 0.3,
         "jitter": 0.06
-      }
+      },
+      "particles": [
+        {
+          "count": 6,
+          "from": 0.3,
+          "life": 0.18,
+          "speed": 0.4,
+          "spread": 2.4,
+          "gravity": 1.0,
+          "drag": 6.0,
+          "size": [0.0016, 0.0008],
+          "color": [[6.0, 4.2, 1.8, 1.0], [3.0, 1.2, 0.2, 1.0]],
+          "blend": "add",
+          "shape": "spark",
+          "stretch": 2.5,
+          "surface": "slide"
+        }
+      ]
     },
     "impact_plastic": {
       "doc": "Plastic (POM) hits something: a dry tock.",
@@ -43,7 +77,23 @@
         ],
         "volume": 0.42,
         "jitter": 0.07
-      }
+      },
+      "particles": [
+        {
+          "count": 2,
+          "from": 0.7,
+          "life": 0.3,
+          "speed": 0.2,
+          "spread": 2.2,
+          "gravity": 1.0,
+          "drag": 2.0,
+          "size": [0.0016, 0.0012],
+          "color": [[0.8, 0.76, 0.66, 0.9], [0.8, 0.76, 0.66, 0.6]],
+          "blend": "alpha",
+          "shape": "dot",
+          "surface": "slide"
+        }
+      ]
     },
     "impact_rubber": {
       "doc": "Rubber hits something: a low, dull thump.",
@@ -55,7 +105,23 @@
         ],
         "volume": 0.3,
         "jitter": 0.05
-      }
+      },
+      "particles": [
+        {
+          "count": 2,
+          "from": 0.8,
+          "life": 0.3,
+          "speed": 0.15,
+          "spread": 2.2,
+          "gravity": 1.0,
+          "drag": 2.0,
+          "size": [0.0016, 0.0012],
+          "color": [[0.03, 0.03, 0.03, 0.9], [0.03, 0.03, 0.03, 0.6]],
+          "blend": "alpha",
+          "shape": "dot",
+          "surface": "slide"
+        }
+      ]
     },
     "impact_wood": {
       "doc": "Wood is hit (the bench, a block): a knock.",
@@ -67,7 +133,23 @@
         ],
         "volume": 0.38,
         "jitter": 0.06
-      }
+      },
+      "particles": [
+        {
+          "count": 6,
+          "from": 0.2,
+          "life": 0.55,
+          "speed": 0.09,
+          "spread": 2.6,
+          "gravity": 0.05,
+          "drag": 5.0,
+          "size": [0.006, 0.02],
+          "color": [[0.78, 0.68, 0.52, 0.45], [0.78, 0.68, 0.52, 0.0]],
+          "blend": "alpha",
+          "shape": "puff",
+          "surface": "slide"
+        }
+      ]
     },
     "impact_glass": {
       "doc": "Glass hits something: a clink.",
@@ -79,7 +161,23 @@
         ],
         "volume": 0.37,
         "jitter": 0.05
-      }
+      },
+      "particles": [
+        {
+          "count": 4,
+          "from": 0.45,
+          "life": 0.14,
+          "speed": 0.22,
+          "spread": 2.4,
+          "gravity": 1.0,
+          "drag": 4.0,
+          "size": [0.0028, 0.0006],
+          "color": [[2.5, 3.0, 3.6, 1.0], [1.2, 1.5, 1.9, 1.0]],
+          "blend": "add",
+          "shape": "puff",
+          "surface": "slide"
+        }
+      ]
     },
     "destroy_metal": {
       "doc": "A metal part breaks: a hard snap.",
@@ -91,7 +189,35 @@
         ],
         "volume": 0.5,
         "jitter": 0.05
-      }
+      },
+      "particles": [
+        {
+          "count": 10,
+          "life": 0.9,
+          "speed": 0.3,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 1.5,
+          "size": [0.0032, 0.0026],
+          "color": [[0.16, 0.16, 0.18, 1.0], [0.16, 0.16, 0.18, 0.9]],
+          "blend": "alpha",
+          "shape": "dot",
+          "stretch": 1.5
+        },
+        {
+          "count": 14,
+          "life": 0.3,
+          "speed": 0.5,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 5.0,
+          "size": [0.0016, 0.0008],
+          "color": [[5.0, 2.6, 0.7, 1.0], [2.5, 0.5, 0.05, 1.0]],
+          "blend": "add",
+          "shape": "spark",
+          "stretch": 2.5
+        }
+      ]
     },
     "destroy_plastic": {
       "doc": "A plastic part breaks: a short, dry, high crack.",
@@ -103,7 +229,22 @@
         ],
         "volume": 0.5,
         "jitter": 0.06
-      }
+      },
+      "particles": [
+        {
+          "count": 14,
+          "life": 0.9,
+          "speed": 0.34,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 1.5,
+          "size": [0.003, 0.0024],
+          "color": [[0.8, 0.76, 0.66, 1.0], [0.8, 0.76, 0.66, 0.9]],
+          "blend": "alpha",
+          "shape": "dot",
+          "stretch": 1.5
+        }
+      ]
     },
     "destroy_rubber": {
       "doc": "A rubber part bursts: a low pop.",
@@ -115,7 +256,21 @@
         ],
         "volume": 0.5,
         "jitter": 0.05
-      }
+      },
+      "particles": [
+        {
+          "count": 14,
+          "life": 0.9,
+          "speed": 0.3,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 1.5,
+          "size": [0.003, 0.0024],
+          "color": [[0.03, 0.03, 0.03, 1.0], [0.03, 0.03, 0.03, 0.9]],
+          "blend": "alpha",
+          "shape": "dot"
+        }
+      ]
     },
     "destroy_wood": {
       "doc": "A wooden part breaks: a splintering crack.",
@@ -127,7 +282,34 @@
         ],
         "volume": 0.5,
         "jitter": 0.06
-      }
+      },
+      "particles": [
+        {
+          "count": 8,
+          "life": 0.9,
+          "speed": 0.12,
+          "spread": 6.2831,
+          "gravity": 0.03,
+          "drag": 3.5,
+          "size": [0.012, 0.04],
+          "color": [[0.78, 0.68, 0.52, 0.4], [0.78, 0.68, 0.52, 0.0]],
+          "blend": "alpha",
+          "shape": "puff"
+        },
+        {
+          "count": 16,
+          "life": 0.9,
+          "speed": 0.38,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 1.5,
+          "size": [0.0016, 0.0014],
+          "color": [[0.72, 0.55, 0.33, 1.0], [0.72, 0.55, 0.33, 0.9]],
+          "blend": "alpha",
+          "shape": "dot",
+          "stretch": 2.5
+        }
+      ]
     },
     "destroy_glass": {
       "doc": "Glass shatters into pieces.",
@@ -139,6 +321,109 @@
         ],
         "volume": 0.5,
         "jitter": 0.04
+      },
+      "particles": [
+        {
+          "count": 1,
+          "life": 0.1,
+          "speed": 0.0,
+          "spread": 0.0,
+          "size": [0.02, 0.04],
+          "color": [[0.5, 0.6, 0.75, 0.3], [0.5, 0.6, 0.75, 0.0]],
+          "blend": "add",
+          "shape": "puff"
+        },
+        {
+          "count": 20,
+          "life": 0.9,
+          "speed": 0.28,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 2.5,
+          "size": [0.0022, 0.0016],
+          "color": [[1.6, 1.9, 2.3, 1.0], [0.8, 1.0, 1.3, 0.9]],
+          "blend": "add",
+          "shape": "spark",
+          "stretch": 1.5
+        },
+        {
+          "count": 20,
+          "life": 0.9,
+          "speed": 0.26,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 2.5,
+          "size": [0.0026, 0.002],
+          "color": [[0.42, 0.6, 0.76, 0.9], [0.42, 0.6, 0.76, 0.8]],
+          "blend": "alpha",
+          "shape": "dot",
+          "stretch": 1.5
+        }
+      ]
+    },
+    "arc": {
+      "doc": "An electric arc, a weld burning: a white-blue glow that is renewed in every tick, sparks along its direction and a little smoke that rises. Made for an effect.Stream at rate 60.",
+      "loop": {
+        "ref": "synth:arc",
+        "volume": 0.5,
+        "fade_in": 0.03,
+        "fade_out": 0.12
+      },
+      "particles": [
+        {
+          "count": 1,
+          "life": 1.3,
+          "speed": 0.03,
+          "spread": 1.2,
+          "gravity": -0.25,
+          "drag": 2.0,
+          "size": [0.008, 0.035],
+          "color": [[0.6, 0.6, 0.63, 0.12], [0.6, 0.6, 0.63, 0.0]],
+          "blend": "alpha",
+          "shape": "puff"
+        },
+        {
+          "count": 1,
+          "life": 0.03,
+          "speed": 0.0,
+          "spread": 0.0,
+          "size": [0.026, 0.03],
+          "color": [[0.45, 0.6, 1.0, 0.3], [0.45, 0.6, 1.0, 0.3]],
+          "blend": "add",
+          "shape": "puff"
+        },
+        {
+          "count": 1,
+          "life": 0.03,
+          "speed": 0.0,
+          "spread": 0.0,
+          "size": [0.009, 0.008],
+          "color": [[3.0, 4.0, 6.0, 1.0], [3.0, 4.0, 6.0, 1.0]],
+          "blend": "add",
+          "shape": "puff"
+        },
+        {
+          "count": 2,
+          "life": 0.25,
+          "speed": 0.4,
+          "spread": 1.3,
+          "gravity": 1.0,
+          "drag": 4.0,
+          "size": [0.0014, 0.0007],
+          "color": [[6.0, 5.5, 4.0, 1.0], [3.0, 1.0, 0.15, 1.0]],
+          "blend": "add",
+          "shape": "spark",
+          "stretch": 2.0
+        }
+      ]
+    },
+    "motor_hum": {
+      "doc": "An electric motor that turns: a hum. Made to be driven: an effect.Stream whose drive reads the speed raises its pitch and its volume with it.",
+      "loop": {
+        "ref": "synth:hum?freq=100&harmonics=0.6",
+        "volume": 0.3,
+        "fade_in": 0.08,
+        "fade_out": 0.25
       }
     }
   }

@@ -775,8 +775,10 @@ fn golden_a_dropped_marble_is_heard_once_and_louder_from_higher() {
         // The marble's pitch is (10 g / 5.4 g) ^ 0.08; the bench has no mass to speak of: as
         // low as the mass makes a sound.
         assert!((f(&mine["pitch"]) - 1.0505).abs() < 1e-3 && f(&other["pitch"]) == 0.88, "{mine} {other}");
-        // Along the normal, each its own way: the bench is hit downwards.
-        assert!((f(&mine["dir"][1]) + f(&other["dir"][1])).abs() < 1e-6 && f(&mine["dir"][1]).abs() > 0.99, "{mine} {other}");
+        // Along the normal, out of the heavier of the two, the same for both bursts: what the
+        // hit throws off flies up from the bench (stage 3; in stage 2 each burst pointed from
+        // its own entity to the other, which nothing used).
+        assert!(mine["dir"] == other["dir"] && f(&mine["dir"][1]) > 0.99, "{mine} {other}");
         assert!(f(&mine["pos"][1]).abs() < 0.002 && f(&mine["pos"][0]).abs() < 0.002, "at the contact: {mine}");
         strengths.push(f(&mine["strength"]));
         all.extend(bursts);
@@ -1140,7 +1142,7 @@ fn the_state_hash_does_not_depend_on_the_table_or_on_audio() {
     let scripts = scripted("session");
     let shipped = [packages(), scripts.clone()];
     let (hash, st, list) = session_hash(&shipped, Ears::Frames);
-    assert_eq!(list["effects"].as_array().unwrap().len(), 11);
+    assert_eq!(list["effects"].as_array().unwrap().len(), 13);
     let shipped_impact = list["impact"].clone();
     assert_eq!(u(&shipped_impact["refractory_ticks"]), 6, "{list}");
     assert!(u(&st["total"]["played"]) >= 8 && u(&st["total"]["unknown"]) == 0 && st["audio"] == "on", "{st}");
@@ -1499,28 +1501,31 @@ fn the_api_lists_describes_and_defines_effects() {
     let app = &mut e.app;
     let list = call(app, "effect.list", json!({}));
     let names: Vec<&str> = list["effects"].as_array().unwrap().iter().map(|r| s(&r["name"])).collect();
-    assert_eq!(
-        names,
-        [
-            "destroy_glass",
-            "destroy_metal",
-            "destroy_plastic",
-            "destroy_rubber",
-            "destroy_wood",
-            "impact_glass",
-            "impact_metal",
-            "impact_metal_bright",
-            "impact_plastic",
-            "impact_rubber",
-            "impact_wood"
-        ]
-    );
-    for row in list["effects"].as_array().unwrap() {
+    // The effects that are heard when something happens (three variants each), and the two
+    // that run (a loop, no sound of their own); how many particle recipes each has.
+    let shipped = [
+        ("arc", 0, 4),
+        ("destroy_glass", 3, 3),
+        ("destroy_metal", 3, 2),
+        ("destroy_plastic", 3, 1),
+        ("destroy_rubber", 3, 1),
+        ("destroy_wood", 3, 2),
+        ("impact_glass", 3, 1),
+        ("impact_metal", 3, 1),
+        ("impact_metal_bright", 3, 1),
+        ("impact_plastic", 3, 1),
+        ("impact_rubber", 3, 1),
+        ("impact_wood", 3, 1),
+        ("motor_hum", 0, 0),
+    ];
+    assert_eq!(names, shipped.map(|x| x.0));
+    for (row, (name, variants, recipes)) in list["effects"].as_array().unwrap().iter().zip(shipped) {
         assert_eq!(
             (s(&row["file"]), s(&row["package"]), u(&row["variants"]), u(&row["particles"])),
-            ("core:/tables/effects.json", "core", 3, 0),
+            ("core:/tables/effects.json", "core", variants, recipes),
             "{row}"
         );
+        assert_eq!(row["loop"].is_string(), variants == 0, "{name}: {row}");
         assert!(s(&row["doc"]).len() > 10, "{row}");
     }
     assert_eq!((u(&list["max_effects"]), list.get("skipped")), (1024, None));
@@ -1952,7 +1957,7 @@ fn table_files_add_replace_and_are_left_out_whole() {
     let app = &mut e.app;
     let list = call(app, "effect.list", json!({}));
     let names: Vec<&str> = list["effects"].as_array().unwrap().iter().map(|r| s(&r["name"])).collect();
-    assert_eq!(names.len(), 12, "the shipped eleven and one more: {names:?}");
+    assert_eq!(names.len(), 14, "the shipped thirteen and one more: {names:?}");
     let row =
         |name: &str| list["effects"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("no {name}")).clone();
     assert_eq!(
@@ -2026,7 +2031,7 @@ fn table_files_add_replace_and_are_left_out_whole() {
     wait(&mut e, None);
     let app = &mut e.app;
     let list = call(app, "effect.list", json!({}));
-    assert_eq!(list["effects"].as_array().unwrap().len(), 12, "a bundle adds no effect");
+    assert_eq!(list["effects"].as_array().unwrap().len(), 14, "a bundle adds no effect");
     let rule: Vec<&Value> =
         list["skipped"].as_array().unwrap().iter().filter(|k| k["file"] == "soundbundle:/tables/effects.json").collect();
     assert_eq!(rule.len(), 1, "{list}");
@@ -2207,6 +2212,7 @@ fn the_impact_rule() {
     let wall2 = thing("wall2", 3.0, "fixed", Some(5.0), Some("wood"), 0);
     let plain = thing("plain", 4.0, "dynamic", Some(0.02), None, 1);
     let derived = thing("derived", 5.0, "dynamic", None, Some("rubber"), 1);
+    let twin = thing("twin", 6.0, "dynamic", Some(0.04), Some("steel"), 2);
     step(app, 2);
     assert_eq!(u(&stats(app)["impacts"]["seen"]), 0, "nothing touches");
     let hit = |a: Entity, b: Entity, impulse: f32, force: f32| Impact { a, b, point: [0.25, 0.5], normal: [0.0, 1.0], force, impulse };
@@ -2225,8 +2231,8 @@ fn the_impact_rule() {
     assert_eq!(counted, [1, 0, 0, 0]);
     assert_eq!(b.len(), 2);
     let want = (0.001f32 / 0.006).sqrt();
-    for (burst, effect, me, other, layer, pitch, dir) in
-        [(&b[0], "impact_metal", steel, glass, 2, (0.01f32 / 0.04).powf(0.08), 1.0), (&b[1], "impact_glass", glass, steel, 3, 1.0, -1.0)]
+    for (burst, effect, me, other, layer, pitch) in
+        [(&b[0], "impact_metal", steel, glass, 2, (0.01f32 / 0.04).powf(0.08)), (&b[1], "impact_glass", glass, steel, 3, 1.0)]
     {
         assert_eq!(
             (s(&burst["effect"]), ent(&burst["entity"]), ent(&burst["other"]), &burst["layer"], &burst["pos"]),
@@ -2234,9 +2240,22 @@ fn the_impact_rule() {
             "{burst}"
         );
         assert!((f(&burst["strength"]) - want).abs() < 1e-6 && (f(&burst["pitch"]) - pitch).abs() < 1e-3, "{burst}");
-        assert_eq!(burst["dir"], json!([0.0, dir]), "along the normal, each its own way");
+        // The normal points from a to b, and steel (a, 40 g) is the heavier.
+        assert_eq!(burst["dir"], json!([0.0, 1.0]), "along the normal, out of the heavier, the same for both");
     }
     step(app, 10);
+    // The direction is the way the hit throws things: out of the heavier body, whichever of
+    // the two is `a`; what has no mass of its own is the heaviest; equals: from a to b.
+    for (a, b_, want) in
+        [(glass, steel, -1.0), (steel, wall, -1.0), (wall, steel, 1.0), (steel, derived, -1.0), (steel, twin, 1.0), (twin, steel, 1.0)]
+    {
+        let (b, _) = tick(app, &[hit(a, b_, 0.02, 1.0)]);
+        assert!(!b.is_empty(), "{a} {b_}");
+        for burst in &b {
+            assert_eq!(burst["dir"], json!([0.0, want]), "{a} against {b_}: {burst}");
+        }
+        step(app, 10);
+    }
     // Against something without a mass of its own the part's mass counts: 40 g at 0.1 m/s is
     // the slowest hit that is heard. A fixed body is infinitely heavy whatever its MassProps
     // say, and so is a dynamic one whose mass physics derives from its shape.

@@ -35,6 +35,8 @@ memchr = "2.8.3"
 [dev-dependencies]
 # Projects tests keep their saves in memory.
 gv_persist.workspace = true
+# The golden picture of the effects (tests/effect_look.rs) compares images.
+gv_gfx.workspace = true
 
 [build-dependencies]
 syn2 = { package = "syn", version = "2.0.119", features = ["extra-traits", "full", "visit-mut"] }

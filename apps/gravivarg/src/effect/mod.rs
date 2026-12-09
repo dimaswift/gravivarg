@@ -1,5 +1,4 @@
-//! Effects: what is heard (and, from stage 3, seen) when something happens
-//! (docs/systems/effect.md).
+//! Effects: what is heard and seen when something happens (docs/systems/effect.md).
 //!
 //! - An **effect** is a named recipe: a sound (one of a few variants) and particle recipes.
 //!   The recipes are a runtime table read from `tables/effects.json` of the mounted packages,
@@ -15,9 +14,29 @@
 //!   `physics.Impact`s into the `impact` effects of the two materials (the whole hit is
 //!   weighed: `effect.motion` remembers how the bodies moved when the tick began), and
 //!   `effect.destroyed` plays the effect a destroyed body is announced with.
+//! - **Particles** ([`particles`]): a burst whose recipe has particles leaves one record in the
+//!   pool, and a frame draws every particle as a closed form of its record and its age. No tick
+//!   does anything per particle.
+//! - **Streams** ([`stream`]): `effect.Stream` is the one component of this plugin, and the only
+//!   state: an effect that runs on an entity. A tick emits its bursts (particles only) at a
+//!   rate, a frame holds its loop through gv_audio's held loops.
 //!
 //! Nothing here writes simulation state: the systems read components, resources and tick-local
-//! events and write the pool, counters and the mixer.
+//! events and write the pool, counters, the frame's sprites and the mixer.
+//!
+//! **Where the systems run** (the one place the orders are stated):
+//!
+//! | System | Stage, order | |
+//! |---|---|---|
+//! | `effect.motion` | Tick [`ORDER_MOTION`] (496) | how the awake bodies move as the tick begins |
+//! | `effect.impacts` | PostTick [`ORDER_IMPACTS`] (880) | the tick's impacts become bursts |
+//! | `effect.destroyed` | PostTick [`ORDER_DESTROYED`] (895) | announced bodies become bursts |
+//! | `effect.streams` | PostTick [`stream::ORDER_STREAMS`] (920) | the streams that are on emit; one seen to turn on plays its sound |
+//! | `effect.collect` | PostTick [`ORDER_COLLECT`] (last) | the tick's bursts go to the pool, particle records are made |
+//! | `effect.sounds` | Frame [`ORDER_SOUNDS`] (-950) | the sounds of the waiting bursts start |
+//! | `effect.loops` | Frame [`stream::ORDER_LOOPS`] (-940) | the loops of the running streams are held (before `audio.update`, -900) |
+//! | `effect.particles` | Frame [`particles::ORDER_PARTICLES`] (-10) | the live records become sprites (before `render.extract`, 0) |
+//! | `effect.forget` | PostRestore 0 | the pool is emptied |
 use crate::body::{self, Body, Materials};
 use crate::catalog::Skipped;
 use crate::hand::Hand;
@@ -29,6 +48,11 @@ use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, Plugin, Serialize,
 use gv_physics::{BodyKind, Collider, DepthLayer, Impact, MassMode, MassProps, PhysicsState, RigidBody};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+
+pub mod particles;
+pub mod stream;
+
+pub use stream::{Drive, Stream};
 
 /// The effects table of a package: `<package>:/tables/effects.json`.
 pub const TABLE_FILE: &str = "/tables/effects.json";
@@ -44,7 +68,8 @@ pub const MAX_PARTICLES: usize = 8;
 pub const MAX_REF: usize = 256;
 /// Most bytes of an effect's `doc`.
 pub const MAX_DOC: usize = 400;
-/// Bursts kept per tick, the strongest first; as many wait between ticks at most.
+/// Bursts kept per tick: the emissions of streams give way first, then the weakest; as many
+/// wait between ticks at most.
 pub const MAX_BURSTS_PER_TICK: usize = 64;
 /// Sounds a frame starts, the loudest first.
 pub const MAX_SOUNDS_PER_FRAME: usize = 12;
@@ -143,6 +168,14 @@ mod check {
         de_full_energy: "full_energy (joules)", 1.0e-9, 1.0e6;
         de_pitch_mass: "pitch_mass (kg)", 1.0e-6, 1.0e6;
         de_pitch_power: "pitch_power", 0.0, 2.0;
+        de_from: "from (the strength a burst needs)", 0.0, 1.0;
+        de_fade_in: "fade_in (seconds)", 0.0, gv_audio::MAX_HOLD_FADE;
+        de_fade_out: "fade_out (seconds)", 0.0, gv_audio::MAX_HOLD_FADE;
+    }
+    /// `ref` of a loop: one sound (checked as a sound afterwards, [`super::sound_key`]).
+    pub fn de_ref<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        let s = String::deserialize(d)?;
+        if s.len() <= MAX_REF { Ok(s) } else { Err(D::Error::custom(format!("a sound reference of {} bytes, {MAX_REF} at most", s.len()))) }
     }
     pub fn de_count<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
         let n = u32::deserialize(d)?;
@@ -332,22 +365,39 @@ pub enum Shape {
     Dot,
 }
 
-/// One particle recipe of an effect: a burst of particles. Read, checked and counted in this
-/// stage; drawn from stage 3 on.
+/// What a particle does at the surface its burst came from: the plane through the burst's
+/// place, across its direction (a burst without a direction has none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Surface {
+    /// There is no surface: it flies where its flight takes it (smoke, the pieces of a body).
+    #[default]
+    None,
+    /// It starts on the open side and never shows beyond the surface: one that comes back to
+    /// it stays on it and goes on along it (the sparks and the dust of a hit).
+    Slide,
+}
+
+/// One particle recipe of an effect: the particles a burst makes (docs/systems/effect.md,
+/// "Particles"). A burst keeps one record; a frame draws every particle from it in closed form.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct ParticleDef {
     /// Particles at strength 1, 1..256 (a burst makes count × its strength, rounded up).
     #[serde(deserialize_with = "check::de_count")]
     pub count: u32,
-    /// How long one lives, seconds, 0.01..10.
+    /// The strength a burst needs for this recipe to take part, 0..1 (default 0: every burst;
+    /// 0.5: sparks for hard hits only).
+    #[serde(deserialize_with = "check::de_from")]
+    pub from: f32,
+    /// How long one lives at most, seconds, 0.01..10 (each lives 0.6 to 1 times this).
     #[serde(deserialize_with = "check::de_life")]
     pub life: f32,
-    /// Its starting speed, m/s, 0..100.
+    /// Its starting speed at most, m/s, 0..100 (each starts at 0.5 to 1 times this).
     #[serde(deserialize_with = "check::de_speed")]
     pub speed: f32,
     /// The angle the directions are spread over around the burst's direction, radians, 0..2π
-    /// (2π: every direction).
+    /// (2π: every direction). A burst without a direction counts as pointing up.
     #[serde(deserialize_with = "check::de_spread")]
     pub spread: f32,
     /// How much of the world's gravity pulls it, -10..10 (1: it falls like a part, 0: it
@@ -357,26 +407,34 @@ pub struct ParticleDef {
     /// How fast it loses speed, 1/s, 0..100.
     #[serde(deserialize_with = "check::de_drag")]
     pub drag: f32,
-    /// Its size over its life, metres, [from, to], each 0..1.
+    /// Its size (across) over its life, metres, [from, to], each 0..1 (each particle is 0.75
+    /// to 1 times this).
     #[serde(deserialize_with = "check::de_size")]
     pub size: [f32; 2],
-    /// Its colour over its life, [from, to], each linear [r, g, b, a] in 0..16 (above 1 glows
-    /// when added).
+    /// Its colour over its life, [from, to], each linear [r, g, b, a]: r, g, b in 0..16 (above
+    /// 1 glows when added), a counts up to 1. Whatever it says, a particle fades to nothing
+    /// over the last fifth of its life.
     #[serde(deserialize_with = "check::de_color")]
     pub color: [[f32; 4]; 2],
     /// add | alpha.
     pub blend: Blend,
     /// spark | puff | dot.
     pub shape: Shape,
-    /// How far a spark is drawn out along its velocity, 0..100 (seconds of travel × 100).
+    /// How far it is drawn out along its velocity, 0..100 (default 0: round): its length is
+    /// its speed × this hundredths of a second, never less than its size and never more than
+    /// the way it has come. A spark becomes a streak, a dot a chip or a splinter that flies
+    /// end on.
     #[serde(deserialize_with = "check::de_stretch")]
     pub stretch: f32,
+    /// What it does at the surface its burst came from: none (default) | slide.
+    pub surface: Surface,
 }
 
 impl Default for ParticleDef {
     fn default() -> Self {
         ParticleDef {
             count: 8,
+            from: 0.0,
             life: 0.4,
             speed: 0.5,
             spread: std::f32::consts::TAU,
@@ -387,23 +445,61 @@ impl Default for ParticleDef {
             blend: Blend::Alpha,
             shape: Shape::Dot,
             stretch: 0.0,
+            surface: Surface::None,
         }
     }
 }
 
-/// An effect: a sound and particle recipes.
+fn hold_fade_in() -> f32 {
+    gv_audio::HOLD_FADE_IN
+}
+fn hold_fade_out() -> f32 {
+    gv_audio::HOLD_FADE_OUT
+}
+
+/// The loop of an effect: what an `effect.Stream` of it sounds like for as long as it is on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoopDef {
+    /// The sound, one: `synth:<kind>?k=v` (audio.synths: arc, hum and motor are made to loop)
+    /// or an asset path. It is played as a loop whatever it is. Read back as its canonical key.
+    #[serde(rename = "ref", deserialize_with = "check::de_ref")]
+    pub sound: String,
+    /// Linear gain, 0..4 (default 1), times the stream's strength and its drive's volume.
+    #[serde(default = "one", deserialize_with = "check::de_volume")]
+    pub volume: f32,
+    /// Playback rate, 0.05..8 (default 1), times the stream's pitch and its drive's pitch.
+    #[serde(default = "one", deserialize_with = "check::de_pitch")]
+    pub pitch: f32,
+    /// Mixer bus: sfx (default) | ui | music | master.
+    #[serde(default)]
+    pub bus: Bus,
+    /// Seconds over which it rises when its stream turns on, 0..10 (default 0.03).
+    #[serde(default = "hold_fade_in", deserialize_with = "check::de_fade_in")]
+    pub fade_in: f32,
+    /// Seconds over which it falls when its stream turns off, 0..10 (default 0.08).
+    #[serde(default = "hold_fade_out", deserialize_with = "check::de_fade_out")]
+    pub fade_out: f32,
+}
+
+/// An effect: a sound, particle recipes and a loop.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EffectDef {
     /// What it is, for people (400 bytes at most).
     #[serde(default, deserialize_with = "check::de_doc")]
     pub doc: String,
-    /// Its sound (none: silent).
+    /// Its sound (none: silent): played once by a burst, and once when a stream of the effect
+    /// is seen to turn on.
     #[serde(default)]
     pub sound: Option<SoundDef>,
-    /// Its particle recipes, 8 at most.
+    /// Its particle recipes, 8 at most, drawn in this order (the last one on top).
     #[serde(default, deserialize_with = "check::de_particles")]
     pub particles: Vec<ParticleDef>,
+    /// Its loop (none: a stream of it has no sound of its own). Only an `effect.Stream` plays
+    /// it; a burst ignores it.
+    #[serde(default, rename = "loop")]
+    pub looped: Option<LoopDef>,
 }
 
 /// How a hit becomes a burst (`impact` of a table file; the systems section of
@@ -517,6 +613,9 @@ fn canonical(mut def: EffectDef, assets: Option<&Assets>) -> Result<EffectDef, S
         for r in sound.refs.iter_mut() {
             *r = sound_key(assets, r)?;
         }
+    }
+    if let Some(looped) = def.looped.as_mut() {
+        looped.sound = sound_key(assets, &looped.sound).map_err(|why| format!("loop: {why}"))?;
     }
     Ok(def)
 }
@@ -729,6 +828,11 @@ pub enum Source {
     Destroyed(Entity),
     /// Game code, by a short name ("weld", "break"), and the entity it is about.
     Game(&'static str, Option<Entity>),
+    /// An emission of a running `effect.Stream` (the entity that has it): particles only, no
+    /// sound; counted, and not listed in `effect.recent`.
+    Stream(Entity),
+    /// A stream that was seen to turn on: the sound of its effect, once, and no particles.
+    Started(Entity),
 }
 
 impl Source {
@@ -738,6 +842,8 @@ impl Source {
             Source::Impact { entity, other } => ("impact", Some(entity), Some(other)),
             Source::Destroyed(e) => ("destroyed", Some(e), None),
             Source::Game(name, e) => (name, e, None),
+            Source::Stream(e) => ("stream", Some(e), None),
+            Source::Started(e) => ("stream_start", Some(e), None),
         }
     }
 }
@@ -814,6 +920,10 @@ pub(crate) struct Pool {
     /// The first tick after the last of them (None: none since the pool was made, or a
     /// restore since): the ticks from here on are the ones its parts settle in.
     loaded_at: Option<u64>,
+    /// The records of the bursts whose particles a frame may still draw.
+    particles: particles::Particles,
+    /// What is remembered of the streams: which were on in the last tick, their emissions.
+    streams: stream::Memory,
 }
 
 /// How a body moved when a tick began: its linear velocity (of the centre of mass) and its
@@ -900,12 +1010,11 @@ struct Decision {
     pitch: Option<f32>,
     gain: Option<f32>,
     voice: Option<u32>,
-    particles: u64,
 }
 
 impl Decision {
     fn of(outcome: BurstOutcome) -> Self {
-        Decision { outcome, sound: None, volume: None, pitch: None, gain: None, voice: None, particles: 0 }
+        Decision { outcome, sound: None, volume: None, pitch: None, gain: None, voice: None }
     }
 }
 
@@ -941,8 +1050,12 @@ impl Pool {
     }
 
     /// Keep a burst: it gets its number, a record and a place in the queue for the next frame.
-    fn keep(&mut self, tick: u64, index: u32, direct: bool, burst: Burst) {
+    /// `made`: the particles it made.
+    fn keep(&mut self, tick: u64, index: u32, direct: bool, burst: Burst, made: u32) {
         let known = burst.known;
+        if made > 0 {
+            self.count(&burst.effect, |c| c.particles += u64::from(made));
+        }
         self.seq += 1;
         let seq = self.seq;
         let (source, entity, other) = burst.source.parts();
@@ -959,6 +1072,7 @@ impl Pool {
             entity,
             other,
             known,
+            particles: made,
             outcome: BurstOutcome::Pending,
             sound: None,
             volume: None,
@@ -974,23 +1088,20 @@ impl Pool {
 
     /// A burst is decided: its record says so and it is counted, once.
     fn settle(&mut self, seq: u64, effect: &str, d: Decision) {
-        self.count(effect, |c| {
-            c.particles += d.particles;
-            match d.outcome {
-                BurstOutcome::Pending => {}
-                BurstOutcome::Played => c.played += 1,
-                BurstOutcome::Loading => c.loading += 1,
-                BurstOutcome::Merged => c.merged += 1,
-                BurstOutcome::Capped => c.capped += 1,
-                BurstOutcome::TooOld => c.too_old += 1,
-                BurstOutcome::NoAudio => c.no_audio += 1,
-                BurstOutcome::Inaudible => c.inaudible += 1,
-                BurstOutcome::Silent => c.silent += 1,
-                BurstOutcome::Unknown => c.unknown += 1,
-                BurstOutcome::Failed => c.failed += 1,
-                BurstOutcome::Dropped => c.dropped += 1,
-                BurstOutcome::Settling => c.settling += 1,
-            }
+        self.count(effect, |c| match d.outcome {
+            BurstOutcome::Pending => {}
+            BurstOutcome::Played => c.played += 1,
+            BurstOutcome::Loading => c.loading += 1,
+            BurstOutcome::Merged => c.merged += 1,
+            BurstOutcome::Capped => c.capped += 1,
+            BurstOutcome::TooOld => c.too_old += 1,
+            BurstOutcome::NoAudio => c.no_audio += 1,
+            BurstOutcome::Inaudible => c.inaudible += 1,
+            BurstOutcome::Silent => c.silent += 1,
+            BurstOutcome::Unknown => c.unknown += 1,
+            BurstOutcome::Failed => c.failed += 1,
+            BurstOutcome::Dropped => c.dropped += 1,
+            BurstOutcome::Settling => c.settling += 1,
         });
         if let Some(r) = self.record_mut(seq) {
             r.outcome = d.outcome;
@@ -1003,8 +1114,9 @@ impl Pool {
     }
 
     /// A burst emitted between ticks: it waits with at most [`MAX_BURSTS_PER_TICK`] of its
-    /// kind, and the weakest of them gives way to a stronger one.
-    fn keep_direct(&mut self, tick: u64, burst: Burst) {
+    /// kind, and the weakest of them gives way to a stronger one. Its particles are born at
+    /// `tick`: the world is there now, and the picture shows them when it is too.
+    fn keep_direct(&mut self, tick: u64, burst: Burst, table: &Table, dt: f32) {
         let weakest = self
             .waiting
             .iter()
@@ -1027,7 +1139,8 @@ impl Pool {
         }
         let index = DIRECT_INDEX.wrapping_add(self.direct);
         self.direct = self.direct.wrapping_add(1);
-        self.keep(tick, index, true, burst);
+        let made = self.particles.of_burst(table, &burst, tick, mix(tick, index), dt);
+        self.keep(tick, index, true, burst, made);
     }
 
     /// The world is at `tick`: one that went back without a restore starts over.
@@ -1080,6 +1193,8 @@ impl Pool {
         self.recent.clear();
         self.pairs.clear();
         self.motion.forget();
+        self.particles.clear();
+        self.streams.forget();
         self.direct = 0;
         self.last_tick = 0;
         self.loaded_at = None;
@@ -1109,6 +1224,8 @@ fn pool_now(world: &World) -> Option<std::cell::RefMut<'_, Pool>> {
     {
         if loads.cleared != pool.loads.cleared {
             pool.forget();
+            // The streams that are on in the new world were not seen to turn on.
+            pool.streams.prime(world);
         }
         pool.loads = loads;
         pool.loaded_at = Some(world.tick);
@@ -1123,11 +1240,18 @@ fn heard_ticks(app: &App) -> u64 {
     u64::from(app.control.max_ticks_per_update.clamp(1, MAX_HEARD_TICKS))
 }
 
-/// Empty the pool (a world restored: `Stage::PostRestore`).
+/// Empty the pool (a world restored: `Stage::PostRestore`). The streams that are on in the
+/// restored world were not seen to turn on: their start sounds are not played again.
 fn forget(app: &App) {
     if let Some(mut pool) = app.world.runtime_mut::<Pool>() {
         pool.forget();
+        pool.streams.prime(&app.world);
     }
+}
+
+/// The length of a tick, seconds (1/60 when the world states none that can be used).
+fn tick_seconds(world: &World) -> f32 {
+    world.try_resource::<gv_core::Time>().map(|t| t.dt).filter(|dt| dt.is_finite() && *dt > 0.0).unwrap_or(1.0 / 60.0)
 }
 
 fn unit(dir: [f32; 2]) -> [f32; 2] {
@@ -1139,10 +1263,13 @@ fn unit(dir: [f32; 2]) -> [f32; 2] {
     [dir[0] / len, dir[1] / len]
 }
 
-/// The strongest [`MAX_BURSTS_PER_TICK`] of a tick's queue stay, ties in the order they were
-/// emitted; the rest is returned.
+/// The [`MAX_BURSTS_PER_TICK`] of a tick's queue that stay; the rest is returned. The bursts
+/// streams emit give way first (they are particles only, and a hit is never dropped for
+/// them); among the others, and among them, the strongest stay, ties in the order they were
+/// emitted. A tick without streams is cut as it always was.
 fn strongest(queue: &mut Vec<Burst>) -> Vec<Burst> {
-    queue.sort_by(|a, b| b.strength.total_cmp(&a.strength));
+    let streamed = |b: &Burst| matches!(b.source, Source::Stream(_));
+    queue.sort_by(|a, b| streamed(a).cmp(&streamed(b)).then(b.strength.total_cmp(&a.strength)));
     if queue.len() > MAX_BURSTS_PER_TICK { queue.split_off(MAX_BURSTS_PER_TICK) } else { Vec::new() }
 }
 
@@ -1200,13 +1327,15 @@ pub fn emit(app: &App, e: Emit) -> bool {
         let tick = app.world.tick;
         pool.at(tick);
         pool.expire(tick, heard_ticks(app));
-        pool.keep_direct(tick, burst);
+        pool.keep_direct(tick, burst, &table, tick_seconds(&app.world));
     }
     true
 }
 
 /// PostTick, last: the tick's bursts go to the pool, the strongest first; those of a loaded
-/// scene's first ticks as `settling`.
+/// scene's first ticks as `settling`. A burst whose recipe has particles leaves one record of
+/// them ([`particles`]): nothing is done per particle here. The emissions of streams are
+/// counted (`streamed`) and neither listed nor heard: what a stream sounds like is its loop.
 fn collect(app: &mut App) {
     let (tick, heard) = (app.world.tick, heard_ticks(app));
     let mut bursts: Vec<Burst> = {
@@ -1217,19 +1346,36 @@ fn collect(app: &mut App) {
     // The frame after this tick finds the world one tick on.
     pool.at(tick);
     pool.expire(tick + 1, heard);
+    pool.particles.expire(tick + 1);
     if bursts.is_empty() {
         return;
     }
     for b in strongest(&mut bursts) {
         pool.count(&b.effect, |c| c.dropped += 1);
     }
+    let table = table(&app.world);
+    let dt = tick_seconds(&app.world);
     // The parts of a scene loaded a moment ago settle: their hits are listed and counted,
-    // and no frame plays them. What a script or an agent emits and what is destroyed is heard.
-    let settling = pool.may_settle(tick) && pool.settling(tick, table(&app.world).impact.settle_ticks);
+    // and no frame plays or draws them. What a script or an agent emits and what is destroyed
+    // is heard and seen.
+    let settling = pool.may_settle(tick) && pool.settling(tick, table.impact.settle_ticks);
     for (i, b) in bursts.into_iter().enumerate() {
         let settles = settling && matches!(b.source, Source::Impact { .. });
+        // The picture shows the world as this tick leaves it when it is at tick + 1.
+        let made = if settles || matches!(b.source, Source::Started(_)) {
+            0
+        } else {
+            pool.particles.of_burst(&table, &b, tick + 1, mix(tick, i as u32), dt)
+        };
+        if matches!(b.source, Source::Stream(_)) {
+            pool.count(&b.effect, |c| {
+                c.streamed += 1;
+                c.particles += u64::from(made);
+            });
+            continue;
+        }
         let effect = if settles { Some(b.effect.clone()) } else { None };
-        pool.keep(tick, i as u32, false, b);
+        pool.keep(tick, i as u32, false, b, made);
         if let Some(effect) = effect
             && let Some(w) = pool.waiting.pop()
         {
@@ -1266,7 +1412,6 @@ struct Candidate {
     volume: f32,
     pitch: f32,
     gain: f32,
-    particles: u64,
 }
 
 /// Frame: the sounds of the waiting bursts are started. Only bursts of the last
@@ -1299,14 +1444,11 @@ fn sounds(app: &mut App) {
                 break 'decide Some(Decision::of(BurstOutcome::TooOld));
             }
             let Some(recipe) = table.effects.get(&b.effect) else { break 'decide Some(Decision::of(BurstOutcome::Unknown)) };
-            let particles: u64 =
-                recipe.def.particles.iter().map(|p| u64::from((p.count as f32 * b.strength).ceil().clamp(0.0, 256.0) as u32)).sum();
-            let with = |outcome| Decision { particles, ..Decision::of(outcome) };
             let Some(sound) = recipe.def.sound.as_ref().filter(|s| !s.refs.is_empty()) else {
-                break 'decide Some(with(BurstOutcome::Silent));
+                break 'decide Some(Decision::of(BurstOutcome::Silent));
             };
             if !audible {
-                break 'decide Some(with(BurstOutcome::NoAudio));
+                break 'decide Some(Decision::of(BurstOutcome::NoAudio));
             }
             let bits = mix(w.tick, w.index);
             let key = &sound.refs[((bits >> 32) % sound.refs.len() as u64) as usize];
@@ -1320,10 +1462,10 @@ fn sounds(app: &mut App) {
                     sound: Some(key.clone()),
                     volume: Some(volume),
                     gain: Some(gain),
-                    ..with(BurstOutcome::Inaudible)
+                    ..Decision::of(BurstOutcome::Inaudible)
                 });
             }
-            candidates.push(Candidate { at, key: key.clone(), bus: sound.bus, volume, pitch, gain, particles });
+            candidates.push(Candidate { at, key: key.clone(), bus: sound.bus, volume, pitch, gain });
             None
         };
         decided.push(outcome);
@@ -1346,7 +1488,6 @@ fn sounds(app: &mut App) {
                     volume: Some(c.volume),
                     pitch: Some(c.pitch),
                     gain: Some(c.gain),
-                    particles: c.particles,
                     ..Decision::of(BurstOutcome::Merged)
                 });
             } else {
@@ -1380,7 +1521,6 @@ fn sounds(app: &mut App) {
             pitch: Some(c.pitch),
             gain: Some(c.gain),
             voice,
-            particles: c.particles,
             ..Decision::of(outcome)
         });
     }
@@ -1512,7 +1652,8 @@ fn unreported(st: &PhysicsState, motion: &Motion, hit: &Impact, tick: u64, bound
 /// the hit took. Under `min_speed` it is nothing. strength = sqrt(E / full_energy), at most 1.
 /// A pair that made a burst fewer than `refractory_ticks` ago makes another only when it is at
 /// least twice as strong. Each of the two entities whose material names an `impact` effect
-/// emits it at the contact point, on its own layer, along the normal, pitched by its own mass.
+/// emits it at the contact point, on its own layer, pitched by its own mass, in the direction
+/// the hit throws things: along the normal, out of the heavier of the two.
 /// An entity without a `body.Body` is made of the default material; a hand makes no sound of
 /// its own.
 fn impacts(app: &mut App) {
@@ -1577,7 +1718,16 @@ fn impacts(app: &mut App) {
             let (bodies, layers, hands) =
                 of_the_heard.get_or_insert_with(|| (world.store::<Body>(), world.store::<DepthLayer>(), world.store::<Hand>()));
             let mut sounds = false;
-            for (me, other, mass, sign) in [(hit.a, hit.b, ma, 1.0f32), (hit.b, hit.a, mb, -1.0)] {
+            // The way the hit throws things, the same for both bursts: out of the heavier of
+            // the two (what has no known mass, the bench, is the heaviest) towards the lighter;
+            // between equals from a to b. The normal points from a to b.
+            let out = match (ma, mb) {
+                (Some(a), Some(b)) if b > a => -1.0f32,
+                (Some(_), None) => -1.0,
+                _ => 1.0,
+            };
+            let dir = [hit.normal[0] * out, hit.normal[1] * out];
+            for (me, other, mass) in [(hit.a, hit.b, ma), (hit.b, hit.a, mb)] {
                 if hands.contains(me) {
                     continue;
                 }
@@ -1588,7 +1738,7 @@ fn impacts(app: &mut App) {
                     pos: hit.point,
                     layer: layers.get(me).map_or(0, |l| l.index),
                     strength,
-                    dir: [hit.normal[0] * sign, hit.normal[1] * sign],
+                    dir,
                     pitch: mass_pitch(&settings, mass),
                     source: Source::Impact { entity: me, other },
                 };
@@ -1708,6 +1858,9 @@ struct DefineParams {
     /// What it is, for people.
     #[serde(default, deserialize_with = "check::de_doc")]
     doc: String,
+    /// Its loop (none: a stream of it has no sound of its own).
+    #[serde(default, rename = "loop")]
+    looped: Option<LoopDef>,
 }
 
 fn still_loading(method: &str) -> ApiError {
@@ -1766,6 +1919,7 @@ fn info_of(app: &App, name: &str, recipe: &Recipe) -> results::EffectInfo {
         package: recipe.package.clone(),
         sound: recipe.def.sound.clone(),
         particles: recipe.def.particles.clone(),
+        looped: recipe.def.looped.clone(),
         used_by,
         stats,
     }
@@ -1789,6 +1943,7 @@ fn list(app: &mut App, _: NoParams) -> Result<results::EffectList, ApiError> {
                 package: r.package.clone(),
                 variants: r.def.sound.as_ref().map_or(0, |s| s.refs.len()),
                 particles: r.def.particles.len(),
+                looped: r.def.looped.as_ref().map(|l| l.sound.clone()),
             })
             .collect(),
         impact: table.impact,
@@ -1839,12 +1994,15 @@ fn recent(app: &mut App, p: RecentParams) -> Result<results::EffectRecent, ApiEr
 
 fn stats(app: &mut App, _: NoParams) -> Result<results::EffectStats, ApiError> {
     let audio = audio_state(&app.world).to_string();
+    let streams = stream::stats(app);
     let Some(pool) = pool_now(&app.world) else { return Err(ApiError::internal("effect.stats: no effect pool")) };
     Ok(results::EffectStats {
         total: pool.total,
         refused: pool.refused,
         effects: pool.by_effect.clone(),
         impacts: pool.impacts,
+        particles: pool.particles.stats(app.world.tick),
+        streams,
         waiting: pool.waiting.len(),
         recent: pool.recent.len(),
         pairs: pool.pairs.len(),
@@ -1857,10 +2015,13 @@ fn stats(app: &mut App, _: NoParams) -> Result<results::EffectStats, ApiError> {
 fn define(app: &mut App, p: DefineParams) -> Result<results::EffectDefined, ApiError> {
     const M: &str = "effect.define";
     let table = current(app, M)?;
-    let def = canonical(EffectDef { doc: p.doc, sound: p.sound, particles: p.particles }, app.world.runtime::<Assets>().as_deref())
-        .map_err(|why| {
-            ApiError::invalid(format!("{M}: {why}")).hint("audio.synths lists the synth kinds and their parameters; assets.list the files")
-        })?;
+    let def = canonical(
+        EffectDef { doc: p.doc, sound: p.sound, particles: p.particles, looped: p.looped },
+        app.world.runtime::<Assets>().as_deref(),
+    )
+    .map_err(|why| {
+        ApiError::invalid(format!("{M}: {why}")).hint("audio.synths lists the synth kinds and their parameters; assets.list the files")
+    })?;
     let replaced = table.effects.contains_key(&p.name);
     if !replaced && table.effects.len() >= MAX_EFFECTS {
         return Err(ApiError::bad_state(format!("{M}: the table is full ({MAX_EFFECTS} effects)")).hint("replace an effect (effect.list)"));
@@ -1896,7 +2057,7 @@ fn register_api(app: &mut App) {
         "effect.info",
         spec(
             "effect",
-            "One effect: its sound (canonical keys of the variants, volume, pitch, jitter), particles, where it is from, who uses it",
+            "One effect: its sound (canonical keys of the variants, volume, pitch, jitter), particles, loop, where it is from, who uses it",
         )
         .host()
         .returns::<results::EffectInfo>()
@@ -1905,7 +2066,10 @@ fn register_api(app: &mut App) {
     );
     api.add(
         "effect.recent",
-        spec("effect", "The last bursts (256 kept): tick, effect, place, strength, pitch, what emitted it, and what became of its sound")
+        spec(
+            "effect",
+            "The last bursts (256 kept): tick, effect, place, strength, pitch, what emitted it, its particles, and what became of its sound",
+        )
             .host()
             .returns::<results::EffectRecent>()
             .example(json!({"limit": 8})),
@@ -1913,10 +2077,13 @@ fn register_api(app: &mut App) {
     );
     api.add(
         "effect.stats",
-        spec("effect", "Counters of bursts, in all and per effect (played, merged, capped, too old, no audio), and of impacts")
-            .host()
-            .returns::<results::EffectStats>()
-            .example(json!({})),
+        spec(
+            "effect",
+            "Counters of bursts, in all and per effect (played, merged, capped, too old, no audio), of impacts, particles and streams",
+        )
+        .host()
+        .returns::<results::EffectStats>()
+        .example(json!({})),
         stats,
     );
     api.add(
@@ -1928,6 +2095,7 @@ fn register_api(app: &mut App) {
             .example(json!({"name": "ping", "sound": {"ref": "synth:clink?freq=3200", "volume": 0.5}, "doc": "a test tone"})),
         define,
     );
+    stream::register_api(app);
 }
 
 /// Effects. Add after [`crate::body::BodyPlugin`] (it plays what bodies announce).
@@ -1938,6 +2106,9 @@ impl Plugin for EffectPlugin {
         "effect"
     }
     fn build(&self, app: &mut App) {
+        app.world.register::<Stream>(
+            "An effect that runs on this entity: {effect, on, strength, pitch, rate, offset, dir, drive?}. While `on`, every tick emits its particles (`rate` a second) at the entity's pose and a frame holds the effect's loop there; a stream seen to turn on plays the effect's sound once. Switch it with entity.set / entity.patch; effect.streams lists them.",
+        );
         app.world.insert_runtime(Registry::default());
         app.world.insert_runtime(Pool::default());
         app.add_event::<Burst>();
@@ -1948,8 +2119,11 @@ impl Plugin for EffectPlugin {
         app.add_system(Stage::Tick, "effect.motion", ORDER_MOTION, motion);
         app.add_system(Stage::PostTick, "effect.impacts", ORDER_IMPACTS, impacts);
         app.add_system(Stage::PostTick, "effect.destroyed", ORDER_DESTROYED, destroyed);
+        app.add_system(Stage::PostTick, "effect.streams", stream::ORDER_STREAMS, stream::emit_system);
         app.add_system(Stage::PostTick, "effect.collect", ORDER_COLLECT, collect);
         app.add_system(Stage::Frame, "effect.sounds", ORDER_SOUNDS, sounds);
+        app.add_system(Stage::Frame, "effect.loops", stream::ORDER_LOOPS, stream::loops_system);
+        app.add_system(Stage::Frame, "effect.particles", particles::ORDER_PARTICLES, particles::feed_system);
         app.add_system(Stage::PostRestore, "effect.forget", 0, |app| forget(app));
         // The table files are critical content: requested here, every frame and before every
         // API tick, and the "effect" gate holds ticks until the table is the one the mounted
