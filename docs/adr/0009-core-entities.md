@@ -89,6 +89,9 @@ effect?}`. Destroy marks the body; the tick plays its material's `destroy` effec
 `destroyed` to it and its machine, and removes it through `build::delete` after the scripts
 of that tick ran. `build.delete` stays the silent removal for editing.
 
+`body.copy` is not part of stage 1: it arrives with `machine.copy` in stage 5 (both need
+gv_assets to capture live entities).
+
 ## 3. Connectors, joints and stress (`joint` plugin, on top of `physics.Joint`)
 
 **One vocabulary.** A connector is the entity a player addresses; its kind is one of
@@ -321,7 +324,9 @@ None of them is a line of Rust of its own.
    event and the `impact` signal on request, `spring` joint, tight boxes of compound bodies
    and a box from a collider spec without a live body, one state-format bump (5).
 1. Catalog registry and prefab kinds; the `body` plugin and the materials table, changing no
-   behaviour; the plain bodies of the Rust catalog moved to prefabs.
+   behaviour; the plain bodies of the Rust catalog moved to prefabs. `body.copy` is not part
+   of this stage: it arrives with `machine.copy` in stage 5 (both need gv_assets to capture
+   live entities).
 2. Effects, sound: play-at-a-point and new synth kinds (gv_audio), the `effect` plugin and
    its table, impact and destroy sounds from materials.
 3. Effects, sight: the sprite pipeline (gv_render, gv_gfx), particles, streams and loops.

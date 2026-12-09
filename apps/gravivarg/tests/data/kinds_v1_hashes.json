@@ -1,0 +1,23 @@
+{
+ "about": "State hashes of what tests/kinds.rs makes, with bodies and the materials table in the state (stage 1 of ADR 0009): do not edit by hand. kinds_v0.json holds everything else.",
+ "kinds": {
+  "anchor": {"dropped":"478ea3e80c2957cc","named":"4d5c2fe6836f1dc2","negzero":"64a4bf206ffb53de","spawn":"ca4e118132407c4f","stepped":"94814fbde0f71589"},
+  "block": {"dropped":"76874f31617c8182","named":"36f0693b44073426","negzero":"ea44fc21bcefced4","spawn":"98de347ff65fdd1d","stepped":"9b73a1f19d455f79"},
+  "crank": {"dropped":"9d4d17fc9e2875ad","named":"a44825467b6145fd","negzero":"a7646933e72c8e76","spawn":"d549248af1434778","stepped":"65b44081202a403e"},
+  "drum": {"dropped":"536ad7fd7bccf03a","named":"ea7aba8dbc0043bf","negzero":"fd680b6367304d2c","spawn":"d46edf47ecacf8bc","stepped":"10a11553e0e1561c"},
+  "gear_12": {"dropped":"fb904b508ff1b2e5","named":"68acf76a336652db","negzero":"c61e9119622e8e23","spawn":"f23cfc404e3b44fa","stepped":"8cbc1edfdc37d64d"},
+  "gear_20": {"dropped":"db0b082ba2409eb9","named":"6cf8e091e4817c82","negzero":"e7370e0397065531","spawn":"eb4312443feda54b","stepped":"ad4cde9cd99cb095"},
+  "gear_32": {"dropped":"3172fa141088f21e","named":"7a492ef5e1134e9f","negzero":"b27fa2622df22c1a","spawn":"dd4ed504dde8725b","stepped":"ec66a4947b9b8f04"},
+  "marble": {"dropped":"7cb318b1f0f4c020","named":"64d92c3e37cfc620","negzero":"855ddd9d53bd0715","spawn":"5531b59d3a630fb4","stepped":"fc29bf23bf505740"},
+  "motor": {"dropped":"a6c81e7826763d85","named":"2d38a32c2cb1f79d","negzero":"c557e945525321e2","spawn":"bc6934f78015baeb","stepped":"cb8174e035ce2ee5"},
+  "rod_11": {"dropped":"e4265665c1a0f534","named":"ff64aaae999be385","negzero":"76ff8502bda2b903","spawn":"294745c295a618e4","stepped":"0bdc0a0c80436765"},
+  "rod_5": {"dropped":"b7efa69aec7aa8c3","named":"5388fdb8a191fbdd","negzero":"c611f6a0a8287326","spawn":"4ec68190a97116db","stepped":"2ea36213b330fbad"},
+  "rod_7": {"dropped":"0127725d4b56b2e3","named":"5d0fb3fa2b67b160","negzero":"491ab0dca5de3f2a","spawn":"419c99bc0db30a2d","stepped":"eff1743824e7f722"},
+  "rope": {"dropped":"963069fd11b28c10","named":"ea83a16252da3006","negzero":"380cdc525ed74a91","spawn":"fa4bc147bc9c5742","stepped":"6a4d9cfb71577372"},
+  "screw": {"dropped":"0ec6d30854467ea8","named":"f3074322f9f49284","negzero":"4249e93515aa5850","spawn":"b44cdf38bf715a56","stepped":"abdf3b4856c2e522"},
+  "weight": {"dropped":"dfe7288e55eb7beb","named":"110afdda83418fd2","negzero":"29e0449ab4c89e1a","spawn":"5e2a1820f1d500a4","stepped":"5a367a29eb7d2fbe"},
+  "welder": {"dropped":"1ed59866305d3695","named":"2912e729110d4c59","negzero":"9e00b50bbe2115f5","spawn":"7da2e2f45f98c1ae","stepped":"e9553813ba26109c"},
+  "wheel": {"dropped":"a596f486fa8664df","named":"2dc7fe8aae72e094","negzero":"8f0dbc4c5df09aee","spawn":"f571e07dd3dd0143","stepped":"6cc369cae91a775d"}
+ },
+ "room": "e7bca1c218470df0"
+}

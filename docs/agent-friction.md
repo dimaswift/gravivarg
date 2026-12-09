@@ -304,3 +304,28 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     and holds the kind files back. Proposal: a test helper in gv_engine that builds an engine
     on a given backend from the first read on (or `EngineConfig` taking a backend), and the
     loading tests moved onto it.
+74. **A system that kept derived values right had to look at everything every tick** (gv_core):
+    the ECS had no change detection, and the plain way to read (`World::get::<T>(e)` per entity
+    and component) looks the column up in the registry and borrows its `RefCell` on every call.
+    The game's `body.apply` (121 bodies × 4 components) cost 0.096 ms per tick that way, 11 % of
+    the rover's tick in the test profile; borrowing each column once took it to 0.011 ms, still
+    over its 1 % budget. Fixed in part: every column and resource now has a **write version**
+    (`World::store_version::<T>()`, `World::resource_version::<R>()`, ARCHITECTURE.md §4), so a
+    system skips its pass while nothing it reads was written (0.002 ms). Not runtime state the
+    simulation may depend on: only for skipping work whose result would be the same. Still
+    open: `build.follow` and `build.prepare` are written the per-entity way (8.9 % and 5.9 % of
+    the rover's tick, 37 % and 26 % with 85 ropes; `GV_PERF_SYSTEMS=1 cargo test -p gravivarg
+    --test perf -- --ignored --nocapture perf_body_apply` prints the table). Proposal: column
+    borrows there too.
+75. **Structs take serde's positional form everywhere** (gv_core): a component, a resource or
+    the params of a method written as a JSON array is read field by field in declaration order,
+    so `entity.set {components: {"body.Body": []}}` is an accepted (default) body and
+    `["steel", 2e-6]` one of steel with that volume. Harmless (every field is still checked),
+    but it is a second, undocumented spelling that `deny_unknown_fields` does not close, and it
+    surprised a hostile-input test that expected `[]` to be a type error. Proposal: refuse a
+    sequence where an object is declared, in gv_core's deserialize entry points (`set_dyn`, the
+    params adapter).
+76. **A refused entity id is echoed whole** (gv_core): `{"entity": "<10 000 characters>"}`
+    gives an INVALID_PARAMS whose message repeats the string (10 068 bytes). An agent that
+    sends a wrong value by mistake gets it back in its context. Proposal: clip echoed values
+    in param errors (the body plugin clips what it quotes to 80 bytes).

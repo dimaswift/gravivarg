@@ -399,6 +399,7 @@ impl World {
         self.orphans = w.orphans;
         self.orphan_resources = w.orphan_resources;
         self.notes = w.notes;
+        self.written_all();
     }
 
     /// Human/agent-readable image: `{format, tick, alloc, components:{name:[[entity,value],...]},

@@ -2,6 +2,7 @@
   "doc": "Steel weight, 20 x 16 mm, 40 g: a counterweight or a load; no sockets",
   "meta": {"kind": {"order": 120, "radius": 0.013, "box": [0.01, 0.008]}},
   "components": {
+    "body.Body": {"material": "steel", "volume": 5.0955414e-06, "friction": 0.6},
     "build.Part": {"sockets": []},
     "physics.Collider": {
       "shape": {"cuboid": {"half_extents": [0.01, 0.008]}},

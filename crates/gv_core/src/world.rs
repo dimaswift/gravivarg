@@ -12,7 +12,7 @@ use crate::{
 use serde_json::Value;
 use std::{
     any::{Any, TypeId},
-    cell::{Ref, RefCell, RefMut},
+    cell::{Cell, Ref, RefCell, RefMut},
     collections::{BTreeMap, HashMap},
     fmt,
 };
@@ -177,6 +177,43 @@ pub(crate) enum Orphan {
 /// Snapshot key of a JSON-sourced orphan: `<name>#json`.
 pub(crate) const JSON_SUFFIX: &str = "#json";
 
+/// A number no version was before, in any world of this process.
+fn fresh_version() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Write versions of a world's columns or resources ([`World::store_version`]), by index.
+/// Runtime only: never saved, never hashed.
+struct Versions {
+    /// The version of everything that was not written since `all` was last called.
+    base: Cell<u64>,
+    /// The version of what was written since (0: not written).
+    each: RefCell<Vec<u64>>,
+}
+
+impl Versions {
+    fn new() -> Self {
+        Versions { base: Cell::new(fresh_version()), each: RefCell::new(Vec::new()) }
+    }
+    fn get(&self, i: usize) -> u64 {
+        self.each.borrow().get(i).copied().filter(|v| *v != 0).unwrap_or(self.base.get())
+    }
+    /// Index `i` may have been written.
+    fn touch(&self, i: usize) {
+        let mut each = self.each.borrow_mut();
+        if each.len() <= i {
+            each.resize(i + 1, 0);
+        }
+        each[i] = fresh_version();
+    }
+    /// Everything was replaced.
+    fn all(&self) {
+        self.each.borrow_mut().clear();
+        self.base.set(fresh_version());
+    }
+}
+
 pub struct World {
     pub(crate) registry: Registry,
     pub(crate) alloc: Allocator,
@@ -194,6 +231,10 @@ pub struct World {
     /// Non-serialized runtime state (VMs, caches, GPU handles, IO queues). Never hashed or saved.
     /// Keyed by TypeId; never iterated, so HashMap order is irrelevant.
     runtime: HashMap<TypeId, RefCell<Box<dyn Any>>>,
+    /// Write versions of the columns ([`World::store_version`]). Not state.
+    store_versions: Versions,
+    /// Write versions of the resources ([`World::resource_version`]). Not state.
+    resource_versions: Versions,
     /// Simulation tick counter (number of fixed ticks executed). Serialized.
     pub tick: u64,
 }
@@ -215,8 +256,15 @@ impl World {
             orphan_resources: BTreeMap::new(),
             notes: Vec::new(),
             runtime: HashMap::new(),
+            store_versions: Versions::new(),
+            resource_versions: Versions::new(),
             tick: 0,
         }
+    }
+    /// The columns and resources were replaced as a whole (a restore): every version is new.
+    pub(crate) fn written_all(&self) {
+        self.store_versions.all();
+        self.resource_versions.all();
     }
     pub fn registry(&self) -> &Registry {
         &self.registry
@@ -318,6 +366,7 @@ impl World {
             match res {
                 Ok((store, dropped)) => {
                     self.stores[index] = RefCell::new(store);
+                    self.store_versions.touch(index);
                     if let Some(first) = dropped.first() {
                         self.notes.push(format!(
                             "column '{name}': dropped {} saved row(s) of entities that are not alive (first: {first})",
@@ -351,10 +400,16 @@ impl World {
         if !self.alloc.is_alive(e) {
             return false;
         }
-        for s in &self.stores {
-            s.borrow_mut().remove(e);
-        }
+        self.remove_all(e);
         self.alloc.free(e)
+    }
+    /// Take every component of `e` out of its column.
+    fn remove_all(&mut self, e: Entity) {
+        for (i, s) in self.stores.iter().enumerate() {
+            if s.borrow_mut().remove(e) {
+                self.store_versions.touch(i);
+            }
+        }
     }
     /// Undo the most recent [`World::spawn`] that returned `e` (all-or-nothing spawns that fail
     /// after allocating): its components are removed and the allocator returns to exactly its
@@ -364,9 +419,7 @@ impl World {
         if !self.alloc.is_alive(e) {
             return false;
         }
-        for s in &self.stores {
-            s.borrow_mut().remove(e);
-        }
+        self.remove_all(e);
         self.alloc.unalloc(e)
     }
     /// Live entities in index order (deterministic).
@@ -417,9 +470,23 @@ impl World {
         let i = self.idx::<T>();
         let cell = &self.stores[i];
         match cell.try_borrow_mut() {
-            Ok(b) => RefMut::map(b, |b| b.as_any_mut().downcast_mut::<Store<T>>().unwrap()),
+            Ok(b) => {
+                self.store_versions.touch(i);
+                RefMut::map(b, |b| b.as_any_mut().downcast_mut::<Store<T>>().unwrap())
+            }
             Err(_) => panic!("store {} is already borrowed; shorten the other borrow", T::NAME),
         }
+    }
+    /// A number that is a new one whenever the column of `T` may have been written: after
+    /// every mutable borrow of it (`store_mut`, `get_mut`, `insert`, `remove`), every reflected
+    /// write (`entity.set`, `entity.patch`, a scene, a script's `gv.set`), every despawn that
+    /// took a row of it, and every restore. The same number at two moments means that nothing
+    /// of the column was written in between, so a system that checked every row then need not
+    /// check them again. Not state: never saved or hashed, and a different number in every run
+    /// and every world. Compare it for equality with one read earlier from the same world;
+    /// nothing else about it means anything.
+    pub fn store_version<T: Component>(&self) -> u64 {
+        self.store_versions.get(self.idx::<T>())
     }
     #[track_caller]
     pub fn insert<T: Component>(&mut self, e: Entity, v: T) -> Option<T> {
@@ -461,6 +528,7 @@ impl World {
             }
         };
         self.resources[i] = Some(RefCell::new(Box::new(r)));
+        self.resource_versions.touch(i);
     }
     #[track_caller]
     pub fn resource<R: Resource>(&self) -> Ref<'_, R> {
@@ -472,11 +540,20 @@ impl World {
     }
     #[track_caller]
     pub fn resource_mut<R: Resource>(&self) -> RefMut<'_, R> {
-        let cell = self.resources[self.res_idx::<R>()].as_ref().unwrap_or_else(|| panic!("resource {} missing", R::NAME));
+        let i = self.res_idx::<R>();
+        let cell = self.resources[i].as_ref().unwrap_or_else(|| panic!("resource {} missing", R::NAME));
         match cell.try_borrow_mut() {
-            Ok(b) => RefMut::map(b, |b| b.downcast_mut::<R>().unwrap()),
+            Ok(b) => {
+                self.resource_versions.touch(i);
+                RefMut::map(b, |b| b.downcast_mut::<R>().unwrap())
+            }
             Err(_) => panic!("resource {} is already borrowed", R::NAME),
         }
+    }
+    /// [`World::store_version`] for the resource `R`: a new number after every `resource_mut`,
+    /// `insert_resource`, reflected write (`world.set_resource`, a scene's resources) and restore.
+    pub fn resource_version<R: Resource>(&self) -> u64 {
+        self.resource_versions.get(self.res_idx::<R>())
     }
     pub fn resource_json(&self, name: &str) -> Result<Value, ReflectError> {
         let (i, info) = self.res_info(name)?;
@@ -496,6 +573,7 @@ impl World {
             .map_err(|e| ReflectError::Deserialize { name: name.into(), msg: e.to_string() })?;
         (info.check)(r.as_ref()).map_err(|msg| ReflectError::Invalid { name: name.into(), msg })?;
         self.resources[i] = Some(RefCell::new(r));
+        self.resource_versions.touch(i);
         Ok(())
     }
     fn res_info(&self, name: &str) -> Result<(usize, crate::ResourceInfo), ReflectError> {
@@ -577,6 +655,7 @@ impl World {
     pub fn set_dyn(&mut self, e: Entity, name: &str, d: &mut dyn erased_serde::Deserializer) -> Result<(), ReflectError> {
         self.check_alive(e)?;
         let i = self.idx_by_name(name)?;
+        self.store_versions.touch(i);
         self.stores[i].borrow_mut().set_dyn(e, d).map_err(|err| match err {
             SetError::Deserialize(msg) => ReflectError::Deserialize { name: name.into(), msg },
             SetError::Invalid(msg) => ReflectError::Invalid { name: name.into(), msg },
@@ -611,6 +690,7 @@ impl World {
     pub fn remove_by_name(&mut self, e: Entity, name: &str) -> Result<bool, ReflectError> {
         self.check_alive(e)?;
         let i = self.idx_by_name(name)?;
+        self.store_versions.touch(i);
         Ok(self.stores[i].borrow_mut().remove(e))
     }
     /// `{ "<name>": <value>, ... }` for every (or the listed) component(s) on `e`.

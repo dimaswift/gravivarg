@@ -10,6 +10,8 @@ of **depth layers**, each with a **ghost hand**, out of parts and connection too
 - `apps/gravivarg/src/connect.rs` (part of `build`): **building by pointing** (axles, motors,
   fixings, ropes where you point; the editor's tools use it) and the workshop's **scale**.
 - `apps/gravivarg/src/hand.rs` (`hand` plugin): one hand per player.
+- `apps/gravivarg/src/body.rs` (`body` plugin): what every part is made of, and from that its
+  mass, friction and look: [body.md](body.md).
 - `packages/core/scenes/workshop.scene.json`: the scene the game boots (bench, pegboard, a
   starter kit).
 - The editor on top (`editor` and `project` plugins): hand mode (running) and stasis mode
@@ -148,7 +150,7 @@ check is their box, not a circle around them.
 
 `golden_a_crane_on_wheels_lifts_a_load_and_drives_off_with_it` (tests/connect.rs) runs it: the
 load comes 3 cm off the floor, the crane drives 12 cm with it hanging and stays upright, nothing
-is inside anything, and the hash (`e3a9a6bea9c296c3`) is the same natively and in wasm.
+is inside anything, and the hash (`f4bbd4cd6a9d2e28`) is the same natively and in wasm.
 `a_parked_motor_holds_its_part_still_under_a_load` checks the parked wheels and drum, and
 `a_crane_parked_with_its_load_hanging_stays_put` #56's crane.
 
@@ -183,6 +185,7 @@ is inside anything, and the hash (`e3a9a6bea9c296c3`) is the same natively and i
 | `build.Fastener` | a `physics.Joint` entity | `kind`: `screw` (adjacent layers), `weld` (one layer), `link` (rope segments) |
 | `build.Kit` | a scene placeholder | `kind`, `layer`: replaced by the catalog part at its `core.Transform2D` on the first tick (in stasis: in the first frame after loading). Never before the catalog is complete |
 | `build.Cable` | a rope's `physics.Joint` entity (`build.rope`) | `ties` `[{body, local, board}]` (where it starts, the points it runs over, where it ends; `board`: a point of the board made for it), `length` (rope out, m), `drum` `{radius, angle}` (its start winds on a drum), `segments` (the entities that draw it) |
+| `body.Body` | every part, rope segment and fixture | `material`, `volume?`, `friction?`, `restitution?`, `look?`: what it is made of; its collider's friction, its mass and its look follow ([body.md](body.md)) |
 | `hand.Hand` | a player's hand | `player`, `layer`, `solid`, `blocked`, `angle`, `grip` `{target, joint, pin, mass, inertia}`, `note` |
 | `hand.Scroll` | a wheel gesture in progress on a hand (only while it lasts) | `tick` of its last movement |
 
@@ -209,7 +212,10 @@ the catalog's sockets against the cooked `*.part.json`, and another that the roo
 keeps clear covers every kind's collider. The cooked parts are steel; the workshop makes its gears
 plastic and its rods steel: the kind files of the gears and rods state the mass and inertia (the
 cooked part's times 1410 / 7850 for POM gears, times 7850 / 2700 for steel rods cooked as
-aluminium). A 147 g steel gear on a 3.3 g aluminium rod (45 to 1) was more than the solver could
+aluminium). **What a part weighs and how it grips is its body's**: every kind states a
+`body.Body` (its material, the volume that gives this mass at the material's density, and its
+own friction where that is not the material's), and `body.set {entity, material: "copper"}`
+makes a rod a copper one: 8960 / 7850 as heavy, with copper's friction ([body.md](body.md)). A 147 g steel gear on a 3.3 g aluminium rod (45 to 1) was more than the solver could
 hold apart: dropped on a rod, a gear_32 pushed it through the bench (Stability).
 
 ## The catalog is data
@@ -223,7 +229,8 @@ files in `packages/core/prefabs/kinds/`. Adding a kind is adding a file: no Rust
 {"doc": "Spur gear, 20 teeth, module 2 mm (pitch radius 20 mm); socket: bore",
  "meta": {"kind": {"order": 20, "radius": 0.0225}},
  "entities": [{"prefab": "core:/prefabs/parts/spur_gear.prefab.json",
-   "components": {"build.Part": {"sockets": [[0.0, 0.0]]},
+   "components": {"body.Body": {"material": "pom", "volume": 7.0550386e-06, "friction": 0.5},
+                  "build.Part": {"sockets": [[0.0, 0.0]]},
                   "physics.MassProps": {"mass": 0.0099476045, "inertia": 2.0942884e-06}}}]}
 
 // packages/core/prefabs/kinds/block.prefab.json: a kind that is all in its file
@@ -231,6 +238,7 @@ files in `packages/core/prefabs/kinds/`. Adding a kind is adding a file: no Rust
 {"doc": "Wooden block, 24 x 24 mm, 6 g: a load, a spacer, a cab; no sockets (...)",
  "meta": {"kind": {"order": 110, "radius": 0.017, "box": [0.012, 0.012]}},
  "components": {
+   "body.Body": {"material": "wood", "volume": 8.571428e-06, "friction": 0.7},
    "build.Part": {"sockets": []},
    "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.012, 0.012]}}, "friction": 0.7},
    "physics.MassProps": {"mass": 0.006, "center": [0.0, 0.0]},
@@ -251,6 +259,12 @@ files in `packages/core/prefabs/kinds/`. Adding a kind is adding a file: no Rust
   bodies and their joints) arrive with the machine plugin (ADR 0009); the catalog already
   keeps the room per body, each on a layer relative to the spawn's.
 - **`build.Part.sockets`** on the body are the kind's sockets (part-local points, at most 64).
+- **`body.Body`** says what the part is made of: `material` (a name of the materials table),
+  `volume` (m³: the mass is the material's density × volume, so state mass / density; without
+  one the `physics.MassProps` stand), and `friction` / `restitution` / `look` where the part
+  differs from its material. The spawn applies it, so the body decides when the file's
+  collider friction or mass say something else. A kind without one is the default material
+  and keeps its components as written ([body.md](body.md)).
 - **`meta.kind`** (all optional; an unknown field is an error) is what the workshop needs to
   know beside the body:
 
@@ -293,8 +307,9 @@ panel, `hand.spawn`, `editor.spawn`, `build.Kit` placeholders in scenes and
 
 - What the workshop makes of every part, whatever its file says (`build::spawn`): it puts the
   body on the spawn's depth layer (`physics.DepthLayer`), draws it there (`render.Visual.z`),
-  writes `build.Part` (`kind` from the kind's name, `sockets` from the file), and hardens it:
-  soft CCD (`SOFT_CCD`) and an asset collider without holes (`solid`).
+  writes `build.Part` (`kind` from the kind's name, `sockets` from the file), hardens it:
+  soft CCD (`SOFT_CCD`) and an asset collider without holes (`solid`), and applies its
+  `body.Body` (`body::apply`: friction, restitution, mass and look from its material).
 - The checks of a spawn: bounds, layer range, the part limit, the room.
 - The rope: twelve bodies and their links are built by `spawn_rope`, registered as the built-in
   kind `rope` (`source: "builtin"`).
@@ -328,7 +343,8 @@ the parts, with their `build.Part.kind`).
   content (`engine.wait_ready`).
   Until then `build.catalog`, `build.spawn`, `editor.spawn`, `editor.duplicate` and
   `hand.spawn` answer BAD_STATE "the part catalog is still loading" with the hint to call
-  `engine.wait_ready`. The parts panel asks again by itself (ui.md, "Panel documents": a
+  `engine.wait_ready`. The same holds for the materials table (the `body` gate, body.md): no
+  part is made, and no placeholder expanded, before the world has it. The parts panel asks again by itself (ui.md, "Panel documents": a
   read-once data source whose read failed is asked again).
 - The catalog is the same natively and in wasm: the same kinds in the same order with the same
   numbers (the derived rooms are plain f32 arithmetic on the collider's box).
@@ -603,16 +619,21 @@ has nothing left to sync and leaves the state hash as it was.
 | `build.state` | | parts, anchors (lock, motor), fasteners, cables, scale, layer range |
 | `build.axle`, `build.fix`, `build.rope`, `build.cable`, `build.motors`, `build.workshop` | | Building by pointing (above) |
 
+`body.*` (`materials`, `define_material`, `info`, `set`, `destroy`): what a part is made of
+and its end with a signal: [body.md](body.md). `build.delete` is the silent removal.
+
 ## Systems
 
 | Order | System | |
 |---|---|---|
 | 180 | `build.prepare` | the scale's gravity; kits → parts; remove parts that left the workshop; drop connectors and ropes whose bodies are gone, keep hosted pins one layer in front of their host, free locks whose part left; drums wind their ropes and every rope joint gets the length that hangs from its last point |
+| 185 | `body.apply` | bodies whose components were written raw get what their `body.Body` says (body.md: nothing to do while nothing was written) |
 | 200 | `hand.update` | one hand per player, stepped from that player's input in id order; then grips that no longer hold are ended |
 | 490 | `physics.sync` | |
 | 495 | `build.top_speed` | no part goes faster than `MAX_PART_SPEED` (8 m/s) into the physics step |
 | 500–510 | physics | |
 | 520 | `build.follow` | pins and fastener marks follow their bodies; ropes are drawn along their ties; visuals at their layer's depth |
+| PostTick 890, 910 | `body.announce`, `body.remove` | bodies marked by `body.destroy`: the `destroyed` signal, then (after the scripts, 900) the removal through `build::delete` (body.md) |
 
 Between ticks: the `build` prefetcher brings the part catalog up to date with the mounted
 packages and keeps the kinds' collider files requested; the `build` loading gate is closed
@@ -627,9 +648,11 @@ while the catalog is stale (The catalog is data).
   in entity order.
 - **Native == wasm**: the workshop tests run natively and as wasm under node
   (`cargo wtest -p gravivarg`, part of `cargo xtask check`), and five golden hashes must match
-  on both: a gear train built with the hand (`39eb02643c83cc11`), a two-player session
-  (`b05f3ddbb28f820f`), the workshop scene with a carried wheel (`dbcd6c49c30f92a7`), the
-  rover on a marble pile (`7dc8acf4ce31db4f`) and the crane on wheels (`e3a9a6bea9c296c3`). Over
+  on both: a gear train built with the hand (`95aa5e8f81bc28ee`), a two-player session
+  (`2ed810359d6f1736`), the workshop scene with a carried wheel (`d8d551de33c2d8de`), the
+  rover on a marble pile (`5f0f12c2c9c74cf0`) and the crane on wheels (`f4bbd4cd6a9d2e28`).
+  (They changed when every part got a `body.Body` and the world its materials table; the
+  motion did not: body.md, "Determinism".) Over
   MCP, `tools/agent/engine_e2e.py` runs a two-player session (two hands hold a gear each, mount
   them on a motor pin and an anchor pin, the train turns at the 12:20 ratio) on native nogpu,
   native headless and the wasm build under node, and requires equal state hashes. In Chrome (windowed web, WebGL2) the same calls give a world identical to native
@@ -708,7 +731,13 @@ while the catalog is stale (The catalog is data).
   every kind on a 49 × 17 grid over the workshop's start scene at three rotations on two
   layers, with that scene's state hash (its `build.Kit` placeholders expanded). The tests make
   all of it again and compare as JSON text (which tells -0.0 from 0.0): `build.catalog` must
-  be the recorded reply plus `source` and `package`.
+  be the recorded reply plus `source` and `package`. Since the parts have bodies the
+  comparison is made without each entity's `body.Body`, which is checked on its own (one per
+  part, a material of the table, density × volume the recorded mass within 1e-7 of it, the
+  friction the recorded one), and the state hashes, which the bodies and the table changed,
+  are compared with `tests/data/kinds_v1_hashes.json` (ignored test `record_kinds_v1_hashes`);
+  `kinds_v0.json` itself is untouched.
+- `apps/gravivarg/tests/body.rs` (native and wasm): bodies and materials (body.md, "Tests").
 - `apps/gravivarg/tests/catalog.rs` (native and wasm), with packages written into a temporary
   folder: a kind file with no `meta` and no `build.Part` is in `build.catalog` (last, with the
   box of its off-centre collider, the numbers as literals), spawns as a part on its layer,

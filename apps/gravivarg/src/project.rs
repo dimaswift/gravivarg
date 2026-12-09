@@ -124,7 +124,16 @@ fn new(app: &mut App, name: Option<String>) -> Result<Value, ApiError> {
             ApiError::bad_state("project.new: this game booted no scene to start from").hint("start the game with a scene (--scene=...)")
         );
     };
-    let r = app.call("scene.load", json!({"path": scene, "clear": true}))?;
+    // A new project is made of the packages' materials, not of what the last one defined; the
+    // scene may add its own.
+    let materials = crate::body::reset(app);
+    let r = match app.call("scene.load", json!({"path": scene, "clear": true})) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::body::put_back(app, materials);
+            return Err(e);
+        }
+    };
     app.control.paused = true;
     editor::forget(app);
     editor::expand_kits_in_stasis(app);

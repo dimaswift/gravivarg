@@ -2,6 +2,7 @@
   "doc": "Rubber wheel, radius 20 mm; socket: hub",
   "meta": {"kind": {"order": 80, "radius": 0.02}},
   "components": {
+    "body.Body": {"material": "rubber", "volume": 2.7272727e-05},
     "build.Part": {"sockets": [[0.0, 0.0]]},
     "physics.Collider": {"shape": {"circle": {"radius": 0.02}}, "friction": 1.0, "layer": 1, "mask": 4294967295},
     "physics.MassProps": {"mass": 0.03, "center": [0.0, 0.0]},

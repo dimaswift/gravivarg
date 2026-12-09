@@ -2,6 +2,7 @@
   "doc": "Wooden block, 24 x 24 mm, 6 g: a load, a spacer, a cab; no sockets (an axle or a fixing goes where you point)",
   "meta": {"kind": {"order": 110, "radius": 0.017, "box": [0.012, 0.012]}},
   "components": {
+    "body.Body": {"material": "wood", "volume": 8.571428e-06, "friction": 0.7},
     "build.Part": {"sockets": []},
     "physics.Collider": {
       "shape": {"cuboid": {"half_extents": [0.012, 0.012]}},

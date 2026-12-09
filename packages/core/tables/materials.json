@@ -1,0 +1,69 @@
+{
+  "doc": "The materials of the base game (docs/systems/body.md): what a body.Body names. density kg/m3, friction (Coulomb, two bodies average theirs), restitution 0..1, look = a render.Visual material key. A package above this one adds or replaces materials with its own tables/materials.json.",
+  "default": "steel",
+  "materials": {
+    "steel": {
+      "density": 7850.0,
+      "friction": 0.5,
+      "restitution": 0.0,
+      "look": "pm/steel_brushed",
+      "tags": ["conductive", "magnetic", "metal", "weldable"]
+    },
+    "iron": {
+      "density": 7870.0,
+      "friction": 0.5,
+      "restitution": 0.0,
+      "look": "pm/steel_cast",
+      "tags": ["conductive", "magnetic", "metal", "weldable"]
+    },
+    "aluminium": {
+      "density": 2700.0,
+      "friction": 0.45,
+      "restitution": 0.0,
+      "look": "pm/aluminium",
+      "tags": ["conductive", "metal", "weldable"]
+    },
+    "brass": {
+      "density": 8500.0,
+      "friction": 0.5,
+      "restitution": 0.0,
+      "look": "pm/brass",
+      "tags": ["conductive", "metal"]
+    },
+    "copper": {
+      "density": 8960.0,
+      "friction": 0.55,
+      "restitution": 0.0,
+      "look": "pm/copper",
+      "tags": ["conductive", "metal"]
+    },
+    "pom": {
+      "density": 1410.0,
+      "friction": 0.3,
+      "restitution": 0.0,
+      "look": "pm/plastic?tint=#e9e4d6",
+      "tags": ["insulator", "plastic"]
+    },
+    "rubber": {
+      "density": 1100.0,
+      "friction": 1.0,
+      "restitution": 0.0,
+      "look": "pm/rubber",
+      "tags": ["elastic", "insulator"]
+    },
+    "wood": {
+      "density": 700.0,
+      "friction": 0.6,
+      "restitution": 0.0,
+      "look": "pm/wood",
+      "tags": ["flammable", "insulator", "organic"]
+    },
+    "glass": {
+      "density": 2500.0,
+      "friction": 0.4,
+      "restitution": 0.0,
+      "look": "pm/glass",
+      "tags": ["brittle", "insulator", "transparent"]
+    }
+  }
+}

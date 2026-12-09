@@ -1,5 +1,6 @@
 //! gravivarg game crate: the plugins the executable (`src/main.rs`) adds to the engine. A library
 //! so integration tests (`tests/`) can build the same app.
+pub mod body;
 pub mod build;
 pub mod catalog;
 pub mod connect;
@@ -25,13 +26,15 @@ pub fn configure(cfg: &mut gv_engine::EngineConfig) {
     }
 }
 
-/// Every game plugin, in order: the sandbox extras, building (parts, tools, connectors), the
-/// players' ghost hands, the editor (stasis / hand modes, selection, start / reset) and projects.
+/// Every game plugin, in order: the sandbox extras, bodies and materials, building (parts, tools,
+/// connectors), the players' ghost hands, the editor (stasis / hand modes, selection, start /
+/// reset) and projects.
 /// `scene` is the scene the engine will boot (`EngineConfig::scene`; None = the package's own
 /// start scene, the showcase): the showcase gets its player marker.
 pub fn add_plugins_for(app: &mut gv_core::App, mode: &'static str, scene: Option<&str>) {
     let marker = scene.is_none_or(|s| s == SHOWCASE_SCENE);
     app.add_plugin(sandbox::SandboxPlugin { mode, marker })
+        .add_plugin(body::BodyPlugin)
         .add_plugin(build::BuildPlugin)
         .add_plugin(hand::HandPlugin)
         .add_plugin(editor::EditorPlugin)

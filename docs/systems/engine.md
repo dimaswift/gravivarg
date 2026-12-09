@@ -12,7 +12,8 @@ gv_engine is the composition root. It:
 
 `apps/gravivarg` is the game binary: the workshop ([workshop.md](workshop.md): depth layers,
 ghost hands, building tools; it boots `core:/scenes/workshop.scene.json` unless `--scene=` is
-given) plus the `sandbox` plugin of the showcase scene. `web/` holds the page shell and the
+given), bodies and materials ([body.md](body.md)), plus the `sandbox` plugin of the showcase
+scene. `web/` holds the page shell and the
 headless-Chrome smoke test for the wasm build.
 
 ```rust
@@ -329,8 +330,10 @@ or buttons add `similar` suggestions. Recording is capped at 32 768 ticks, about
 | PostRestore | 0 | `engine.restore_before_boot` |
 | Frame | -10 | `engine.physics_overlay`: while `render.debug {"physics": true}` is on, asks `physics.debug_shapes` (read-only) and puts the outlines in gv_render's `OverlayLines` before `render.extract` (0); empties it when off (`debug_overlay.rs`). The engine calls `run_stage(Frame)` during loading and in fast batches too. |
 
-The game adds `build.prepare` (Tick 180), `hand.update` (Tick 200) and `build.follow`
-(Tick 520), see [workshop.md](workshop.md#systems). The sandbox adds these:
+The game adds `build.prepare` (Tick 180), `body.apply` (Tick 185), `hand.update` (Tick 200),
+`build.follow` (Tick 520) and `body.announce` / `body.remove` (PostTick 890 / 910, around
+`script.signals`), see [workshop.md](workshop.md#systems) and [body.md](body.md). The sandbox
+adds these:
 
 | Stage | Order | System |
 |---|---|---|
@@ -366,7 +369,8 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
 - **Loading gate:** no tick runs while any loading gate (`App::add_loading_gate`) reports
   pending work, so IO timing cannot change results. Gates: `"assets"` (gv_assets: mounting,
   Critical assets, pending scene loads), `"boot"` (gv_engine: package content not applied yet;
-  only while an `Engine` drives the app), plus any a game registers.
+  only while an `Engine` drives the app), plus any a game registers (the workshop's `"build"`:
+  the part catalog, and `"body"`: the world's materials table; workshop.md, body.md).
   - Everything a tick may read is in memory before the first tick: gv_assets preloads every
     simulation file of the mounted packages (scripts, colliders, parts, scenes, prefabs) at
     mount, so whether this process used a file before never matters (assets.md "Loading gate").
@@ -395,9 +399,9 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
     boot), and asynchronous IO; plus the `[scripts] main` mod's `on_load` at tick 0 and a
     corrupt collider that opens the gate with collider status `error`. Natively and under node.
 - **Game:** `gravivarg --mode=nogpu --ticks=600 --print-hash` (the workshop scene) gives
-  `{"tick":600,"hash":"50203745f8955423"}` natively, under node, and in Chrome (packages
+  `{"tick":600,"hash":"73339c03efd4253c"}` natively, under node, and in Chrome (packages
   fetched over HTTP); with `--scene=core:/scenes/sandbox.scene.json` (the showcase) it gives
-  `5ce0dc2eb6c90bfc`. 1200 ticks and the showcase's physical checks: physics.md "Showcase".
+  `22aa3fd1059c3a25`. 1200 ticks and the showcase's physical checks: physics.md "Showcase".
 
 ## Web shell (`web/`)
 
@@ -456,7 +460,7 @@ that cooked meshes load over HTTP and render with WebGL2. `cargo xtask web` does
 cargo xtask web                                                          # build + dist/web
 node web/smoke.mjs                                                       # windowed: start scene loaded
 node web/smoke.mjs --scene=web/smoke/parts.scene.json                    # cooked parts (screenshot)
-node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"50203745f8955423"'
+node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"73339c03efd4253c"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
 node web/smoke.mjs --regress                                             # DPR change, save after reload

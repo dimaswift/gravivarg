@@ -408,6 +408,10 @@ fn spawn_at_hand(app: &mut App, e: Entity, h: &mut Hand, kind: &str) {
         h.note = format!("spawn: unknown kind '{kind}'");
         return;
     };
+    if crate::body::ready(app, "spawn").is_err() {
+        h.note = "spawn: the materials table is still loading".into();
+        return;
+    }
     let spots: Vec<[f32; 2]> = if h.solid {
         let gap = HAND_RADIUS + 0.002;
         // Extent of the part from its origin: left, right, and up / down.
@@ -601,6 +605,12 @@ fn update(app: &mut App) {
     // What a later player did this tick (sent a part to another layer, removed a pin) ends the
     // grips of the players stepped before it too: no physics step runs with a grip that reaches
     // across layers.
+    drop_lost_grips(app);
+}
+
+/// Every hand lets go of what it no longer holds ([`grip_lost`]: the part is gone, or it or its
+/// pin left the hand's layer).
+pub(crate) fn drop_lost_grips(app: &mut App) {
     let hands: Vec<Entity> = app.world.store::<Hand>().iter().map(|(e, _)| e).collect();
     for e in hands {
         let Some(mut h) = app.world.get_cloned::<Hand>(e) else { continue };

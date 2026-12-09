@@ -8,6 +8,7 @@
     {
       "prefab": "core:/prefabs/parts/perforated_beam_5.prefab.json",
       "components": {
+        "body.Body": {"material": "steel", "volume": 1.2278031e-06},
         "build.Part": {"sockets": [[-0.02, 0.0], [-0.01, 0.0], [0.0, 0.0], [0.01, 0.0], [0.02, 0.0]]},
         "physics.MassProps": {"mass": 0.0096382545, "inertia": 1.9236502e-06}
       }

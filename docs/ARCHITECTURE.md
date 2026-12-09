@@ -33,9 +33,11 @@ crates/gv_ui            UI as data: JSON panels + themes, views for agents, Dear
 crates/gv_platform      sokol_app window/loop, input events, audio device, web JS glue
 crates/gv_control       engine side of the agent link (WebSocket dial-out, JSON-RPC pump)
 crates/gv_engine        composition root: plugins, run modes, frame loop, loading gate, input
-apps/gravivarg          the game binary (native + web): `build` + `hand` plugins (the workshop:
-                        depth layers, ghost hands, building tools), `editor` + `project` (stasis
-                        mode, moving parts, projects) and `sandbox` (showcase extras)
+apps/gravivarg          the game binary (native + web): `body` (what things are made of: the
+                        materials table, mass, friction and look from it), `build` + `hand`
+                        plugins (the workshop: depth layers, ghost hands, building tools),
+                        `editor` + `project` (stasis mode, moving parts, projects) and `sandbox`
+                        (showcase extras)
 apps/gv-mcp             MCP server for agents (stdio) + engine launcher/bridge
 tools/xtask             `cargo xtask …`: bootstrap check fmt test web serve cook golden mcp ci
 tools/gv_cook           SolidCraft designs → cooked meshes/colliders/parts (native-only tool)
@@ -102,6 +104,14 @@ gv_gfx draws what gv_render extracts and what gv_ui lays out; gv_ui knows nothin
 (dense, insertion-ordered ⇒ deterministic iteration) + serialized **resources** + non-serialized
 **runtime** resources (VMs, caches, GPU handles, IO queues). Everything serialized is keyed by a
 stable NAME (`"core.Transform2D"`, `"physics.RigidBody"`, `"mymod.Fuel"`), never by Rust type.
+There is no per-row change tracking, but every column and resource has a **write version**
+(`World::store_version::<T>()`, `World::resource_version::<R>()`): a number that is new after
+every mutable borrow (`store_mut`, `get_mut`, `insert`, `remove`, `resource_mut`), every
+reflected write (`entity.set` / `patch`, scenes, scripts), every despawn that took a row, and
+every restore. Equal numbers at two moments mean nothing was written in between, so a system
+that keeps derived values right (the game's `body.apply`) can skip its pass. Versions are
+runtime only: never saved, never hashed, different in every run; a system may use them only to
+skip work whose result would be the same.
 
 **App** — World + ordered systems + the API registry + `SimControl` + perf.
 Stages per fixed tick: `PreTick → Tick → PostTick`; per frame: `Frame` (must not mutate sim
@@ -123,7 +133,8 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 `JsonSchema` with `deny_unknown_fields`; `rpc.discover` is generated from the code.
 - Names: `<group>.<verb>` (engine, app, sim, world, entity, snapshot, log, perf, physics,
   script, assets, scene, bundle, save, settings, render, audio, input, control) plus the built-ins
-  `rpc.discover` and `rpc.batch`: 184 methods in the game build (`rpc.discover` is
+  `rpc.discover` and `rpc.batch`: 186 methods in the game build, which adds the groups body,
+  build, hand, editor and project (the engine logs the number at start; `rpc.discover` is
   authoritative).
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `host` (reads or writes
   host state: wall clock and timings, files, saves, settings, platform, runtime diagnostics;
@@ -154,8 +165,8 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
   puts `result` beside `params` in `rpc.discover {method}`, and code mode turns it into the Luau
   return type. A typed handler must return that R (checked at registration); one that builds
   JSON is checked against it in debug builds (`gv_core::conform`, an error in the log). The
-  entity, sim, snapshot, physics, scene and build groups declare theirs; `apps/gravivarg/tests/
-  api_results.rs` calls each with its example and checks the reply fits, field for field.
+  entity, sim, snapshot, physics, scene, build and body groups declare theirs; `apps/gravivarg/
+  tests/api_results.rs` calls each with its example and checks the reply fits, field for field.
 
 Built-in groups (gv_core): `engine.info`, `app.systems`, `sim.status|pause|resume|step|
 step_until|set|seed`, `world.stats|schemas|resource|set_resource|query`, `entity.spawn|despawn|

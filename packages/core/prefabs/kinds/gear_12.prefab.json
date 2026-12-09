@@ -8,6 +8,7 @@
     {
       "prefab": "core:/prefabs/parts/spur_gear_z12.prefab.json",
       "components": {
+        "body.Body": {"material": "pom", "volume": 2.2937757e-06, "friction": 0.5},
         "build.Part": {"sockets": [[0.0, 0.0]]},
         "physics.MassProps": {"mass": 0.0032342237, "inertia": 2.7525076e-07}
       }

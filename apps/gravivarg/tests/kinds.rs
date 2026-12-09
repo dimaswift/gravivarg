@@ -1,17 +1,24 @@
 //! The part catalog against what it made before it was data (docs/systems/workshop.md, "The
-//! catalog is data"). `tests/data/kinds_v0.json` holds, for every kind, each component of each entity a
-//! spawn makes, the state hash right after it and after a fall onto a floor, the `build.catalog`
-//! reply, and what is in the way of every kind on a grid over the workshop's start scene. The
-//! tests here make all of it again and compare. Runs natively and as wasm under node
-//! (`cargo wtest -p gravivarg`): the same file must come out on both.
+//! catalog is data") and before parts stated what they are made of (docs/systems/body.md).
+//! `tests/data/kinds_v0.json` holds, for every kind, each component of each entity a spawn made
+//! then, the state hash right after it and after a fall onto a floor, the `build.catalog` reply,
+//! and what is in the way of every kind on a grid over the workshop's start scene. The tests
+//! here make all of it again and compare: every component of every part is what it was, to the
+//! last bit (mass, inertia, centre, friction, restitution, shape, mesh, material, damping,
+//! collision bits), and the one thing a part has more is its `body.Body`. Bodies and the
+//! materials table are state, so the state hashes are other ones: those with bodies are in
+//! `tests/data/kinds_v1_hashes.json` (the file's own hashes are the ones before bodies and are
+//! not compared). Runs natively and as wasm under node (`cargo wtest -p gravivarg`): the same
+//! files must come out on both.
 //!
-//! When what a kind is made of changes on purpose, write the file again and say so in the commit:
-//! `cargo test -p gravivarg --test kinds -- --ignored record_kinds_v0`.
+//! When what a kind is made of changes on purpose, write the files again and say so in the commit:
+//! `cargo test -p gravivarg --test kinds -- --ignored record_kinds`.
 use gv_core::{App, Entity, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
 
 const DT: f64 = 1.0 / 60.0;
 const FIXTURE: &str = include_str!("data/kinds_v0.json");
+const HASHES: &str = include_str!("data/kinds_v1_hashes.json");
 
 fn packages() -> String {
     format!("{}/../../packages", env!("CARGO_MANIFEST_DIR"))
@@ -230,19 +237,37 @@ fn layout(v: &Value, indent: usize, out: &mut String) {
     }
 }
 
+fn write(file: &str, made: &Value) {
+    let path = format!("{}/tests/data/{file}", env!("CARGO_MANIFEST_DIR"));
+    let mut text = String::new();
+    layout(made, 0, &mut text);
+    text.push('\n');
+    assert_eq!(serde_json::to_string(&serde_json::from_str::<Value>(&text).unwrap()).unwrap(), serde_json::to_string(made).unwrap());
+    std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    println!("wrote {path}");
+}
+
 /// Writes the fixture from what the code makes now. Only when a kind changes on purpose.
 #[test]
 #[ignore = "rewrites tests/data/kinds_v0.json"]
 fn record_kinds_v0() {
-    let path = format!("{}/tests/data/kinds_v0.json", env!("CARGO_MANIFEST_DIR"));
+    write("kinds_v0.json", &capture());
+}
+
+/// Writes the state hashes of what the code makes now. Only when state changes on purpose,
+/// and only after every other check here passes: they say that nothing but the hashes moved.
+#[test]
+#[ignore = "rewrites tests/data/kinds_v1_hashes.json"]
+fn record_kinds_v1_hashes() {
     let made = capture();
-    let mut text = String::new();
-    layout(&made, 0, &mut text);
-    text.push('\n');
-    assert_eq!(serde_json::to_string(&serde_json::from_str::<Value>(&text).unwrap()).unwrap(), serde_json::to_string(&made).unwrap());
-    std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
-    std::fs::write(&path, text).unwrap();
-    println!("wrote {path}");
+    let kinds: serde_json::Map<String, Value> = made["kinds"].as_object().unwrap().iter().map(|(k, c)| (k.clone(), hashes_of(c))).collect();
+    let hashes = json!({
+        "about": "State hashes of what tests/kinds.rs makes, with bodies and the materials table in the state (stage 1 of ADR 0009): do not edit by hand. kinds_v0.json holds everything else.",
+        "kinds": kinds,
+        "room": made["room"]["hash"],
+    });
+    write("kinds_v1_hashes.json", &hashes);
 }
 
 // ------------------------------------------------------------------------------------ the checks
@@ -290,20 +315,85 @@ fn same(what: &str, want: &Value, got: &Value) {
     assert_eq!(text(want), text(got), "{what}");
 }
 
-/// Every kind spawns component for component what it spawned before the catalog was data, with
-/// the same state hash, and falls the same way.
+/// The state hashes of one kind's capture.
+fn hashes_of(c: &Value) -> Value {
+    json!({
+        "spawn": c["spawn"]["hash"], "named": c["named"]["hash"], "negzero": c["negzero"]["hash"],
+        "stepped": c["stepped"], "dropped": c["dropped"]["hash"],
+    })
+}
+
+/// One kind's capture without what bodies add to the state: the state hashes, and the
+/// `body.Body` of each entity, which are returned with the entity's other components.
+fn without_bodies(c: &Value) -> (Value, Vec<(Value, Value)>) {
+    let mut c = c.clone();
+    let mut bodies = Vec::new();
+    for spawn in ["spawn", "named", "negzero"] {
+        let s = c[spawn].as_object_mut().unwrap_or_else(|| panic!("{spawn} is recorded"));
+        s.remove("hash").expect("a hash");
+        for e in s["entities"].as_array_mut().unwrap() {
+            let comps = e["components"].as_object_mut().unwrap();
+            if let Some(body) = comps.remove("body.Body") {
+                bodies.push((body, Value::Object(comps.clone())));
+            }
+        }
+    }
+    let c_obj = c.as_object_mut().unwrap();
+    c_obj.remove("stepped").expect("a hash");
+    c_obj["dropped"].as_object_mut().unwrap().remove("hash").expect("a hash");
+    (c, bodies)
+}
+
+/// Every kind spawns component for component what it spawned before the catalog was data and
+/// before parts had bodies, and falls the same way: mass, inertia, centre, friction,
+/// restitution, shape, mesh, material, damping and collision bits are the recorded ones to the
+/// last bit. The one thing more is the `body.Body` of every part, which says the same: a
+/// material the table has, whose density × the stated volume is the part's mass and whose
+/// friction (or the body's own) is the collider's.
 #[test]
 fn every_kind_spawns_what_it_did_before() {
     let fx = fixture();
+    let hashes: Value = serde_json::from_str(HASHES).expect("tests/data/kinds_v1_hashes.json parses");
     let mut e = engine(Some("none"));
     let names = kind_names(&mut e.app);
+    let table = call(&mut e.app, "body.materials", json!({}));
     drop(e);
     let recorded: Vec<&String> = fx["kinds"].as_object().unwrap().keys().collect();
     let mut sorted: Vec<&String> = names.iter().collect();
     sorted.sort();
     assert_eq!(sorted, recorded, "the catalog's kinds");
+    assert_eq!(hashes["kinds"].as_object().unwrap().keys().collect::<Vec<_>>(), recorded, "the kinds of kinds_v1_hashes.json");
     for k in &names {
-        same(&format!("kind {k}"), &fx["kinds"][k], &capture_kind(k));
+        let got = capture_kind(k);
+        let (was, _) = without_bodies(&fx["kinds"][k]);
+        let (now, bodies) = without_bodies(&got);
+        same(&format!("kind {k}"), &was, &now);
+        // Every part of it has a body, and no other entity has.
+        let parts: usize = ["spawn", "named", "negzero"]
+            .iter()
+            .map(|s| got[*s]["entities"].as_array().unwrap().iter().filter(|e| e["components"].get("build.Part").is_some()).count())
+            .sum();
+        assert!(parts >= 3 && bodies.len() == parts, "{k}: {parts} parts, {} bodies", bodies.len());
+        for (body, comps) in &bodies {
+            assert!(comps.get("build.Part").is_some(), "{k}: a body.Body on something that is no part: {comps}");
+            let m = &table["materials"][body["material"].as_str().unwrap()];
+            assert!(m.is_object(), "{k}: {body} names no material of the table");
+            // Its mass is density x volume (within 1e-7), so applying the body writes nothing.
+            let f = |v: &Value| v.as_f64().unwrap_or_else(|| panic!("{k}: a number, got {v}")) as f32;
+            let (density, volume, mass) = (f(&m["density"]), f(&body["volume"]), f(&comps["physics.MassProps"]["mass"]));
+            assert!(
+                (density * volume - mass).abs() <= 1e-7 * mass,
+                "{k}: {density} x {volume} = {} is not its mass {mass}",
+                density * volume
+            );
+            // Its friction and restitution are the body's own, else the material's; no look.
+            let friction = if body["friction"].is_null() { &m["friction"] } else { &body["friction"] };
+            assert_eq!(f(friction), f(&comps["physics.Collider"]["friction"]), "{k}: friction of {body}");
+            assert_eq!(f(&m["restitution"]), f(&comps["physics.Collider"]["restitution"]), "{k}: restitution of {body}");
+            assert_eq!((&body["restitution"], &body["look"]), (&Value::Null, &Value::Null), "{k}: {body}");
+        }
+        // The state with bodies in it: the same on every platform, and from run to run.
+        same(&format!("the state hashes of {k}"), &hashes["kinds"][k], &hashes_of(&got));
     }
 }
 
@@ -338,16 +428,23 @@ fn the_catalog_reply_is_what_it_was_plus_where_each_kind_comes_from() {
 }
 
 /// `build::spawn_blockers` answers as before for every kind over the grid: the room check did
-/// not move. The scene's `build.Kit` placeholders expanded to the same world (its state hash).
+/// not move. The scene's `build.Kit` placeholders expanded to the same parts at the same places
+/// (its state hash is the one with bodies, `kinds_v1_hashes.json`).
 #[test]
 fn the_room_check_did_not_move() {
     let fx = fixture();
+    let hashes: Value = serde_json::from_str(HASHES).expect("tests/data/kinds_v1_hashes.json parses");
     let got = capture_room();
-    for k in ["scene", "hash", "parts", "grid", "sets"] {
+    for k in ["scene", "parts", "grid", "sets"] {
         same(&format!("room.{k}"), &fx["room"][k], &got[k]);
     }
     for (kind, rows) in fx["room"]["kinds"].as_object().unwrap() {
         same(&format!("room of {kind}"), rows, &got["kinds"][kind]);
     }
-    same("room", &fx["room"], &got);
+    let (mut was, mut now) = (fx["room"].clone(), got.clone());
+    for room in [&mut was, &mut now] {
+        room.as_object_mut().unwrap().remove("hash").expect("a hash");
+    }
+    same("room", &was, &now);
+    same("room.hash", &hashes["room"], &got["hash"]);
 }

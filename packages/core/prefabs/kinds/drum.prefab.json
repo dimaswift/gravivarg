@@ -2,6 +2,7 @@
   "doc": "Rope drum, radius 9 mm: a rope tied to it (build.rope) winds on as it turns counter-clockwise and off clockwise; put it on a motor axle for a winch; socket: hub",
   "meta": {"kind": {"order": 100, "radius": 0.0105}},
   "components": {
+    "body.Body": {"material": "brass", "volume": 9.411765e-07, "friction": 0.6},
     "build.Part": {"sockets": [[0.0, 0.0]]},
     "physics.Collider": {"shape": {"circle": {"radius": 0.0105}}, "friction": 0.6, "layer": 1, "mask": 4294967295},
     "physics.MassProps": {"mass": 0.008, "center": [0.0, 0.0]},

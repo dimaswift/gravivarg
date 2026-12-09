@@ -808,10 +808,12 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 
 | ARGS | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
-| `--scene=core:/scenes/sandbox.scene.json --mode=nogpu --ticks=N --print-hash` (this showcase) | `5ce0dc2eb6c90bfc` | `6bb3e6b877533847` |
-| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `50203745f8955423` | `46701350ed4c36d0` |
+| `--scene=core:/scenes/sandbox.scene.json --mode=nogpu --ticks=N --print-hash` (this showcase) | `22aa3fd1059c3a25` | `7ae5a72eefb1e8ae` |
+| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `73339c03efd4253c` | `9a92563248f6223b` |
 
-They change whenever the scene, the cooked parts, the scripts or the simulation change. They
+They change whenever the scene, the cooked parts, the scripts or the simulation change, and
+when state is added: the game's `body` plugin (a `body.Body` on every part, the
+`body.Materials` table; body.md) changed all four without changing a motion. They
 are recorded here, not asserted by a test; the engine e2e goldens use no packages.
 
 ## Performance

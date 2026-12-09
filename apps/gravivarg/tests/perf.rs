@@ -378,3 +378,68 @@ fn perf_joint_sampling_in_a_workshop_full_of_ropes() {
         );
     }
 }
+
+/// What keeping every body applied costs: the `body.apply` system (Tick 185) as a share of the
+/// whole tick, timed by the engine's own per-system clock (`App::perf`) over real ticks. The
+/// system asks every body only when a column or the table it reads may have been written
+/// (`World::store_version`); in a running machine the parts' visuals are, every tick, so then
+/// it asks the bodies that state a look. Three scenes: the rover, the rover with a look on
+/// every part (the most it does in a tick without a raw write), and the part limit in ropes.
+/// It must stay under 1 % of the tick (docs/systems/body.md, "Cost"). `GV_PERF_SYSTEMS=1`
+/// also prints the costliest systems of each scene.
+#[test]
+#[ignore]
+fn perf_body_apply_share_of_the_tick() {
+    // Every part with a look of its own: the visuals are written every tick (`build.follow`),
+    // so these are asked every tick.
+    let looked = || {
+        let mut e = rover_scene();
+        let parts: Vec<Entity> = e.app.world.store::<gravivarg::build::Part>().iter().map(|(p, _)| p).collect();
+        for p in parts {
+            call(&mut e.app, "body.set", json!({"entity": p, "look": "pm/steel_brushed"}));
+        }
+        e
+    };
+    let scenes: [(&str, &dyn Fn() -> Engine, u64); 3] = [
+        ("rover on the marble pile", &rover_scene, 600),
+        ("rover on the marble pile, every part with a look", &looked, 600),
+        ("85 ropes on a floor (the part limit)", &rope_scene, 300),
+    ];
+    for (name, scene, ticks) in scenes {
+        let mut shares = Vec::new();
+        let mut line = String::new();
+        for _ in 0..5 {
+            let mut e = scene();
+            let app = &mut e.app;
+            step(app, 30);
+            app.perf.reset();
+            step(app, ticks);
+            let apply = app.perf.systems.get("body.apply").expect("body.apply ran").clone();
+            let tick = app.perf.tick.clone();
+            assert_eq!((apply.count, tick.count), (ticks, ticks));
+            shares.push(apply.total_ms / tick.total_ms);
+            if std::env::var("GV_PERF_SYSTEMS").is_ok() && shares.len() == 1 {
+                let mut all: Vec<(&String, &gv_core::perf::Stat)> = app.perf.systems.iter().collect();
+                all.sort_by(|a, b| b.1.total_ms.total_cmp(&a.1.total_ms));
+                for (name, s) in all.iter().take(14) {
+                    eprintln!("    {name}: {:.5} ms per tick, {:.2} %", s.total_ms / ticks as f64, 100.0 * s.total_ms / tick.total_ms);
+                }
+            }
+            let bodies = app.world.store::<gravivarg::body::Body>().len();
+            line = format!(
+                "{bodies} bodies ({}): body.apply {:.5} ms of a {:.3} ms tick",
+                scene_stats(app),
+                apply.total_ms / ticks as f64,
+                tick.total_ms / ticks as f64
+            );
+        }
+        shares.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "PERF [debug (deps opt-level 3)] {name}, {ticks} ticks: {line}; share of the tick {:.3} % (best of 5; median {:.3} %, worst {:.3} %)",
+            100.0 * shares[0],
+            100.0 * shares[2],
+            100.0 * shares[4]
+        );
+        assert!(shares[2] < 0.01, "{name}: body.apply takes {:.3} % of the tick (median of 5)", 100.0 * shares[2]);
+    }
+}

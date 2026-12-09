@@ -1,5 +1,5 @@
-//! Every method of the groups agents use most (entity, physics, build, sim, snapshot, scene)
-//! declares its result type (`MethodSpec::returns`: `rpc.discover` shows it as `result`, agent
+//! Every method of the groups agents use most (entity, physics, build, body, sim, snapshot,
+//! scene) declares its result type (`MethodSpec::returns`: `rpc.discover` shows it as `result`, agent
 //! programs as the Luau return type), and returns exactly that: each method is called with its
 //! example on a small workshop, and the reply must fit the declared schema with every field
 //! declared (`gv_core::conform`, strict). Runs natively and as wasm under node
@@ -8,7 +8,7 @@ use gv_core::{App, Entity, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
 
 const DT: f64 = 1.0 / 60.0;
-const GROUPS: [&str; 6] = ["build", "entity", "physics", "scene", "sim", "snapshot"];
+const GROUPS: [&str; 7] = ["body", "build", "entity", "physics", "scene", "sim", "snapshot"];
 
 fn packages() -> String {
     format!("{}/../../packages", env!("CARGO_MANIFEST_DIR"))
@@ -131,7 +131,7 @@ fn every_method_returns_what_it_declares() {
         }
     }
     assert_eq!(checked, infos.len() + 1, "every method once, snapshot.import twice");
-    assert!(infos.len() >= 55, "{}", infos.len());
+    assert!(infos.len() >= 60, "{}", infos.len());
     // The union replies come in each of their forms: snapshot.export as JSON too.
     let reply = call(app, "snapshot.export", json!({"format": "json"}));
     assert!(gv_core::conform::mismatches(&app.api.info("snapshot.export").unwrap().result, &reply, true).is_empty());

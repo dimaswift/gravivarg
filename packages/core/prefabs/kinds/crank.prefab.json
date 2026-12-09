@@ -4,7 +4,10 @@
   "entities": [
     {
       "prefab": "core:/prefabs/parts/crank_arm.prefab.json",
-      "components": {"build.Part": {"sockets": [[0.0, 0.0], [0.04, 0.0]]}}
+      "components": {
+        "body.Body": {"material": "steel", "volume": 2.64344e-06},
+        "build.Part": {"sockets": [[0.0, 0.0], [0.04, 0.0]]}
+      }
     }
   ]
 }

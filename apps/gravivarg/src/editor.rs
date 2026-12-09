@@ -527,9 +527,11 @@ pub fn move_root(app: &mut App, root: Entity, to: Transform2D, check: Check, sli
     Ok(out)
 }
 
-/// After an edit: pins and fastener marks follow their bodies, the moved bodies stand still,
-/// and the physics world has it all.
+/// After an edit: every body is what its `body.Body` says (in stasis no tick applies what was
+/// written raw), pins and fastener marks follow their bodies, the moved bodies stand still, and
+/// the physics world has it all.
 fn settle(app: &mut App, moved: &[Entity]) {
+    crate::body::apply_all(app);
     connect::pay_out(app);
     build::follow(app);
     sync_world(&mut app.world);

@@ -42,6 +42,10 @@
           "mesh": "builtin:/prim/box?w=0.54&h=0.02&d=0.14&bevel=0.002",
           "material": "pm/wood",
           "z": 0.03
+        },
+        "body.Body": {
+          "material": "wood",
+          "friction": 0.8
         }
       }
     },
@@ -72,6 +76,9 @@
           "mesh": "builtin:/prim/box?w=0.02&h=0.3&d=0.14&bevel=0.002",
           "material": "pm/wood",
           "z": 0.03
+        },
+        "body.Body": {
+          "material": "wood"
         }
       }
     },
@@ -102,6 +109,9 @@
           "mesh": "builtin:/prim/box?w=0.02&h=0.3&d=0.14&bevel=0.002",
           "material": "pm/wood",
           "z": 0.03
+        },
+        "body.Body": {
+          "material": "wood"
         }
       }
     },
@@ -126,6 +136,10 @@
               ]
             }
           }
+        },
+        "body.Body": {
+          "material": "wood",
+          "friction": 0.5
         }
       }
     },
@@ -146,6 +160,9 @@
             0.15
           ],
           "z": -0.008
+        },
+        "body.Body": {
+          "material": "aluminium"
         }
       }
     },

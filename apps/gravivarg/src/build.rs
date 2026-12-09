@@ -110,6 +110,10 @@ pub const ROPE_SEGMENTS: usize = 12;
 pub const ROPE_PITCH: f32 = 0.008;
 pub const ROPE_RADIUS: f32 = 0.0015;
 pub const ROPE_SEGMENT_MASS: f32 = 0.008;
+/// What a rope segment is made of (`body.Body`): steel wire, and the volume of its 8 g at
+/// steel's 7850 kg/m³ (m³), so that its mass is density × volume.
+pub const ROPE_MATERIAL: &str = "steel";
+pub const ROPE_SEGMENT_VOLUME: f32 = 1.019_108_4e-6;
 
 // ------------------------------------------------------------------------------------ math
 
@@ -257,10 +261,12 @@ impl Component for Kit {
 
 // ------------------------------------------------------------------------------------ catalog
 
-/// The kind `name` of the complete catalog, for `method`: the error says that the catalog is
-/// still loading, or that there is no such kind (with the ones there are).
+/// The kind `name` of the complete catalog, for `method`: the error says that the catalog or
+/// the materials table is still loading (a part is made of a material: none is made before the
+/// world has its table), or that there is no such kind (with the ones there are).
 pub fn kind(app: &App, method: &str, name: &str) -> Result<std::sync::Arc<KindDef>, ApiError> {
     let cat = catalog(app, method)?;
+    crate::body::ready(app, method)?;
     cat.get(name).cloned().ok_or_else(|| cat.unknown(method, name))
 }
 
@@ -353,6 +359,9 @@ struct BodySpec {
     damping: (f32, f32),
     mesh: String,
     material: &'static str,
+    /// The material it is made of (`body.Body.material`) and its volume, m³.
+    made_of: &'static str,
+    volume: f32,
 }
 
 /// A body made in code (a rope segment).
@@ -378,6 +387,11 @@ fn spawn_body(
     app.world.insert(e, DepthLayer { index: layer });
     app.world.insert(e, Visual { mesh: b.mesh, material: b.material.into(), z: layer_z(layer), ..Default::default() });
     app.world.insert(e, Part { kind: kind.name.clone(), sockets });
+    // What it is made of, like a kind file states it: its friction is its own, its look the
+    // visual's.
+    let made_of =
+        crate::body::Body { material: b.made_of.into(), volume: Some(b.volume), friction: Some(b.friction), ..Default::default() };
+    app.world.insert(e, made_of);
     e
 }
 
@@ -509,20 +523,25 @@ pub fn spawn(
         }
     }
     let name = name.unwrap_or(&k.name);
-    match &k.source {
+    let made: Vec<Entity> = match &k.source {
         // What the kind file says the part is, then what the workshop makes of every part.
         Source::Prefab { path, prefab, .. } => {
             let sp = spawn_resolved(app, prefab, Some(Placement { pos, rot }), Some(name.to_string()))?;
             let root =
                 sp.entities.first().map(|s| s.entity).ok_or_else(|| ApiError::internal(format!("build.spawn: {path} spawned nothing")))?;
             dress(app, root, &k, k.sockets.clone(), layer);
-            Ok(sp.entities.iter().map(|s| s.entity).collect())
+            sp.entities.iter().map(|s| s.entity).collect()
         }
         Source::BuiltIn => match k.name.as_str() {
-            "rope" => Ok(spawn_rope(app, name, &k, pos, rot, layer)),
-            other => Err(ApiError::internal(format!("build.spawn: kind '{other}' has no builder"))),
+            "rope" => spawn_rope(app, name, &k, pos, rot, layer),
+            other => return Err(ApiError::internal(format!("build.spawn: kind '{other}' has no builder"))),
         },
+    };
+    // What each body is made of (`body.Body`) is in its collider and its mass from the start.
+    for e in &made {
+        crate::body::apply(app, *e);
     }
+    Ok(made)
 }
 
 /// A chain of capsule segments along +X of `rot`, joined end to end by revolute links.
@@ -546,6 +565,8 @@ fn spawn_rope(app: &mut App, name: &str, k: &KindDef, pos: [f32; 2], rot: f32, l
             damping: (1.0, 4.0),
             mesh: format!("builtin:/prim/box?w={}&h={}&d={}&bevel=0.0005", ROPE_RADIUS * 2.0, ROPE_PITCH + ROPE_RADIUS, ROPE_RADIUS * 2.0),
             material: "pm/plastic?tint=#c9a064",
+            made_of: ROPE_MATERIAL,
+            volume: ROPE_SEGMENT_VOLUME,
         };
         segs.push(spawn_body(app, name, k, rope_point(pos, rot, i), seg_rot, layer, sockets, b));
     }
@@ -1667,10 +1688,10 @@ pub fn connector_near(app: &App, pos: [f32; 2], layer: i32) -> Option<Entity> {
 // ------------------------------------------------------------------------------------ systems
 
 /// Replace scene placeholders (`build.Kit`) by their parts. Returns how many there were.
-/// While the catalog is loading they stay as they are: a placeholder is never thrown away
-/// because its kind is not in yet.
+/// While the catalog or the materials table is loading they stay as they are: a placeholder is
+/// never thrown away because its kind is not in yet.
 pub(crate) fn expand_kits(app: &mut App) -> usize {
-    if catalog(app, "build.Kit").is_err() {
+    if catalog(app, "build.Kit").is_err() || crate::body::ready(app, "build.Kit").is_err() {
         return 0;
     }
     let kits: Vec<(Entity, Kit)> = app.world.store::<Kit>().iter().map(|(e, k)| (e, k.clone())).collect();

@@ -2,6 +2,7 @@
   "doc": "Glass marble, radius 8 mm; no sockets",
   "meta": {"kind": {"order": 90, "radius": 0.008}},
   "components": {
+    "body.Body": {"material": "glass", "volume": 2.1600001e-06},
     "build.Part": {"sockets": []},
     "physics.Collider": {"shape": {"circle": {"radius": 0.008}}, "friction": 0.4, "layer": 1, "mask": 4294967295},
     "physics.MassProps": {"mass": 0.0054, "center": [0.0, 0.0]},

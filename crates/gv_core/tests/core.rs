@@ -1481,3 +1481,85 @@ fn check_json_validates_a_component_without_touching_the_world() {
     assert_eq!(app.world.count_named("test.Load").unwrap(), 0, "nothing was inserted");
     assert_eq!(app.state_hash_hex(), h, "the world did not change");
 }
+
+/// `World::store_version` / `resource_version`: the same number while nothing of the column
+/// (the resource) was written, a new one after every way of writing it: a mutable borrow, a
+/// typed insert or remove, a reflected write, a despawn that took a row, a restore. Reads, and
+/// writes to other columns, leave it alone. It is not state: the hash does not know it.
+#[test]
+fn versions_change_when_a_column_or_a_resource_may_have_been_written() {
+    use gv_core::{Name, Time};
+    let mut app = demo_app();
+    let e = app.world.entities().next().unwrap();
+    let other = app.world.entities().nth(1).unwrap();
+    let v =
+        |app: &App| (app.world.store_version::<Velocity>(), app.world.store_version::<Transform2D>(), app.world.resource_version::<Time>());
+    let hash = app.state_hash_hex();
+    let seen = v(&app);
+    // Reading changes nothing.
+    assert!(app.world.get::<Velocity>(e).is_some() && !app.world.store::<Velocity>().is_empty());
+    let _ = (app.world.resource::<Time>().dt, app.world.get_json(e, "test.Velocity").unwrap(), app.snapshot().unwrap());
+    app.call("entity.get", json!({"entity": e})).unwrap();
+    app.call("world.resource", json!({"name": "core.Time"})).unwrap();
+    assert!(app.world.check_json("test.Velocity", json!({"v": [1.0, 2.0]})).is_ok());
+    assert_eq!((v(&app), app.state_hash_hex()), (seen, hash.clone()), "reads");
+    // Another column or resource written: these stay.
+    app.world.insert(e, Name("first".into()));
+    app.world.resource_mut::<Rng>().range_f32(0.0, 1.0);
+    assert_eq!(v(&app), seen, "other columns");
+    let hash = app.state_hash_hex();
+
+    // Every way of writing a column gives it a new version, and only it.
+    let mut last = seen;
+    let mut wrote = |app: &mut App, what: &str, column: usize, f: &mut dyn FnMut(&mut App)| {
+        f(app);
+        let now = v(app);
+        let (was, is) = ([last.0, last.1, last.2], [now.0, now.1, now.2]);
+        for i in 0..3 {
+            assert_eq!(was[i] != is[i], i == column, "{what}: version {i} was {} and is {}", was[i], is[i]);
+        }
+        last = now;
+    };
+    wrote(&mut app, "get_mut", 0, &mut |app| drop(app.world.get_mut::<Velocity>(e)));
+    wrote(&mut app, "store_mut", 0, &mut |app| drop(app.world.store_mut::<Velocity>()));
+    wrote(&mut app, "insert", 0, &mut |app| {
+        app.world.insert(e, Velocity { v: [3.0, 4.0] });
+    });
+    wrote(&mut app, "remove", 0, &mut |app| {
+        app.world.remove::<Velocity>(other);
+    });
+    wrote(&mut app, "set_json", 0, &mut |app| app.world.set_json(other, "test.Velocity", json!({"v": [0.0, 1.0]})).unwrap());
+    wrote(&mut app, "entity.set", 0, &mut |app| {
+        drop(app.call("entity.set", json!({"entity": e, "components": {"test.Velocity": {"v": [5.0, 6.0]}}})).unwrap())
+    });
+    wrote(&mut app, "entity.patch", 0, &mut |app| {
+        app.call("entity.patch", json!({"entity": e, "component": "test.Velocity", "pointer": "/v/0", "value": 7.0})).unwrap();
+    });
+    wrote(&mut app, "remove_by_name", 0, &mut |app| {
+        let _ = app.world.remove_by_name(other, "test.Velocity").unwrap();
+    });
+    wrote(&mut app, "store_mut of the other", 1, &mut |app| drop(app.world.store_mut::<Transform2D>()));
+    wrote(&mut app, "resource_mut", 2, &mut |app| app.world.resource_mut::<Time>().dt = 0.01);
+    wrote(&mut app, "insert_resource", 2, &mut |app| app.world.insert_resource(Time::default()));
+    wrote(&mut app, "world.set_resource", 2, &mut |app| {
+        app.call("world.set_resource", json!({"name": "core.Time", "pointer": "/dt", "value": 0.02})).unwrap();
+    });
+    // A despawn gives a new version to the columns the entity had a row in, and to no other.
+    let lone = app.world.spawn();
+    app.world.insert(lone, Transform2D::default());
+    let before = v(&app);
+    app.world.despawn(lone);
+    let after = v(&app);
+    assert_eq!((before.0 == after.0, before.1 == after.1, before.2 == after.2), (true, false, true), "despawn");
+    // A restore replaces everything: every version is new, also when the state is the same.
+    let image = app.snapshot().unwrap();
+    let before = v(&app);
+    app.restore(&image).unwrap();
+    let after = v(&app);
+    assert!(before.0 != after.0 && before.1 != after.1 && before.2 != after.2, "restore: {before:?} {after:?}");
+    assert_eq!(app.snapshot().unwrap(), image, "versions are not state");
+    assert_ne!(app.state_hash_hex(), hash, "the writes above are");
+    // No two worlds share a version.
+    let b = demo_app();
+    assert!(v(&b).0 != after.0 && v(&b).1 != after.1 && v(&b).2 != after.2);
+}
