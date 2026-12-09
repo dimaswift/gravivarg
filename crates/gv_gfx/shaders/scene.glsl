@@ -554,7 +554,32 @@ void main() {
     float add = sp_c.a > 0.0 ? 0.0 : 1.0;
     v_core = vec4(drawn / m - vec2(1.0), sp_b.w, add);
     v_col = add > 0.5 ? vec4(sp_c.rgb * fade, 0.0) : vec4(sp_c.rgb, sp_c.a * fade);
-    gl_Position = view_proj * vec4(w, 1.0);
+    vec4 pos = view_proj * vec4(w, 1.0);
+    // Its depth. A sprite belongs to a depth layer: the plane z = its centre's z, parallel to
+    // the faces of the parts. The quad faces the eye, so with a camera that looks at the
+    // layers at an angle (the workshop's looks 5 degrees down) one side of it dips behind
+    // that plane, and a part's face half a millimetre behind the centre cut a large sprite
+    // along a straight line. So every corner is tested at the depth of the point where its
+    // line of sight meets the plane: the sprite is hidden by what is in front of its layer's
+    // plane and by nothing else, pixel by pixel (the depth of a plane is linear on the
+    // screen, as the interpolation between the corners is). A camera that sees the layers
+    // edge on has no such point: from 37 degrees off straight on the depth goes over to the
+    // quad's own, which it is at 60 and beyond.
+    vec3 back = cross(sp_right.xyz, sp_up.xyz);
+    vec3 ray = sp_eye.w > 0.5 ? w - sp_eye.xyz : -back;
+    float facing = smoothstep(0.5, 0.8, abs(back.z));
+    if (facing > 0.0 && abs(ray.z) > 1e-9) {
+        // (in units of the ray: of the distance from the eye in perspective, where half as
+        // far and twice as far are the ends; else metres, a few sizes of the sprite)
+        float s = (c.z - w.z) / ray.z;
+        float reach = sp_eye.w > 0.5 ? 1.0 : 4.0 * max(quad.x, quad.y);
+        s = clamp(s, -0.5 * reach, reach) * facing;
+        vec4 on_plane = view_proj * vec4(w + ray * s, 1.0);
+        if (on_plane.w > 0.0) {
+            pos.z = on_plane.z / on_plane.w * pos.w;
+        }
+    }
+    gl_Position = pos;
 }
 @end
 

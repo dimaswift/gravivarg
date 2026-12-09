@@ -1,5 +1,6 @@
 //! Every method of the groups agents use most (entity, physics, build, body, effect, audio,
-//! sim, snapshot, scene) declares its result type (`MethodSpec::returns`: `rpc.discover` shows it as `result`, agent
+//! sim, snapshot, scene), and `render.draw` and `render.stats` of the render group, declares its
+//! result type (`MethodSpec::returns`: `rpc.discover` shows it as `result`, agent
 //! programs as the Luau return type), and returns exactly that: each method is called with its
 //! example on a small workshop, and the reply must fit the declared schema with every field
 //! declared (`gv_core::conform`, strict). Runs natively and as wasm under node
@@ -9,6 +10,8 @@ use gv_engine::{Engine, EngineConfig, Step};
 
 const DT: f64 = 1.0 / 60.0;
 const GROUPS: [&str; 9] = ["audio", "body", "build", "effect", "entity", "physics", "scene", "sim", "snapshot"];
+/// Methods of other groups that declare their result (the rest of `render` does not yet).
+const METHODS: [&str; 2] = ["render.draw", "render.stats"];
 
 fn packages() -> String {
     format!("{}/../../packages", env!("CARGO_MANIFEST_DIR"))
@@ -105,7 +108,8 @@ fn every_method_returns_what_it_declares() {
     let app = &mut e.app;
     let f = fixture(app);
     let image = app.snapshot().unwrap();
-    let infos: Vec<_> = app.api.infos().filter(|i| GROUPS.contains(&i.group)).cloned().collect();
+    let infos: Vec<_> = app.api.infos().filter(|i| GROUPS.contains(&i.group) || METHODS.contains(&i.name)).cloned().collect();
+    assert_eq!(infos.iter().filter(|i| METHODS.contains(&i.name)).count(), METHODS.len());
     let undeclared: Vec<&str> = infos.iter().filter(|i| i.result.is_null()).map(|i| i.name).collect();
     assert!(undeclared.is_empty(), "these methods declare no result type (MethodSpec::returns): {undeclared:?}");
     let mut checked = 0;

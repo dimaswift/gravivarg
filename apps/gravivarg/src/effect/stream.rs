@@ -171,8 +171,9 @@ pub struct Drive {
 
 /// `effect.Stream`: an effect that runs on this entity. Minimal form: `{"effect": "arc",
 /// "on": true}`. While it is on, every tick emits the effect's particles at the entity's pose
-/// (`rate` times a second) and every frame holds the effect's loop there; a stream seen to turn
-/// on plays the effect's sound once. Switch it with entity.set / entity.patch (`/on`).
+/// (`rate` times a second) and every frame holds there the effect's loop and what its `held`
+/// particle recipes show (a glow); a stream seen to turn on plays the effect's sound once.
+/// Switch it with entity.set / entity.patch (`/on`).
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Stream {
@@ -190,8 +191,9 @@ pub struct Stream {
     /// Pitch factor of its loop and of its start sound, 0.05..8 (default 1).
     #[serde(default = "one", deserialize_with = "check::de_pitch")]
     pub pitch: f32,
-    /// Emissions a second, 0..60 (default 0: none; its loop sounds all the same). Each is a
-    /// burst of the effect's particles; 60 renews a glow in every tick.
+    /// Emissions a second, 0..60 (default 0: none; its loop sounds and its glow is held all
+    /// the same). Each is a burst of the effect's particles (those of its `held` recipes left
+    /// out: a stream holds them in every frame, whatever its rate).
     #[serde(default, deserialize_with = "check::de_rate")]
     pub rate: f32,
     /// Where it emits and sounds, [x, y] m in the entity's frame, each within ±100 (default
@@ -302,7 +304,7 @@ pub(crate) fn emit_system(app: &mut App) {
         let (pos, dir) = (to_world(t, s.offset), rotate(s.dir, t.rot));
         let layer = layers.get(e).map_or(0, |l| l.index);
         let table = table.get_or_insert_with(|| super::table(world));
-        let burst = |source| Emit { effect: &s.effect, pos, layer, strength: s.strength, dir, pitch: s.pitch, source };
+        let burst = |source| Emit { effect: &s.effect, pos, layer, strength: s.strength, dir, pitch: s.pitch, soft: 0.0, source };
         if started {
             memory.started += 1;
             bursts.extend(admit(&mut pool, table, burst(Source::Started(e))));
@@ -342,14 +344,14 @@ pub fn loop_key(e: Entity) -> u64 {
 
 /// The level of a drive now, 0..1, or 0 and why there is no number.
 fn read_drive(world: &World, e: Entity, d: &Drive) -> (f32, Option<String>) {
-    let value = match world.get_json(e, &d.component) {
-        Ok(v) => v,
+    // (only what is on the pointer's path is read: a frame reads up to 32 of these, and a
+    // component may hold a great deal beside the number, a script's `vars` for one)
+    let at = match world.get_json_at(e, &d.component, &d.pointer) {
+        Ok(Some(v)) => v,
+        Ok(None) => return (0.0, Some(format!("nothing is at '{}' in {}", fx::clip(&d.pointer), fx::clip(&d.component)))),
         Err(ReflectError::UnknownComponent { .. }) => return (0.0, Some(format!("no component is called '{}'", fx::clip(&d.component)))),
         Err(ReflectError::MissingComponent { .. }) => return (0.0, Some(format!("the entity has no {}", fx::clip(&d.component)))),
         Err(other) => return (0.0, Some(other.to_string())),
-    };
-    let Some(at) = value.pointer(&d.pointer) else {
-        return (0.0, Some(format!("nothing is at '{}' in {}", fx::clip(&d.pointer), fx::clip(&d.component))));
     };
     match at.as_f64().filter(|x| x.is_finite()) {
         Some(x) => {

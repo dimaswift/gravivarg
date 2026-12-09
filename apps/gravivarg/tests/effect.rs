@@ -538,8 +538,11 @@ fn play(e: &mut Engine, ticks: u64) {
     }
 }
 
-/// Bursts as one number: tick, effect, strength, pitch and place of each, bit for bit. The
-/// same natively and in wasm, or the simulation or the impact rule differs between them.
+/// Bursts as one number: tick, effect, strength, pitch, place and depth layer of each, bit for
+/// bit. The same natively and in wasm, or the simulation or the impact rule differs between
+/// them. (What has no depth layer, the bench, bursts on the layer of what hit it: the digests
+/// of everything above layer 0 changed with that rule in the review of stage 3, and nothing
+/// else in them did.)
 fn digest(bursts: &[Value]) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bursts {
@@ -596,8 +599,8 @@ fn workshop() -> Engine {
 /// sleeps, bursts, impacts heard, digest of the bursts). Pinned: the same natively and in wasm.
 const GOLDEN_SETTLING: [(&str, u64, u64, u64, &str); 3] = [
     ("workshop start", 95, 38, 19, "54f384465deb4cf5"),
-    ("parked rover", 46, 4, 2, "282f428e9cdc17c5"),
-    ("stack of ten weights", 38, 8, 4, "6ec6d757ce25fda4"),
+    ("parked rover", 46, 4, 2, "bc04d2b8318f4541"),
+    ("stack of ten weights", 38, 8, 4, "adf3e206b3f3bf5b"),
 ];
 
 /// Rest is silent. The workshop's start scene, a rover put down with its motors off and a
@@ -637,10 +640,13 @@ fn golden_rest_is_silent() {
         assert_eq!(bursts.len() as u64, count, "{name}: effect.recent holds them all");
         let heard = u(&settled["impacts"]["heard"]) - u(&before["impacts"]["heard"]);
         got.push((name, ticks, count, heard, digest(&bursts)));
-        // Three more ticks and the last bursts are too old for any frame: nothing waits.
+        // Three more ticks and the last bursts are too old for any frame: nothing waits. A
+        // second later the last dust and crumbs of the settling are gone too: no record lives.
         step(app, 3);
+        assert_eq!(u(&stats(app)["waiting"]), 0, "{name}");
+        step(app, 60);
         let quiet = stats(app);
-        assert_eq!((u(&quiet["waiting"]), &quiet["impacts"]), (0, &settled["impacts"]), "{name}");
+        assert_eq!((u(&quiet["waiting"]), &quiet["impacts"], u(&quiet["particles"]["records"])), (0, &settled["impacts"], 0), "{name}");
         step(app, 600);
         assert_eq!(stats(app), quiet, "{name}: at rest for 600 ticks, something was emitted or an impact reported");
         assert_eq!(awake(app), 0, "{name}");
@@ -752,7 +758,7 @@ fn first_hit(bursts: &[Value], part: Entity) -> (Value, Value) {
 
 /// Strengths of the marble's first hit from the five heights, and the digest of all the
 /// bursts of the five drops. Pinned: the same natively and in wasm.
-const GOLDEN_MARBLE_DROPS: ([&str; 5], &str) = (["0.2194", "0.2742", "0.3510", "0.4058", "0.4607"], "86092bb21e48eaef");
+const GOLDEN_MARBLE_DROPS: ([&str; 5], &str) = (["0.2194", "0.2742", "0.3510", "0.4058", "0.4607"], "a0cf4b2e39a75890");
 
 /// A marble dropped on the bench from five heights is heard once: at its first hit one burst
 /// of glass for the marble and one of wood for the bench, at the same place and strength, and
@@ -770,7 +776,7 @@ fn golden_a_dropped_marble_is_heard_once_and_louder_from_higher() {
             ("impact", "impact", bench, bench)
         );
         assert_eq!((&mine["strength"], &mine["pos"], &mine["layer"]), (&other["strength"], &other["pos"], &json!(1)));
-        assert_eq!(other["layer"], 0, "the bench sounds on its own layer");
+        assert_eq!(other["layer"], 1, "the bench has no depth layer of its own: its half is on the layer of what hit it");
         assert!((mine["known"] == true) && (other["known"] == true));
         // The marble's pitch is (10 g / 5.4 g) ^ 0.08; the bench has no mass to speak of: as
         // low as the mass makes a sound.
@@ -1277,6 +1283,7 @@ fn a_tick_keeps_its_64_strongest_bursts() {
                     strength: ((i % 20) as f32 + 1.0) / 20.0,
                     dir: [0.0, 0.0],
                     pitch: 1.0,
+                    soft: 0.0,
                     source: gravivarg::effect::Source::Game("test", None),
                 };
                 assert!(gravivarg::effect::emit(app, e));
@@ -1504,7 +1511,7 @@ fn the_api_lists_describes_and_defines_effects() {
     // The effects that are heard when something happens (three variants each), and the two
     // that run (a loop, no sound of their own); how many particle recipes each has.
     let shipped = [
-        ("arc", 0, 4),
+        ("arc", 0, 5),
         ("destroy_glass", 3, 3),
         ("destroy_metal", 3, 2),
         ("destroy_plastic", 3, 1),
@@ -1833,6 +1840,7 @@ fn hostile_parameters_are_refused_with_a_hint() {
         strength: 1.0,
         dir: [0.0, 0.0],
         pitch: 1.0,
+        soft: 0.0,
         source: Source::Game("test", None),
     };
     let bad = [
@@ -2136,7 +2144,7 @@ fn no_effect_clips_and_three_parts_in_a_frame_stay_under_the_knee() {
 /// the marble destroyed; 150 ticks, a frame and 1/60 s of the offline mixer after each. The
 /// hash of everything the mixer played, the ticks with sound in them, and the bursts. The
 /// same natively and in wasm.
-const GOLDEN_DROP_SCENE: (&str, usize, &str) = ("7701f02e6ca1b227", 79, "ab0130bf2b6cd4c7");
+const GOLDEN_DROP_SCENE: (&str, usize, &str) = ("7701f02e6ca1b227", 79, "4198d47012efd438");
 
 #[test]
 fn golden_render_of_a_drop_scene() {

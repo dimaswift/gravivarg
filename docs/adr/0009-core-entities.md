@@ -240,7 +240,8 @@ where it is more specific than the text above, it stands):
   the oldest giving way in each half (not "about 512, the weakest first": with one pool
   ranked by strength twenty arcs took every record and a hit made no spark; a test showed
   it); 4 096 particles drawn in a frame, every record thinned by the same factor when more
-  are alive (not the oldest dropped: a flood then loses whole bursts).
+  are alive (not the oldest dropped: a flood then loses whole bursts; the factor became a
+  cap in the review, below).
 - **`effect.Stream`** is `{effect, on, strength, pitch, rate, offset, dir, drive?}` with
   `drive: {component, pointer, scale, pitch: [at 0, at 1], volume: [at 0, at 1]}`. The
   PostTick system `effect.streams` (920: after the scripts and `body.remove`) emits
@@ -266,6 +267,41 @@ where it is more specific than the text above, it stands):
 - **No golden hash changed**: the new component type is in no registry recording and on no
   shipped part or scene. New goldens: tests/golden/effects_seen.png and the pinned counts
   and render hash of tests/effect_seen.rs and tests/effect_loops.rs.
+
+**Changed by the review of stage 3** (effect.md and render.md have the measurements):
+
+- **A glow is held, not emitted.** A particle recipe that is `held` is no particle of a
+  stream's emissions: the stream that is on holds one sprite of it in every frame, read
+  from the component, at the pose the frame draws its entity
+  (`gv_render::extract::drawn_pose`). As particles renewed 60 times a second the arc's halo
+  changed by a factor of two between frames, was a strobe at lower rates and trailed a
+  moving part by up to a tick's way.
+- **A sprite is tested at the depth of its layer's plane**, not of its own quad (gv_gfx):
+  the workshop's camera looks 5 degrees down, and a part's face cut the glow in front of
+  it in half.
+- **What a hit throws comes out from under the part**: a recipe can be `behind` (half a
+  layer behind its plane), and the half of a hit that belongs to something without a depth
+  layer (the bench) is on the layer of the part that hit it, not on layer 0.
+- **Sparks need something hard**: a `hard` recipe counts strength × (1 - `soft` of the
+  impact effect of what was hit); wood and plastic are 0.5, rubber 0.8.
+- **Thinning is a cap, not a factor**: every recipe of every record draws at most `cap` of
+  its particles, the budget's rest going one each to recipes spread over those with more.
+  As a share rounded down for every row, 8 192 particles alive in rows of one drew none,
+  and eight arcs lost their glow under a hundred shattered marbles with a fifth of the
+  budget unused. What the streams hold comes out of the 4 096 first.
+- **The loops are a background**: arc 0.16 and hum 0.096 (from 0.5 and 0.3, the same
+  balance), so every full-strength hit is 8 dB or more over a running loop; a test keeps
+  the ratio.
+- **A drive reads its number alone** (`World::get_json_at`: 0.27 µs, whatever else the
+  component holds; the whole component written out cost 0.64 µs and grew with its size).
+- **`render.draw` inside a tick does not see the frames** (gv_render): no totals in the
+  reply, never refused for what is live, "one frame" is until the next tick. A hook that
+  drew in every tick was switched off after 163 ticks without a frame.
+- Goldens changed on purpose: tests/golden/effects_seen.png (the arc burns on a block; the
+  retuned hits) and the new effects_seen_workshop.png; the digests of bursts in
+  tests/effect.rs (the bench's bursts carry the layer of the part that hit); the render
+  hash of tests/effect_loops.rs (the loops' volumes); the pinned counts of
+  tests/effect_seen.rs. No state hash changed.
 
 ## 5. Machine (`machine` plugin)
 

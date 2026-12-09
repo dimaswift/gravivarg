@@ -14,15 +14,16 @@
 //!   a spark appears in the frame in which the interpolated part reaches the surface.
 //! - **Bounds**: [`MAX_RECORDS`] live records of the bursts of streams and as many of all
 //!   other bursts (in each half the oldest gives way), and [`MAX_DRAWN`] particles in a frame
-//!   (every record is thinned by the same factor).
+//!   (with more alive, the rows with the most particles give way first and the frame still
+//!   draws its budget: [`Thinning`]).
 //!
 //! Without a renderer no frame computes anything per particle, and what the ticks count
 //! (`effect.recent`, `effect.stats`) is the same in every mode.
-use super::{Blend, Burst, ParticleDef, Pool, Recipe, Shape, Source, Surface, Table, mix, pool_now};
-use crate::build::{LAYER_SPACING, layer_z};
+use super::{Blend, Burst, ParticleDef, Pool, Recipe, Shape, Source, Surface, Table, mix, pool_now, stream::Stream};
+use crate::build::{LAYER_SPACING, layer_z, to_world};
 use crate::results::ParticleStats;
 use gv_core::App;
-use gv_physics::PhysicsState;
+use gv_physics::{DepthLayer, PhysicsState};
 use gv_render::{RendererStatus, Sprite, SpriteBlend, SpriteShape, Sprites};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -33,14 +34,17 @@ use std::sync::Arc;
 /// arc at 60 a second keeps 79 records alive: seven arcs do) never take the sparks of a hit,
 /// and a flood of bursts never takes the streams'.
 pub const MAX_RECORDS: usize = 512;
-/// Particles a frame draws at most. When more are alive, every record draws the same share of
-/// its particles (the first ones of each recipe), so a flood thins evenly instead of losing
-/// its oldest bursts.
+/// Sprites a frame draws at most: what the streams hold first, then particles. When more are
+/// alive than the rest, every recipe of every record draws at most a cap of its particles
+/// (the first ones; [`Thinning`]), so a flood thins the largest rows first instead of losing
+/// its oldest bursts or its rows of one.
 pub const MAX_DRAWN: usize = 4096;
 /// How far in front of its depth layer's plane a particle is drawn, metres: half the spacing
 /// of the layers (4 mm). The parts of the catalog are 7 mm deep about their layer's plane, so
 /// this is in front of the faces of the layer's own parts (+3.5 mm) and behind the backs of the
-/// next layer's (+4.5 mm).
+/// next layer's (+4.5 mm). A recipe that is `behind` is drawn as far behind the plane: behind
+/// the backs of the layer's own parts (-3.5 mm) and in front of the faces of the layer
+/// behind (-4.5 mm; the pegboard of the workshop is at -6 mm).
 pub const Z_OFFSET: f32 = 0.5 * LAYER_SPACING;
 /// Frame: the sprites are fed before `render.extract` (0), after the sounds and the loops.
 pub const ORDER_PARTICLES: i32 = -10;
@@ -67,6 +71,8 @@ pub(crate) struct Record {
     /// A unit vector, or [0, 0]: none.
     dir: [f32; 2],
     strength: f32,
+    /// How soft what the burst hit is ([`super::Emit::soft`]).
+    soft: f32,
     /// The tick the world is at when the picture shows it at age 0: the tick after the one
     /// that emitted it, or the tick it was emitted before.
     born: u64,
@@ -74,6 +80,8 @@ pub(crate) struct Record {
     /// The first tick at which no frame can draw any of it any more.
     until: u64,
     made: u32,
+    /// An emission of a stream: its `held` recipes are not in it (the stream holds them).
+    streamed: bool,
 }
 
 /// The live records and the counters (a part of the pool: runtime, never state).
@@ -90,6 +98,7 @@ pub(crate) struct Particles {
     records_dropped: u64,
     drawn: usize,
     thinned: usize,
+    held: usize,
     frames: u64,
 }
 
@@ -97,6 +106,20 @@ pub(crate) struct Particles {
 /// count × strength, rounded up.
 pub fn count_of(p: &ParticleDef, strength: f32) -> u32 {
     if strength >= p.from { (p.count as f32 * strength).ceil().clamp(0.0, 256.0) as u32 } else { 0 }
+}
+
+/// How many particles a recipe makes for a burst of `strength` that hit something `soft`
+/// (0..1; 0: hard, or no hit): a `hard` recipe counts the strength × (1 - soft), any other
+/// the strength.
+pub fn count_in(p: &ParticleDef, strength: f32, soft: f32) -> u32 {
+    count_of(p, if p.hard { strength * (1.0 - soft) } else { strength })
+}
+
+impl Record {
+    /// How many particles of recipe `p` it has: none of what its stream holds ([`held`]).
+    fn count(&self, p: &ParticleDef) -> u32 {
+        if self.streamed && p.held { 0 } else { count_in(p, self.strength, self.soft) }
+    }
 }
 
 impl Particles {
@@ -107,9 +130,11 @@ impl Particles {
             return 0;
         }
         let Some(recipe) = table.effects.get(&b.effect).filter(|r| !r.def.particles.is_empty()) else { return 0 };
+        let streamed = matches!(b.source, Source::Stream(_));
         let (mut made, mut life) = (0u32, 0.0f32);
-        for p in &recipe.def.particles {
-            let n = count_of(p, b.strength);
+        // (what a stream holds is not thrown by its emissions: [`held`])
+        for p in recipe.def.particles.iter().filter(|p| !(streamed && p.held)) {
+            let n = count_in(p, b.strength, b.soft);
             if n > 0 {
                 made += n;
                 life = life.max(p.life);
@@ -124,7 +149,7 @@ impl Particles {
         let ticks = (f64::from(life) / f64::from(dt)).ceil().clamp(1.0, 1.0e9) as u64;
         let until = born.saturating_add(1).saturating_add(ticks);
         self.soonest = if self.is_empty() { until } else { self.soonest.min(until) };
-        let half = if matches!(b.source, Source::Stream(_)) { &mut self.streamed } else { &mut self.bursts };
+        let half = if streamed { &mut self.streamed } else { &mut self.bursts };
         if half.len() >= MAX_RECORDS {
             // The oldest of its half gives way.
             half.pop_front();
@@ -136,10 +161,12 @@ impl Particles {
             layer: b.layer,
             dir: b.dir,
             strength: b.strength,
+            soft: b.soft,
             born,
             seed,
             until,
             made,
+            streamed,
         });
         self.made += u64::from(made);
         self.records_made += 1;
@@ -173,6 +200,7 @@ impl Particles {
         self.soonest = u64::MAX;
         self.drawn = 0;
         self.thinned = 0;
+        self.held = 0;
     }
 
     pub(super) fn stats(&self, tick: u64) -> ParticleStats {
@@ -185,6 +213,7 @@ impl Particles {
             records_dropped: self.records_dropped,
             drawn: self.drawn,
             thinned: self.thinned,
+            held: self.held,
             max_drawn: MAX_DRAWN,
             frames: self.frames,
         }
@@ -291,19 +320,9 @@ fn lerp(a: f32, b: f32, u: f32) -> f32 {
 /// The sprites of `take` particles of one recipe of a record at `age` seconds.
 fn draw_recipe(r: &Record, index: usize, p: &ParticleDef, take: u32, age: f32, gravity: [f32; 2], out: &mut Vec<Sprite>) {
     let fl = flight(p.drag, [gravity[0] * p.gravity, gravity[1] * p.gravity], age);
-    let z = layer_z(r.layer.clamp(-MAX_DRAWN_LAYER, MAX_DRAWN_LAYER)) + Z_OFFSET;
+    let z = depth(r.layer, p);
     let slides = p.surface == Surface::Slide && r.dir != [0.0, 0.0];
-    let (blend, shape) = (
-        match p.blend {
-            Blend::Add => SpriteBlend::Add,
-            Blend::Alpha => SpriteBlend::Alpha,
-        },
-        match p.shape {
-            Shape::Spark => SpriteShape::Spark,
-            Shape::Puff => SpriteShape::Puff,
-            Shape::Dot => SpriteShape::Dot,
-        },
-    );
+    let (blend, shape) = looks(p);
     for i in 0..take {
         let l = launch(p, index, r.seed, i, r.dir);
         if age >= l.life {
@@ -368,10 +387,94 @@ fn draw_recipe(r: &Record, index: usize, p: &ParticleDef, take: u32, age: f32, g
     }
 }
 
+/// What the streams that are on hold in a frame at `clock`: the sprites of the `held` recipes
+/// of their effects, count × the stream's strength of each, at the stream's place as the frame
+/// draws its entity (`gv_render::extract::drawn_pose` at the picture's alpha: on the part
+/// between two ticks too), at the recipe's first size and colour. Read from the components
+/// and the table in every frame: nothing of it is kept, so it is steady at any rate, there in
+/// the first frame after the stream is on and gone in the first after it is off. At most
+/// [`MAX_DRAWN`]; returns how many more there were.
+fn held(app: &App, clock: &Clock) -> (Vec<Sprite>, usize) {
+    let world = &app.world;
+    let streams = world.store::<Stream>();
+    let (mut out, mut over) = (Vec::new(), 0usize);
+    if streams.is_empty() {
+        return (out, over);
+    }
+    let table = super::table(world);
+    if !table.effects.values().any(|r| r.def.particles.iter().any(|p| p.held)) {
+        return (out, over);
+    }
+    // the alpha of the picture: the clock is the world's tick - 1 + alpha
+    let alpha = (clock.time - (world.tick as f64 - 1.0)).clamp(0.0, 1.0) as f32;
+    let layers = world.store::<DepthLayer>();
+    for (e, s) in streams.iter() {
+        if !s.on {
+            continue;
+        }
+        let Some(recipe) = table.effects.get(&s.effect).filter(|r| r.def.particles.iter().any(|p| p.held)) else { continue };
+        // A stream without a pose is nowhere.
+        let Some(t) = gv_render::extract::drawn_pose(world, e, alpha) else { continue };
+        let at = to_world(&t, s.offset);
+        if !(at[0].is_finite() && at[1].is_finite()) {
+            continue;
+        }
+        let layer = layers.get(e).map_or(0, |l| l.index);
+        for p in recipe.def.particles.iter().filter(|p| p.held) {
+            let z = depth(layer, p);
+            let half = 0.5 * p.size[0];
+            let mut color = p.color[0];
+            color[3] = color[3].min(1.0);
+            if !(half > 0.0 && color[3] > 0.0) {
+                continue;
+            }
+            let (blend, shape) = looks(p);
+            for _ in 0..count_of(p, s.strength) {
+                if out.len() >= MAX_DRAWN {
+                    over += 1;
+                } else {
+                    out.push(Sprite {
+                        pos: [at[0], at[1], z],
+                        half_length: half,
+                        half_width: half,
+                        axis: None,
+                        shape,
+                        color,
+                        blend,
+                        layer: 0,
+                    });
+                }
+            }
+        }
+    }
+    (out, over)
+}
+
+/// The world z a recipe's particles are drawn at on depth layer `layer`: [`Z_OFFSET`] in
+/// front of the layer's plane, or as far behind it (`behind`).
+fn depth(layer: i32, p: &ParticleDef) -> f32 {
+    layer_z(layer.clamp(-MAX_DRAWN_LAYER, MAX_DRAWN_LAYER)) + if p.behind { -Z_OFFSET } else { Z_OFFSET }
+}
+
+/// The blend and the shape of a recipe as the renderer names them.
+fn looks(p: &ParticleDef) -> (SpriteBlend, SpriteShape) {
+    (
+        match p.blend {
+            Blend::Add => SpriteBlend::Add,
+            Blend::Alpha => SpriteBlend::Alpha,
+        },
+        match p.shape {
+            Shape::Spark => SpriteShape::Spark,
+            Shape::Puff => SpriteShape::Puff,
+            Shape::Dot => SpriteShape::Dot,
+        },
+    )
+}
+
 /// The sprites of `records` at `clock`, in drawing order (the records as they come, the
-/// recipes of each in their order), and how many particles were left out to stay within
-/// [`MAX_DRAWN`].
-fn draw<'a>(records: impl Iterator<Item = &'a Record>, clock: &Clock) -> (Vec<Sprite>, usize) {
+/// recipes of each in their order), `budget` at most, and how many particles were left out
+/// to stay within it.
+fn draw<'a>(records: impl Iterator<Item = &'a Record>, clock: &Clock, budget: usize) -> (Vec<Sprite>, usize) {
     // What is alive: (record, recipe, particles, age).
     let mut alive: Vec<(&Record, usize, u32, f32)> = Vec::new();
     let mut total: u64 = 0;
@@ -382,22 +485,72 @@ fn draw<'a>(records: impl Iterator<Item = &'a Record>, clock: &Clock) -> (Vec<Sp
             continue;
         }
         for (index, p) in r.recipe.def.particles.iter().enumerate() {
-            let n = count_of(p, r.strength);
+            let n = r.count(p);
             if n > 0 && age < p.life {
                 alive.push((r, index, n, age));
                 total += u64::from(n);
             }
         }
     }
-    let budget = MAX_DRAWN as u64;
+    let budget = budget as u64;
+    let thin = (total > budget).then(|| Thinning::of(alive.iter().map(|a| a.2), budget));
     let mut out = Vec::with_capacity(total.min(budget) as usize);
-    let mut thinned = 0usize;
+    let (mut thinned, mut over) = (0usize, 0u64);
     for (r, index, n, age) in alive {
-        let take = if total <= budget { n } else { (u64::from(n) * budget / total) as u32 };
+        let take = match &thin {
+            Some(t) => t.take(n, &mut over),
+            None => n,
+        };
         thinned += (n - take) as usize;
         draw_recipe(r, index, &r.recipe.def.particles[index], take, age, clock.gravity, &mut out);
     }
     (out, thinned)
+}
+
+/// How a frame with more particles alive than [`MAX_DRAWN`] is thinned: every row (a recipe
+/// of a record) draws at most `cap` of its particles, the largest number that keeps the frame
+/// within the budget, and the `spare` particles that are left of the budget then go, one
+/// each, to rows spread evenly over the `over` rows that have more than `cap`. So the sum is
+/// the budget exactly, the rows with the most particles give way first, and a row of one
+/// particle (the glow of an arc, a flash, a puff of smoke) is drawn as long as there are no
+/// more rows than the budget; then every `over / spare`-th row is.
+struct Thinning {
+    cap: u32,
+    spare: u64,
+    over: u64,
+}
+
+impl Thinning {
+    /// For rows of `counts` particles (each 1..=256), which are more than `budget` together.
+    fn of(counts: impl Iterator<Item = u32>, budget: u64) -> Self {
+        let mut rows_of = [0u64; 257];
+        let mut over = 0u64;
+        for n in counts {
+            rows_of[n.min(256) as usize] += 1;
+            over += 1;
+        }
+        // `sum` = what the rows draw with at most `cap` each; one more each costs `over`, the
+        // number of rows that have more than `cap`.
+        let (mut cap, mut sum) = (0u32, 0u64);
+        while cap < 256 && sum + over <= budget {
+            sum += over;
+            cap += 1;
+            over -= rows_of[cap as usize];
+        }
+        Self { cap, spare: budget.saturating_sub(sum).min(over), over }
+    }
+
+    /// What a row of `n` particles draws; `seen` counts the rows with more than the cap so far.
+    fn take(&self, n: u32, seen: &mut u64) -> u32 {
+        if n <= self.cap {
+            return n;
+        }
+        let j = *seen;
+        *seen += 1;
+        // the j-th of `over` rows gets one of the `spare` when the count of them steps there
+        let one = (j + 1) * self.spare / self.over > j * self.spare / self.over;
+        self.cap + u32::from(one)
+    }
 }
 
 /// The sprites a frame would feed now: every live particle at the picture's clock. Reads only
@@ -408,7 +561,19 @@ pub fn sprites(app: &App) -> Vec<Sprite> {
 
 /// [`sprites`] at another clock.
 pub fn sprites_at(app: &App, clock: &Clock) -> Vec<Sprite> {
-    app.world.runtime::<Pool>().map_or_else(Vec::new, |pool| draw(pool.particles.all(), clock).0)
+    app.world.runtime::<Pool>().map_or_else(Vec::new, |pool| frame_sprites(app, &pool.particles, clock).0)
+}
+
+/// The sprites of a frame at `clock`, in drawing order: every live particle, then what the
+/// streams hold (over the smoke and the dust that were there before), [`MAX_DRAWN`] in all.
+/// What is held comes out of the budget first. Returns them, how many particles were left
+/// out, and how many of the sprites are held ones.
+fn frame_sprites(app: &App, particles: &Particles, clock: &Clock) -> (Vec<Sprite>, usize, usize) {
+    let (holds, over) = held(app, clock);
+    let (mut sprites, thinned) = draw(particles.all(), clock, MAX_DRAWN - holds.len());
+    let n = holds.len();
+    sprites.extend(holds);
+    (sprites, thinned + over, n)
 }
 
 /// A live record, for tests and tools.
@@ -420,6 +585,8 @@ pub struct Live {
     pub layer: i32,
     pub dir: [f32; 2],
     pub strength: f32,
+    /// How soft what the burst hit is (0: hard, or no hit).
+    pub soft: f32,
     /// The tick the world is at when the picture shows it at age 0.
     pub born: u64,
     pub seed: u64,
@@ -446,6 +613,7 @@ pub fn live(app: &App) -> Vec<Live> {
                 layer: r.layer,
                 dir: r.dir,
                 strength: r.strength,
+                soft: r.soft,
                 born: r.born,
                 seed: r.seed,
                 until: r.until,
@@ -463,14 +631,12 @@ pub(crate) fn feed_system(app: &mut App) {
         if !app.world.runtime::<RendererStatus>().is_some_and(|s| s.active) {
             return;
         }
+        let (sprites, thinned, holds) = frame_sprites(app, &pool.particles, &clock(app));
         let particles = &mut pool.particles;
-        if particles.is_empty() {
-            (particles.drawn, particles.thinned) = (0, 0);
-            return;
+        (particles.drawn, particles.thinned, particles.held) = (sprites.len(), thinned, holds);
+        if !sprites.is_empty() {
+            particles.frames += 1;
         }
-        let (sprites, thinned) = draw(particles.all(), &clock(app));
-        (particles.drawn, particles.thinned) = (sprites.len(), thinned);
-        particles.frames += 1;
         sprites
     };
     if sprites.is_empty() {

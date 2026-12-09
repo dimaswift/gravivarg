@@ -104,8 +104,9 @@ impl gv_core::Plugin for RenderPlugin {
             app.perf.gauge("render.sprites", frame.stats.sprites.drawn as f64);
             app.perf.record_span("render.extract", frame.stats.extract_ms / 1000.0);
             app.world.insert_runtime(frame);
+            let tick = app.world.tick;
             if let Some(mut dd) = app.world.runtime_mut::<settings::DebugDraw>() {
-                dd.expire(gv_core::perf::now());
+                dd.expire(gv_core::perf::now(), tick);
             }
         });
         api::register(app);

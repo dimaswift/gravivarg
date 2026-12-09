@@ -98,7 +98,7 @@ pub struct OverlayLines {
 }
 
 /// What the GPU side reports back (written by gv_gfx; read by `render.stats`/`render.screenshot`).
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, JsonSchema, Clone, Debug, Default)]
 pub struct RendererStatus {
     /// A GPU renderer is attached (windowed or headless). False in nogpu mode.
     pub active: bool,
@@ -222,58 +222,131 @@ pub const MAX_DEBUG_LINES: usize = 262_144;
 /// Live debug texts at most.
 pub const MAX_DEBUG_TEXTS: usize = 4096;
 
-/// Persistent debug items with an expiry (seconds of real time; not simulation). Bounded by
-/// [`MAX_DEBUG_LINES`] / [`MAX_DEBUG_TEXTS`] / [`MAX_DEBUG_SPRITES`]: items beyond are dropped
-/// (and counted).
+/// How long a debug item lives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Until {
+    /// Until this real time (`gv_core::perf::now()`), and for one extracted frame at least.
+    Time(f64),
+    /// "One frame" asked for inside this tick ([`DebugDraw::tick_draws`]): it is in every
+    /// picture of the world as that tick left it, however many frames show that (none, one or
+    /// many), and gone with the next tick.
+    Tick(u64),
+}
+
+/// Persistent debug items with an expiry (seconds of real time, or the tick that drew them;
+/// never simulation state). Bounded by [`MAX_DEBUG_LINES`] / [`MAX_DEBUG_TEXTS`] /
+/// [`MAX_DEBUG_SPRITES`]: items beyond are dropped (and counted).
 #[derive(Default, Debug)]
 pub struct DebugDraw {
-    pub lines: Vec<(DebugLine, f64)>,
-    pub texts: Vec<(DebugText, f64)>,
+    pub lines: Vec<(DebugLine, Until)>,
+    pub texts: Vec<(DebugText, Until)>,
     /// Unlit sprites (`render.draw {sprites}`), every one valid ([`Sprite::check`]).
-    pub sprites: Vec<(Sprite, f64)>,
+    pub sprites: Vec<(Sprite, Until)>,
     /// Items refused because the limit was reached, and sprites refused as invalid.
     pub dropped: u64,
+    /// The tick of the [`Until::Tick`] items that are held (they are all of one tick).
+    of_tick: Option<u64>,
 }
 
 impl DebugDraw {
     /// Add a line that lives for `seconds` (0 = one extracted frame). False (dropped) when
     /// [`MAX_DEBUG_LINES`] are live.
     pub fn line(&mut self, l: DebugLine, seconds: f64) -> bool {
-        if self.lines.len() >= MAX_DEBUG_LINES {
-            self.dropped += 1;
-            return false;
-        }
-        self.lines.push((l, gv_core::perf::now() + seconds.max(0.0)));
-        true
+        self.line_until(l, Until::Time(gv_core::perf::now() + seconds.max(0.0)))
     }
     /// Add a text; false (dropped) when [`MAX_DEBUG_TEXTS`] are live.
     pub fn text(&mut self, t: DebugText, seconds: f64) -> bool {
-        if self.texts.len() >= MAX_DEBUG_TEXTS {
-            self.dropped += 1;
-            return false;
-        }
-        self.texts.push((t, gv_core::perf::now() + seconds.max(0.0)));
-        true
+        self.text_until(t, Until::Time(gv_core::perf::now() + seconds.max(0.0)))
     }
     /// Add a sprite that lives for `seconds` (0 = one extracted frame). False (dropped) when it
     /// is not valid or [`MAX_DEBUG_SPRITES`] are live.
     pub fn sprite(&mut self, s: Sprite, seconds: f64) -> bool {
+        self.sprite_until(s, Until::Time(gv_core::perf::now() + seconds.max(0.0)))
+    }
+    /// [`DebugDraw::line`] with the lifetime given.
+    pub fn line_until(&mut self, l: DebugLine, until: Until) -> bool {
+        if self.lines.len() >= MAX_DEBUG_LINES {
+            self.dropped += 1;
+            return false;
+        }
+        self.lines.push((l, until));
+        true
+    }
+    /// [`DebugDraw::text`] with the lifetime given.
+    pub fn text_until(&mut self, t: DebugText, until: Until) -> bool {
+        if self.texts.len() >= MAX_DEBUG_TEXTS {
+            self.dropped += 1;
+            return false;
+        }
+        self.texts.push((t, until));
+        true
+    }
+    /// [`DebugDraw::sprite`] with the lifetime given.
+    pub fn sprite_until(&mut self, s: Sprite, until: Until) -> bool {
         if self.sprites.len() >= MAX_DEBUG_SPRITES || s.check().is_err() {
             self.dropped += 1;
             return false;
         }
-        self.sprites.push((s, gv_core::perf::now() + seconds.max(0.0)));
+        self.sprites.push((s, until));
         true
+    }
+    /// Simulation code draws inside tick `tick`: what an earlier tick drew for "one frame" goes
+    /// first (whether a frame showed it or not, so nothing piles up while no frame runs), and
+    /// the lifetime of what is drawn now for `seconds` is returned: 0 is [`Until::Tick`].
+    pub fn tick_draws(&mut self, tick: u64, seconds: f64) -> Until {
+        if self.of_tick.is_some_and(|t| t != tick) {
+            self.retain_ticks(|t| t == tick);
+            self.of_tick = None;
+        }
+        if seconds > 0.0 {
+            Until::Time(gv_core::perf::now() + seconds)
+        } else {
+            self.of_tick = Some(tick);
+            Until::Tick(tick)
+        }
+    }
+    fn retain_ticks(&mut self, keep: impl Fn(u64) -> bool) {
+        let keep = |u: &Until| !matches!(u, Until::Tick(t) if !keep(*t));
+        self.lines.retain(|(_, u)| keep(u));
+        self.texts.retain(|(_, u)| keep(u));
+        self.sprites.retain(|(_, u)| keep(u));
+    }
+    /// Whether an item with this lifetime is in the picture of a world at `world_tick` (the
+    /// number of ticks it has run): everything but what an earlier tick than the last drew
+    /// for one frame.
+    pub fn shows(until: Until, world_tick: u64) -> bool {
+        match until {
+            Until::Time(_) => true,
+            Until::Tick(t) => t == world_tick || t + 1 == world_tick,
+        }
+    }
+    /// How many (lines, texts, sprites) are in the picture of a world at `world_tick`.
+    pub fn shown(&self, world_tick: u64) -> (usize, usize, usize) {
+        if self.of_tick.is_none_or(|t| Self::shows(Until::Tick(t), world_tick)) {
+            return (self.lines.len(), self.texts.len(), self.sprites.len());
+        }
+        let n = |it: &mut dyn Iterator<Item = Until>| it.filter(|u| Self::shows(*u, world_tick)).count();
+        (n(&mut self.lines.iter().map(|x| x.1)), n(&mut self.texts.iter().map(|x| x.1)), n(&mut self.sprites.iter().map(|x| x.1)))
     }
     pub fn clear(&mut self) {
         self.lines.clear();
         self.texts.clear();
         self.sprites.clear();
+        self.of_tick = None;
     }
-    /// Drop expired items (called after each extraction).
-    pub fn expire(&mut self, now: f64) {
-        self.lines.retain(|(_, t)| *t > now);
-        self.texts.retain(|(_, t)| *t > now);
-        self.sprites.retain(|(_, t)| *t > now);
+    /// Drop expired items (called after each extraction, at real time `now` in a world at
+    /// `world_tick`): those past their time, and what a tick drew for one frame once the world
+    /// is no longer as that tick left it.
+    pub fn expire(&mut self, now: f64, world_tick: u64) {
+        let keep = |u: &Until| match *u {
+            Until::Time(t) => t > now,
+            Until::Tick(_) => Self::shows(*u, world_tick),
+        };
+        self.lines.retain(|(_, u)| keep(u));
+        self.texts.retain(|(_, u)| keep(u));
+        self.sprites.retain(|(_, u)| keep(u));
+        if self.of_tick.is_some_and(|t| !Self::shows(Until::Tick(t), world_tick)) {
+            self.of_tick = None;
+        }
     }
 }

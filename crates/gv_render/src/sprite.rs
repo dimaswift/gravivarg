@@ -242,7 +242,7 @@ impl SpriteInstance {
 }
 
 /// What one feeder gave for the frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct SpriteFeeder {
     pub name: &'static str,
     /// Sprites taken.
@@ -376,7 +376,7 @@ impl SpriteFeed<'_> {
 pub const DRAW_FEEDER: &str = "render.draw";
 
 /// The sprite counts of a frame (`render.stats` → `stats.sprites`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct SpriteStats {
     /// Sprites in the frame: what the GPU side draws.
     pub drawn: usize,
@@ -402,7 +402,10 @@ pub fn extract(app: &App, camera: &CameraFrame) -> (Vec<SpriteInstance>, SpriteS
     let fed = app.world.runtime::<Sprites>();
     let draw = app.world.runtime::<DebugDraw>();
     let fed_list: &[Sprite] = fed.as_deref().map_or(&[], |s| s.sprites());
-    let draw_list: &[(Sprite, f64)] = draw.as_deref().map_or(&[], |d| &d.sprites);
+    // (what a tick drew for one frame is in the picture of the world as that tick left it)
+    let tick = app.world.tick;
+    let draw_list: Vec<&Sprite> =
+        draw.as_deref().map_or_else(Vec::new, |d| d.sprites.iter().filter(|(_, u)| DebugDraw::shows(*u, tick)).map(|(s, _)| s).collect());
     let mut stats = SpriteStats { max: MAX_SPRITES, ..SpriteStats::default() };
     if let Some(s) = fed.as_deref() {
         stats.feeders.extend_from_slice(s.feeders());
@@ -416,7 +419,7 @@ pub fn extract(app: &App, camera: &CameraFrame) -> (Vec<SpriteInstance>, SpriteS
         return (Vec::new(), stats);
     }
     let shown = |s: &Sprite| camera.layers & (1u32 << s.layer.min(MAX_SPRITE_LAYER)) != 0;
-    let draw_shown = draw_list.iter().filter(|(s, _)| shown(s)).count().min(MAX_SPRITES);
+    let draw_shown = draw_list.iter().filter(|s| shown(s)).count().min(MAX_SPRITES);
     let room = MAX_SPRITES - draw_shown;
     // depth along the view direction: the third row of the view matrix, negated
     let view = camera.view();
@@ -432,7 +435,7 @@ pub fn extract(app: &App, camera: &CameraFrame) -> (Vec<SpriteInstance>, SpriteS
             picked.push(s);
         }
     }
-    for (s, _) in draw_list {
+    for s in draw_list {
         if !shown(s) {
             stats.hidden += 1;
         } else if picked.len() >= MAX_SPRITES {

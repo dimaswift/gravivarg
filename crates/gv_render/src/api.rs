@@ -2,7 +2,7 @@
 use crate::{
     components::{Camera, Projection, Visual},
     extract::{active_camera, extract, extract_with_camera, fit_view},
-    frame::{CameraFrame, RenderFrame},
+    frame::{Aabb, CameraFrame, DirLight, FrameStats, RenderFrame},
     material, prim,
     settings::{
         DebugDraw, DebugLine, DebugText, DebugToggles, MAX_DEBUG_LINES, MAX_DEBUG_TEXTS, MAX_PENDING_SCREENSHOT_PIXELS,
@@ -11,7 +11,7 @@ use crate::{
     sprite::{DrawSprite, MAX_DEBUG_SPRITES, Sprite, Sprites},
 };
 use glam::{Mat4, Vec2, Vec3};
-use gv_core::{ApiError, App, Entity, JsonSchema, Name, spec};
+use gv_core::{ApiError, App, Entity, JsonSchema, Name, Stage, spec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -160,12 +160,42 @@ pub struct DrawParams {
     /// they are drawn sorted back to front, depth-tested against the scene).
     #[serde(default)]
     pub sprites: Vec<DrawSprite>,
-    /// Lifetime in seconds of real time, 0..3600 (0 = the next rendered frame only).
+    /// Lifetime in seconds of real time, 0..3600. 0 (the default) = the next rendered frame
+    /// only; drawn inside a tick (a script's hook), 0 = every frame until the next tick: the
+    /// pictures of the world as this tick left it, however many there are.
     #[serde(default)]
     pub seconds: f64,
     /// Remove all previously submitted debug lines, texts and sprites first.
     #[serde(default)]
     pub clear: bool,
+}
+
+/// What `render.draw` answers.
+#[derive(Serialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct DrawResult {
+    /// Lines of this call.
+    pub lines: usize,
+    /// Texts of this call.
+    pub texts: usize,
+    /// Sprites of this call.
+    pub sprites: usize,
+    /// Lines live now, these included. Not told inside a tick (a script's hook): what is live
+    /// depends on the frames that ran, and the simulation never sees those; `render.stats`
+    /// has it (`stats.debug_lines`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    /// Texts live now (not told inside a tick).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_texts: Option<usize>,
+    /// Sprites live now (not told inside a tick).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_sprites: Option<usize>,
+    /// The most lines that are live at once.
+    pub max_lines: usize,
+    /// The most texts that are live at once.
+    pub max_texts: usize,
+    /// The most sprites that are live at once.
+    pub max_sprites: usize,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -484,30 +514,90 @@ fn debug_method(app: &mut App, p: DebugParams) -> Result<DebugToggles, ApiError>
     Ok(d.clone())
 }
 
-fn stats_method(app: &mut App) -> Result<Value, ApiError> {
+/// What `render.stats` answers.
+#[derive(Serialize, JsonSchema, Clone, Debug)]
+pub struct StatsResult {
+    /// Frames extracted since startup.
+    pub frame: u64,
+    /// The world's tick the picture is of.
+    pub tick: u64,
+    /// How far between the last two ticks the parts are drawn (1 while paused).
+    pub alpha: f32,
+    /// No `render.Camera` is active: the view frames all parts by itself.
+    pub auto_camera: bool,
+    /// The camera of the frame, zoom and follow applied.
+    pub camera: CameraFrame,
+    /// The world bounds of everything drawn (null when nothing is).
+    pub bounds: Option<Aabb>,
+    /// What the frame holds: visuals, instances, batches, triangles, missing meshes, the live
+    /// `render.draw` items (`debug_lines`, `debug_texts`, `debug_sprites`) and the sprites.
+    pub stats: FrameStats,
+    /// Sprites that feeders lost since startup (`stats.sprites` has the frame's).
+    pub sprites_total: SpritesLost,
+    /// `render.draw` items that were dropped since startup because the most that are live at
+    /// once were live (only simulation code is answered this way: a call between ticks is
+    /// refused instead).
+    pub debug_dropped: u64,
+    /// The lights of the frame.
+    pub lights: LightsSeen,
+    /// What the GPU side reports (`active: false` without one).
+    pub renderer: RendererStatus,
+    /// What to do when no renderer is attached (null with one).
+    pub hint: Option<String>,
+}
+
+/// Sprites lost since startup.
+#[derive(Serialize, JsonSchema, Clone, Copy, Debug)]
+pub struct SpritesLost {
+    /// Left out because a frame was full.
+    pub dropped: u64,
+    /// Refused because something in them was non-finite or out of range.
+    pub invalid: u64,
+}
+
+/// The lights of a frame.
+#[derive(Serialize, JsonSchema, Clone, Copy, Debug)]
+pub struct LightsSeen {
+    /// The shadow-casting (or first) directional light.
+    pub key: Option<DirLight>,
+    /// The second directional light (no shadows).
+    pub fill: Option<DirLight>,
+    /// Point lights in use.
+    pub points: usize,
+    /// The default studio rig is used (no `render.Light` entities).
+    pub default_rig: bool,
+    /// Lights present but not used (over the limits of a frame).
+    pub dropped: usize,
+}
+
+fn stats_method(app: &mut App) -> Result<StatsResult, ApiError> {
     let frame = current_frame(app);
     let status = app.world.runtime::<RendererStatus>().map(|s| s.clone()).unwrap_or_default();
     let lights = &frame.lights;
     let (dropped, invalid) = app.world.runtime::<Sprites>().map_or((0, 0), |s| (s.dropped_total, s.invalid_total));
-    Ok(json!({
-        "frame": frame.frame,
-        "tick": frame.tick,
-        "alpha": frame.alpha,
-        "auto_camera": frame.auto_camera,
-        "camera": frame.camera,
-        "bounds": frame.bounds,
-        "stats": frame.stats,
-        // sprites that feeders lost since startup (stats.sprites has the frame's)
-        "sprites_total": {"dropped": dropped, "invalid": invalid},
-        "lights": {
-            "key": lights.key, "fill": lights.fill, "points": lights.points.len(),
-            "default_rig": lights.default_rig, "dropped": lights.dropped,
+    Ok(StatsResult {
+        frame: frame.frame,
+        tick: frame.tick,
+        alpha: frame.alpha,
+        auto_camera: frame.auto_camera,
+        camera: frame.camera,
+        bounds: frame.bounds,
+        sprites_total: SpritesLost { dropped, invalid },
+        debug_dropped: app.world.runtime::<DebugDraw>().map_or(0, |d| d.dropped),
+        lights: LightsSeen {
+            key: lights.key,
+            fill: lights.fill,
+            points: lights.points.len(),
+            default_rig: lights.default_rig,
+            dropped: lights.dropped,
         },
-        "renderer": status,
-        "hint": if status.active { Value::Null } else {
-            json!("no GPU renderer attached (nogpu mode): extraction still runs; run with --mode=headless or --mode=windowed for pixels")
-        },
-    }))
+        hint: (!status.active).then(|| {
+            "no GPU renderer attached (nogpu mode): extraction still runs; run with --mode=headless or --mode=windowed for pixels"
+                .to_string()
+        }),
+        renderer: status,
+        stats: frame.stats,
+    })
 }
 
 fn screenshot_method(app: &mut App, p: ScreenshotParams, tok: gv_core::ReplyToken) -> Result<(), ApiError> {
@@ -581,7 +671,7 @@ fn materials_method(_app: &mut App, p: MaterialsParams) -> Result<Value, ApiErro
     }
 }
 
-fn draw_method(app: &mut App, p: DrawParams) -> Result<Value, ApiError> {
+fn draw_method(app: &mut App, p: DrawParams) -> Result<DrawResult, ApiError> {
     if !(p.seconds.is_finite() && (0.0..=3600.0).contains(&p.seconds)) {
         return Err(bad(format!("seconds {} out of range 0..3600", p.seconds), "0 = next frame only"));
     }
@@ -608,8 +698,49 @@ fn draw_method(app: &mut App, p: DrawParams) -> Result<Value, ApiError> {
         }
         sprites.push(s);
     }
-    let mut dd = app.world.runtime_or_default::<DebugDraw>();
     let (nl, nt, ns) = (p.lines.len(), p.texts.len(), sprites.len());
+    let drawn = |total: Option<(usize, usize, usize)>| DrawResult {
+        lines: nl,
+        texts: nt,
+        sprites: ns,
+        total_lines: total.map(|t| t.0),
+        total_texts: total.map(|t| t.1),
+        total_sprites: total.map(|t| t.2),
+        max_lines: MAX_DEBUG_LINES,
+        max_texts: MAX_DEBUG_TEXTS,
+        max_sprites: MAX_DEBUG_SPRITES,
+    };
+    // Simulation code (a script's hook, a game system) draws inside a tick. What is live is
+    // presentation: it depends on the frames that ran, which a tick must not see. So there the
+    // call answers from itself alone: it is never refused for what is live (what does not fit
+    // is dropped and counted in render.stats), and its reply has no totals.
+    let in_tick = matches!(app.running_stage(), Some(Stage::PreTick | Stage::Tick | Stage::PostTick));
+    let tick = app.world.tick;
+    let mut dd = app.world.runtime_or_default::<DebugDraw>();
+    if in_tick {
+        if nt > MAX_DEBUG_TEXTS || ns > MAX_DEBUG_SPRITES {
+            return Err(bad(
+                format!(
+                    "more items in one call than are ever live: {nt} texts (max {MAX_DEBUG_TEXTS}), {ns} sprites (max {MAX_DEBUG_SPRITES})"
+                ),
+                "draw fewer items",
+            ));
+        }
+        if p.clear {
+            dd.clear();
+        }
+        let until = dd.tick_draws(tick, p.seconds);
+        for l in p.lines {
+            dd.line_until(l, until);
+        }
+        for t in p.texts {
+            dd.text_until(t, until);
+        }
+        for s in sprites {
+            dd.sprite_until(s, until);
+        }
+        return Ok(drawn(None));
+    }
     // all or nothing: refuse before clearing or adding anything
     let (live_l, live_t, live_s) = if p.clear { (0, 0, 0) } else { (dd.lines.len(), dd.texts.len(), dd.sprites.len()) };
     if live_l + nl > MAX_DEBUG_LINES || live_t + nt > MAX_DEBUG_TEXTS || live_s + ns > MAX_DEBUG_SPRITES {
@@ -634,11 +765,7 @@ fn draw_method(app: &mut App, p: DrawParams) -> Result<Value, ApiError> {
     for s in sprites {
         dd.sprite(s, p.seconds);
     }
-    Ok(json!({
-        "lines": nl, "texts": nt, "sprites": ns,
-        "total_lines": dd.lines.len(), "total_texts": dd.texts.len(), "total_sprites": dd.sprites.len(),
-        "max_lines": MAX_DEBUG_LINES, "max_texts": MAX_DEBUG_TEXTS, "max_sprites": MAX_DEBUG_SPRITES,
-    }))
+    Ok(drawn(Some((dd.lines.len(), dd.texts.len(), dd.sprites.len()))))
 }
 
 /// Ray against the triangles of every drawn instance (object space); nearest hit wins.
@@ -766,7 +893,10 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "render.stats",
-        spec("render", "What is drawn: instances, batches, triangles, sprites, missing meshes, material errors, camera, GPU status").host(),
+        spec("render", "What is drawn: instances, batches, triangles, sprites, missing meshes, material errors, camera, GPU status")
+            .host()
+            .returns::<StatsResult>()
+            .example(json!({})),
         |app, _: NoParams| stats_method(app),
     );
     api.add_deferred(
@@ -791,6 +921,7 @@ pub(crate) fn register(app: &mut App) {
         "render.draw",
         spec("render", "Draw debug lines, text and unlit sprites (dot, puff, spark) in world space for N seconds (0 = one frame)")
             .mutates()
+            .returns::<DrawResult>()
             .example(json!({
                 "lines": [{"a": [0, 0, 0], "b": [1, 1, 0], "color": [1, 0, 0, 1]}],
                 "texts": [{"pos": [0, 1, 0], "text": "pivot"}],

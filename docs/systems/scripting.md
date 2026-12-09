@@ -146,6 +146,10 @@ saves, settings, platform, runtime diagnostics) are refused from hooks with a hi
 - output the simulation never reads back: `render.camera/debug/draw/materials/prims/settings`,
   `audio.play/stop/set_voice/set_bus/synths`. Audio replies and errors (an ended voice) are host
   state: use `gv.try_call` and do not branch on them; `audio.Emitter` + signals are preferred.
+  `render.draw` from a hook answers from the call alone (no totals of what is live, never
+  refused for what is live, `seconds: 0` shows until the next tick), so a hook that draws in
+  every tick behaves the same with a frame after every tick and with none
+  ([render.md](render.md#renderdraw-inside-a-tick)).
 
 Read input through `world.resource {name: "input.State"}` (`input.*` methods are host). Saving
 is the game shell's job (`save.write` is host): signal it instead.

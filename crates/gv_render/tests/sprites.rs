@@ -526,6 +526,139 @@ fn render_draw_sprites_are_bounded() {
     assert_eq!(dd.sprites.len(), MAX_DEBUG_SPRITES);
 }
 
+/// What a system inside a tick was answered by `render.draw`, and what it is to draw there.
+#[derive(Default)]
+struct InTick {
+    /// How many sprites, texts and lines each call of the tick draws (one call for each).
+    calls: Vec<usize>,
+    seconds: f64,
+    told: Vec<Result<Value, String>>,
+}
+
+/// An app whose Tick system draws what [`InTick`] says, as a script's hook would.
+fn drawing_in_ticks(calls: Vec<usize>, seconds: f64) -> App {
+    let mut app = app();
+    camera(&mut app);
+    app.world.insert_runtime(InTick { calls, seconds, told: Vec::new() });
+    app.add_system(Stage::Tick, "test.draw", 0, |app| {
+        let (calls, seconds) = {
+            let t = app.world.runtime::<InTick>().unwrap();
+            (t.calls.clone(), t.seconds)
+        };
+        for n in calls {
+            let sprites = Value::Array(vec![json!({"pos": [0, 0, 0], "half_length": 0.002}); n]);
+            let texts = Value::Array(vec![json!({"pos": [0, 0, 0], "text": "x"}); n.min(1)]);
+            let lines = Value::Array(vec![json!({"a": [0, 0, 0], "b": [1, 0, 0]}); n.min(1)]);
+            let r = app.call("render.draw", json!({"sprites": sprites, "texts": texts, "lines": lines, "seconds": seconds}));
+            app.world.runtime_mut::<InTick>().unwrap().told.push(r.map_err(|e| format!("{}: {}", e.code, e.message)));
+        }
+    });
+    app
+}
+
+/// Drawn inside a tick (a script's hook, a game system), `render.draw` answers from the call
+/// alone: what is live depends on the frames that ran, and a tick must not see those.
+/// - Its reply has what the call drew and the limits, no totals of what is live.
+/// - It is never refused for what is live: with a frame after every tick, with none, with a
+///   list that is full, the replies are the same.
+/// - "One frame" (`seconds: 0`) is every picture of the world as the tick left it: in all the
+///   frames until the next tick, gone with the next tick, and nothing piles up without frames.
+#[test]
+fn render_draw_inside_a_tick_does_not_see_the_frames() {
+    let run = |frames: usize| {
+        let mut app = drawing_in_ticks(vec![3], 0.0);
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            assert_eq!(app.step(1), 1);
+            for _ in 0..frames {
+                app.update(0.0);
+                let f = frame(&app);
+                seen.push((f.sprites.len(), f.texts.len(), f.stats.debug_sprites, f.stats.debug_texts, f.stats.debug_lines));
+            }
+        }
+        let live = {
+            let dd = app.world.runtime::<DebugDraw>().unwrap();
+            (dd.sprites.len(), dd.texts.len(), dd.lines.len(), dd.dropped)
+        };
+        let told = app.world.runtime::<InTick>().unwrap().told.clone();
+        (app, told, seen, live)
+    };
+    let (mut app, told, seen, live) = run(0);
+    assert_eq!(told.len(), 200);
+    let reply = told[0].clone().unwrap();
+    assert_eq!(
+        reply,
+        json!({"lines": 1, "texts": 1, "sprites": 3, "max_lines": gv_render::settings::MAX_DEBUG_LINES,
+            "max_texts": gv_render::settings::MAX_DEBUG_TEXTS, "max_sprites": MAX_DEBUG_SPRITES}),
+        "no totals of what is live"
+    );
+    assert!(told.iter().all(|r| *r == told[0]), "200 ticks without a frame: every call is answered the same");
+    assert!(seen.is_empty());
+    assert_eq!(live, (3, 1, 1, 0), "what the last tick drew is all that is live: nothing piled up, nothing was dropped");
+    // The pictures of the world as that tick left it: every frame until the next tick.
+    for _ in 0..3 {
+        app.update(0.0);
+        let f = frame(&app);
+        assert_eq!((f.sprites.len(), f.texts.len(), f.stats.debug_sprites, f.stats.debug_texts, f.stats.debug_lines), (3, 1, 3, 1, 1));
+    }
+    // A tick that draws nothing: what the tick before drew for one frame is gone.
+    app.world.runtime_mut::<InTick>().unwrap().calls.clear();
+    assert_eq!(app.step(1), 1);
+    app.update(0.0);
+    let f = frame(&app);
+    assert_eq!((f.sprites.len(), f.texts.len(), f.stats.debug_sprites), (0, 0, 0));
+    assert_eq!(app.world.runtime::<DebugDraw>().unwrap().sprites.len(), 0, "and it is not kept");
+    // With one frame after every tick and with three: the same replies, and every frame has
+    // what its tick drew.
+    for frames in [1, 3] {
+        let (_, watched, seen, live) = run(frames);
+        assert_eq!(watched, told, "{frames} frames a tick");
+        assert_eq!(seen.len(), 200 * frames);
+        assert!(seen.iter().all(|s| *s == (3, 1, 3, 1, 1)), "{frames} frames a tick: {:?}", seen.iter().find(|s| **s != (3, 1, 3, 1, 1)));
+        assert_eq!(live, (3, 1, 1, 0));
+    }
+}
+
+/// Inside a tick a call that does not fit is not refused for what is live: what does not fit
+/// is dropped and counted (`render.stats.debug_dropped`), the reply is the same, and a call
+/// between ticks is still refused whole. Only a call that could never fit is refused inside
+/// a tick, which the call alone decides.
+#[test]
+fn render_draw_inside_a_tick_drops_what_does_not_fit() {
+    // Two calls in every tick that fit only one after the other's "one frame" is gone.
+    let n = MAX_DEBUG_SPRITES - 1;
+    let mut app = drawing_in_ticks(vec![n, n], 0.0);
+    assert_eq!(app.step(3), 3);
+    let told = app.world.runtime::<InTick>().unwrap().told.clone();
+    assert_eq!(told.len(), 6);
+    assert!(told.iter().all(|r| r.as_ref().is_ok_and(|r| r["sprites"] == n && r.get("total_sprites").is_none())), "{:?}", told[1]);
+    let live = app.world.runtime::<DebugDraw>().unwrap().sprites.len();
+    assert_eq!(live, MAX_DEBUG_SPRITES, "the list is full of what the last tick drew");
+    // every tick: the second call's sprites but one, and its text (a tick's texts fit)
+    let dropped = 3 * (n as u64 - 1);
+    let s = app.call("render.stats", json!({})).unwrap();
+    assert_eq!(s["debug_dropped"], dropped, "{s}");
+    // between ticks the call is refused whole, as before, and says what is live
+    let e = draw(&mut app, json!([{"pos": [0, 0, 0], "half_length": 0.002}]), 1.0).unwrap_err();
+    assert_eq!((e.code, e.data["total_sprites"].as_u64()), (codes::BAD_STATE, Some(MAX_DEBUG_SPRITES as u64)), "{e:?}");
+    // Items that live for seconds pile up while no frame runs (their time is the display's):
+    // the calls are answered the same when the list is full, and the rest is counted.
+    let mut app = drawing_in_ticks(vec![4096], 3600.0);
+    assert_eq!(app.step(6), 6);
+    let told = app.world.runtime::<InTick>().unwrap().told.clone();
+    assert!(told.iter().all(|r| r.is_ok() && *r == told[0]), "{:?}", told[5]);
+    let dd = app.world.runtime::<DebugDraw>().unwrap();
+    assert_eq!((dd.sprites.len(), dd.dropped), (MAX_DEBUG_SPRITES, 6 * 4096 - MAX_DEBUG_SPRITES as u64));
+    drop(dd);
+    // A call that could never fit is refused by its own size, the same in every tick.
+    let mut app = drawing_in_ticks(vec![MAX_DEBUG_SPRITES + 1], 0.0);
+    assert_eq!(app.step(2), 2);
+    let told = app.world.runtime::<InTick>().unwrap().told.clone();
+    assert!(told[0].as_ref().is_err_and(|e| e.contains("more items in one call")), "{:?}", told[0]);
+    assert_eq!(told[0], told[1]);
+    assert!(app.world.runtime::<DebugDraw>().unwrap().sprites.is_empty());
+}
+
 /// The method says what it takes: documented fields with their ranges, no unknown fields.
 #[test]
 fn the_sprite_fields_are_documented_in_the_schema() {

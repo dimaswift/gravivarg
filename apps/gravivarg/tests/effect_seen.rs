@@ -366,7 +366,7 @@ fn session(roots: &[PathBuf], watch: Watch) -> (Vec<String>, Value, Value) {
 /// What the ticks of the session counted: (emitted, streamed, particles, records made,
 /// records dropped, emissions of streams, streams seen to turn on). Pinned: the same in every
 /// way of watching, natively and in wasm.
-const GOLDEN_SESSION: [u64; 7] = [302, 228, 973, 222, 0, 228, 6];
+const GOLDEN_SESSION: [u64; 7] = [302, 228, 587, 233, 0, 228, 6];
 
 fn counted(st: &Value) -> [u64; 7] {
     [
@@ -400,7 +400,7 @@ fn golden_the_state_of_a_session_does_not_depend_on_who_watches() {
     assert!(out.iter().all(|m| s(m).starts_with("-32602: ")), "every hostile switch of a script is refused: {out:?}");
     // The session is a lively one.
     let c = counted(&st);
-    assert!(c[1] > 200 && c[2] > 900 && c[6] >= 5, "{c:?}");
+    assert!(c[1] > 200 && c[2] > 500 && c[6] >= 5, "{c:?}");
     // The emissions of the stream whose effect nobody has are counted in all, under no name.
     assert!(u(&st["effects"]["arc"]["streamed"]) > 150 && c[1] > u(&st["effects"]["arc"]["streamed"]) + 20, "{st}");
     assert!(st["effects"].get("no_such_effect").is_none());
@@ -668,6 +668,84 @@ fn a_burst_makes_count_times_strength_particles_from_its_threshold() {
     assert_eq!(u(&stats(app)["particles"]["records"]), 0);
 }
 
+/// What a recipe says about where and when it is drawn (`held`, `behind`, `hard`) and how soft
+/// an effect is (`soft`) is checked, kept and does what the document says:
+/// - `soft` outside 0..1 is refused with a hint, and `effect.info` gives it back;
+/// - a `behind` recipe is drawn half a layer behind its layer's plane, the others in front;
+/// - a `held` recipe is no particle of a stream's emissions: the stream holds one sprite of
+///   it at its place in every frame (at the recipe's first size and colour), at any rate;
+///   emitted once, it is a flash that lasts its `life`;
+/// - a `hard` recipe counts with strength x (1 - soft of what was hit).
+#[test]
+fn a_recipe_says_where_and_when_it_is_drawn() {
+    let mut e = empty();
+    let app = &mut e.app;
+    let lamp = |soft: f32| {
+        json!({"name": "lamp", "soft": soft, "particles": [
+            {"count": 1, "life": 0.1, "speed": 0.0, "size": [0.02, 0.01], "color": [[1, 2, 3, 0.5], [0, 0, 0, 0]], "blend": "add", "shape": "puff", "held": true},
+            {"count": 4, "life": 0.5, "speed": 0.2, "behind": true},
+            {"count": 8, "life": 0.5, "speed": 0.2, "hard": true, "shape": "spark"},
+        ]})
+    };
+    for soft in [-0.1f32, 1.5] {
+        let err = app.call("effect.define", lamp(soft)).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS, "{err}");
+        assert!(err.message.contains("soft") && err.data["hint"].is_string(), "{err}: {}", err.data);
+    }
+    let made = call(app, "effect.define", lamp(0.25));
+    let info = call(app, "effect.info", json!({"name": "lamp"}));
+    assert_eq!(made["effect"]["soft"], 0.25);
+    let flags =
+        |i: usize| (info["particles"][i]["held"].clone(), info["particles"][i]["behind"].clone(), info["particles"][i]["hard"].clone());
+    assert_eq!(
+        [flags(0), flags(1), flags(2)],
+        [(json!(true), json!(false), json!(false)), (json!(false), json!(true), json!(false)), (json!(false), json!(false), json!(true))],
+        "{info}"
+    );
+    // Emitted once on layer 2: the flash, four behind the layer's plane, eight sparks in front.
+    call(app, "effect.emit", json!({"effect": "lamp", "pos": [0.0, 0.1], "layer": 2}));
+    step(app, 1);
+    let z = gravivarg::build::layer_z(2);
+    let sprites = particles::sprites(app);
+    let count = |pick: &dyn Fn(&Sprite) -> bool| sprites.iter().filter(|s| pick(s)).count();
+    assert_eq!(sprites.len(), 13);
+    assert_eq!(count(&|s| s.pos[2] == z - particles::Z_OFFSET), 4, "behind");
+    assert_eq!(count(&|s| s.pos[2] == z + particles::Z_OFFSET), 9, "in front");
+    assert_eq!(count(&|s| s.shape == SpriteShape::Puff), 1, "the flash");
+    step(app, 6);
+    assert_eq!(
+        particles::sprites(app).iter().filter(|s| s.shape == SpriteShape::Puff).count(),
+        0,
+        "a flash of 0.1 s is over after 7 ticks"
+    );
+    step(app, 60);
+    assert!(particles::sprites(app).is_empty());
+    // A stream of it at 3 a second: the glow in every frame, and its emissions are the
+    // other two recipes only.
+    let lit = streamer(app, "lit", [0.3, 0.2], json!({"effect": "lamp", "on": true, "rate": 3.0}));
+    call(app, "entity.set", json!({"entity": lit, "components": {"physics.DepthLayer": {"index": 1}}}));
+    let z = gravivarg::build::layer_z(1);
+    for tick in 0..40 {
+        let held: Vec<Sprite> = particles::sprites(app).into_iter().filter(|s| s.shape == SpriteShape::Puff).collect();
+        assert_eq!(held.len(), 1, "tick {tick}");
+        let h = &held[0];
+        assert_eq!((h.pos, h.half_length, h.color), ([0.3, 0.2, z + particles::Z_OFFSET], 0.01, [1.0, 2.0, 3.0, 0.5]), "tick {tick}");
+        step(app, 1);
+    }
+    assert_eq!(u(&stream_of(app, lit)["emissions"]), 2, "two emissions in 40 ticks at 3 a second");
+    let live = particles::live(app);
+    assert!(!live.is_empty() && live.iter().all(|r| r.streamed && r.made == 12), "four behind and eight sparks each: {live:?}");
+    // Off: the glow is gone at once, what was thrown flies on.
+    call(app, "entity.patch", json!({"entity": lit, "component": "effect.Stream", "pointer": "/on", "value": false}));
+    let after = particles::sprites(app);
+    assert!(!after.is_empty() && after.iter().all(|s| s.shape != SpriteShape::Puff));
+    // A hard recipe against something soft: count x strength x (1 - soft).
+    let sparks = recipe(info["particles"][2].clone());
+    assert_eq!([0.0f32, 0.25, 0.5, 1.0].map(|soft| particles::count_in(&sparks, 1.0, soft)), [8, 6, 4, 0]);
+    let dust = recipe(info["particles"][1].clone());
+    assert_eq!(particles::count_in(&dust, 1.0, 1.0), 4, "what is not hard does not ask");
+}
+
 /// What an effect of the shipped table makes at each strength (the sum over its recipes),
 /// by name: taps show nothing, hard hits more.
 #[test]
@@ -701,16 +779,24 @@ fn the_shipped_effects_show_nothing_at_a_tap() {
     }
     eprintln!("SHIPPED particles at strength 0.1 / 0.5 / 1: {seen:?}");
     let of = |n: &str| seen.iter().find(|x| x.0 == n).cloned().unwrap();
-    assert_eq!((of("impact_metal").2, of("impact_metal").3), (3, 5), "a few sparks");
-    assert_eq!((of("impact_plastic").2, of("impact_rubber").2, of("impact_glass").1), (0, 0, 0), "next to nothing");
-    assert!(of("impact_plastic").3 <= 2 && of("impact_rubber").3 <= 2);
+    assert_eq!((of("impact_metal").2, of("impact_metal").3), (4, 7), "a few sparks, on something hard");
+    // On the wooden bench (soft 0.5) the sparks, a `hard` recipe, count half the strength: none
+    // from a part that is set down, four from one that is thrown.
+    let steel = call(app, "effect.info", json!({"name": "impact_metal"}));
+    let sparks = recipe(steel["particles"][0].clone());
+    let wood = f(&call(app, "effect.info", json!({"name": "impact_wood"}))["soft"]);
+    assert!(sparks.hard && sparks.behind && wood == 0.5 && steel["soft"] == 0.0, "{steel}");
+    assert_eq!([0.37, 0.5, 0.73, 1.0].map(|strength| particles::count_in(&sparks, strength, wood)), [0, 0, 3, 4]);
+    assert_eq!((of("impact_plastic").2, of("impact_rubber").2, of("impact_glass").2), (1, 2, 2), "next to nothing");
+    assert!(of("impact_plastic").3 <= 2 && of("impact_rubber").3 <= 3);
     assert_eq!(of("motor_hum").3, 0, "a hum is heard, not seen");
     assert_eq!(of("destroy_glass").3, 41, "many shards and a glint");
 }
 
 /// The bounds: under a flood (64 bursts of 256 particles in every tick, for 600 ticks) the
 /// pool keeps `MAX_RECORDS` records of them and a frame draws `MAX_DRAWN` particles; the
-/// oldest records give way, counted, and every record is thinned by the same factor.
+/// oldest records give way, counted, and every record (they are all alike) draws as many of
+/// its particles as the others: the frame's 4 096 exactly.
 #[test]
 fn the_bounds_hold_under_a_flood() {
     let root = tmp("flood");
@@ -764,7 +850,7 @@ end
         "the oldest gave way: born {:?}",
         live.iter().map(|r| r.born).min()
     );
-    // A frame draws 4096 of the 131 072: the same share of every record.
+    // A frame draws 4096 of the 131 072: eight of every record.
     assert_eq!((u(&p["drawn"]), u(&p["thinned"]), most_drawn), (4096, 512 * 256 - 4096, 4096), "{p}");
     assert_eq!(particles::sprites(app).len(), 4096);
     let fed = app
@@ -823,13 +909,13 @@ fn streams_and_bursts_do_not_take_each_others_records() {
     step(app, 120);
     // A hit, weaker than every arc, far from them.
     call(app, "effect.emit", json!({"effect": "impact_metal", "pos": [5.0, 5.0], "strength": 0.5, "dir": [0.0, 1.0]}));
-    assert_eq!(u(&recent(app).last().unwrap()["particles"]), 3, "the hit makes its sparks whatever the streams do");
+    assert_eq!(u(&recent(app).last().unwrap()["particles"]), 4, "the hit makes its sparks whatever the streams do");
     let near = |app: &App, ticks: f64| {
         particles::sprites_at(app, &at(ticks)).iter().filter(|sp| (sp.pos[0] - 5.0).abs() < 0.2 && (sp.pos[1] - 5.0).abs() < 0.2).count()
     };
     // 6 ticks and 120 more bursts of the arcs later its sparks are still drawn.
     step(app, 6);
-    assert_eq!(near(app, 124.0), 3);
+    assert_eq!(near(app, 124.0), 4);
     assert_eq!(particles::live(app).iter().filter(|r| r.pos == [5.0, 5.0] && !r.streamed).count(), 1);
     // The arcs fill their half: each keeps its newest records (512 / 20 of the 79 it would).
     let st = stats(app);
@@ -926,7 +1012,9 @@ fn a_fast_forward_leaves_only_the_live_records() {
     assert!(alive == 2 * 79 + 5 || alive == 2 * 79 + 6, "only what is alive is left (5 or 6 shatters in 55 ticks, by the phase): {p}");
     assert_eq!((u(&p["frames"]), u(&p["drawn"]), u(&p["records_dropped"])), (0, 0, 0), "no frame, no particle: {p}");
     assert_eq!(u(&p["records_made"]), 2 * 10_000 + 1000);
-    assert_eq!(u(&p["made"]), 2 * 10_000 * 5 + 1000 * 41, "{p}");
+    // An emission of an arc is its smoke and two sparks: what the stream holds, the glow, is
+    // not in it.
+    assert_eq!(u(&p["made"]), 2 * 10_000 * 3 + 1000 * 41, "{p}");
     assert_eq!((u(&without["particles"]["made"]), u(&without["particles"]["records"])), (0, 0));
     assert_eq!(with["streams"], without["streams"]);
     let (us_with, us_without) = (t_with * 1.0e6 / 10_000.0, t_without * 1.0e6 / 10_000.0);
@@ -1236,7 +1324,7 @@ fn an_agent_switches_a_stream_and_reads_what_it_does() {
     call(app, "entity.patch", json!({"entity": gear, "component": "effect.Stream", "pointer": "/on", "value": true}));
     // The drive follows the gear: at rest level 0, at 5 rad/s half way, beyond 10 rad/s 1.
     for (angvel, level, pitch, volume) in
-        [(0.0f32, 0.0f32, 0.5f32, 0.075f32), (5.0, 0.5, 1.25, 0.1875), (-5.0, 0.5, 1.25, 0.1875), (40.0, 1.0, 2.0, 0.3)]
+        [(0.0f32, 0.0f32, 0.5f32, 0.024f32), (5.0, 0.5, 1.25, 0.06), (-5.0, 0.5, 1.25, 0.06), (40.0, 1.0, 2.0, 0.096)]
     {
         call(app, "entity.set", json!({"entity": gear, "components": {"physics.Velocity": {"linvel": [0.0, 0.0], "angvel": angvel}}}));
         let row = stream_of(app, gear);
@@ -1296,7 +1384,7 @@ fn an_agent_switches_a_stream_and_reads_what_it_does() {
     let info = call(app, "effect.info", json!({"name": "arc"}));
     assert_eq!(
         (s(&info["loop"]["ref"]), f(&info["loop"]["volume"]), f(&info["loop"]["fade_in"]), s(&info["loop"]["bus"])),
-        ("synth:arc?crackle=0.4&freq=100&gain=0.7&hiss=0.6&seed=1", 0.5, 0.03, "sfx"),
+        ("synth:arc?crackle=0.4&freq=100&gain=0.7&hiss=0.6&seed=1", 0.16, 0.03, "sfx"),
         "{info}"
     );
     assert_eq!(f(&call(app, "effect.info", json!({"name": "impact_metal"}))["particles"][0]["from"]), 0.3);

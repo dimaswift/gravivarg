@@ -664,6 +664,13 @@ impl World {
     pub fn get_json(&self, e: Entity, name: &str) -> Result<Value, ReflectError> {
         self.with_dyn(e, name, |v| serde_json::to_value(v))?.map_err(|err| ReflectError::Format(err.to_string()))
     }
+    /// The value at `pointer` (RFC 6901: `"/pos/0"`) inside a component, None when nothing is
+    /// there: what `get_json(e, name)?.pointer(pointer)` gives, without writing the rest of
+    /// the component out. It costs what lies on the path, whatever else the component holds
+    /// ([`crate::pointer`]): for code that reads one number of a component in every frame.
+    pub fn get_json_at(&self, e: Entity, name: &str, pointer: &str) -> Result<Option<Value>, ReflectError> {
+        self.with_dyn(e, name, |v| crate::pointer::read(v, pointer))?.map_err(|err| ReflectError::Format(err.to_string()))
+    }
     pub fn set_json(&mut self, e: Entity, name: &str, v: Value) -> Result<(), ReflectError> {
         self.set_dyn(e, name, &mut <dyn erased_serde::Deserializer>::erase(v))
     }

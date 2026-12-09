@@ -8,14 +8,18 @@ use crate::{
 };
 use glam::{Mat4, Vec2, Vec3, Vec4, camera::rh::proj};
 use gv_assets::{AssetId, MeshData};
-use gv_core::Entity;
+use gv_core::{Entity, JsonSchema};
 use serde::Serialize;
 use std::sync::Arc;
 
 /// Axis-aligned box in world space.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct Aabb {
+    /// The corner with the smallest [x, y, z], metres.
+    #[schemars(with = "[f32; 3]")]
     pub min: Vec3,
+    /// The corner with the largest [x, y, z], metres.
+    #[schemars(with = "[f32; 3]")]
     pub max: Vec3,
 }
 impl Aabb {
@@ -72,10 +76,16 @@ impl Aabb {
 }
 
 /// Resolved camera for this frame (zoom and follow already applied).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct CameraFrame {
+    /// Where the camera is, [x, y, z] in world metres.
+    #[schemars(with = "[f32; 3]")]
     pub eye: Vec3,
+    /// The point it looks at.
+    #[schemars(with = "[f32; 3]")]
     pub target: Vec3,
+    /// Its up direction.
+    #[schemars(with = "[f32; 3]")]
     pub up: Vec3,
     /// Zoom already folded in (ortho height divided by zoom).
     pub projection: Projection,
@@ -235,11 +245,13 @@ pub struct Batch {
     pub transparent: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct DirLight {
     /// Unit direction the light travels.
+    #[schemars(with = "[f32; 3]")]
     pub dir: Vec3,
     /// Linear RGB × intensity.
+    #[schemars(with = "[f32; 3]")]
     pub color: Vec3,
     pub shadows: bool,
     pub entity: Option<Entity>,
@@ -269,7 +281,7 @@ pub struct FrameLights {
     pub dropped: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct MissingMesh {
     pub entity: Entity,
     pub mesh: String,
@@ -300,7 +312,7 @@ pub fn failed_mesh_hint(mesh: &str) -> String {
     )
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, JsonSchema)]
 pub struct FrameStats {
     /// Entities with render.Visual.
     pub visuals: usize,
@@ -333,7 +345,7 @@ pub struct FrameStats {
 }
 
 /// What the extraction's mesh resolver holds (`render.stats` → `stats.mesh_cache`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, JsonSchema)]
 pub struct MeshCacheStats {
     /// Paths with a cached lookup (ok or failed).
     pub paths: usize,

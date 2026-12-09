@@ -904,6 +904,58 @@ fn sprites_are_depth_tested_and_write_no_depth() {
     });
 }
 
+/// A sprite belongs to its depth layer (the plane z = its centre's z), however the camera looks
+/// at the layers: half a millimetre in front of a face it is whole, half a millimetre behind
+/// it is hidden, with a camera that looks 5 and 20 degrees down as well as straight on, in
+/// perspective and orthographic. (The quad faces the eye: tested at its own depth, its upper
+/// half dipped behind the face in front of which its centre is, and the face cut it along a
+/// straight line; the lower half of one behind the face showed through it.) A camera that
+/// sees the layers nearly edge on draws it without harm.
+#[test]
+fn a_sprite_is_hidden_by_what_is_in_front_of_its_layer_and_by_nothing_else() {
+    with_gfx(|gfx| {
+        let mut app = sprite_bench();
+        let red = |img: &Image| {
+            (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|(x, y)| img.pixel(*x, *y).is_some_and(|p| p[0] > 150)).count()
+        };
+        // a disc of 20 mm at depth z, in the middle
+        let disc = |z: f32| json!([{"pos": [0, 0, z], "half_length": 0.02, "color": [1, 0, 0, 1]}]);
+        for projection in [json!({"perspective": {"fov_y": 0.6}}), json!({"ortho": {"height": 0.24}})] {
+            for down in [0.0f32, 5.0, 20.0] {
+                let (sin, cos) = down.to_radians().sin_cos();
+                let camera = json!({"projection": projection, "position": [0, 0.52 * sin, 0.52 * cos], "target": [0, 0, 0]});
+                app.call("render.camera", camera).unwrap();
+                let what = format!("{projection}, looking {down} degrees down");
+                // alone: all of it
+                let alone = red(&draw_sprites(gfx, &mut app, disc(0.0025)));
+                assert!(alone > 400, "{what}: {alone} red pixels of the disc alone");
+                // with a wall behind it whose face is at z = +2 mm (an opaque box, 4 mm thick)
+                spawn(&mut app, "wall", [0.0, 0.0], 0.0, vis("builtin:/prim/box?w=0.2&h=0.2&d=0.004&bevel=0", "pm/plastic?tint=#20c020"));
+                let in_front = red(&draw_sprites(gfx, &mut app, disc(0.0025)));
+                let behind = red(&draw_sprites(gfx, &mut app, disc(0.0015)));
+                let wall = app.world.find_by_name("wall")[0];
+                app.world.despawn(wall);
+                // (the pixels of its soft edge mix with the wall's colour instead of the grey:
+                // a few of them fall to the other side of "red"; a cut takes a quarter and more)
+                assert!(
+                    in_front.abs_diff(alone) <= alone / 20,
+                    "{what}: half a millimetre in front of the wall's face {in_front} of the disc's {alone} pixels are drawn"
+                );
+                assert_eq!(behind, 0, "{what}: half a millimetre behind the wall's face the disc shows through it");
+            }
+        }
+        // nearly edge on (80 degrees): the plane of the layer is no depth to test at, and the
+        // disc is drawn as the quad it is
+        let (sin, cos) = 80.0f32.to_radians().sin_cos();
+        app.call(
+            "render.camera",
+            json!({"projection": {"perspective": {"fov_y": 0.6}}, "position": [0, 0.52 * sin, 0.52 * cos], "target": [0, 0, 0]}),
+        )
+        .unwrap();
+        assert!(red(&draw_sprites(gfx, &mut app, disc(0.0025))) > 400);
+    });
+}
+
 /// Small and large: a sprite far smaller than a pixel neither vanishes nor pops as it moves
 /// between pixels, and one far larger than the picture (or behind the camera, or huge and
 /// close) is drawn without harm.

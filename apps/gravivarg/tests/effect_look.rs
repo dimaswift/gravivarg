@@ -2,11 +2,16 @@
 //! the table, an emit or a hit, ticks, a frame, the renderer. On headless Metal (macOS only,
 //! like crates/gv_gfx/tests/golden.rs; nothing here runs elsewhere).
 //!
-//! - `golden_what_effects_look_like`: one picture, pinned (`tests/golden/effects_seen.png`): a
-//!   marble that hit the bench hard, a glass part just destroyed and an arc burning, at a fixed
-//!   tick. Compared by the rules of the gv_gfx goldens (per channel 8, at most 1 % of the
-//!   pixels). A mismatch writes `target/golden-out/effects_seen.actual.png` and `.diff.png`;
-//!   `GV_UPDATE_GOLDEN=1` rewrites the golden (look at it before committing).
+//! - `golden_what_effects_look_like`: one scene at a fixed tick, a marble that hit the bench
+//!   hard, a glass part just destroyed and an arc burning on a wooden block, in two pictures,
+//!   pinned: looked at straight on (`tests/golden/effects_seen.png`) and with the workshop's
+//!   own camera, which looks 5 degrees down at the depth layers
+//!   (`tests/golden/effects_seen_workshop.png`: the middle of the game's 1280 x 720). Compared
+//!   by the rules of the gv_gfx goldens (per channel 8, at most 1 % of the pixels). A mismatch
+//!   writes `target/golden-out/<name>.actual.png` and `.diff.png`; `GV_UPDATE_GOLDEN=1`
+//!   rewrites the goldens (look at them before committing).
+//! - `look_at_hits` (ignored: a tool) throws six kinds of parts at the bench and writes what
+//!   their hits look like at the workshop's camera and close up.
 //! - `look_at_every_effect` (ignored: a tool, not a test) writes a sheet for every shipped
 //!   effect, three ages across, weak and full strength down, close up and at the workshop's
 //!   camera, into `GV_LOOK_DIR`:
@@ -178,20 +183,20 @@ fn check_golden(name: &str, img: &Image) {
 /// The tick in which the marble of the golden picture hits the bench.
 const HIT_TICK: u64 = 152;
 
-/// The scene of the golden picture, at its fixed tick (156): a marble thrown at the bench that
+/// The scene of the golden pictures, at its fixed tick (156): a marble thrown at the bench that
 /// hit it 4 ticks ago, a glass marble destroyed 5 ticks ago and an arc that has burnt for 36
-/// ticks.
-/// Returns the picture (with a renderer), what the effects counted and the state hash.
-fn the_scene(gpu: bool) -> (Option<Image>, Value, String) {
+/// ticks on the face of a wooden block (a glow on a part is what a camera that looks down at
+/// the layers used to cut).
+/// Returns the two pictures (with a renderer): straight on, and the middle of what the
+/// workshop's camera sees; what the effects counted and the state hash.
+fn the_scene(gpu: bool) -> (Option<(Image, Image)>, Value, String) {
     let mut e = workshop_in(gpu);
     let app = &mut e.app;
-    // An arc on a small fixed thing above the bench, pointing up and to the left.
-    let arc = json!({
-        "core.Transform2D": {"pos": [0.06, 0.03], "rot": 0.0},
-        "physics.DepthLayer": {"index": 1},
-        "effect.Stream": {"effect": "arc", "on": true, "rate": 60.0, "dir": [-0.4, 1.0]},
-    });
-    call(app, "entity.spawn", json!({"name": "arc", "components": arc}));
+    // An arc on a block that stands on the bench, pointing up and to the left.
+    let block = ent(&call(app, "build.spawn", json!({"kind": "block", "pos": [0.07, 0.02], "layer": 1}))["entity"]);
+    call(app, "entity.patch", json!({"entity": block, "component": "physics.RigidBody", "pointer": "/kind", "value": "fixed"}));
+    let stream = json!({"effect": "arc", "on": true, "rate": 60.0, "dir": [-0.4, 1.0], "offset": [-0.005, 0.008]});
+    call(app, "entity.set", json!({"entity": block, "components": {"effect.Stream": stream}}));
     step(app, 31);
     // A glass marble in the air, destroyed.
     let victim = ent(&call(app, "build.spawn", json!({"kind": "marble", "pos": [-0.07, 0.05], "layer": 1}))["entity"]);
@@ -213,10 +218,14 @@ fn the_scene(gpu: bool) -> (Option<Image>, Value, String) {
     );
     assert!(strength > 0.5 && hit[0]["particles"].as_u64().unwrap() >= 2, "a hard hit: {}", hit[0]);
     // The camera is an entity: where it looks is state, the same with and without a renderer.
-    look(app, [0.0, 0.035], 1, 0.26);
+    // First the workshop's own, of which the picture keeps the middle (the bench under the
+    // three effects, at the game's size), then straight on.
+    look_as_the_workshop(app);
+    let shop = gpu.then(|| crop(&picture(&mut e, 1280, 720), 320, 330, 640, 360));
+    look(&mut e.app, [0.0, 0.035], 1, 0.26);
     let img = gpu.then(|| picture(&mut e, 640, 360));
     let stats = call(&mut e.app, "effect.stats", json!({}));
-    (img, stats, e.app.state_hash_hex())
+    (img.zip(shop), stats, e.app.state_hash_hex())
 }
 
 /// The picture of three effects from the real path is the pinned one, and the same in two runs
@@ -227,9 +236,11 @@ fn golden_what_effects_look_like() {
     let (first, stats, hash) = the_scene(true);
     let (second, again, hash_again) = the_scene(true);
     assert_eq!((&stats, &hash), (&again, &hash_again), "two runs count the same and leave the same state");
-    let (first, second) = (first.unwrap(), second.unwrap());
-    let d = first.compare(&second, 0).unwrap();
-    assert_eq!(d.mismatched, 0, "two runs draw the same picture: {d:?}");
+    let ((first, first_shop), (second, second_shop)) = (first.unwrap(), second.unwrap());
+    for (a, b) in [(&first, &second), (&first_shop, &second_shop)] {
+        let d = a.compare(b, 0).unwrap();
+        assert_eq!(d.mismatched, 0, "two runs draw the same picture: {d:?}");
+    }
     // Without a renderer: the same state, and the same counts of everything a tick counts;
     // only what the frames drew differs.
     let (none, blind, blind_hash) = the_scene(false);
@@ -253,7 +264,9 @@ fn golden_what_effects_look_like() {
         (&json!(4), &json!(6)),
         "{stats}"
     );
+    assert_eq!(p["held"], 3, "the glow of the arc: what its stream holds: {p}");
     check_golden("effects_seen", &first);
+    check_golden("effects_seen_workshop", &first_shop);
 }
 
 // ------------------------------------------------------------------------------------ the tool
@@ -354,5 +367,105 @@ fn look_at_every_effect() {
         for zoom in [true, false] {
             sheet(&name, ages, stream, strengths, dir_, zoom, &dir);
         }
+    }
+}
+
+/// `img` with every pixel `scale` across.
+fn enlarged(img: &Image, scale: u32) -> Image {
+    let mut out = Image::new(img.width * scale, img.height * scale, [0, 0, 0, 255]);
+    for y in 0..out.height {
+        for x in 0..out.width {
+            let (s, d) = ((((y / scale) * img.width + x / scale) * 4) as usize, ((y * out.width + x) * 4) as usize);
+            out.rgba[d..d + 4].copy_from_slice(&img.rgba[s..s + 4]);
+        }
+    }
+    out
+}
+
+/// The workshop's own camera (the start scene's): it looks 5 degrees down at the board.
+fn look_as_the_workshop(app: &mut App) {
+    let cam = camera(app);
+    let mut c = call(app, "entity.get", json!({"entity": cam}))["components"]["render.Camera"].clone();
+    c["position"] = json!([0.0, 0.17, 0.52]);
+    c["target"] = json!([0.0, 0.125, 0.0]);
+    call(app, "entity.set", json!({"entity": cam, "components": {"render.Camera": c}}));
+}
+
+/// The tool the hits were tuned with: six kinds of parts (a steel weight, a brass anchor, a
+/// plastic gear, a rubber wheel, a wooden block, a glass marble) thrown at the bench on depth
+/// layer 2 at `GV_LOOK_SPEED` m/s (default 1.6: full strength; 0.4: a part set down
+/// carelessly), into `GV_LOOK_DIR`: the bench at the workshop's camera 2, 5, 9 and 16 ticks
+/// after the first hit (cut out, twice the size), and each part close up 5 ticks after it.
+///
+/// ```text
+/// GV_LOOK_DIR=/tmp/look GV_LOOK_SPEED=0.4 cargo test -p gravivarg --test effect_look look_at_hits -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore]
+fn look_at_hits() {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = PathBuf::from(std::env::var("GV_LOOK_DIR").expect("GV_LOOK_DIR: where the pictures go"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let speed: f32 = std::env::var("GV_LOOK_SPEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1.6);
+    const KINDS: [&str; 6] = ["weight", "anchor", "gear_12", "wheel", "block", "marble"];
+    let mut e = workshop();
+    let panels = call(&mut e.app, "ui.list", json!({}))["panels"].as_array().unwrap().clone();
+    for p in panels {
+        call(&mut e.app, "ui.show", json!({"name": p["name"], "shown": false}));
+    }
+    let app = &mut e.app;
+    let before = call(app, "effect.recent", json!({"limit": 1}))["next"].as_u64().unwrap();
+    let mut parts = Vec::new();
+    for (i, kind) in KINDS.iter().enumerate() {
+        let x = -0.22 + 0.075 * i as f32;
+        let part = ent(&call(app, "build.spawn", json!({"kind": kind, "pos": [x, 0.05], "layer": 2}))["entity"]);
+        call(app, "entity.patch", json!({"entity": part, "component": "physics.RigidBody", "pointer": "/gravity_scale", "value": 0.0}));
+        call(app, "entity.set", json!({"entity": part, "components": {"physics.Velocity": {"linvel": [0.0, -speed], "angvel": 0.0}}}));
+        parts.push((kind, part, x));
+    }
+    let hits = |app: &mut App| -> Vec<Value> {
+        let r = call(app, "effect.recent", json!({"limit": 256}));
+        r["bursts"].as_array().unwrap().iter().filter(|b| b["source"] == "impact" && b["seq"].as_u64().unwrap() > before).cloned().collect()
+    };
+    let mut first = None;
+    for _ in 0..400 {
+        step(app, 1);
+        if !hits(app).is_empty() {
+            first = Some(app.world.tick);
+            break;
+        }
+    }
+    let first = first.expect("a part reaches the bench");
+    let name = format!("hits_{:.1}", speed).replace('.', "_");
+    let mut close = Image::new(3 * 480, 2 * 270, [0, 0, 0, 255]);
+    for age in [2u64, 5, 9, 16] {
+        let now = e.app.world.tick;
+        step(&mut e.app, first + age - now);
+        look_as_the_workshop(&mut e.app);
+        let full = picture(&mut e, 1280, 720);
+        let path = dir.join(format!("{name}_shop_age_{age}_x2.png"));
+        enlarged(&crop(&full, 120, 500, 1040, 180), 2).save_png(&path).unwrap();
+        eprintln!("{}", path.display());
+        if age == 5 {
+            for (i, (_, _, x)) in parts.iter().enumerate() {
+                look(&mut e.app, [*x, 0.02], 2, 0.13);
+                let tile = picture(&mut e, 480, 270);
+                blit(&mut close, &tile, (i as u32 % 3) * 480, (i as u32 / 3) * 270);
+            }
+            let path = dir.join(format!("{name}_close_age_5.png"));
+            close.save_png(&path).unwrap();
+            eprintln!("{}", path.display());
+        }
+    }
+    for b in hits(&mut e.app) {
+        let kind = parts.iter().find(|(_, p, _)| json!(p) == b["entity"]).map_or("bench", |(k, _, _)| k);
+        eprintln!(
+            "tick {} (first hit {first}): {} of {kind} on layer {}, strength {:.2}, {} particles",
+            b["tick"],
+            b["effect"],
+            b["layer"],
+            b["strength"].as_f64().unwrap_or(0.0),
+            b["particles"]
+        );
     }
 }

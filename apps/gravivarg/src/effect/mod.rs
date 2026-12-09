@@ -169,6 +169,7 @@ mod check {
         de_pitch_mass: "pitch_mass (kg)", 1.0e-6, 1.0e6;
         de_pitch_power: "pitch_power", 0.0, 2.0;
         de_from: "from (the strength a burst needs)", 0.0, 1.0;
+        de_soft: "soft (how soft what sounds like this is)", 0.0, 1.0;
         de_fade_in: "fade_in (seconds)", 0.0, gv_audio::MAX_HOLD_FADE;
         de_fade_out: "fade_out (seconds)", 0.0, gv_audio::MAX_HOLD_FADE;
     }
@@ -198,8 +199,13 @@ mod check {
     }
     pub fn de_color<'de, D: Deserializer<'de>>(d: D) -> Result<[[f32; 4]; 2], D::Error> {
         let v = <[[f32; 4]; 2]>::deserialize(d)?;
-        for x in v.iter().flatten() {
-            range("color ([from, to], each [r, g, b, a])", *x, 0.0, 16.0).map_err(D::Error::custom)?;
+        for c in &v {
+            for x in &c[..3] {
+                range("color ([from, to], each [r, g, b, a]): r, g, b", *x, 0.0, 16.0).map_err(D::Error::custom)?;
+            }
+            // what a sprite takes (`gv_render::Sprite::check`): light may be brighter than
+            // white, nothing is more opaque than opaque
+            range("color ([from, to], each [r, g, b, a]): a", c[3], 0.0, 1.0).map_err(D::Error::custom)?;
         }
         Ok(v)
     }
@@ -428,6 +434,22 @@ pub struct ParticleDef {
     pub stretch: f32,
     /// What it does at the surface its burst came from: none (default) | slide.
     pub surface: Surface,
+    /// Held, not thrown (default false): while an `effect.Stream` of the effect is on, count ×
+    /// its strength of these are at the stream's place, at their first size and colour, in
+    /// every frame, where the frame draws the stream's entity (between two ticks like the
+    /// part itself), and gone when it is off. The glow of an arc, a flame, a lamp: what is
+    /// where its source is, at any `rate`. The emissions of a stream leave it out, and a
+    /// burst that no stream emitted (`effect.emit`, a hit) throws it like any other recipe:
+    /// a flash of `life`.
+    pub held: bool,
+    /// Drawn behind the parts of the burst's depth layer instead of in front of them (default
+    /// false): what a hit throws comes out from behind the part that hit and never lies on
+    /// its face.
+    pub behind: bool,
+    /// It takes two hard things (default false): in a hit this recipe counts the strength ×
+    /// (1 - the `soft` of the impact effect of what was hit). The sparks of steel: on steel
+    /// all of them, on wood only when it is thrown hard. Any other burst counts in full.
+    pub hard: bool,
 }
 
 impl Default for ParticleDef {
@@ -446,6 +468,9 @@ impl Default for ParticleDef {
             shape: Shape::Dot,
             stretch: 0.0,
             surface: Surface::None,
+            held: false,
+            behind: false,
+            hard: false,
         }
     }
 }
@@ -500,6 +525,12 @@ pub struct EffectDef {
     /// it; a burst ignores it.
     #[serde(default, rename = "loop")]
     pub looped: Option<LoopDef>,
+    /// How soft what sounds like this is, 0..1 (default 0: hard, like steel or glass). It
+    /// counts when this is the `impact` effect of a material: a hit on something of that
+    /// material throws that much less of the `hard` particle recipes of what hit it (the
+    /// sparks of a steel weight on a wooden bench).
+    #[serde(default, deserialize_with = "check::de_soft")]
+    pub soft: f32,
 }
 
 /// How a hit becomes a burst (`impact` of a table file; the systems section of
@@ -863,6 +894,9 @@ pub struct Emit<'a> {
     pub dir: [f32; 2],
     /// Pitch factor (kept within 0.05..8).
     pub pitch: f32,
+    /// How soft what it hit is, 0..1 (kept within; 0: hard, and what anything that is not a
+    /// hit says): the `hard` particle recipes count the strength × (1 - this).
+    pub soft: f32,
     pub source: Source,
 }
 
@@ -876,6 +910,8 @@ pub struct Burst {
     pub strength: f32,
     pub dir: [f32; 2],
     pub pitch: f32,
+    /// How soft what it hit is, 0..1 ([`Emit::soft`]).
+    pub soft: f32,
     pub source: Source,
     /// The effects table had the effect when this was emitted.
     pub known: bool,
@@ -1293,6 +1329,7 @@ fn admit(pool: &mut Pool, table: &Table, e: Emit) -> Option<Burst> {
         strength: e.strength.clamp(0.0, 1.0),
         dir: unit(e.dir),
         pitch: e.pitch.clamp(0.05, 8.0),
+        soft: if e.soft.is_finite() { e.soft.clamp(0.0, 1.0) } else { 0.0 },
         source: e.source,
         known,
     })
@@ -1733,13 +1770,23 @@ fn impacts(app: &mut App) {
                 }
                 let Some(effect) = body::material_effect(&materials, bodies.get(me), body::IMPACT_EFFECT) else { continue };
                 sounds = true;
+                // The hit is in one place: what has no depth layer of its own (the bench, a
+                // wall) throws its half on the layer of the part that hit it, not on layer 0
+                // behind it.
+                let layer = layers.get(me).or_else(|| layers.get(other)).map_or(0, |l| l.index);
+                // How soft what it hit is: what the impact effect of the other one's material
+                // says (a hand, a thing without one: hard).
+                let soft = body::material_effect(&materials, bodies.get(other), body::IMPACT_EFFECT)
+                    .and_then(|name| table.effects.get(name))
+                    .map_or(0.0, |r| r.def.soft);
                 let emit = Emit {
                     effect,
                     pos: hit.point,
-                    layer: layers.get(me).map_or(0, |l| l.index),
+                    layer,
                     strength,
                     dir,
                     pitch: mass_pitch(&settings, mass),
+                    soft,
                     source: Source::Impact { entity: me, other },
                 };
                 bursts.extend(admit(&mut pool, &table, emit));
@@ -1791,7 +1838,7 @@ fn destroyed(app: &mut App) {
         let Some(pos) = world.get::<Transform2D>(e).map(|t| t.pos) else { continue };
         let layer = world.get::<DepthLayer>(e).map_or(0, |l| l.index);
         let pitch = mass_pitch(&settings, mass_of(world.get::<RigidBody>(e).as_deref(), world.get::<MassProps>(e).as_deref()));
-        emit(app, Emit { effect: &effect, pos, layer, strength: 1.0, dir: [0.0, 0.0], pitch, source: Source::Destroyed(e) });
+        emit(app, Emit { effect: &effect, pos, layer, strength: 1.0, dir: [0.0, 0.0], pitch, soft: 0.0, source: Source::Destroyed(e) });
     }
 }
 
@@ -1809,13 +1856,17 @@ struct EmitParams {
     effect: String,
     /// Where, world [x, y] m, each within ±1e6.
     pos: [f32; 2],
-    /// Its depth layer (default 0).
+    /// Its depth layer (default 0): its particles are drawn just in front of the parts of
+    /// that layer.
     #[serde(default)]
     layer: i32,
-    /// How strong, 0..1 (default 1): its sound plays at the recipe's volume × this.
+    /// How strong, 0..1 (default 1): its sound plays at the recipe's volume × this, and each
+    /// of its particle recipes makes count × this particles (rounded up; none under the
+    /// recipe's `from`).
     #[serde(default = "one")]
     strength: f32,
     /// Its direction [x, y] (default [0, 0]: none), each within ±1e6; kept as a unit vector.
+    /// Its particles fly within their recipe's `spread` around it (up without one).
     #[serde(default)]
     dir: [f32; 2],
     /// Pitch factor, 0.05..8 (default 1).
@@ -1861,6 +1912,11 @@ struct DefineParams {
     /// Its loop (none: a stream of it has no sound of its own).
     #[serde(default, rename = "loop")]
     looped: Option<LoopDef>,
+    /// How soft what sounds like this is, 0..1 (default 0: hard): as the `impact` effect of
+    /// a material, a hit on it throws that much less of the `hard` particle recipes of what
+    /// hit it.
+    #[serde(default, deserialize_with = "check::de_soft")]
+    soft: f32,
 }
 
 fn still_loading(method: &str) -> ApiError {
@@ -1893,7 +1949,16 @@ fn emit_api(app: &mut App, p: EmitParams) -> Result<results::Emitted, ApiError> 
     number("pitch", p.pitch, 0.05, 8.0, "1 plays the effect as it is, 2 an octave up")?;
     emit(
         app,
-        Emit { effect: &p.effect, pos: p.pos, layer: p.layer, strength: p.strength, dir: p.dir, pitch: p.pitch, source: Source::Api },
+        Emit {
+            effect: &p.effect,
+            pos: p.pos,
+            layer: p.layer,
+            strength: p.strength,
+            dir: p.dir,
+            pitch: p.pitch,
+            soft: 0.0,
+            source: Source::Api,
+        },
     );
     Ok(results::Emitted { emitted: true })
 }
@@ -1920,6 +1985,7 @@ fn info_of(app: &App, name: &str, recipe: &Recipe) -> results::EffectInfo {
         sound: recipe.def.sound.clone(),
         particles: recipe.def.particles.clone(),
         looped: recipe.def.looped.clone(),
+        soft: recipe.def.soft,
         used_by,
         stats,
     }
@@ -2016,7 +2082,7 @@ fn define(app: &mut App, p: DefineParams) -> Result<results::EffectDefined, ApiE
     const M: &str = "effect.define";
     let table = current(app, M)?;
     let def = canonical(
-        EffectDef { doc: p.doc, sound: p.sound, particles: p.particles, looped: p.looped },
+        EffectDef { doc: p.doc, sound: p.sound, particles: p.particles, looped: p.looped, soft: p.soft },
         app.world.runtime::<Assets>().as_deref(),
     )
     .map_err(|why| {
@@ -2040,9 +2106,13 @@ fn register_api(app: &mut App) {
     let api = &mut app.api;
     api.add(
         "effect.emit",
-        spec("effect", "Emit an effect at a place: its sound is heard there (the reply is the same whatever the effect is)")
-            .returns::<results::Emitted>()
-            .example(json!({"effect": "impact_metal", "pos": [0.1, 0.05], "strength": 0.6})),
+        spec(
+            "effect",
+            "Emit an effect at a place: its sound is heard and its particles are seen there (the reply is the same whatever the effect \
+             is; of the bursts emitted between ticks at most 64 wait for a frame, the weakest give way and are counted as dropped)",
+        )
+        .returns::<results::Emitted>()
+        .example(json!({"effect": "impact_metal", "pos": [0.1, 0.05], "strength": 0.6})),
         emit_api,
     );
     api.add(

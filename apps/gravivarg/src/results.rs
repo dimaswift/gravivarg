@@ -429,6 +429,9 @@ pub struct EffectInfo {
     /// Its loop, the sound by its canonical key (null: none). Only an `effect.Stream` plays it.
     #[serde(rename = "loop")]
     pub looped: Option<crate::effect::LoopDef>,
+    /// How soft what sounds like this is, 0..1 (0: hard): what a hit on a material whose
+    /// `impact` effect this is takes from the `hard` particle recipes of what hit it.
+    pub soft: f32,
     /// The materials of this world that name it, as `<material>.<event>` ("steel.impact").
     pub used_by: Vec<String>,
     /// What it did so far.
@@ -652,9 +655,13 @@ pub struct ParticleStats {
     pub records_dropped: u64,
     /// Sprites the last frame that drew particles fed to the renderer.
     pub drawn: usize,
-    /// Particles that frame left out to stay within `max_drawn` (every record is thinned by
-    /// the same factor).
+    /// Particles that frame left out to stay within `max_drawn`: the recipes with the most
+    /// particles give way first, and a recipe draws the same ones of its particles as long as
+    /// they live (so such a frame draws `max_drawn` less those whose own life is over).
     pub thinned: usize,
+    /// Of `drawn`, the sprites of `held` recipes: what the streams that are on hold at their
+    /// places (the glow of an arc).
+    pub held: usize,
     /// Most particles a frame draws.
     pub max_drawn: usize,
     /// Frames that drew particles (0 without a renderer: nothing per particle is computed).

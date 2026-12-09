@@ -722,30 +722,45 @@ fn perf_particles_of_a_frame() {
 }
 
 /// What a frame's loops cost: `effect.loops` (Frame) with the simulation running, 300 frames
-/// each, the median frame. The drive of a stream is a component read by name and a JSON
-/// pointer into it (the component is written out as JSON for it), in frames only and for the
-/// 32 loudest loops at most:
+/// each, the median frame. The drive of a stream is one number read at a JSON pointer inside
+/// a component named by name (`World::get_json_at`: only what the pointer passes through is
+/// written out), in frames only and for the 32 loudest loops at most:
 /// - 32 streams of `motor_hum` without a drive, and 32 whose drive reads `/angvel` of their
 ///   `physics.Velocity`: the difference is 32 drives;
 /// - 500 streams with drives: 32 of them are read, the others cost what finding the loudest
-///   costs.
+///   costs;
+/// - 32 whose drive reads `/vars/x` of a `script.Script` that keeps a megabyte beside it in
+///   `vars` (a mod's own table next to the level of its hum): a drive costs what the pointer
+///   passes through, not what the component weighs.
 #[test]
 #[ignore]
 fn perf_loops_of_a_frame() {
     let mut rows = Vec::new();
-    for (name, streams, driven) in [("32 loops", 32usize, false), ("32 driven loops", 32, true), ("500 driven loops", 500, true)] {
+    let megabyte = "y".repeat(1_000_000);
+    for (name, streams, driven, heavy) in [
+        ("32 loops", 32usize, false, false),
+        ("32 driven loops", 32, true, false),
+        ("500 driven loops", 500, true, false),
+        ("32 driven loops, a megabyte beside each level", 32, true, true),
+    ] {
         let mut e = engine(Some("none"));
         for i in 0..streams {
             let mut stream = json!({"effect": "motor_hum", "on": true, "strength": 0.5 + 0.001 * (i % 400) as f32});
             if driven {
+                let (component, pointer) = if heavy { ("script.Script", "/vars/x") } else { ("physics.Velocity", "/angvel") };
                 stream["drive"] =
-                    json!({"component": "physics.Velocity", "pointer": "/angvel", "scale": 0.1, "pitch": [0.5, 2.0], "volume": [0.4, 1.0]});
+                    json!({"component": component, "pointer": pointer, "scale": 0.1, "pitch": [0.5, 2.0], "volume": [0.4, 1.0]});
             }
-            let c = json!({
+            let mut c = json!({
                 "core.Transform2D": {"pos": [0.0, 0.01 * (i % 20) as f32]},
                 "physics.Velocity": {"linvel": [0.0, 0.0], "angvel": 0.01 * i as f32},
                 "effect.Stream": stream,
             });
+            if heavy {
+                // (a script that is switched off: it keeps its vars and runs nothing)
+                c["script.Script"] =
+                    json!({"src": "core:/scripts/spinner.lua", "enabled": false, "vars": {"x": 0.01 * i as f32, "table": megabyte}});
+            }
             call(&mut e.app, "entity.spawn", json!({"components": c}));
         }
         call(&mut e.app, "sim.resume", json!({}));
@@ -780,12 +795,15 @@ fn perf_loops_of_a_frame() {
         rows.push(frames[150]);
     }
     eprintln!(
-        "PERF a drive costs {:.2} µs a frame ((32 driven - 32 plain) / 32); 468 more streams that are not read cost {:.4} ms",
+        "PERF a drive costs {:.2} µs a frame ((32 driven - 32 plain) / 32); 468 more streams that are not read cost {:.4} ms; a megabyte beside each of 32 levels costs {:+.4} ms",
         1000.0 * (rows[1] - rows[0]) / 32.0,
-        rows[2] - rows[1]
+        rows[2] - rows[1],
+        rows[3] - rows[1]
     );
     // A sixtieth of a second is 16.7 ms. Measured in this profile (the game's own code
-    // unoptimized): 0.043 ms for 32 driven loops and 0.154 ms for 500 (docs/systems/effect.md,
-    // "Cost"); the bounds are a little over twice that and are there to show a regression.
-    assert!(rows[1] < 0.1 && rows[2] < 0.35, "{rows:?}");
+    // unoptimized): 0.032 ms for 32 driven loops, 0.143 ms for 500 and 0.044 ms for 32 with a
+    // megabyte beside each level (docs/systems/effect.md, "Cost"); the bounds are over twice
+    // that and are there to show a regression. (Read with the whole component written out,
+    // the megabytes cost 32 megabytes of JSON a frame.)
+    assert!(rows[1] < 0.1 && rows[2] < 0.35 && rows[3] < 0.12, "{rows:?}");
 }

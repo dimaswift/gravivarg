@@ -404,6 +404,19 @@ pub fn active_camera(app: &App) -> Option<Entity> {
     best.map(|(_, e)| e)
 }
 
+/// The pose a frame draws `e` at with interpolation factor `alpha`: between its pose a tick
+/// ago and its pose now, as [`extract`] draws its visual (its pose now at alpha 1, and for an
+/// entity that was not there a tick ago). For feeders that put sprites on an entity: what
+/// they place with this is on the part in every frame, between ticks too.
+pub fn drawn_pose(world: &gv_core::World, e: Entity, alpha: f32) -> Option<Transform2D> {
+    let cur = *world.store::<Transform2D>().get(e)?;
+    let before = if alpha < 1.0 { world.runtime::<PrevTransforms>().and_then(|prev| prev.get(e, world.tick)) } else { None };
+    Some(match before {
+        Some(p) => lerp_transform(&p, &cur, alpha),
+        None => cur,
+    })
+}
+
 /// Pose of `e` interpolated for this frame (current pose if no history).
 fn pose(app: &App, prev: &PrevTransforms, e: Entity, alpha: f32) -> Option<Transform2D> {
     let cur = *app.world.store::<Transform2D>().get(e)?;
@@ -762,11 +775,11 @@ fn debug_geometry(app: &mut App, frame: &mut RenderFrame, boxes: &[(Entity, Aabb
         frame.lines.extend(o.lines.iter().take(MAX_DEBUG_LINES).cloned());
     }
     if let Some(dd) = app.world.runtime::<DebugDraw>() {
-        frame.lines.extend(dd.lines.iter().map(|(l, _)| l.clone()));
-        frame.texts.extend(dd.texts.iter().map(|(t, _)| t.clone()));
-        frame.stats.debug_lines = dd.lines.len();
-        frame.stats.debug_texts = dd.texts.len();
-        frame.stats.debug_sprites = dd.sprites.len();
+        // (what a tick drew for one frame is in the picture of the world as that tick left it)
+        let tick = app.world.tick;
+        frame.lines.extend(dd.lines.iter().filter(|(_, u)| DebugDraw::shows(*u, tick)).map(|(l, _)| l.clone()));
+        frame.texts.extend(dd.texts.iter().filter(|(_, u)| DebugDraw::shows(*u, tick)).map(|(t, _)| t.clone()));
+        (frame.stats.debug_lines, frame.stats.debug_texts, frame.stats.debug_sprites) = dd.shown(tick);
     }
 }
 

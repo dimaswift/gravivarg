@@ -47,7 +47,7 @@ centre). Lights beyond these limits are counted in `render.stats`.
 | `DebugToggles` | `stats`, `aabbs`, `names`, `origins`, `lights`, `camera` |
 | `RendererStatus` | Written by gv_gfx: `active`, `backend`, `width`, `height`, `frames`, `draw_calls`, `triangles`, `gpu_meshes`, `gpu_mesh_bytes`, `gpu_failed_meshes`, `sprites` (sprites its last frame drew), `gpu_failed_transient` (uploads that failed for lack of buffers/memory; retried), `gpu_stream_bytes`, `gpu_target_bytes`, `render_ms`, `screenshot_ms`, `error` (why the last per-frame render failed; null once one succeeds), `context_lost`, `context_losses` |
 | `ScreenshotQueue` | Pending `ScreenshotRequest {token, width, height, path, include_data}` (bounded, see `render.screenshot`) |
-| `DebugDraw` | Timed debug lines, texts and sprites (wall-clock expiry). At most 262 144 live lines, 4096 texts and 16 384 sprites; more (and invalid sprites) are dropped and counted in `dropped` |
+| `DebugDraw` | Timed debug lines, texts and sprites (wall-clock expiry; what a tick drew for "one frame" lives until the next tick). At most 262 144 live lines, 4096 texts and 16 384 sprites; more (and invalid sprites) are dropped and counted in `dropped` |
 | `Sprites` | The sprites of the coming frame, fed anew for every frame by Frame systems (see [Sprites](#sprites-unlit)); `dropped_total`, `invalid_total` |
 | `MaterialTable` | Interned material keys → `MaterialParams` (dense `MaterialId`). Rebuilt from scratch past 4096 distinct keys (valid + invalid), so a script animating `tint` cannot grow it forever |
 | `MeshResolver` | Path → `AssetId`, decoded cooked `.gvmesh` cached per generation, generates `builtin:/prim/...` variants on first use. Bounded: entries unused for 600 extractions are dropped (generated primitives leave `Assets` too and are regenerated on demand); generated primitives are kept within 64 MiB, least recently used first. Decoded cooked meshes keep only the current generation (a reload replaces the entry) and are kept within `decoded_budget` (128 MiB), least recently used first (meshes drawn this frame are never dropped; a dropped one is decoded again from `Assets` when next drawn). `render.stats` reports `stats.mesh_cache {paths, generated, generated_bytes, decoded, decoded_bytes}` |
@@ -202,6 +202,19 @@ on top). The same input gives the same list, bit for bit. Sprites are tested aga
 of the lit scene (opaque parts and the backdrop) and write none; they are drawn after the
 translucent batches and before the debug lines.
 
+**A sprite belongs to the plane of its centre** (z = `pos[2]`, parallel to the faces of the
+parts: its depth layer). The quad faces the eye, so with a camera that looks at the layers
+at an angle one side of it dips behind that plane; tested at its own depth, a sprite half a
+millimetre in front of a part's face was cut by the face along a straight line (the
+workshop's camera looks 5 degrees down: the glow of an arc on a part was a half disc). So
+every corner is tested at the depth of the point where its line of sight meets the plane:
+a sprite is hidden by what is in front of its plane and by nothing else, pixel by pixel, in
+perspective and orthographic (`a_sprite_is_hidden_by_what_is_in_front_of_its_layer_and_by_nothing_else`,
+gv_gfx: half a millimetre in front of a face it is whole, half a millimetre behind it is
+hidden, looking straight on and 5 and 20 degrees down). A camera that sees the layers edge
+on has no such point: from 37 degrees off straight on the depth goes over to the quad's
+own, which it is from 60 degrees on.
+
 **The source and its feeders.** The `Sprites` runtime resource holds the sprites of the coming
 frame. A feeder (a particle system, a marker system) gives its sprites again in every frame,
 from a `Frame` system that runs before `render.extract` (order < 0), under its own name (the
@@ -231,24 +244,27 @@ resource still holds what the last frame drew. `render.stats`, `render.pick` and
 the Frame stage is drawn once, in the next frame. Do not feed from tick systems: a frame can
 hold no tick or several.
 
-**`render.draw {sprites}`** keeps its sprites in `DebugDraw` with the lifetime rule of its lines
-and texts: `seconds` of real time (0 = the next rendered frame only), `clear: true` removes
-them. The extraction adds the live ones to the frame after the fed ones (feeder name
-`render.draw`). Every sprite of a call is checked before anything of the call is kept: a
-non-finite or out-of-range value fails the whole call with `sprites[i].<field> <rule>`, a
-hint, and `data {index, field, got}`. Numbers too large for an f32 (`1e39`) count as
-non-finite.
+**`render.draw {sprites}`** keeps its sprites in `DebugDraw` with the lifetime rule of its
+lines and texts: `seconds` of real time (0 = the next rendered frame only), `clear: true`
+removes them. Called inside a tick (a script's hook, a game system) it follows the rule of
+[render.draw inside a tick](#renderdraw-inside-a-tick). The extraction adds the live ones to
+the frame after the fed ones (feeder name `render.draw`). Every sprite of a call is checked
+before anything of the call is kept: a non-finite or out-of-range value fails the whole call
+with `sprites[i].<field> <rule>`, a hint, and `data {index, field, got}`. Numbers too large for
+an f32 (`1e39`) count as non-finite.
 
 **Limits and counters.** A frame holds at most `MAX_SPRITES` = 16 384 sprites: the live
 `render.draw` sprites take their room first, what the feeders gave fills the rest in feeding
 order, and the excess is dropped and counted. A fed sprite that is non-finite or out of range
 is dropped and counted as invalid; it is never drawn and nothing panics. `render.draw` holds
 at most 16 384 live sprites and takes at most 100 000 items (lines + texts + sprites) per
-call; a call over either adds nothing. `render.stats` reports:
+call; a call over either adds nothing (inside a tick: what does not fit is dropped and
+counted in `debug_dropped`). `render.stats` reports:
 
 - `stats.sprites {drawn, hidden, dropped, invalid, max, feeders: [{name, fed, dropped, invalid}]}`
   for the frame, and `stats.debug_sprites` (live `render.draw` sprites)
 - `sprites_total {dropped, invalid}` since startup
+- `debug_dropped`: `render.draw` items dropped since startup because the limit was live
 - `renderer.sprites`: what the GPU side drew in its last frame
 
 The perf gauge `render.sprites` follows the count per frame.
@@ -287,17 +303,43 @@ uploads nothing and looks exactly as before (test
 | `render.camera` | mutates | Get or set the active camera; spawns one if none exists. `fit: true` frames all visible parts. Also accepts `entity`, `unfollow`. The whole edit is validated first (`far > near`, `fit` needs something visible on the camera's layers): a failed call spawns and changes nothing. |
 | `render.settings` | mutates | Get or set `RenderSettings`; `reset: true` restores the defaults. Values are range-checked and errors carry a hint. |
 | `render.debug` | mutates | Toggle overlays: `all`, `stats`, `aabbs`, `names`, `origins`, `lights`, `camera`, `physics`. `physics` draws the collider outlines and joints of `physics.debug_shapes` in every frame (light green dynamic, grey-green sleeping, blue fixed, orange kinematic, yellow sensors, magenta joints; circles show their rotation with a radius line), so bodies without a `render.Visual` can be seen. gv_render does not know physics: gv_engine's Frame system `engine.physics_overlay` (order -10) fills the `OverlayLines` runtime resource, which the extraction draws for that frame only (at most 262 144 lines; up to 4096 shapes). The outlines show the current tick while meshes are interpolated, so while running they can lead a mesh by up to one tick. |
-| `render.stats` | read, host | Visuals, drawn, hidden, instances, batches, triangles, the frame's sprites (`stats.sprites`: drawn, hidden, dropped, invalid, per feeder; `sprites_total` since startup), missing meshes (with state), material errors, camera, `extract_ms` and the GPU `RendererStatus`. |
+| `render.stats` | read, host | Visuals, drawn, hidden, instances, batches, triangles, the frame's sprites (`stats.sprites`: drawn, hidden, dropped, invalid, per feeder; `sprites_total` since startup), missing meshes (with state), material errors, camera, `extract_ms` and the GPU `RendererStatus`. The result is declared (`StatsResult`): `frame`, `tick`, `alpha`, `auto_camera`, `camera`, `bounds`, `stats`, `sprites_total`, `debug_dropped`, `lights`, `renderer`, `hint`. |
 | `render.screenshot` | **deferred** | `{width?, height?, path?, include_data?}`. Replies after the next rendered frame with `{width, height, mime, data?, data_omitted?, path?, bytes, tick, backend, hint?}`; `hint` is set when the frame drew no visual (why: no `render.Visual`, hidden, or missing meshes; and that `render.debug {"physics": true}` outlines the colliders). Fails immediately (`unsupported` with a hint) when no renderer is attached (nogpu), and with `bad_state` while the GPU context is lost. Sizes are 16..8192 (16..4096 in the browser, where the wasm heap is at most 2 GB and never shrinks); `path` must end in `.png`. At most 64 requests and two max-size shots' worth of pixels may wait at once; more are refused with "wait for the pending replies". PNGs over 8 MiB are never inlined (the control link carries 16 MiB per message): with a `path` the reply has `data_omitted` instead of `data`, without one the call fails with a hint to pass a path or ask for a smaller size. |
 | `render.materials` | read | List presets and parameters, or validate `{key}`. |
 | `render.prims` | read | List the primitives and their parameters. |
-| `render.draw` | mutates | `{lines:[{a,b,color}], texts:[{pos,text,color}], sprites:[{pos, half_length, half_width?, axis?, shape?, color?, blend?, layer?}], seconds, clear}`: immediate-mode debug geometry (also used by physics and scripts) and unlit sprites (fields and ranges: [Sprites](#sprites-unlit)). At most 100 000 items per call and 262 144 live lines / 4096 live texts / 16 384 live sprites in all: a call that would go over adds nothing and fails with a hint (`clear: true`, shorter `seconds`, fewer items). An invalid sprite fails the whole call and names `sprites[i].<field>`. The reply has `lines`, `texts`, `sprites`, `total_*` and `max_*`; `render.stats` reports `debug_lines` / `debug_texts` / `debug_sprites`. |
+| `render.draw` | mutates | `{lines:[{a,b,color}], texts:[{pos,text,color}], sprites:[{pos, half_length, half_width?, axis?, shape?, color?, blend?, layer?}], seconds, clear}`: immediate-mode debug geometry (also used by physics and scripts) and unlit sprites (fields and ranges: [Sprites](#sprites-unlit)). At most 100 000 items per call and 262 144 live lines / 4096 live texts / 16 384 live sprites in all: a call that would go over adds nothing and fails with a hint (`clear: true`, shorter `seconds`, fewer items). An invalid sprite fails the whole call and names `sprites[i].<field>`. The reply (`DrawResult`) has `lines`, `texts`, `sprites` (of this call), `total_*` (live now) and `max_*`; `render.stats` reports `debug_lines` / `debug_texts` / `debug_sprites`. Inside a tick the rule is another: [render.draw inside a tick](#renderdraw-inside-a-tick). |
 | `render.pick` | read, host | Which entity is under pixel (x, y)? Uses an exact ray/triangle test against the drawn meshes. |
 | `render.project` | read, host | World points or entity origins → pixel coordinates (top-left origin), depth and on-screen flag. |
 
 Every params struct has `deny_unknown_fields` and a JSON schema. Bad input returns a structured
 `ApiError` with a hint, such as an unknown material id with the list of ids, or an msaa value
 other than 1, 2, 4 or 8.
+
+### render.draw inside a tick
+
+Simulation code may draw: a script's `on_tick` marks a target, a game system outlines what
+it found. What is live in `DebugDraw` is presentation: it depends on how many frames ran
+(a frame expires items; `--mode=nogpu --ticks=N` runs none), and no tick may see that. So a
+call made while a tick runs (PreTick, Tick, PostTick) answers from itself alone:
+
+- **The reply has no totals**: `{lines, texts, sprites, max_lines, max_texts, max_sprites}`,
+  the same with a frame after every tick and with none.
+- **It is never refused for what is live.** Items that do not fit are dropped and counted
+  (`render.stats.debug_dropped`). A call with more texts or sprites than can ever be live
+  is refused, whatever is live. (Before: 200 ticks without a frame of a hook that drew 100
+  sprites for "one frame" filled the 16 384, the 164th call failed, and the script was
+  switched off: the state differed from that of the same ticks with frames.)
+- **`seconds: 0` means until the next tick.** What a tick drew for "one frame" is in every
+  picture of the world as that tick left it, however many frames show it (none, one, or
+  many while paused), and goes when a later tick draws or the world has moved on a tick.
+  So a hook that draws in every tick shows one set of marks, and nothing piles up while no
+  frame runs. `seconds` over 0 is real time, as between ticks.
+
+Between ticks (an agent, the control plane, a Frame system) nothing changed: totals in the
+reply, a call that would go over a limit adds nothing and fails with a hint.
+(`render_draw_inside_a_tick_does_not_see_the_frames`,
+`render_draw_inside_a_tick_drops_what_does_not_fit`, tests/sprites.rs; the game's
+`a_script_that_draws_sprites_lives_with_and_without_frames`.)
 
 ## Stages and system order
 
@@ -320,6 +362,10 @@ Extraction works as follows:
   instanced draw.
 - It takes the frame's sprites (fed ones and `render.draw`'s) that the camera's layers show,
   at most 16 384, and sorts them back to front with stable ties ([Sprites](#sprites-unlit)).
+- `gv_render::extract::drawn_pose(world, entity, alpha)` is the pose it draws an entity at
+  (between its pose a tick ago and now; its pose now at alpha 1 and for an entity that was
+  not there a tick ago). A feeder that puts a sprite on an entity uses it, so the sprite is
+  on the part in every frame, between ticks too (the game's arc glow).
 
 ## gv_gfx pipeline
 
@@ -538,12 +584,12 @@ base64 step are minor.
 
 ## Tests
 
-- **`cargo test -p gv_render`** (also `cargo wtest -p gv_render`) has 14 unit tests, 25
-  integration tests (`tests/render.rs`) and 12 sprite tests (`tests/sprites.rs`). They cover:
+- **`cargo test -p gv_render`** (also `cargo wtest -p gv_render`) has 14 unit tests, 26
+  integration tests (`tests/render.rs`) and 14 sprite tests (`tests/sprites.rs`). They cover:
   - batching by mesh and material
   - missing meshes and bad materials are reported (no panic)
   - cooked `.gvmesh` decoding
-  - interpolation with alpha, pause and restore
+  - interpolation with alpha, pause and restore; `drawn_pose` is the pose the frame draws
   - short-arc lerp and teleport snap
   - camera matrices (perspective and ortho)
   - follow
@@ -570,9 +616,11 @@ base64 step are minor.
     (defaults, lifetime, `clear`, limits); hostile input (non-finite, f32 overflow, out of
     range, zero axis, unknown fields and shapes) is refused whole with a hint that names the
     field; the documented schema and a working example; a fresh extraction consumes nothing;
-    the state hash and the snapshot are the same with and without sprites
+    the state hash and the snapshot are the same with and without sprites; `render.draw`
+    inside a tick (no totals, never refused for what is live, one frame is until the next
+    tick, the same with and without frames)
 - **`cargo test -p gv_gfx`** (macOS GPU) has 3 unit tests (PNG round trip, screenshots per
-  frame, the inline PNG limit; these also run under `cargo wtest`) and 24 GPU tests. They
+  frame, the inline PNG limit; these also run under `cargo wtest`) and 25 GPU tests. They
   cover:
   - the golden images `showcase`, `primitives` (every preset plus the fallback),
     `debug_overlay`, `ui` and `sprites` (the sprite test card,
@@ -603,7 +651,9 @@ base64 step are minor.
     reaches far enough that multisampling does not dim it); blending and order (the nearer
     alpha sprite covers whatever the submission order, ties by order, additive sprites add up
     and commute, one order for both blends); the depth test against a lit box, no depth
-    written (a debug line behind a sprite still shows); sprites thinner than a pixel neither
+    written (a debug line behind a sprite still shows); a sprite is hidden by what is in
+    front of the plane of its centre and by nothing else, at three camera angles and in
+    both projections; sprites thinner than a pixel neither
     vanish nor light a pixel fully; a sprite without area draws nothing; huge sprites,
     sprites at and behind the eye; a billboard
     stays round from the side; a frame without sprites makes the same draw calls and the same
@@ -628,8 +678,9 @@ base64 step are minor.
 
 ## Known limits
 
-- **WebGL2 is compile-checked only.** The WebGL2 path, including GL readback, has not yet been
-  run in a browser (`cargo xtask web --smoke` will cover it). Golden images are macOS-only.
+- **Golden images are Metal-only.** The WebGL2 path, GL readback included, runs in headless
+  Chrome (`cargo xtask web --smoke`, gv-mcp `engine_launch {mode: "web"}`), but no test
+  compares its pictures with a golden: those are rendered on macOS (Metal) alone.
 - **Lighting and shadows:**
   - One shadow cascade, fitted per render target. Very large scenes trade shadow resolution
     for coverage.
@@ -639,11 +690,13 @@ base64 step are minor.
   - Brushed metals use isotropic GGX with a streak pattern, not true anisotropy.
   - Glass is premultiplied alpha with Fresnel; it has no refraction or tinted transmission.
 - **Sprites:**
-  - They are not soft particles. A sprite that faces the camera lies in the plane of the
-    picture, so a camera that looks at the depth layers at an angle sees a large sprite cut by
-    the surface it sits in front of (when its radius × the sine of the tilt exceeds its
-    distance from the surface). A camera that looks straight at the layers, as the game's
-    does, does not cut them.
+  - They are not soft particles: where a sprite's plane passes through a part, the part
+    cuts it with a hard edge. A sprite in front of a face is whole at any camera up to 37
+    degrees off straight on ([Sprites](#sprites-unlit), "A sprite belongs to the plane of
+    its centre"); a camera that sees the layers more nearly edge on than 60 degrees tests
+    the quad's own depth again, and a surface the quad dips into cuts it.
+  - Surfaces that are not parallel to the layers (a ramp seen from the side, the bench's
+    top) meet a sprite's plane along a line, and the sprite ends there.
   - They are drawn after all translucent parts, so a sprite behind a pane of glass is drawn
     over the pane. They are sorted by their centres only: large overlapping alpha sprites at
     different depths swap when their centres do.

@@ -1094,3 +1094,16 @@ fn held_render_is_deterministic_and_matches_golden() {
     assert!(peak > 0.3 && peak < 1.0, "{peak}");
     assert_eq!(a, GOLDEN_HELD_RENDER_HASH, "held loops render other samples than the golden ones (native vs wasm drift?)");
 }
+
+/// docs/systems/audio.md, "Known limits": gv_audio has no component that holds a loop and no
+/// method for scripts, and the limit names what does: the game's `effect.Stream` holds its
+/// effect's loop at its entity's place, and a script switches it with `entity.patch`. (A
+/// reader of the limit is not sent only to `audio.play {loop: true}`, which follows no place.)
+#[test]
+fn the_known_limit_on_loops_names_the_component_that_holds_one() {
+    const AUDIO_MD: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/systems/audio.md"));
+    let limits = AUDIO_MD.split("## Known limits").nth(1).expect("audio.md has a section of known limits");
+    let at = limits.find("no component that holds one").expect("the limit on held loops");
+    let item: String = limits[at..].lines().take_while(|l| !l.starts_with("- ")).collect::<Vec<_>>().join(" ");
+    assert!(item.contains("effect.Stream") && item.contains("entity.patch"), "audio.md, known limits: \"{}\"", item.trim());
+}

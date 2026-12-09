@@ -136,6 +136,12 @@ fn interpolates_between_ticks_with_alpha() {
     let inst = f.instances.iter().find(|i| i.entity == e).unwrap();
     let x = inst.model.w_axis.x;
     assert!((x - 0.5).abs() < 1e-3, "interpolated x {x}");
+    // `drawn_pose` is that pose, for feeders that put sprites on an entity
+    let pose = extract::drawn_pose(&app.world, e, a).unwrap();
+    assert_eq!((pose.pos[0], pose.rot), (x, lerp_transform(&Transform2D::default(), &Transform2D { pos: [1.0, 0.0], rot: 0.5 }, a).rot));
+    assert_eq!(extract::drawn_pose(&app.world, e, 1.0).unwrap().pos, [1.0, 0.0], "the pose now at alpha 1");
+    let nobody = app.world.spawn_named("no pose");
+    assert!(extract::drawn_pose(&app.world, nobody, a).is_none());
     // paused: draw exactly the current state
     app.control.paused = true;
     app.update(0.0);
@@ -149,6 +155,7 @@ fn interpolates_between_ticks_with_alpha() {
     app.control.accumulator = dt * 0.25;
     app.update(0.0);
     assert!((frame(&app).instances[0].model.w_axis.x - 1.0).abs() < 1e-6);
+    assert_eq!(extract::drawn_pose(&app.world, e, 0.25).unwrap().pos, [1.0, 0.0], "and neither does drawn_pose");
 }
 
 #[test]
@@ -721,4 +728,22 @@ fn screenshot_queue_is_bounded() {
     let r = shot(&mut app, 1000, 64, 64).unwrap();
     assert!(r["error"]["message"].as_str().unwrap().contains("context"), "{r}");
     assert!(r["error"]["data"]["hint"].as_str().unwrap().contains("reload"), "{r}");
+}
+
+/// docs/systems/render.md, "Known limits", says one thing about the browser: the sprites were
+/// "Checked in a browser" (the web build in headless Chrome drew them and the pictures were
+/// read back), and no item still says that WebGL2 "is compile-checked only".
+#[test]
+fn the_known_limits_of_render_md_do_not_contradict_what_was_run_in_a_browser() {
+    const RENDER_MD: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/systems/render.md"));
+    let limits = RENDER_MD.split("## Known limits").nth(1).expect("render.md has a section of known limits");
+    let never_run = limits.lines().find(|l| l.contains("WebGL2 is compile-checked only"));
+    let was_run = limits.lines().find(|l| l.contains("Checked in a browser"));
+    assert!(was_run.is_some(), "render.md no longer says the sprites were checked in a browser");
+    assert!(
+        never_run.is_none(),
+        "render.md says both:\n  {}\n  {}",
+        never_run.unwrap_or_default().trim(),
+        was_run.unwrap_or_default().trim()
+    );
 }

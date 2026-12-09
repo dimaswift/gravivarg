@@ -41,6 +41,7 @@ pub mod events;
 mod layout;
 pub mod log;
 pub mod perf;
+pub mod pointer;
 pub mod registry;
 pub mod snapshot;
 pub mod store;

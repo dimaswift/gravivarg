@@ -240,7 +240,7 @@ fn define_weld(app: &mut App, start: bool) {
 /// The shipped loops as docs/systems/effect.md has them ("Levels", the loops): the effect,
 /// the volume of its loop, and at the listener, alone, at strength 1: the peak and the rms of
 /// a second.
-const DOC_LOOPS: [(&str, f32, f32, f64); 2] = [("motor_hum", 0.3, 0.098, 0.047), ("arc", 0.5, 0.207, 0.049)];
+const DOC_LOOPS: [(&str, f32, f32, f64); 2] = [("motor_hum", 0.096, 0.0313, 0.0151), ("arc", 0.16, 0.0662, 0.0156)];
 
 /// A stream that is switched on is heard from the frame that sees it on, at its level once
 /// the fade-in of its loop is over, on a rising line until then; switched off it falls over
@@ -658,8 +658,8 @@ fn twenty_streams_keep_the_cap_and_the_mix_stays_under_the_knee() {
     let state = |name: &str| rows.iter().filter(|r| r["loop"]["state"] == name).count();
     assert_eq!((u(&all["total"]), u(&all["on"]), u(&all["held"]), u(&all["max_held"])), (20, 20, 16, 16), "{all}");
     assert_eq!((state("held"), state("capped")), (16, 4), "{rows:?}");
-    // The quietest are the ones without a voice: four of the five hums (0.3 × their strength
-    // against the arcs' 0.5).
+    // The quietest are the ones without a voice: four of the five hums (0.096 × their strength
+    // against the arcs' 0.16).
     let capped: Vec<Entity> = rows.iter().filter(|r| r["loop"]["state"] == "capped").map(|r| ent(&r["entity"])).collect();
     assert_eq!(capped, [made[7], made[11], made[15], made[19]], "{rows:?}");
     let au = status(&mut e.app);
@@ -667,7 +667,7 @@ fn twenty_streams_keep_the_cap_and_the_mix_stays_under_the_knee() {
     // The budget: what the sixteen ask for together, and what they are held at.
     let asked = f(&all["asked"]);
     let held: f32 = rows.iter().filter(|r| r["loop"]["state"] == "held").map(|r| f(&r["loop"]["volume"]) * f(&r["loop"]["gain"])).sum();
-    assert!(asked > 5.0 && (f(&all["budget"]) - 0.75).abs() < 1e-6 && (held - 0.75).abs() < 1e-3, "asked {asked}, held {held}: {all}");
+    assert!(asked > 2.2 && (f(&all["budget"]) - 0.75).abs() < 1e-6 && (held - 0.75).abs() < 1e-3, "asked {asked}, held {held}: {all}");
     assert_eq!(f(&all["budget"]), gravivarg::effect::stream::LOOP_BUDGET);
     assert!(peak_alone < 0.45, "twenty streams alone: {peak_alone}");
     // With hits: marbles, weights and a gear dropped on the bench under them, then a marble
@@ -712,8 +712,8 @@ fn twenty_streams_keep_the_cap_and_the_mix_stays_under_the_knee() {
 
 /// The heaps of tests/effect_sound.rs (thirty parts at once; thirty weights one after the
 /// other, the loudest of them) under twenty streams that run: the mix stays under the knee
-/// of the limiter (0.75) and no sample is over full scale. Measured: 0.563 and 0.710 (the
-/// heaps alone: 0.492 and 0.656), so the second has 0.04 to spare: twenty loops at their
+/// of the limiter (0.75) and no sample is over full scale. Measured: 0.549 and 0.729 (the
+/// heaps alone: 0.492 and 0.656), so the second has 0.02 to spare: twenty loops at their
 /// budget and the loudest heap is where the limiter begins.
 #[test]
 fn heaps_under_twenty_streams_stay_under_the_knee() {
@@ -753,32 +753,55 @@ fn heaps_under_twenty_streams_stay_under_the_knee() {
     }
 }
 
-/// Two loops fit into the budget as they are: nothing is held quieter until what is held
-/// adds up to more than 0.75.
+/// Four arcs fit into the budget as they are (4 x 0.16 = 0.64): nothing is held quieter
+/// until what is held adds up to more than 0.75.
 #[test]
 fn the_level_budget_leaves_a_few_loops_alone() {
     let mut e = workshop();
+    let volume = f(&call(&mut e.app, "effect.info", json!({"name": "arc"}))["loop"]["volume"]);
+    assert_eq!(volume, 0.16);
     let arc = streamer(&mut e.app, "arc", [0.0, 0.1], json!({"effect": "arc", "on": true}));
     run(&mut e, 30);
     let one = rms_of(&run(&mut e, 60));
     let all = call(&mut e.app, "effect.streams", json!({}));
-    assert_eq!((f(&all["asked"]), f(&all["budget"]), f(&stream_of(&mut e.app, arc)["loop"]["volume"])), (0.5, 0.75, 0.5), "{all}");
-    // A second one at half strength: 0.75 together, as asked.
+    assert_eq!((f(&all["asked"]), f(&all["budget"]), f(&stream_of(&mut e.app, arc)["loop"]["volume"])), (volume, 0.75, volume), "{all}");
+    // A second one at half strength: 0.24 together, as asked.
     let second = streamer(&mut e.app, "arc2", [0.05, 0.1], json!({"effect": "arc", "on": true, "strength": 0.5, "pitch": 1.3}));
     run(&mut e, 30);
-    assert_eq!((f(&stream_of(&mut e.app, arc)["loop"]["volume"]), f(&stream_of(&mut e.app, second)["loop"]["volume"])), (0.5, 0.25));
-    // At full strength they ask for 1: both are held at three quarters of what they ask.
-    switch(&mut e.app, second, "/strength", json!(1.0));
-    run(&mut e, 30);
-    let both = rms_of(&run(&mut e, 60));
-    let all = call(&mut e.app, "effect.streams", json!({}));
     assert_eq!(
-        (f(&all["asked"]), f(&stream_of(&mut e.app, arc)["loop"]["volume"]), f(&stream_of(&mut e.app, second)["loop"]["volume"])),
-        (1.0, 0.375, 0.375),
-        "{all}"
+        (f(&stream_of(&mut e.app, arc)["loop"]["volume"]), f(&stream_of(&mut e.app, second)["loop"]["volume"])),
+        (volume, 0.5 * volume)
     );
-    eprintln!("BUDGET one arc {one:.4} rms; two that ask for 1.0 together, held at 0.75: {both:.4}");
-    assert!(both > 0.8 * one && both < 1.5 * one, "{both} against {one}");
+    // Four at full strength ask for 0.64: as asked.
+    switch(&mut e.app, second, "/strength", json!(1.0));
+    let more: Vec<Entity> = (0..3)
+        .map(|i| {
+            let on = i < 2;
+            streamer(&mut e.app, "arc3", [0.0, 0.1], json!({"effect": "arc", "on": on, "pitch": 0.8 + 0.1 * i as f32}))
+        })
+        .collect();
+    run(&mut e, 30);
+    let all = call(&mut e.app, "effect.streams", json!({}));
+    assert!((f(&all["asked"]) - 4.0 * volume).abs() < 1e-6, "{all}");
+    for stream in [arc, second, more[0], more[1]] {
+        assert_eq!(f(&stream_of(&mut e.app, stream)["loop"]["volume"]), volume);
+    }
+    // A fifth: they ask for 0.8 and every one is held at 0.75 / 0.8 of what it asks.
+    switch(&mut e.app, more[2], "/on", json!(true));
+    run(&mut e, 30);
+    let five = rms_of(&run(&mut e, 60));
+    let all = call(&mut e.app, "effect.streams", json!({}));
+    assert!((f(&all["asked"]) - 5.0 * volume).abs() < 1e-6, "{all}");
+    for stream in [arc, second, more[0], more[1], more[2]] {
+        let held = f(&stream_of(&mut e.app, stream)["loop"]["volume"]);
+        assert!((held - 0.75 / 5.0).abs() < 1e-6, "{held}: {all}");
+    }
+    // Five that are not in step (their pitches differ) at 0.15 each: between what five
+    // strangers add up to (sqrt 5 of one) and what five in step would (5 of one), each at
+    // 0.15 / 0.16 of the one that was alone.
+    eprintln!("BUDGET one arc {one:.4} rms; five that ask for 0.8 together, held at 0.75: {five:.4}");
+    let each = one * 0.15 / 0.16;
+    assert!(five > 0.8 * 5f64.sqrt() * each && five < 5.0 * each, "{five} against {one}");
 }
 
 // ------------------------------------------------------------------------------------ golden
@@ -786,7 +809,7 @@ fn the_level_budget_leaves_a_few_loops_alone() {
 /// What a fixed second and a half of streams sounds like: an arc switched on and off, a hum
 /// whose drive rises. The hash of everything the mixer played, the frames with sound in
 /// them, the peak. The same natively and in wasm.
-const GOLDEN_LOOPS: (&str, usize, &str) = ("2a197c346dcb2520", 90, "0.2273");
+const GOLDEN_LOOPS: (&str, usize, &str) = ("edc180b02304f388", 90, "0.0727");
 
 #[test]
 fn golden_render_of_running_streams() {

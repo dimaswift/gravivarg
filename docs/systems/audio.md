@@ -501,8 +501,8 @@ The live device natively is CoreAudio at 48 kHz with 2048-frame buffers.
 ## Tests
 
 ```
-cargo test  -p gv_audio    # 39 unit + 50 integration (audio.rs 27, held.rs 15, impact_kinds.rs 3, loop_kinds.rs 5)
-cargo wtest -p gv_audio    # 38 unit + 50 integration under node (cross_thread_order_preserved needs threads); same golden hashes
+cargo test  -p gv_audio    # 39 unit + 54 integration (audio.rs 27, held.rs 16, impact_kinds.rs 3, loop_kinds.rs 5, loop_seams.rs 3)
+cargo wtest -p gv_audio    # 38 unit + 54 integration under node (cross_thread_order_preserved needs threads); same golden hashes
 ```
 
 - **Unit tests:**
@@ -563,6 +563,12 @@ cargo wtest -p gv_audio    # 38 unit + 50 integration under node (cross_thread_o
   is irregular and as dense as asked; the numbers of the table above; both play through the
   API, loop without being told to, come round without a step or a move of the level, and
   refuse parameters out of range.
+- **Loop seams (`tests/loop_seams.rs`):** every arc and hum between the ends of each
+  parameter and at odd values is finite, within full scale, centred, and comes round
+  without a step, a kink or a jump of its level that it does not also have inside; the
+  same through the mixer at pitches that put the read position between samples; the loops
+  of the effects table and the motor's are told apart also where a parameter brings two of
+  them close.
 - **Held loops (`tests/held.rs`, through `audio.render_offline`):**
   - the life of a key: it rises within the fade-in, stays, falls to nothing within the
     fade-out, and no step at its start or its end is larger than those inside the sound;
@@ -593,7 +599,10 @@ cargo wtest -p gv_audio    # 38 unit + 50 integration under node (cross_thread_o
   thread when first used, so long music tracks cause a hitch on first play. Use `audio.load`
   ahead of time, and prefer QOA for music.
 - An `audio.Emitter` voice never loops, and a held loop (`gv_audio::hold`) is held from Rust,
-  frame by frame: there is no component that holds one and nothing for scripts. A script has
+  frame by frame: gv_audio has no component that holds one and no method for scripts. The
+  game has both: its `effect.Stream` component holds the loop of its effect at its entity's
+  place and follows it, and a script switches it with `entity.patch` (or `gv.patch`) on
+  `/on` ([effect.md](effect.md), "Streams"). Without the game's plugin a script has
   `audio.play {loop: true}` + `audio.set_voice`, which does not follow a place.
 - A positioned play (`audio.play {pos}`, `play_at`) is heard once, where it starts: its gain
   and pan do not follow a source or a listener that moves afterwards, and a play that was out

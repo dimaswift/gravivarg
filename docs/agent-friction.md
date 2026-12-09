@@ -442,10 +442,10 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     timed the default showcase five times without a word; only "sprites 0" and "24 draws" in
     the output gave it away. An unknown argument or an option without its value is now an
     error (exit code 2) that lists the options.
-94. **render.md's first known limit is out of date** (docs): "WebGL2 is compile-checked only
-    ... has not yet been run in a browser", while `cargo xtask web --smoke` and
-    `engine_launch {mode: "web"}` run it in Chrome every day. Left as it was (outside this
-    change); the sprite limits in the same list say what was checked in a browser.
+94. ~~**render.md's first known limit is out of date**~~ (docs) — fixed: it said "WebGL2 is
+    compile-checked only ... has not yet been run in a browser", while `cargo xtask web
+    --smoke` and `engine_launch {mode: "web"}` run it in Chrome every day. The limit now says
+    what is true: the goldens are Metal-only.
 95. ~~**A voice that was fading out jumped back to full level when it was stopped again**~~
     (gv_audio mixer) — fixed: `Cmd::Stop` with a shorter fade than the one in progress
     restarted the fade from level 1 (`audio.stop {voice, fade: 1}` and then
@@ -485,12 +485,12 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     (`effect.streams`: `drive.fault: "the entity has no physics.Velocity"`, one warning),
     which is how it was found. Proposal: the motor of stage 6 writes its speed into a
     component of its own (`power.Motor.speed`), which is what a hum should follow anyway.
-101. **A paused engine takes 64 `effect.emit` calls between two frames** (effect, stage 2's
-    rule): a test that emitted 600 bursts in a row found 64 particle records and nothing
-    that said why, because `effect.emit` answers `{emitted: true}` whatever happens (a
-    script must not branch on runtime data); only `effect.stats.total.dropped` shows it.
-    What works: a frame after every 64 emits. Proposal: say it in the description of
-    `effect.emit` in `rpc.discover` ("at most 64 wait for a frame").
+101. ~~**A paused engine takes 64 `effect.emit` calls between two frames**~~ (effect, stage
+    2's rule) — said where it is met: a test that emitted 600 bursts in a row found 64
+    particle records and nothing that said why, because `effect.emit` answers `{emitted:
+    true}` whatever happens (a script must not branch on runtime data); only
+    `effect.stats.total.dropped` shows it. What works: a frame after every 64 emits. The
+    summary of `effect.emit` in `rpc.discover` now says that at most 64 wait for a frame.
 102. **Additive sprites over a light background burn out or vanish** (gv_gfx, listed under
     render.md's limits): light is added to finished, tone-mapped colour, so the glint of a
     shattering marble was a flat white disc of 3 cm on the workshop's backboard and its
@@ -524,3 +524,28 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     measured, because that is another build profile and the disk was short. Proposal as in
     86: `opt-level = 1` for the game crate in the dev and test profiles, so the numbers of
     tests/perf.rs are near what a player gets.
+108. ~~**`render.draw` from a script's hook saw the frames**~~ (gv_render) — fixed: its
+    reply had the totals of what was live, and a call over the live limit was refused, so
+    a hook that drew 100 sprites in every tick for "one frame" ran with frames and was
+    switched off at tick 163 without them (items expired only when a frame was extracted).
+    Inside a tick the call now answers from itself alone, drops what does not fit
+    (`render.stats.debug_dropped`), and "one frame" is until the next tick (render.md,
+    "render.draw inside a tick").
+109. ~~**Reading one number of a component wrote the whole component out**~~ (gv_core) —
+    fixed: `World::get_json(e, name)` followed by a JSON pointer cost what the component
+    weighs (a megabyte of a script's `vars` next to the level of its hum: 32 megabytes of
+    JSON a frame for 32 driven loops). `World::get_json_at(entity, name, pointer)` writes
+    out only what the pointer passes through.
+110. **A measured number in a document that no test holds goes out of date** (docs):
+    effect.md gave 0.469, 0.563 and 0.710 for the peaks under twenty streams, the tests
+    assert only "under 0.75", and the code measures 0.571, 0.549 and 0.729. Nobody can say
+    when they parted: the old numbers cannot be measured again without building an old
+    commit. What works: a pinned row the test compares with (`DOC_LOOPS` in
+    tests/effect_loops.rs, the `GOLDEN_*` tuples). Proposal: `cargo xtask measure` that
+    runs the ignored measuring tests and writes what they print into a file under version
+    control, so a change that moves a number shows in its diff.
+111. **A sprite on a part was cut in half and only a tilted camera showed it** (gv_gfx):
+    the sprite tests and the first golden of the effects look straight at the layers, the
+    game's camera looks 5 degrees down. Fixed in the shader (render.md, "A sprite belongs
+    to the plane of its centre"); the effects have a second golden at the workshop's camera
+    now. Proposal: the look tools default to the camera of the start scene.
