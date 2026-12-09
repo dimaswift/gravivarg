@@ -455,6 +455,10 @@ const GOLDEN_SYNTH_HASHES: [(&str, &str, &str); 10] = [
     ("snap", "5f23ddd6cf1c5c27", "e0f6519246498420"),
 ];
 
+/// The same for the kinds that came after those ten: the loops of things that stay on.
+const GOLDEN_LOOP_SYNTH_HASHES: [(&str, &str, &str); 2] =
+    [("arc", "8709ff121ad332c0", "01dbe697673ee1f2"), ("hum", "aed451eb346652f6", "bffe86c00de38ae6")];
+
 #[test]
 fn synth_kinds_match_golden() {
     let kinds = serde_json::to_value(gv_audio::synth::describe()).unwrap();
@@ -474,7 +478,8 @@ fn synth_kinds_match_golden() {
         eprintln!("    (\"{k}\", \"{d}\", \"{s}\"),");
     }
     let got: Vec<(&str, &str, &str)> = got.iter().map(|(k, d, s)| (k.as_str(), d.as_str(), s.as_str())).collect();
-    assert_eq!(got, GOLDEN_SYNTH_HASHES, "a synth kind renders other samples than the golden ones (native vs wasm drift?)");
+    let golden: Vec<(&str, &str, &str)> = GOLDEN_SYNTH_HASHES.iter().chain(&GOLDEN_LOOP_SYNTH_HASHES).copied().collect();
+    assert_eq!(got, golden, "a synth kind renders other samples than the golden ones (native vs wasm drift?)");
 }
 
 /// Power spectrum of `x` (bins 0..=n/2 of a radix-2 FFT of the zero-padded signal) and the
@@ -639,7 +644,7 @@ fn new_synth_kinds_play_through_the_api() {
     let mut app = app();
     let synths = call(&mut app, "audio.synths", json!({}));
     let synths = synths.as_array().unwrap();
-    assert_eq!(synths.len(), 10);
+    assert_eq!(synths.len(), 12);
     for kind in ["thud", "clink", "shatter", "snap"] {
         let k = synths.iter().find(|k| k["kind"] == kind).unwrap_or_else(|| panic!("audio.synths has no {kind}"));
         assert!(k["doc"].as_str().unwrap().len() > 20, "{k}");

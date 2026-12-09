@@ -27,6 +27,7 @@ fn bench_voices(n: usize, sources: &[Arc<gv_audio::SoundData>]) -> (f64, f64) {
             pitch: 0.75 + (i % 7) as f32 * 0.1,
             looping: true,
             bus,
+            ..VoiceParams::default()
         };
         let sound = sources[i % sources.len()].clone();
         if ctl.cmds.push(Cmd::Play { id: i as u32 + 1, sound, params }).is_err() {
@@ -46,6 +47,29 @@ fn bench_voices(n: usize, sources: &[Arc<gv_audio::SoundData>]) -> (f64, f64) {
     (per_block_us, per_block_us / budget_us * 100.0)
 }
 
+/// `keys` loops held around a listener that walks, for 600 frames: the time one frame takes
+/// (every `hold` and the reconciliation in `AudioRuntime::frame`), and the voices at the end.
+fn bench_held(keys: u64) -> (f64, usize) {
+    use gv_audio::{AudioRuntime, Ears, Hold, Listener};
+    let mut rt = AudioRuntime::new();
+    let frame = |rt: &mut AudioRuntime, f: usize| {
+        let ears = Ears { listener: Listener::default(), at: [f as f32 * 0.02, 0.0] };
+        for k in 0..keys {
+            let pos = [(k % 97) as f32 * 0.7 - 34.0, (k % 13) as f32 - 6.0];
+            rt.hold(k, Hold { volume: 0.05 + 0.0001 * (k % 1000) as f32, ..Hold::at("synth:hum", pos) });
+        }
+        rt.frame(None, Some(&ears));
+    };
+    for f in 0..60 {
+        frame(&mut rt, f);
+    }
+    let t0 = Instant::now();
+    for f in 60..660 {
+        frame(&mut rt, f);
+    }
+    (t0.elapsed().as_secs_f64() * 1e6 / 600.0, rt.voices().count())
+}
+
 fn main() {
     let sources: Vec<Arc<gv_audio::SoundData>> = ["motor?rpm=1800", "tone?freq=440&dur=1", "noise?dur=1&color=0.5"]
         .iter()
@@ -60,9 +84,21 @@ fn main() {
     }
 
     println!("synth (render once, cached by canonical key):");
-    for s in
-        ["click", "clank", "ratchet", "motor", "tone", "noise", "thud", "clink", "shatter", "snap", "shatter?pieces=64&dur=2&decay=0.2"]
-    {
+    for s in [
+        "click",
+        "clank",
+        "ratchet",
+        "motor",
+        "tone",
+        "noise",
+        "thud",
+        "clink",
+        "shatter",
+        "snap",
+        "shatter?pieces=64&dur=2&decay=0.2",
+        "arc",
+        "hum",
+    ] {
         let spec = SynthSpec::parse(s).unwrap();
         // the first render is what the first play of a sound costs (cold caches); the best of
         // 20 more is what the synthesis itself costs
@@ -76,6 +112,12 @@ fn main() {
             best = best.min(t0.elapsed().as_secs_f64() * 1e3);
         }
         println!("  {:<44} {:>6.3} s audio in {first:>7.3} ms (best of 20: {best:.3} ms)", spec.canonical(), d.duration_s());
+    }
+
+    println!("held loops (hold every key, then one frame of the runtime; no sound is rendered):");
+    for keys in [16u64, 100, 1000, 4096] {
+        let (us, voices) = bench_held(keys);
+        println!("  {keys:>4} keys held: {us:>7.1} us/frame, {:.0} ns/key ({voices} voices)", us * 1e3 / keys as f64);
     }
 
     println!("decode:");

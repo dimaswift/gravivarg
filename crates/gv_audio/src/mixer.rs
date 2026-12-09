@@ -6,8 +6,9 @@
 //! `Arc<SoundData>` inside commands and go back to the main thread inside [`Event`]s, so the
 //! audio thread never frees sample memory.
 //!
-//! Signal path per voice: linear-interpolated resampling (step = pitch × src_rate / out_rate)
-//! → per-sample smoothed balance gains → bus buffer. Buses: `master` (direct voices) + `sfx`,
+//! Signal path per voice: linear-interpolated resampling (step = pitch × src_rate / out_rate;
+//! a voice with a `glide` moves its pitch there per sample) → per-sample smoothed balance gains
+//! (× a linear fade-in, × a linear fade-out once stopped) → bus buffer. Buses: `master` (direct voices) + `sfx`,
 //! `music`, `ui`, each with a smoothed gain; the sum × master gain goes through
 //! [`dmath::soft_limit`] (identity below 0.75). Everything uses IEEE `+ - * /` only, so an
 //! offline render is bit-identical natively and in wasm.
@@ -71,11 +72,17 @@ pub struct VoiceParams {
     pub pitch: f32,
     pub looping: bool,
     pub bus: Bus,
+    /// Frames over which the voice rises from silence when it starts (linear; 0 = it starts at
+    /// its volume, as a one-shot does).
+    pub fade_in: u32,
+    /// Time constant in seconds with which the pitch follows a [`Cmd::Set`], per sample
+    /// (0 = the new pitch applies from the next block on, as a step). Held loops glide.
+    pub glide: f32,
 }
 
 impl Default for VoiceParams {
     fn default() -> Self {
-        VoiceParams { volume: 1.0, pan: 0.0, pitch: 1.0, looping: false, bus: Bus::Sfx }
+        VoiceParams { volume: 1.0, pan: 0.0, pitch: 1.0, looping: false, bus: Bus::Sfx, fade_in: 0, glide: 0.0 }
     }
 }
 
@@ -170,13 +177,29 @@ struct Voice {
     /// Linear fade-out: frames left / total (total 0 = not fading).
     fade_left: u32,
     fade_total: u32,
+    /// Linear fade-in: frames of `params.fade_in` still to rise through (0 = risen).
+    rise_left: u32,
+    /// The pitch it plays at now (a voice with a glide moves it towards `params.pitch`).
+    pitch_now: f32,
     /// Start order (for stealing the oldest).
     seq: u64,
 }
 
 impl Voice {
     fn empty() -> Voice {
-        Voice { id: 0, sound: None, pos: 0.0, params: VoiceParams::default(), gl: 0.0, gr: 0.0, fade_left: 0, fade_total: 0, seq: 0 }
+        Voice {
+            id: 0,
+            sound: None,
+            pos: 0.0,
+            params: VoiceParams::default(),
+            gl: 0.0,
+            gr: 0.0,
+            fade_left: 0,
+            fade_total: 0,
+            rise_left: 0,
+            pitch_now: 1.0,
+            seq: 0,
+        }
     }
     fn targets(&self) -> (f32, f32) {
         let p = &self.params;
@@ -188,6 +211,7 @@ fn sanitize(mut p: VoiceParams) -> VoiceParams {
     p.volume = if p.volume.is_finite() { p.volume.clamp(0.0, 4.0) } else { 1.0 };
     p.pan = if p.pan.is_finite() { p.pan.clamp(-1.0, 1.0) } else { 0.0 };
     p.pitch = if p.pitch.is_finite() { p.pitch.clamp(0.01, 16.0) } else { 1.0 };
+    p.glide = if p.glide.is_finite() { p.glide.clamp(0.0, 1.0) } else { 0.0 };
     p
 }
 
@@ -292,9 +316,14 @@ impl Mixer {
             self.end_voice(slot, EndReason::Stopped);
         } else {
             let v = &mut self.voices[slot];
-            if v.fade_total == 0 || v.fade_left > fade_frames {
+            if v.fade_total == 0 {
                 v.fade_total = fade_frames;
                 v.fade_left = fade_frames;
+            } else if fade_frames < v.fade_total {
+                // already fading, and this fade is the steeper one: it goes on from the level
+                // the voice has now (never from full level again), and so ends sooner
+                v.fade_left = (v.fade_left as u64 * fade_frames as u64 / v.fade_total as u64) as u32;
+                v.fade_total = fade_frames;
             }
         }
     }
@@ -360,7 +389,19 @@ impl Mixer {
         };
         self.seq += 1;
         let v = &mut self.voices[slot];
-        *v = Voice { id, sound: Some(sound), pos: 0.0, params, gl: 0.0, gr: 0.0, fade_left: 0, fade_total: 0, seq: self.seq };
+        *v = Voice {
+            id,
+            sound: Some(sound),
+            pos: 0.0,
+            params,
+            gl: 0.0,
+            gr: 0.0,
+            fade_left: 0,
+            fade_total: 0,
+            rise_left: params.fade_in,
+            pitch_now: params.pitch,
+            seq: self.seq,
+        };
         let (l, r) = v.targets();
         v.gl = l;
         v.gr = r;
@@ -460,13 +501,25 @@ fn mix_voice(v: &mut Voice, buf: &mut [f32], n: usize, k: f32, out_rate: f64) ->
     }
     let src = &sound.samples[..];
     let stereo = sound.channels == 2;
-    let step = v.params.pitch as f64 * sound.rate as f64 / out_rate;
+    // A voice without a glide steps to its pitch here, once a block (what it always did); one
+    // with a glide moves towards it sample by sample.
+    let glide = v.params.glide > 0.0;
+    let glide_k = if glide { dmath::smoothing_coeff(v.params.glide, out_rate as f32) } else { 1.0 };
+    if !glide {
+        v.pitch_now = v.params.pitch;
+    }
+    let mut step = v.params.pitch as f64 * sound.rate as f64 / out_rate;
     let (tl, tr) = v.targets();
     let looping = v.params.looping;
     let total = frames as f64;
+    let rise_total = v.params.fade_in;
     for i in 0..n {
         v.gl += (tl - v.gl) * k;
         v.gr += (tr - v.gr) * k;
+        if glide {
+            v.pitch_now += (v.params.pitch - v.pitch_now) * glide_k;
+            step = v.pitch_now as f64 * sound.rate as f64 / out_rate;
+        }
         let mut fade = 1.0;
         if v.fade_total > 0 {
             if v.fade_left == 0 {
@@ -474,6 +527,11 @@ fn mix_voice(v: &mut Voice, buf: &mut [f32], n: usize, k: f32, out_rate: f64) ->
             }
             fade = v.fade_left as f32 / v.fade_total as f32;
             v.fade_left -= 1;
+        }
+        if v.rise_left > 0 {
+            // silent at the first frame, at its level `fade_in` frames later
+            fade *= 1.0 - v.rise_left as f32 / rise_total as f32;
+            v.rise_left -= 1;
         }
         let ip = v.pos as usize;
         let frac = (v.pos - ip as f64) as f32;
@@ -672,5 +730,124 @@ mod tests {
         m.render(&mut out, 2);
         let n = out.len();
         assert!(out[n - 2] < 0.01 && (out[n - 1] - 0.5).abs() < 1e-3, "{} {}", out[n - 2], out[n - 1]);
+    }
+
+    /// A voice with `fade_in` is silent at its first frame and at its level that many frames
+    /// later, on a straight line; stopped while it rises, it falls from where it is.
+    #[test]
+    fn fade_in_rises_from_silence() {
+        let (mut c, mut m) = channel(48_000);
+        let params = VoiceParams { looping: true, fade_in: 100, ..Default::default() };
+        c.cmds.push(Cmd::Play { id: 1, sound: tone(48_000, 10, 0.5), params }).ok().unwrap();
+        let mut out = vec![0.0; 2 * 300];
+        m.render(&mut out, 2);
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        assert_eq!(left[0], 0.0);
+        for (i, v) in left[..100].iter().enumerate() {
+            assert!((v - 0.5 * i as f32 / 100.0).abs() < 1.0e-6, "frame {i}: {v}");
+        }
+        assert!(left[100..].iter().all(|&v| v == 0.5), "at its level after the rise");
+        // one that is stopped half way up falls from there: no frame is louder than the last of the rise
+        let params = VoiceParams { looping: true, fade_in: 100, ..Default::default() };
+        c.cmds.push(Cmd::Stop { id: 1, fade_frames: 0 }).ok().unwrap();
+        c.cmds.push(Cmd::Play { id: 2, sound: tone(48_000, 10, 0.5), params }).ok().unwrap();
+        let mut out = vec![0.0; 2 * 50];
+        m.render(&mut out, 2);
+        c.cmds.push(Cmd::Stop { id: 2, fade_frames: 40 }).ok().unwrap();
+        let mut rest = vec![0.0; 2 * 60];
+        m.render(&mut rest, 2);
+        let (top, after): (f32, Vec<f32>) = (out[2 * 49], rest.iter().step_by(2).copied().collect());
+        assert!((top - 0.245).abs() < 1.0e-6, "{top}");
+        assert!(
+            after[0] <= top + 0.5 / 100.0 && after.windows(2).take(20).all(|w| (w[1] - w[0]).abs() <= 0.5 / 40.0 + 1.0e-6),
+            "{after:?}"
+        );
+        assert!(after[40..].iter().all(|&v| v == 0.0), "{after:?}");
+        assert_eq!(drain(&mut c), vec![(1, EndReason::Stopped), (2, EndReason::Stopped)]);
+    }
+
+    /// The frequency a pure tone has between its first and its last upward zero crossing.
+    fn measured_hz(x: &[f32], rate: f32) -> f32 {
+        let ups: Vec<usize> = (1..x.len()).filter(|&i| x[i - 1] < 0.0 && x[i] >= 0.0).collect();
+        (ups.len() - 1) as f32 * rate / (ups[ups.len() - 1] - ups[0]) as f32
+    }
+
+    /// A voice with `glide` moves to a new pitch sample by sample; one without steps to it at
+    /// the next block, as every voice always did.
+    #[test]
+    fn glide_moves_the_pitch_without_a_step() {
+        let sine: Vec<f32> = (0..48_000).map(|i| dmath::sin_turns((i % 100) as f32 / 100.0) * 0.5).collect();
+        let sine = Arc::new(SoundData::new(1, 48_000, sine).unwrap());
+        // the pitch at each output frame, from how far the voice moved through its sound
+        let pitches = |glide: f32| -> (Vec<f32>, Vec<f32>) {
+            let (mut c, mut m) = channel(48_000);
+            c.cmds
+                .push(Cmd::Play { id: 1, sound: sine.clone(), params: VoiceParams { looping: true, glide, ..Default::default() } })
+                .ok()
+                .unwrap();
+            let mut a = vec![0.0; 2 * 4800];
+            m.render(&mut a, 2);
+            c.cmds.push(Cmd::Set { id: 1, volume: None, pan: None, pitch: Some(2.0) }).ok().unwrap();
+            let mut b = vec![0.0; 2 * 9600];
+            m.render(&mut b, 2);
+            (a.iter().step_by(2).copied().collect(), b.iter().step_by(2).copied().collect())
+        };
+        let (before, after) = pitches(0.02);
+        assert!((measured_hz(&before, 48_000.0) - 480.0).abs() < 0.5);
+        // one time constant on, the pitch has covered 63 % of the way; five on, all of it
+        let at = |from: usize| measured_hz(&after[from..from + 480], 48_000.0);
+        let (early, one_tau, late) = (at(0), at(960 - 240), at(4800));
+        assert!(early > 480.0 && early < 700.0, "{early}");
+        assert!((one_tau - (480.0 + 480.0 * 0.632)).abs() < 25.0, "{one_tau}");
+        assert!((late - 960.0).abs() < 5.0, "{late}");
+        // no step in the sound: none larger than the tone makes at the pitch it ends at
+        let largest = |x: &[f32]| x.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        let at_two = 0.5 * 2.0 * dmath::sin_turns(0.5 * 960.0 / 48_000.0);
+        assert!(largest(&after) <= at_two * 1.001, "{} against {at_two}", largest(&after));
+        assert!((before[4799] - after[0]).abs() <= at_two, "the first frame at the new pitch follows the last at the old one");
+        // without a glide the very first block is at the new pitch
+        let (_, stepped) = pitches(0.0);
+        assert!((measured_hz(&stepped[..480], 48_000.0) - 960.0).abs() < 5.0);
+        // a glide that is not a number, or negative, is none
+        for glide in [f32::NAN, -1.0, f32::INFINITY] {
+            let (_, x) = pitches(glide);
+            assert_eq!(x, stepped, "glide {glide}");
+        }
+    }
+
+    /// A voice that is fading out and is stopped again goes on from the level it has: a second
+    /// stop with a shorter fade ends it sooner, and never makes it louder first.
+    #[test]
+    fn a_second_stop_goes_on_from_where_the_fade_is() {
+        let fading = |second: Option<u32>| -> (Vec<f32>, Vec<f32>) {
+            let (mut c, mut m) = channel(48_000);
+            c.cmds
+                .push(Cmd::Play { id: 1, sound: tone(48_000, 10, 0.5), params: VoiceParams { looping: true, ..Default::default() } })
+                .ok()
+                .unwrap();
+            c.cmds.push(Cmd::Stop { id: 1, fade_frames: 1000 }).ok().unwrap();
+            let mut first = vec![0.0; 2 * 500];
+            m.render(&mut first, 2);
+            if let Some(fade_frames) = second {
+                c.cmds.push(Cmd::Stop { id: 1, fade_frames }).ok().unwrap();
+            }
+            let mut rest = vec![0.0; 2 * 600];
+            m.render(&mut rest, 2);
+            assert_eq!(drain(&mut c), vec![(1, EndReason::Stopped)]);
+            (first.iter().step_by(2).copied().collect(), rest.iter().step_by(2).copied().collect())
+        };
+        let (first, alone) = fading(None);
+        assert!((first[499] - 0.2505).abs() < 1.0e-6 && alone[499] > 0.0 && alone[500] == 0.0, "{} {}", first[499], alone[499]);
+        // a shorter one: from a quarter of a second's worth of level, a 100-frame fade has 50 frames to go
+        let (_, shorter) = fading(Some(100));
+        assert!(shorter[0] <= first[499] && shorter[0] > 0.24, "it went on from {} at {}", first[499], shorter[0]);
+        assert!(shorter.windows(2).all(|w| w[1] <= w[0]), "it only falls: {:?}", &shorter[..60]);
+        assert!(shorter[49] > 0.0 && shorter[50] == 0.0, "{:?}", &shorter[..60]);
+        // a longer one changes nothing, and neither does the same again
+        for second in [5000, 1000] {
+            assert_eq!(fading(Some(second)).1, alone, "a second stop with a fade of {second} frames");
+        }
+        // one without a fade ends it at once
+        assert!(fading(Some(0)).1.iter().all(|&v| v == 0.0));
     }
 }

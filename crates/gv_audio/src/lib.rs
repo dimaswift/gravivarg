@@ -9,12 +9,15 @@
 //!   stays in-process: voices advance only through `audio.render_offline` (deterministic,
 //!   bit-identical natively and in wasm) or a *virtual* real-time output ([`set_virtual_output`]).
 //! - Sounds: `synth:<kind>?k=v` procedural sounds ([`synth`]: click, clank, ratchet, motor,
-//!   tone, noise, thud, clink, shatter, snap) or asset paths decoded from gv_assets bytes
-//!   ([`sound`]: WAV, Ogg Vorbis, QOA).
+//!   tone, noise, thud, clink, shatter, snap, arc, hum) or asset paths decoded from gv_assets
+//!   bytes ([`sound`]: WAV, Ogg Vorbis, QOA).
 //! - `audio.Emitter` makes entities play sounds when they receive a `core::Signal` (read in
 //!   `PostTick`); audio never mutates simulation state.
 //! - A one-shot at a world position ([`PlayOpts::pos`], `audio.play {pos}`, [`play_at`]) is
 //!   heard by the `audio.Listener` from where it starts: its gain and pan are worked out once.
+//! - A held loop ([`hold`]) sounds for as long as a game system says so in every frame, and is
+//!   heard from where it is now: `audio.update` starts it, makes its volume, pitch, gain and
+//!   pan follow, and fades it out when it is no longer held.
 //!
 //! CONTRACT: [`AudioPlugin`], [`MixerHandle`] (`render(&mut self, out: &mut [f32], channels)`).
 pub mod dmath;
@@ -52,6 +55,26 @@ pub const SOUND_EVICT_FRAMES: u64 = 600;
 /// voice plays are dropped at the next frame.
 pub const SYNTH_BUDGET_BYTES: usize = 64 << 20;
 const SWEEP_EVERY: u64 = 60;
+/// Mixer voices spent on held loops at most ([`hold`]), those that are fading out included. The
+/// other 48 of the 64 are left to everything else.
+pub const MAX_HELD_VOICES: usize = 16;
+/// Keys remembered at most; a hold of one more is dropped and counted.
+pub const MAX_HELD_KEYS: usize = 4096;
+/// A held loop without a voice takes one from a loop that has one only when it is this many
+/// times louder (volume x gain): two that are nearly equal do not swap in every frame.
+pub const HELD_HYSTERESIS: f32 = 1.25;
+/// Default rise of a held loop when it starts, s.
+pub const HOLD_FADE_IN: f32 = 0.03;
+/// Default fall of a held loop when it is no longer held, s.
+pub const HOLD_FADE_OUT: f32 = 0.08;
+/// Longest fade a hold may ask for, s.
+pub const MAX_HOLD_FADE: f32 = 10.0;
+/// Time constant with which the pitch of a held loop follows what is held, s (the mixer
+/// glides per sample; volume and pan are smoothed as for every voice, about 4 ms).
+pub const HOLD_PITCH_GLIDE: f32 = 0.02;
+/// A held loop whose sound cannot be played (failed, unknown, refused by a mixer whose every
+/// slot loops) asks again after this many frames.
+const HELD_RETRY_FRAMES: u64 = 60;
 
 // ------------------------------------------------------------------------------------ components
 
@@ -218,7 +241,7 @@ pub enum VoiceState {
     Playing,
     /// Waiting for its sound to finish loading.
     Pending,
-    /// Fading out after `audio.stop`.
+    /// Fading out: after `audio.stop`, or the voice of a held loop that was let go.
     Stopping,
 }
 
@@ -248,12 +271,25 @@ pub struct VoiceInfo {
     pub elapsed_s: f64,
     /// Entity whose `audio.Emitter` started it (None = API/script).
     pub entity: Option<gv_core::Entity>,
-    /// World position it was started at (positioned plays only; `volume` and `pan` are what the
-    /// listener heard from there at that moment).
+    /// World position it was started at (positioned plays; `volume` and `pan` are what the
+    /// listener heard from there at that moment), or where a held loop is now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pos: Option<[f32; 2]>,
+    /// The key of the held loop it sounds for ([`hold`]), as 16 hex digits: its `volume`, `pan`,
+    /// `pitch` and `pos` follow what is held in every frame. One that is `stopping` is the
+    /// fade-out of a loop that is no longer held (or lost its voice).
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "hex_key")]
+    #[schemars(with = "Option<String>")]
+    pub held: Option<u64>,
     #[serde(skip)]
     started_frame: u64,
+}
+
+fn hex_key<S: serde::Serializer>(key: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+    match key {
+        Some(k) => s.serialize_str(&gv_core::snapshot::hash_hex(*k)),
+        None => s.serialize_none(),
+    }
 }
 
 /// Counters since startup.
@@ -283,6 +319,29 @@ pub struct AudioStats {
     /// Positioned plays that were not started because nothing would be heard: the source at or
     /// beyond the listener's range (`audio.play {pos}`, [`play_at`]) or a [`play_at`] volume of 0.
     pub inaudible: u64,
+    /// Looping voices started for held loops ([`hold`]).
+    pub held_started: u64,
+    /// Voices of held loops that were faded out: the key was no longer held, went out of
+    /// earshot or to volume 0, changed its sound or bus, lost its voice to a louder loop, or
+    /// the world was restored.
+    pub held_faded: u64,
+    /// Voices of held loops that something else ended or began to stop (`audio.stop`, a device
+    /// that went away, a mixer whose every slot loops): the key starts again. Always
+    /// `held_started` = `held_faded` + `held_lost` + the voices that sound for held keys now.
+    pub held_lost: u64,
+    /// Held keys, frame by frame, that had a voice. Every key held in a frame is counted in
+    /// exactly one of `held_heard`, `held_inaudible`, `held_capped` and `held_dropped`.
+    pub held_heard: u64,
+    /// Held keys, frame by frame, with nothing to hear: at or beyond the listener's range, or
+    /// at volume 0. No voice is kept and no sound is looked up.
+    pub held_inaudible: u64,
+    /// Held keys, frame by frame, that could be heard and were given no voice: not among the
+    /// 16 loudest, or waiting for one of the 16 to finish fading out.
+    pub held_capped: u64,
+    /// Held keys, frame by frame, that were dropped: the output is suspended, the sound is
+    /// still loading, failed or does not exist, a number was not finite, more than 4096 keys
+    /// were held, or the command queue was full.
+    pub held_dropped: u64,
     /// Sounds that failed to load or decode.
     pub load_failures: u64,
     /// Commands refused because the mixer queue was full.
@@ -424,6 +483,81 @@ pub enum PointPlay {
     Dropped,
 }
 
+/// What a held loop should sound like now (see [`hold`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hold<'a> {
+    /// The sound: `synth:<kind>?k=v`, an asset path or an [`insert_sound`] key. It loops,
+    /// whatever its own hint says.
+    pub sound: &'a str,
+    /// Where it is now, world metres: the listener hears it from there in this frame.
+    pub pos: [f32; 2],
+    /// Linear gain 0..4, which the gain of the distance multiplies. At 0 no voice is kept.
+    pub volume: f32,
+    /// Playback rate 0.05..8 (a motor that turns faster).
+    pub pitch: f32,
+    /// Its mixer bus. A key that changes its bus starts again on the new one.
+    pub bus: Bus,
+    /// Seconds over which it rises when its voice starts, 0..10 ([`HOLD_FADE_IN`]).
+    pub fade_in: f32,
+    /// Seconds over which it falls when its voice is let go, 0..10 ([`HOLD_FADE_OUT`]).
+    pub fade_out: f32,
+}
+
+impl<'a> Hold<'a> {
+    /// `sound` at `pos`: volume 1, pitch 1, on the sfx bus, with the default fades.
+    pub fn at(sound: &'a str, pos: [f32; 2]) -> Self {
+        Hold { sound, pos, volume: 1.0, pitch: 1.0, bus: Bus::Sfx, fade_in: HOLD_FADE_IN, fade_out: HOLD_FADE_OUT }
+    }
+}
+
+/// A held loop as the runtime remembers it between two frames: what the latest [`hold`] asked
+/// for, and the voice that sounds for it. Never state: a restore forgets all of them.
+struct Held {
+    /// The sound as the caller named it.
+    sound: String,
+    /// Its canonical key, or what to say about a reference that is none.
+    key: Result<String, String>,
+    pos: [f32; 2],
+    volume: f32,
+    pitch: f32,
+    bus: Bus,
+    fade_in: f32,
+    fade_out: f32,
+    /// Held since the last frame.
+    held: bool,
+    /// The latest hold had a number that was not finite: it counts as dropped.
+    bad: bool,
+    /// How the listener hears it in this frame: (gain, pan).
+    heard: (f32, f32),
+    /// The voice that sounds for it.
+    voice: Option<u32>,
+    /// Its sound could not be played: it is not asked for again before this frame.
+    retry_at: u64,
+}
+
+/// A voice of a held loop that is to fade out. It counts against [`MAX_HELD_VOICES`] until
+/// the mixer says it has ended.
+struct Fading {
+    id: u32,
+    fade: f32,
+    /// The mixer was told. Not yet: the queue was full or the output suspended, and the next
+    /// frame tries again, so no voice is left sounding without an owner.
+    sent: bool,
+}
+
+/// Held loops in numbers, as of the last frame (`audio.status`).
+#[derive(Clone, Debug, Default, Serialize, JsonSchema)]
+pub struct HeldStatus {
+    /// Keys held in the last frame.
+    pub keys: usize,
+    /// Voices that sound for them.
+    pub voices: usize,
+    /// Voices of held loops that are fading out (they count against `max_voices` until they end).
+    pub fading: usize,
+    /// Most voices held loops are given, fading ones included.
+    pub max_voices: usize,
+}
+
 /// Main-thread audio state (runtime resource; never serialized, never hashed).
 pub struct AudioRuntime {
     ctl: MixerControl,
@@ -442,6 +576,14 @@ pub struct AudioRuntime {
     warnings: BTreeSet<String>,
     scratch: Vec<f32>,
     frames_seen: u64,
+    /// Held loops by key ([`hold`]).
+    held: BTreeMap<u64, Held>,
+    held_fading: Vec<Fading>,
+    /// Keys whose voice the mixer refused since the last frame.
+    held_refused: Vec<u64>,
+    /// (score, key, has a voice) of the keys that compete for a voice in a frame.
+    held_ranks: Vec<(f32, u64, bool)>,
+    held_now: HeldStatus,
 }
 
 impl Default for AudioRuntime {
@@ -473,6 +615,11 @@ impl AudioRuntime {
             warnings: BTreeSet::new(),
             scratch: Vec::new(),
             frames_seen: 0,
+            held: BTreeMap::new(),
+            held_fading: Vec::new(),
+            held_refused: Vec::new(),
+            held_ranks: Vec::new(),
+            held_now: HeldStatus { max_voices: MAX_HELD_VOICES, ..HeldStatus::default() },
         }
     }
 
@@ -677,6 +824,19 @@ impl AudioRuntime {
         }
     }
 
+    /// [`Self::resolve`] for something that wants to play: the canonical key and the sound
+    /// (None while its file loads), or why it cannot be played.
+    fn playable(&mut self, sound: &str, assets: Option<&mut Assets>) -> Result<(String, Option<Arc<SoundData>>), ApiError> {
+        let (key, slot) = self.resolve(sound, assets)?;
+        match slot {
+            Slot::Failed(e) => {
+                Err(ApiError::bad_state(format!("sound '{key}' failed to load: {e}")).with("error", json!(e)).hint(failed_sound_hint(&key)))
+            }
+            Slot::Ready(data) => Ok((key, Some(data))),
+            Slot::Loading(_) => Ok((key, None)),
+        }
+    }
+
     /// Start a voice (or queue it until its sound has loaded). With `opts.pos` the sound comes
     /// from that world position: `ears` (see [`ears`]) hear it once, now, with [`hear`]; the gain
     /// multiplies `opts.volume`, the pan replaces `opts.pan`, and a source at or beyond the
@@ -697,16 +857,7 @@ impl AudioRuntime {
         heard: Option<(f32, f32)>,
         origin: Origin,
     ) -> Result<PlayResult, ApiError> {
-        let (key, slot) = self.resolve(sound, assets)?;
-        let data = match slot {
-            Slot::Failed(e) => {
-                return Err(ApiError::bad_state(format!("sound '{key}' failed to load: {e}"))
-                    .with("error", json!(e))
-                    .hint(failed_sound_hint(&key)));
-            }
-            Slot::Ready(data) => Some(data),
-            Slot::Loading(_) => None,
-        };
+        let (key, data) = self.playable(sound, assets)?;
         let (volume, pan) = match heard {
             Some((gain, pan)) => (opts.volume * gain, pan),
             None => (opts.volume, opts.pan),
@@ -728,7 +879,7 @@ impl AudioRuntime {
             self.stats.inaudible += 1;
             return Ok(reply(None, PlayState::Inaudible));
         }
-        let params = VoiceParams { volume, pan, pitch: opts.pitch, looping, bus: opts.bus };
+        let params = VoiceParams { volume, pan, pitch: opts.pitch, looping, bus: opts.bus, ..VoiceParams::default() };
         let info = |id: u32, state: VoiceState, started_frame: u64| VoiceInfo {
             voice: id,
             sound: key.clone(),
@@ -742,6 +893,7 @@ impl AudioRuntime {
             elapsed_s: 0.0,
             entity: opts.entity,
             pos: opts.pos,
+            held: None,
             started_frame,
         };
         match data {
@@ -837,7 +989,16 @@ impl AudioRuntime {
                 EndReason::Stolen => self.stats.stolen += 1,
                 EndReason::Rejected => self.stats.rejected += 1,
             }
-            self.voices.remove(&ev.id);
+            let gone = self.voices.remove(&ev.id);
+            if ev.reason == EndReason::Rejected
+                && let Some(key) = gone.and_then(|v| v.held)
+            {
+                self.held_refused.push(key);
+                self.warn(format!(
+                    "a held loop found no voice: all {MAX_VOICES} mixer slots hold looping voices, which nothing may steal \
+                     (audio.voices lists them, audio.stop ends one; the loop asks again every {HELD_RETRY_FRAMES} frames)"
+                ));
+            }
             // ev.sound (Arc) drops here, on the main thread
         }
     }
@@ -930,10 +1091,347 @@ impl AudioRuntime {
         }
     }
 
-    /// Main-thread housekeeping, once per frame (the `audio.update` system).
-    pub fn frame(&mut self, assets: Option<&mut Assets>) {
+    /// See [`hold`]: what `key` should sound like in the coming frame.
+    pub fn hold(&mut self, key: u64, hold: Hold<'_>) {
+        let numbers = [hold.pos[0], hold.pos[1], hold.volume, hold.pitch, hold.fade_in, hold.fade_out];
+        let bad = !numbers.iter().all(|v| v.is_finite());
+        if bad {
+            self.warn("hold: a position, volume, pitch or fade that is not a finite number (the key is not held in that frame)".into());
+        }
+        if !self.held.contains_key(&key) {
+            if self.held.len() >= MAX_HELD_KEYS {
+                self.stats.held_dropped += 1;
+                self.warn(format!("more than {MAX_HELD_KEYS} held loops: the keys beyond are dropped"));
+                return;
+            }
+            let fresh = Held {
+                sound: hold.sound.to_string(),
+                key: held_key(hold.sound),
+                pos: [0.0; 2],
+                volume: 0.0,
+                pitch: 1.0,
+                bus: hold.bus,
+                fade_in: HOLD_FADE_IN,
+                fade_out: HOLD_FADE_OUT,
+                held: true,
+                bad,
+                heard: (0.0, 0.0),
+                voice: None,
+                retry_at: 0,
+            };
+            self.held.insert(key, fresh);
+        }
+        let Some(h) = self.held.get_mut(&key) else { return };
+        (h.held, h.bad) = (true, bad);
+        if bad {
+            // nothing that is not a number is kept: its voice, if it has one, fades
+            return;
+        }
+        if h.sound != hold.sound {
+            h.sound.clear();
+            h.sound.push_str(hold.sound);
+            h.key = held_key(hold.sound);
+            h.retry_at = 0;
+        }
+        h.pos = hold.pos;
+        h.volume = hold.volume.clamp(0.0, 4.0);
+        h.pitch = hold.pitch.clamp(0.05, 8.0);
+        h.bus = hold.bus;
+        h.fade_in = hold.fade_in.clamp(0.0, MAX_HOLD_FADE);
+        h.fade_out = hold.fade_out.clamp(0.0, MAX_HOLD_FADE);
+    }
+
+    /// The voice that sounds for the held loop `key` now, if it has one.
+    pub fn held_voice(&self, key: u64) -> Option<u32> {
+        self.held.get(&key).and_then(|h| h.voice)
+    }
+
+    /// The voice `id` of a held loop is to fade out over `fade` seconds ([`Self::flush_fades`]
+    /// tells the mixer).
+    fn fade_held(&mut self, id: u32, fade: f32) {
+        self.stats.held_faded += 1;
+        self.held_fading.push(Fading { id, fade, sent: false });
+    }
+
+    /// Tell the mixer about the fades it has not heard of, and forget the voices that ended.
+    fn flush_fades(&mut self) {
+        let mut fading = std::mem::take(&mut self.held_fading);
+        for f in fading.iter_mut().filter(|f| !f.sent) {
+            // one that somebody else is stopping already keeps the fade it has
+            f.sent = match self.voices.get(&f.id).map(|v| v.state) {
+                Some(VoiceState::Playing) => self.stop_voice(f.id, f.fade).is_ok(),
+                _ => true,
+            };
+        }
+        fading.retain(|f| self.voices.contains_key(&f.id));
+        self.held_fading = fading;
+    }
+
+    /// The voice `id` follows what its key holds: volume x gain, pan and pitch go to the mixer
+    /// when they changed (it smooths them), the voice mirror says where the loop is.
+    fn follow_held(&mut self, id: u32, h: &Held) {
+        let (gain, pan) = h.heard;
+        let volume = (h.volume * gain).clamp(0.0, 4.0);
+        let Some(v) = self.voices.get(&id) else { return };
+        let (volume, pan, pitch) =
+            ((v.volume != volume).then_some(volume), (v.pan != pan).then_some(pan), (v.pitch != h.pitch).then_some(h.pitch));
+        // a full queue: the mirror keeps what the mixer has, and the next frame sends again
+        let sent = (volume.is_none() && pan.is_none() && pitch.is_none()) || self.send(Cmd::Set { id, volume, pan, pitch }).is_ok();
+        if let Some(v) = self.voices.get_mut(&id) {
+            if sent {
+                v.volume = volume.unwrap_or(v.volume);
+                v.pan = pan.unwrap_or(v.pan);
+                v.pitch = pitch.unwrap_or(v.pitch);
+            }
+            v.pos = Some(h.pos);
+        }
+    }
+
+    /// Make the mixer sound what is held ([`hold`]): once a frame, from `audio.update`.
+    ///
+    /// Every key held since the last frame is heard from where it is now and lands in one
+    /// counter. The [`MAX_HELD_VOICES`] loudest that can sound have a voice: one that has none
+    /// starts (fading in) when fewer than that many voices are spent on held loops, those
+    /// still fading out included; one that has one follows what is held. A voice whose key is
+    /// no longer held, is out of earshot, changed its sound or lost to a louder key fades out.
+    fn reconcile_held(&mut self, mut assets: Option<&mut Assets>, ears: Option<&Ears>) {
+        if self.held.is_empty() && self.held_fading.is_empty() {
+            self.held_refused.clear();
+            self.held_now = HeldStatus { max_voices: MAX_HELD_VOICES, ..HeldStatus::default() };
+            return;
+        }
+        self.drain_events();
+        let now = self.frames_seen;
+        for key in std::mem::take(&mut self.held_refused) {
+            if let Some(h) = self.held.get_mut(&key) {
+                h.retry_at = now + HELD_RETRY_FRAMES;
+            }
+        }
+        if self.output.suspended {
+            // nothing is sent to a mixer that nobody runs (emitter plays are skipped too): what
+            // is held is counted, what sounded stays as it is until the output is back
+            let mut keys = 0;
+            self.held.retain(|_, h| {
+                let was = std::mem::take(&mut h.held);
+                keys += was as usize;
+                was || h.voice.is_some()
+            });
+            self.stats.held_dropped += keys as u64;
+            self.held_now = HeldStatus {
+                keys,
+                voices: self.held.values().filter(|h| h.voice.is_some()).count(),
+                fading: self.held_fading.len(),
+                max_voices: MAX_HELD_VOICES,
+            };
+            return;
+        }
+        let rate = self.rate() as f32;
+        let mut held = std::mem::take(&mut self.held);
+        let mut ranks = std::mem::take(&mut self.held_ranks);
+        ranks.clear();
+        let (mut heard, mut inaudible, mut capped, mut dropped) = (0u64, 0u64, 0u64, 0u64);
+        let mut keys = 0;
+        'keys: for (&key, h) in held.iter_mut() {
+            // a voice that ended, or that somebody else is stopping, is no longer this key's
+            if let Some(id) = h.voice {
+                let state = self.voices.get(&id).map(|v| v.state);
+                if state != Some(VoiceState::Playing) {
+                    h.voice = None;
+                    self.stats.held_lost += 1;
+                    if state.is_some() {
+                        self.held_fading.push(Fading { id, fade: 0.0, sent: true });
+                    }
+                }
+            }
+            if !h.held {
+                // let go: it fades, and nothing of it is remembered
+                if let Some(id) = h.voice.take() {
+                    self.fade_held(id, h.fade_out);
+                }
+                continue;
+            }
+            keys += 1;
+            // what the key is worth in this frame; a key that cannot sound lets its voice go
+            let fate = 'fate: {
+                if h.bad {
+                    break 'fate &mut dropped;
+                }
+                let sound = match &h.key {
+                    Ok(sound) => sound,
+                    Err(why) => {
+                        if h.retry_at <= now {
+                            h.retry_at = now + HELD_RETRY_FRAMES;
+                            self.warn(why.clone());
+                        }
+                        break 'fate &mut dropped;
+                    }
+                };
+                // a voice of another sound or on another bus is the old one: it fades out
+                // while the new one fades in
+                if let Some(id) = h.voice
+                    && self.voices.get(&id).is_some_and(|v| v.sound != *sound || v.bus != h.bus)
+                {
+                    h.voice = None;
+                    self.fade_held(id, h.fade_out);
+                }
+                h.heard = hear(ears, h.pos);
+                let level = h.volume * h.heard.0;
+                if level.is_nan() || level <= 0.0 {
+                    // what nobody would hear costs nothing: no bank lookup, no voice
+                    break 'fate &mut inaudible;
+                }
+                if h.voice.is_none() && h.retry_at > now {
+                    break 'fate &mut dropped;
+                }
+                if now.is_multiple_of(SWEEP_EVERY)
+                    && let Some(e) = self.bank.get_mut(sound)
+                {
+                    // held, with or without a voice: its sound is in use
+                    e.used = now;
+                }
+                let voiced = h.voice.is_some();
+                ranks.push((if voiced { level * HELD_HYSTERESIS } else { level }, key, voiced));
+                continue 'keys;
+            };
+            *fate += 1;
+            if let Some(id) = h.voice.take() {
+                self.fade_held(id, h.fade_out);
+            }
+        }
+        // the loudest first; a key that has a voice counts for more, so that two that are
+        // nearly equal do not swap in every frame
+        ranks.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut winners = 0;
+        let mut voiced_winners = 0;
+        let mut starts: Vec<(u64, Arc<SoundData>)> = Vec::new();
+        for &(_, key, voiced) in &ranks {
+            if winners >= MAX_HELD_VOICES {
+                capped += 1;
+                if voiced
+                    && let Some(h) = held.get_mut(&key)
+                    && let Some(id) = h.voice.take()
+                {
+                    self.fade_held(id, h.fade_out);
+                }
+                continue;
+            }
+            let Some(h) = held.get_mut(&key) else { continue };
+            if let Some(id) = h.voice {
+                winners += 1;
+                voiced_winners += 1;
+                heard += 1;
+                self.follow_held(id, h);
+                continue;
+            }
+            // one of the loudest that has no voice yet: can its sound be played?
+            let Ok(sound) = &h.key else { continue };
+            match self.playable(sound, assets.as_deref_mut()) {
+                Ok((_, Some(data))) => {
+                    winners += 1;
+                    starts.push((key, data));
+                }
+                // still loading: it starts in the frame its sound is there, if it is still held
+                Ok((_, None)) => dropped += 1,
+                Err(e) => {
+                    dropped += 1;
+                    h.retry_at = now + HELD_RETRY_FRAMES;
+                    // the text of `play_at`'s warning: a sound is reported once, whoever asks
+                    self.warn(format!("{} ({})", e.message, hint_of(&e)));
+                }
+            }
+        }
+        self.flush_fades();
+        // voices spent on held loops: those that sound and those still fading out
+        let mut spent = voiced_winners + self.held_fading.len();
+        for (key, data) in starts {
+            let Some(h) = held.get_mut(&key) else { continue };
+            if spent >= MAX_HELD_VOICES {
+                // it waits for a fade to end
+                capped += 1;
+                continue;
+            }
+            let (gain, pan) = h.heard;
+            let volume = (h.volume * gain).clamp(0.0, 4.0);
+            let params = VoiceParams {
+                volume,
+                pan,
+                pitch: h.pitch,
+                looping: true,
+                bus: h.bus,
+                fade_in: (h.fade_in * rate) as u32,
+                glide: HOLD_PITCH_GLIDE,
+            };
+            let id = self.next_voice_id();
+            let duration_s = Some(data.duration_s());
+            if self.send(Cmd::Play { id, sound: data, params }).is_err() {
+                // the queue is full: it asks again in the next frame
+                dropped += 1;
+                continue;
+            }
+            self.stats.played += 1;
+            self.stats.held_started += 1;
+            let started_frame = self.ctl.shared.frames.load(Relaxed);
+            let info = VoiceInfo {
+                voice: id,
+                sound: h.key.clone().unwrap_or_default(),
+                state: VoiceState::Playing,
+                bus: h.bus,
+                volume,
+                pan,
+                pitch: h.pitch,
+                looping: true,
+                duration_s,
+                elapsed_s: 0.0,
+                entity: None,
+                pos: Some(h.pos),
+                held: Some(key),
+                started_frame,
+            };
+            self.voices.insert(id, info);
+            h.voice = Some(id);
+            heard += 1;
+            spent += 1;
+        }
+        // a key that was not held in this frame is forgotten (its voice is fading by now)
+        held.retain(|_, h| {
+            h.bad = false;
+            std::mem::take(&mut h.held)
+        });
+        self.held_now = HeldStatus {
+            keys,
+            voices: held.values().filter(|h| h.voice.is_some()).count(),
+            fading: self.held_fading.len(),
+            max_voices: MAX_HELD_VOICES,
+        };
+        self.held = held;
+        self.held_ranks = ranks;
+        self.stats.held_heard += heard;
+        self.stats.held_inaudible += inaudible;
+        self.stats.held_capped += capped;
+        self.stats.held_dropped += dropped;
+    }
+
+    /// Forget every held loop and fade its voice out: the world was restored, and what was
+    /// held belongs to the state that is gone. The holds of the next frame start again.
+    fn release_held(&mut self) {
+        for h in std::mem::take(&mut self.held).into_values() {
+            if let Some(id) = h.voice {
+                self.fade_held(id, h.fade_out);
+            }
+        }
+        self.held_refused.clear();
+        if !self.output.suspended {
+            self.flush_fades();
+        }
+        self.held_now = HeldStatus { fading: self.held_fading.len(), max_voices: MAX_HELD_VOICES, ..HeldStatus::default() };
+    }
+
+    /// Main-thread housekeeping, once per frame (the `audio.update` system). `ears` (see
+    /// [`ears`]) hear the held loops from where they are in this frame.
+    pub fn frame(&mut self, mut assets: Option<&mut Assets>, ears: Option<&Ears>) {
         self.frames_seen += 1;
-        self.poll_loading(assets);
+        self.poll_loading(assets.as_deref_mut());
+        self.reconcile_held(assets, ears);
         if let Some(m) = self.local.as_mut() {
             match self.virtual_clock {
                 Some(last) => {
@@ -964,6 +1462,11 @@ impl AudioRuntime {
         }
         self.ctl.shared.frames.load(Relaxed).saturating_sub(v.started_frame) as f64 / self.rate() as f64
     }
+}
+
+/// The canonical key of a held loop's sound, or the warning for a reference that is none.
+fn held_key(sound: &str) -> Result<String, String> {
+    AudioRuntime::key_of(sound).map_err(|e| format!("{} ({})", e.message, hint_of(&e)))
 }
 
 fn hint_of(e: &ApiError) -> String {
@@ -1084,6 +1587,41 @@ pub fn play_at(app: &mut App, sound: &str, pos: [f32; 2], volume: f32, pitch: f3
     rt.point(assets.as_deref_mut(), ears.as_ref(), sound, pos, PlayOpts { volume, pitch, bus, ..PlayOpts::default() })
 }
 
+/// Hold a loop: `key` (any number its caller picks, one per thing that sounds) should be
+/// sounding in the coming frame, like `hold` says. A game system calls this in every frame for
+/// everything that sounds now, in the Frame stage before `audio.update` (order -900), which
+/// makes it so. (A hold lasts one frame: a system that holds from a tick stage lets go in
+/// every frame without a tick, and a Frame system after `audio.update` is heard a frame late.)
+///
+///
+/// - a key held for the first time starts a looping voice that fades in;
+/// - while it is held, its volume, pitch, and the gain and pan of where it is follow what is
+///   held, smoothed by the mixer. The first `audio.Listener` with a `core.Transform2D` hears it
+///   in every frame ([`hear`]), so a loop is heard moving, and so is a listener that moves;
+/// - a key that was not held in a frame fades out and its voice ends. Whether a loop sounds
+///   while the simulation is paused is its caller's business: one that stops holding gets the
+///   fade;
+/// - at or beyond the listener's range, or at volume 0, a held key keeps no voice;
+/// - at most [`MAX_HELD_VOICES`] mixer voices are spent on held loops, fading ones included:
+///   the loudest (volume x gain) have them, and one without a voice takes over only when it
+///   is [`HELD_HYSTERESIS`] times louder than one that has one;
+/// - a key whose sound or bus changes fades the old voice out and the new one in.
+///
+/// It never fails into its caller and follows the rules of emitter plays: nothing is started
+/// while the output is suspended, a sound that failed or does not exist is one warning for
+/// that sound (asked for again every 60 frames, not in every frame), a sound still loading
+/// starts when it is there. Numbers out of range are brought into it; a hold with a number
+/// that is not finite is not held. The last hold of a key in a frame is the one that counts.
+/// `audio.status` counts every held key of every frame in exactly one of `stats.held_heard`,
+/// `held_inaudible`, `held_capped` and `held_dropped`; `audio.voices` names the key of a held
+/// voice. It only writes [`AudioRuntime`], never simulation state, and a restore forgets
+/// every hold.
+pub fn hold(app: &App, key: u64, hold: Hold<'_>) {
+    if let Some(mut rt) = app.world.runtime_mut::<AudioRuntime>() {
+        rt.hold(key, hold);
+    }
+}
+
 // ------------------------------------------------------------------------------------- systems
 
 fn jitter(tick: u64, entity: gv_core::Entity, name: &str) -> f32 {
@@ -1193,16 +1731,19 @@ fn emitter_system(app: &mut App) {
 /// Frame: load/decode, start pending voices, advance an in-process mixer, collect ended voices.
 fn update_system(app: &mut App) {
     // Every second: load the sounds emitters reference (and keep them from being evicted).
-    let preload: Vec<String> = {
+    let (preload, holds): (Vec<String>, bool) = {
         let Some(rt) = app.world.runtime::<AudioRuntime>() else { return };
-        if rt.frames_seen.is_multiple_of(SWEEP_EVERY) {
+        let preload = if rt.frames_seen.is_multiple_of(SWEEP_EVERY) {
             let emitters = app.world.store::<Emitter>();
             let refs: BTreeSet<&String> = emitters.iter().flat_map(|(_, em)| em.sounds.values()).collect();
             refs.into_iter().cloned().collect()
         } else {
             Vec::new()
-        }
+        };
+        (preload, !rt.held.is_empty())
     };
+    // held loops are heard from where they are in this frame
+    let listener = if holds { ears(&app.world) } else { None };
     let Some(mut rt) = app.world.runtime_mut::<AudioRuntime>() else { return };
     let mut assets = app.world.runtime_mut::<Assets>();
     for s in preload {
@@ -1213,7 +1754,7 @@ fn update_system(app: &mut App) {
             rt.put(s, BankEntry { slot: Slot::Failed(e.message), source: None, synth: false, used });
         }
     }
-    rt.frame(assets.as_deref_mut());
+    rt.frame(assets.as_deref_mut(), listener.as_ref());
     let voices = rt.voices.len() as f64;
     drop(rt);
     drop(assets);
@@ -1244,15 +1785,17 @@ pub struct PlayParams {
     /// Playback rate 0.05..8 (2 = an octave up and twice as fast), default 1.
     #[serde(default = "one")]
     pub pitch: f32,
-    /// Loop until stopped. Default: the sound's own hint (synth:motor loops, others don't).
+    /// Loop until stopped. Default: the sound's own hint (synth:motor, synth:arc and synth:hum
+    /// loop, others don't). With `pos` a loop stays where it started: one that should follow
+    /// its place is a held loop, which a game system holds from Rust (`gv_audio::hold`).
     #[serde(default, rename = "loop")]
     pub looping: Option<bool>,
     /// Bus: sfx (default) | music | ui | master.
     #[serde(default)]
     pub bus: Bus,
     /// World position `[x, y]` (metres, each within ±1e6) the sound comes from. The first
-    /// `audio.Listener` with a `core.Transform2D` hears it once, at the start: the gain of the
-    /// distance multiplies `volume` and the pan is fixed (the reply has `gain` and `pan`). At or
+    /// `audio.Listener` with a `core.Transform2D` hears it once, at the start (a loop too): the
+    /// gain of the distance multiplies `volume` and the pan is fixed (the reply has `gain` and `pan`). At or
     /// beyond the listener's `range` nothing is started (`state: "inaudible"`, `voice: null`).
     /// Without a listener it plays centred at `volume`.
     #[serde(default)]
@@ -1452,6 +1995,8 @@ pub struct StatusResult {
     pub sounds: BankStatus,
     /// The mixer.
     pub mixer: MixerStatus,
+    /// Held loops as of the last frame (`gv_audio::hold`; `audio.voices` names their keys).
+    pub held: HeldStatus,
     /// Counters since startup.
     pub stats: AudioStats,
     /// What went wrong so far, each said once (a sound that failed, a play that was dropped).
@@ -1777,6 +2322,7 @@ fn register_api(app: &mut App) {
                     callbacks: sh.renders.load(Relaxed),
                     cpu_load: if audio_s > 0.0 { render_s / audio_s } else { 0.0 },
                 },
+                held: rt.held_now.clone(),
                 stats: rt.stats.clone(),
                 warnings: rt.warnings.iter().cloned().collect(),
             })
@@ -1855,6 +2401,12 @@ impl Plugin for AudioPlugin {
         app.add_system(Stage::PostTick, "audio.emitters", i32::MAX - 100, emitter_system);
         // After assets.poll (-1000).
         app.add_system(Stage::Frame, "audio.update", -900, update_system);
+        // What was held belongs to the world that was replaced.
+        app.add_system(Stage::PostRestore, "audio.release_held", 0, |app| {
+            if let Some(mut rt) = app.world.runtime_mut::<AudioRuntime>() {
+                rt.release_held();
+            }
+        });
         register_api(app);
     }
 }
@@ -1886,23 +2438,23 @@ mod tests {
         assert_eq!((stats(&rt), rt.pending.len(), rt.voices.len()), ((0, 0, 0, 0), 3, 3));
         assert!(rt.voices.values().all(|v| v.state == VoiceState::Pending && v.pos == Some([1.0, 0.0]) && !v.looping));
         for _ in 0..10 {
-            rt.frame(None);
+            rt.frame(None, None);
         }
         assert_eq!((stats(&rt), rt.pending.len()), ((0, 0, 0, 0), 3), "still within their 30 frames");
         // one arrives, one fails
         let tone = Arc::new(SoundData::new(1, 48_000, vec![0.25; 48_000]).unwrap());
         rt.bank.get_mut("test:/soon.wav").unwrap().slot = Slot::Ready(tone);
         rt.bank.get_mut("test:/broken.wav").unwrap().slot = Slot::Failed("not a sound".into());
-        rt.frame(None);
+        rt.frame(None, None);
         assert_eq!((stats(&rt), rt.pending.len()), ((1, 1, 0, 1), 1));
         assert_eq!(rt.voices.get(&ids[0]).map(|v| (v.state, v.volume, v.duration_s)), Some((VoiceState::Playing, 0.5, Some(1.0))));
         assert!(!rt.voices.contains_key(&ids[2]));
         // the third never comes: dropped once its 30 frames are over, and not before
         for _ in 0..EMITTER_PENDING_FRAMES - 11 {
-            rt.frame(None);
+            rt.frame(None, None);
         }
         assert_eq!((stats(&rt), rt.pending.len()), ((1, 1, 0, 1), 1));
-        rt.frame(None);
+        rt.frame(None, None);
         assert_eq!((stats(&rt), rt.pending.len()), ((1, 2, 0, 1), 0));
         assert_eq!(rt.voices.keys().copied().collect::<Vec<_>>(), vec![ids[0]]);
         // an API play of a loading sound waits for as long as it takes; an out-of-range one is
@@ -1916,7 +2468,7 @@ mod tests {
         let far = rt.play(None, Some(&ears), "test:/slow.wav", PlayOpts { pos: Some([40.0, 0.0]), ..PlayOpts::default() }).unwrap();
         assert_eq!((far.state, far.voice, far.gain, far.pan), (PlayState::Inaudible, None, Some(0.0), Some(1.0)));
         for _ in 0..100 {
-            rt.frame(None);
+            rt.frame(None, None);
         }
         assert_eq!((stats(&rt), rt.pending.len()), ((1, 2, 1, 1), 1));
     }
@@ -1949,5 +2501,146 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn held(rt: &AudioRuntime) -> [u64; 7] {
+        let s = &rt.stats;
+        [s.held_started, s.held_faded, s.held_lost, s.held_heard, s.held_inaudible, s.held_capped, s.held_dropped]
+    }
+
+    fn loop_of(value: f32) -> Arc<SoundData> {
+        Arc::new(SoundData::new(1, 48_000, vec![value; 4800]).unwrap())
+    }
+
+    /// A held key whose file is still loading has no voice and is counted as dropped, frame by
+    /// frame, without a warning; it starts in the frame the file is there. One whose file
+    /// failed is one warning, and is asked for again 60 frames later, not in every frame.
+    #[test]
+    fn held_keys_wait_for_a_sound_that_loads_and_ask_rarely_for_one_that_failed() {
+        let mut rt = AudioRuntime::new();
+        for key in ["test:/soon.wav", "test:/broken.wav"] {
+            rt.put(key.into(), BankEntry { slot: Slot::Loading(AssetId(7)), source: None, synth: false, used: 0 });
+        }
+        let frame = |rt: &mut AudioRuntime| {
+            rt.hold(1, Hold::at("test:/soon.wav", [0.0, 0.0]));
+            rt.hold(2, Hold::at("test:/broken.wav", [0.0, 0.0]));
+            rt.frame(None, None);
+        };
+        for _ in 0..10 {
+            frame(&mut rt);
+        }
+        assert_eq!((held(&rt), rt.voices.len(), rt.warnings.len(), rt.pending.len()), ([0, 0, 0, 0, 0, 0, 20], 0, 0, 0));
+        assert_eq!((rt.held_voice(1), rt.held_now.keys, rt.held_now.voices), (None, 2, 0));
+        rt.bank.get_mut("test:/soon.wav").unwrap().slot = Slot::Ready(loop_of(0.25));
+        rt.bank.get_mut("test:/broken.wav").unwrap().slot = Slot::Failed("not a sound".into());
+        frame(&mut rt);
+        assert_eq!((held(&rt), rt.voices.len(), rt.warnings.len()), ([1, 0, 0, 1, 0, 0, 21], 1, 1));
+        let voice = rt.held_voice(1).expect("it started");
+        assert_eq!(rt.voices[&voice].held, Some(1));
+        assert!(rt.voices[&voice].looping && rt.voices[&voice].duration_s == Some(0.1));
+        // the file is repaired ten frames later: the key hears of it when it asks again, 60
+        // frames after it was refused
+        for _ in 0..10 {
+            frame(&mut rt);
+        }
+        rt.bank.get_mut("test:/broken.wav").unwrap().slot = Slot::Ready(loop_of(0.5));
+        for _ in 0..49 {
+            frame(&mut rt);
+            assert_eq!(rt.held_voice(2), None);
+        }
+        assert_eq!(held(&rt), [1, 0, 0, 60, 0, 0, 80]);
+        frame(&mut rt);
+        assert!(rt.held_voice(2).is_some());
+        assert_eq!((held(&rt), rt.warnings.len()), ([2, 0, 0, 62, 0, 0, 80], 1));
+    }
+
+    /// A device that does not take commands (a full queue): a hold that cannot start is counted
+    /// as dropped and starts when there is room; what a key holds reaches its voice later; a
+    /// fade that could not be sent is sent later. No voice is left without an owner.
+    #[test]
+    fn a_full_command_queue_loses_no_held_voice() {
+        let mut rt = AudioRuntime::new();
+        rt.put("loop".into(), BankEntry { slot: Slot::Ready(loop_of(0.25)), source: None, synth: false, used: 0 });
+        let fill = |rt: &mut AudioRuntime| {
+            let mut n = 0;
+            while rt.ctl.cmds.push(Cmd::BusGain { bus: Bus::Ui, gain: 1.0 }).is_ok() {
+                n += 1;
+            }
+            n
+        };
+        // a device owns the mixer and is not running it (when it runs, it takes 512 commands at a time)
+        let mut device = rt.local.take().unwrap();
+        let run = |device: &mut MixerHandle| (0..3).for_each(|_| device.process_commands());
+        assert!(fill(&mut rt) > 1000);
+        for _ in 0..3 {
+            rt.hold(1, Hold::at("loop", [0.0, 0.0]));
+            rt.frame(None, None);
+        }
+        assert_eq!((held(&rt), rt.voices.len(), rt.stats.queue_full), ([0, 0, 0, 0, 0, 0, 3], 0, 3));
+        // it runs again: the next frame starts the voice
+        run(&mut device);
+        rt.hold(1, Hold::at("loop", [0.0, 0.0]));
+        rt.frame(None, None);
+        let voice = rt.held_voice(1).unwrap();
+        assert_eq!((held(&rt), rt.voices.len()), ([1, 0, 0, 1, 0, 0, 3], 1));
+        // full again while the key asks for another volume: the mirror says what the mixer has
+        run(&mut device);
+        fill(&mut rt);
+        rt.hold(1, Hold { volume: 0.5, pitch: 2.0, ..Hold::at("loop", [0.0, 0.0]) });
+        rt.frame(None, None);
+        assert_eq!((rt.voices[&voice].volume, rt.voices[&voice].pitch, rt.stats.queue_full), (1.0, 1.0, 4));
+        run(&mut device);
+        rt.hold(1, Hold { volume: 0.5, pitch: 2.0, ..Hold::at("loop", [0.0, 0.0]) });
+        rt.frame(None, None);
+        assert_eq!((rt.voices[&voice].volume, rt.voices[&voice].pitch, rt.stats.queue_full), (0.5, 2.0, 4));
+        // full while the key is let go: the fade is owed, and paid when there is room
+        run(&mut device);
+        fill(&mut rt);
+        rt.frame(None, None);
+        assert_eq!(
+            (held(&rt), rt.voices[&voice].state, rt.held_now.fading, rt.held.len()),
+            ([1, 1, 0, 3, 0, 0, 3], VoiceState::Playing, 1, 0)
+        );
+        rt.frame(None, None);
+        assert_eq!((rt.voices[&voice].state, rt.held_now.fading), (VoiceState::Playing, 1), "still owed");
+        run(&mut device);
+        rt.frame(None, None);
+        assert_eq!((rt.voices[&voice].state, rt.held_now.fading), (VoiceState::Stopping, 1));
+        let mut out = vec![0.0; 2 * 4800];
+        device.render(&mut out, 2);
+        rt.frame(None, None);
+        assert_eq!((held(&rt), rt.voices.len(), rt.held_now.fading, rt.stats.stopped), ([1, 1, 0, 3, 0, 0, 3], 0, 0, 1));
+        assert_eq!(device.active_voices(), 0);
+    }
+
+    /// The sound of a held key stays in the bank for as long as the key is held, with or
+    /// without a voice, and leaves it like any other when the key is let go.
+    #[test]
+    fn a_held_sound_is_not_evicted() {
+        let mut rt = AudioRuntime::new();
+        let ears = Ears { listener: Listener::default(), at: [0.0, 0.0] };
+        // 16 loud keys have the voices; key 99 is in earshot and has none
+        for _ in 0..SOUND_EVICT_FRAMES + 2 * SWEEP_EVERY {
+            for k in 0..16 {
+                rt.hold(k, Hold::at("synth:hum", [0.0, 0.0]));
+            }
+            rt.hold(99, Hold { volume: 0.1, ..Hold::at("synth:hum?freq=70", [0.0, 0.0]) });
+            rt.frame(None, Some(&ears));
+        }
+        assert_eq!((rt.held_voice(99), rt.held_now.voices), (None, 16));
+        assert_eq!(rt.stats.held_started, 16);
+        let sounds: Vec<&String> = rt.bank.keys().collect();
+        assert_eq!(sounds.len(), 1, "a key without a voice does not make its sound: {sounds:?}");
+        assert_eq!(rt.stats.sounds_evicted, 0);
+        // let go: the voices end, and the sound leaves the bank when its time is up
+        let mut device = rt.local.take().unwrap();
+        let mut out = vec![0.0; 2 * 9600];
+        rt.frame(None, None);
+        device.render(&mut out, 2);
+        rt.local = Some(device);
+        for _ in 0..SOUND_EVICT_FRAMES + 2 * SWEEP_EVERY {
+            rt.frame(None, None);
+        }
+        assert_eq!((rt.voices.len(), rt.bank.len(), rt.stats.sounds_evicted), (0, 0, 1));
     }
 }

@@ -446,3 +446,34 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     ... has not yet been run in a browser", while `cargo xtask web --smoke` and
     `engine_launch {mode: "web"}` run it in Chrome every day. Left as it was (outside this
     change); the sprite limits in the same list say what was checked in a browser.
+95. ~~**A voice that was fading out jumped back to full level when it was stopped again**~~
+    (gv_audio mixer) — fixed: `Cmd::Stop` with a shorter fade than the one in progress
+    restarted the fade from level 1 (`audio.stop {voice, fade: 1}` and then
+    `audio.stop {all: true}`: a step of up to the whole level). Found while reading
+    `stop_slot` for the fades of held loops, which are stopped by somebody else now and then.
+    A second stop now goes on from the level the fade has, at the steeper of the two slopes
+    (test `a_second_stop_goes_on_from_where_the_fade_is`, which failed with "it went on from
+    0.2505 at 0.5").
+96. **Nothing an agent can call says what a sound is** (gv_audio): `audio.render_offline`
+    returns peak, rms and a hash. Whether a loop has a seam, where its power is, what
+    frequency it has or whether it clicks takes a test with its own FFT: `tests/audio.rs`,
+    `tests/impact_kinds.rs` and now `tests/measure/mod.rs` each carry one (the first two were
+    left as they are). Proposal: `audio.render_offline {measure: true}` (or `audio.measure
+    {sound}`) that adds the spectral centroid, the zero crossings, the largest step from one
+    sample to the next and the levels of 20 ms windows; and the two older test files use
+    `tests/measure`.
+97. **gv_audio is built without optimization in tests** (opt-level 0 for workspace members):
+    a measurement that is quadratic by mistake over 3 s of audio ran into the ten-minute
+    limit instead of finishing in a second, and `tests/impact_kinds.rs` takes 33 of the 38 s
+    the crate's tests take natively and 36 of the 49 s they take in wasm. Proposal: `[profile.dev.package.gv_audio]
+    opt-level = 1` (and the same for the test profile), as the dependencies have 3.
+98. **The pitch of an ordinary voice steps** (gv_audio mixer): `audio.set_voice {pitch}`
+    changes the pitch at the next 256-frame block, at once; only voices of held loops glide
+    (20 ms). Making every voice glide changes `GOLDEN_RENDER_HASH` (its scene changes a
+    pitch), so it was left. Proposal: a `glide` on `audio.set_voice`, default 0.
+99. **A system that holds a loop has to know two orders** (gv_audio): it must be a Frame
+    system (a tick system lets go in every frame without a tick) and run before
+    `audio.update` at -900, which is before every Frame system at the default order 0 (after
+    it, the hold is heard a frame late). Nothing checks either. Proposal: a named constant for
+    the order (`gv_audio::HOLD_BEFORE`), and a warning, once, for a key that is held in one
+    frame and not in the next more than a few times in a row.

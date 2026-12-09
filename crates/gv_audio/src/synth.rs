@@ -151,7 +151,37 @@ const KINDS: &[KindDef] = &[
             p("seed", 1.0, 0.0, 1_000_000.0, "noise seed"),
         ],
     },
+    KindDef {
+        name: "arc",
+        doc: "Seamless 3 s loop of an electric arc, a weld burning: a harsh buzz that strikes once a cycle, a hiss at 2 to 8 kHz that flares with every strike, and irregular crackle (loops by default; hold it for as long as it burns)",
+        params: &[
+            p(
+                "freq",
+                100.0,
+                40.0,
+                400.0,
+                "strikes per second, Hz: twice the mains frequency (rounded to a whole number of samples per cycle)",
+            ),
+            p("hiss", 0.6, 0.0, 1.0, "level of the hiss against the buzz"),
+            p("crackle", 0.4, 0.0, 1.0, "how dense the crackle is: 60 x crackle pops a second, at moments the seed picks"),
+            p("gain", 0.7, 0.0, 1.0, "output level"),
+            p("seed", 1.0, 0.0, 1_000_000.0, "the hiss, and when the pops come and how loud and long each is"),
+        ],
+    },
+    KindDef {
+        name: "hum",
+        doc: "Seamless 2 s loop of something electrical that is on (a transformer, a charger, an idle motor): a fundamental with the odd harmonics 3 to 9, and a second, fainter hum half a hertz above it that makes the two beat slowly (loops by default; vary pitch for speed)",
+        params: &[
+            p("freq", 50.0, 20.0, 400.0, "fundamental, Hz (a whole number of cycles fills the loop: it is within 0.001 % of this)"),
+            p("harmonics", 0.5, 0.0, 1.0, "level of the odd harmonics against the fundamental: 0 a pure tone, 1 a harsh buzz"),
+            p("gain", 0.5, 0.0, 1.0, "output level"),
+            p("seed", 1.0, 0.0, 1_000_000.0, "the phase of every partial: another waveform of the same level"),
+        ],
+    },
 ];
+
+/// The kinds whose sound is a loop: a play of one loops unless it says otherwise.
+const LOOP_KINDS: [&str; 3] = ["motor", "arc", "hum"];
 
 /// A validated procedural sound description.
 #[derive(Clone, Debug, PartialEq)]
@@ -280,10 +310,12 @@ impl SynthSpec {
             "clink" => clink(self.get("freq"), self.get("decay"), self.get("spread"), self.get("gain"), self.get("seed")),
             "shatter" => shatter(self),
             "snap" => snap(self.get("freq"), self.get("decay"), self.get("crack"), self.get("gain"), self.get("seed")),
+            "arc" => arc(self.get("freq"), self.get("hiss"), self.get("crackle"), self.get("gain"), self.get("seed")),
+            "hum" => hum(self.get("freq"), self.get("harmonics"), self.get("gain"), self.get("seed")),
             _ => noise(self.get("dur"), self.get("color"), self.get("decay"), self.get("gain"), self.get("seed")),
         };
         let mut d = SoundData { channels: 1, rate: SYNTH_RATE, samples, loop_hint: false };
-        d.loop_hint = self.kind.name == "motor";
+        d.loop_hint = LOOP_KINDS.contains(&self.kind.name);
         d
     }
 }
@@ -727,6 +759,187 @@ fn snap(freq: f32, decay: f32, crack: f32, gain: f32, seed: f32) -> Vec<f32> {
     out
 }
 
+// ------------------------------------------------------------------- things that stay on
+
+/// Length the loops of the things that stay on are made for, s: an arc's crackle must not be
+/// heard coming round, a hum's slowest beat (half a hertz) must fit once.
+const ARC_LOOP_S: f32 = 3.0;
+const HUM_LOOP_S: f32 = 2.0;
+
+/// Turns a loop so that it starts where its level is steadiest: of the cuts at every multiple
+/// of `step` samples, the one where the 20 ms before it and the 20 ms after it differ least in
+/// level (the first of them). The loop is the same loop wherever it is cut; cut there, the
+/// level never moves further across its seam than it does somewhere inside it.
+fn cut_where_steady(x: &mut [f32], step: usize) {
+    const WINDOW: usize = 960;
+    let n = x.len();
+    if n < 4 * WINDOW || step == 0 {
+        return;
+    }
+    // the energy up to each sample, over two turns of the loop and a window more
+    let mut energy = Vec::with_capacity(2 * n + WINDOW + 1);
+    energy.push(0.0f64);
+    for i in 0..2 * n + WINDOW {
+        let v = x[i % n] as f64;
+        energy.push(energy[i] + v * v);
+    }
+    let level = |from: usize| ((energy[from + WINDOW] - energy[from]) / WINDOW as f64).sqrt();
+    let (mut cut, mut least) = (0, f64::MAX);
+    for at in (0..n).step_by(step) {
+        let jump = (level(at + n) - level(at + n - WINDOW)).abs();
+        if jump < least {
+            (cut, least) = (at, jump);
+        }
+    }
+    x.rotate_left(cut);
+}
+
+/// A two-pole Butterworth low-pass or high-pass (the cookbook form), its coefficients from
+/// `dmath`.
+struct TwoPole {
+    b: [f32; 3],
+    a: [f32; 2],
+    x: [f32; 2],
+    y: [f32; 2],
+}
+
+impl TwoPole {
+    fn new(hz: f32, high_pass: bool) -> TwoPole {
+        let (sin, cos) = (dmath::sin_turns(hz / R), dmath::cos_turns(hz / R));
+        // Q = 1 / sqrt 2: no peak at the corner
+        let alpha = sin * std::f32::consts::FRAC_1_SQRT_2;
+        let a0 = 1.0 + alpha;
+        let (edge, mid) = if high_pass { ((1.0 + cos) * 0.5, -(1.0 + cos)) } else { ((1.0 - cos) * 0.5, 1.0 - cos) };
+        TwoPole { b: [edge / a0, mid / a0, edge / a0], a: [-2.0 * cos / a0, (1.0 - alpha) / a0], x: [0.0; 2], y: [0.0; 2] }
+    }
+    #[inline]
+    fn next(&mut self, x: f32) -> f32 {
+        let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1] - self.a[0] * self.y[0] - self.a[1] * self.y[1];
+        self.x = [x, self.x[0]];
+        self.y = [y, self.y[0]];
+        y
+    }
+}
+
+/// An electric arc as a loop of a whole number of its cycles (about [`ARC_LOOP_S`]).
+/// - The buzz: one cycle of `P` samples (48 000 / freq, rounded), a sawtooth built from its
+///   harmonics up to 5 kHz (32 at most), so one sharp edge per cycle: the arc striking again.
+/// - The hiss: white noise through two two-pole high-passes at 2 kHz and two two-pole
+///   low-passes at 8 kHz, run in from the end of the loop so that it comes round without a
+///   seam. Its level follows the cycle of the buzz: full at the strike, a quarter of that
+///   just before the next one. At `hiss` 1 it is as loud as the buzz.
+/// - The crackle: 60 x `crackle` pops a second, each a burst of white noise that dies with a
+///   time constant of 0.15 to 1.95 ms, at a moment, level (0.15 to 0.5) and length the seed
+///   picks; a pop near the end of the loop runs on into its start.
+///
+/// The three add up, what is left of the mean is taken out, and the mixer's limiter curve
+/// (identity below 0.75) rounds off a pop that lands on a crest, so every sample is within
+/// `gain`. The loop starts at the strike where its level is steadiest ([`cut_where_steady`]).
+fn arc(freq: f32, hiss: f32, crackle: f32, gain: f32, seed: f32) -> Vec<f32> {
+    let period = ((R / freq).round() as usize).max(2);
+    let cycles = ((ARC_LOOP_S * R / period as f32).round() as usize).max(1);
+    let n = cycles * period;
+    let hz = R / period as f32;
+    // one cycle of the buzz, peak 1
+    let harmonics = ((5000.0 / hz) as usize).clamp(1, 32);
+    let mut cycle: Vec<f32> = (0..period)
+        .map(|j| (1..=harmonics).map(|h| dmath::sin_turns(((h * j) % period) as f32 / period as f32) / h as f32).sum())
+        .collect();
+    let top = cycle.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1.0e-6);
+    for v in cycle.iter_mut() {
+        *v /= top;
+    }
+    // the hiss flares at the strike (the edge of the sawtooth is where the cycle begins)
+    let flare: Vec<f32> = (0..period)
+        .map(|j| {
+            let left = 1.0 - j as f32 / period as f32;
+            0.25 + 0.75 * left * left
+        })
+        .collect();
+    let mut ns = seed_u32(seed);
+    let white: Vec<f32> = (0..n).map(|_| dmath::noise(&mut ns)).collect();
+    let mut filters = [TwoPole::new(2000.0, true), TwoPole::new(2000.0, true), TwoPole::new(8000.0, false), TwoPole::new(8000.0, false)];
+    let mut band = |w: f32| filters.iter_mut().fold(w, |v, f| f.next(v));
+    // the filters remember a few ms: run them in over the end of the loop, so that its first
+    // sample follows its last as any sample follows the one before
+    for &w in &white[n - n.min(4096)..] {
+        band(w);
+    }
+    const BUZZ: f32 = 0.24;
+    // the band is 0.41 of the level of the white noise it is cut from (an rms of 0.235), and
+    // the flare leaves 0.55 of that: this makes the hiss as loud as the buzz (rms 0.12) at
+    // `hiss` 1
+    const HISS: f32 = 0.93;
+    let mut out: Vec<f32> = (0..n).map(|i| BUZZ * cycle[i % period] + hiss * HISS * band(white[i]) * flare[i % period]).collect();
+    let pops = (crackle * 60.0 * n as f32 / R).round() as usize;
+    for _ in 0..pops {
+        let at = ((unit(&mut ns) * n as f32) as usize).min(n - 1);
+        // few loud ones among many faint ones
+        let u = unit(&mut ns);
+        let level = 0.15 + 0.35 * u * u;
+        let tau = 0.00015 * dmath::exp2(3.7 * unit(&mut ns));
+        let mut env = Decay::new(tau);
+        for j in 0..frames_for(tau * 8.0) {
+            out[(at + j) % n] += dmath::noise(&mut ns) * env.next() * level;
+        }
+    }
+    let mean = (out.iter().map(|&v| v as f64).sum::<f64>() / n as f64) as f32;
+    for v in out.iter_mut() {
+        *v = dmath::soft_limit(*v - mean);
+    }
+    cut_where_steady(&mut out, period);
+    for v in out.iter_mut() {
+        *v *= gain;
+    }
+    out
+}
+
+/// Something electrical that is on, as a loop of a whole number of cycles (about
+/// [`HUM_LOOP_S`]): two hums, the second half a hertz above the first and at 18 % of its
+/// level, each a fundamental and the odd harmonics 3, 5, 7 and 9 at 0.7, 0.45, 0.25 and 0.12
+/// of it (x 2 x `harmonics`). Every partial turns a whole number of times in the loop, so the
+/// loop has no seam and no offset, and its rms is the same for every seed: the seed gives
+/// each partial its phase. The sum of the levels is brought to `gain`, so the peak is under
+/// it. The loop starts where its level is steadiest ([`cut_where_steady`], to the millisecond).
+fn hum(freq: f32, harmonics: f32, gain: f32, seed: f32) -> Vec<f32> {
+    const ODD: [(usize, f32); 5] = [(1, 1.0), (3, 0.7), (5, 0.45), (7, 0.25), (9, 0.12)];
+    const SECOND: f32 = 0.18;
+    let turns = ((freq * HUM_LOOP_S).round() as usize).max(1);
+    let n = ((turns as f32 * R / freq).round() as usize).max(2 * turns);
+    let mut ns = seed_u32(seed);
+    // (turns in the loop, where it is now in 1/n turns, level)
+    let mut parts: Vec<(usize, usize, f32)> = Vec::with_capacity(2 * ODD.len());
+    for (base, of_first) in [(turns, 1.0), (turns + 1, SECOND)] {
+        for &(h, level) in &ODD {
+            let level = if h == 1 { level } else { level * 2.0 * harmonics };
+            let phase = ((unit(&mut ns) * n as f32) as usize).min(n - 1);
+            // a partial that would not fit under half the rate, or has no level, is left out
+            if level > 0.0 && 2 * h * base < n {
+                parts.push((h * base, phase, level * of_first));
+            }
+        }
+    }
+    let norm = 1.0 / parts.iter().map(|p| p.2).sum::<f32>().max(1.0e-6);
+    let mut out: Vec<f32> = (0..n)
+        .map(|_| {
+            let mut s = 0.0;
+            for p in parts.iter_mut() {
+                s += dmath::sin_turns(p.1 as f32 / n as f32) * p.2;
+                p.1 += p.0;
+                if p.1 >= n {
+                    p.1 -= n;
+                }
+            }
+            s * norm
+        })
+        .collect();
+    cut_where_steady(&mut out, 48);
+    for v in out.iter_mut() {
+        *v *= gain;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,5 +1216,159 @@ mod tests {
         settle(&mut x, 1.0);
         let peak = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert_eq!(peak, 1.0);
+    }
+
+    // ------------------------------------------------------------- things that stay on
+
+    /// The kinds that are loops.
+    const LOOPS: [&str; 2] = ["arc", "hum"];
+
+    /// How far the level of 20 ms windows jumps from one window to the next: across the seam
+    /// (the last 20 ms of the loop against its first), and the most anywhere inside it (every
+    /// 2 ms).
+    fn level_jumps(x: &[f32]) -> (f64, f64) {
+        const W: usize = 960;
+        let mut sq = vec![0.0f64; x.len() + 1];
+        for (i, &v) in x.iter().enumerate() {
+            sq[i + 1] = sq[i] + v as f64 * v as f64;
+        }
+        let level = |from: usize| ((sq[from + W] - sq[from]) / W as f64).sqrt();
+        let n = x.len();
+        let seam = (level(0) - level(n - W)).abs();
+        let inside = (0..=n - 2 * W).step_by(96).map(|s| (level(s + W) - level(s)).abs()).fold(0.0, f64::max);
+        (seam, inside)
+    }
+
+    /// What every loop must be, whatever its parameters: finite and within ±1, marked as a
+    /// loop, without an offset, and without a seam: the step from its last sample to its first
+    /// is no larger than 1.5 times the largest step inside it, and the level of 20 ms windows
+    /// jumps no further across the seam than it does somewhere inside. Returns the sound, the
+    /// seam step against the largest inside, the seam jump against the largest inside, and the
+    /// mean against the peak.
+    fn looped(reference: &str) -> (SoundData, f32, f64, f64) {
+        let s = SynthSpec::parse(reference).unwrap_or_else(|e| panic!("{reference}: {e:?}")).render();
+        let x = &s.samples;
+        let n = x.len();
+        assert!(s.loop_hint && s.channels == 1 && s.rate == SYNTH_RATE, "{reference}");
+        assert!(x.iter().all(|v| v.is_finite() && v.abs() <= 1.0), "{reference}: a sample is not within ±1");
+        assert!((1.9..3.1).contains(&s.duration_s()), "{reference}: {} s", s.duration_s());
+        let top = peak(&s);
+        let mean = (x.iter().map(|&v| v as f64).sum::<f64>() / n as f64).abs();
+        assert!(mean <= 1e-3 * top as f64, "{reference}: mean {mean} against a peak of {top}");
+        let (seam, inside) = ((x[0] - x[n - 1]).abs(), x.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs())));
+        assert!(seam <= 1.5 * inside, "{reference}: the loop closes with a step of {seam}, the largest inside it is {inside}");
+        let (jump, elsewhere) = level_jumps(x);
+        assert!(jump <= elsewhere, "{reference}: the level jumps by {jump} across the seam and by at most {elsewhere} inside");
+        let ratio = |a: f64, b: f64| if b > 0.0 { a / b } else { 0.0 };
+        (s, ratio(seam as f64, inside as f64) as f32, ratio(jump, elsewhere), ratio(mean, top as f64))
+    }
+
+    #[test]
+    fn loop_kinds_are_bounded_centred_and_seamless_at_every_end() {
+        let mut rng = 0x0bad_5eedu32;
+        let mut renders = 0;
+        // the worst over everything rendered here: (seam step / largest step, seam jump / largest jump, peak, mean / peak)
+        let mut worst = (0.0f32, 0.0f64, 0.0f32, 0.0f64);
+        let mut check = |r: &str| {
+            let (s, step, jump, mean) = looped(r);
+            worst = (worst.0.max(step), worst.1.max(jump), worst.2.max(peak(&s)), worst.3.max(mean));
+            s
+        };
+        for name in LOOPS {
+            let k = kind(name);
+            assert!(peak(&check(&format!("synth:{name}"))) > 0.3, "{name} at its defaults");
+            for (i, p) in k.params.iter().enumerate() {
+                for end in [p.min, p.max] {
+                    let r = reference(k, &[(i, end)]);
+                    let s = check(&r);
+                    renders += 1;
+                    if p.name != "gain" {
+                        assert!(peak(&s) > 0.1, "{r} is silent");
+                    } else if end == 0.0 {
+                        assert_eq!(peak(&s), 0.0, "{r}");
+                    } else {
+                        assert!(peak(&s) <= 1.0 && peak(&s) > 0.4, "{r}: {}", peak(&s));
+                    }
+                }
+            }
+            let all = |f: &mut dyn FnMut(&ParamDef) -> f32| k.params.iter().enumerate().map(|(i, p)| (i, f(p))).collect::<Vec<_>>();
+            check(&reference(k, &all(&mut |p| p.min)));
+            check(&reference(k, &all(&mut |p| p.max)));
+            for _ in 0..8 {
+                let corner = all(&mut |p| if dmath::noise(&mut rng) < 0.0 { p.min } else { p.max });
+                check(&reference(k, &corner));
+            }
+            renders += 10;
+        }
+        assert_eq!(renders, 2 * (5 + 4) + 2 * 10);
+        eprintln!(
+            "over {renders} renders: the seam step is at most {:.3} of the largest step, the seam jump at most {:.3} of the largest jump, the peak {}, the mean at most {:.1e} of the peak",
+            worst.0, worst.1, worst.2, worst.3
+        );
+    }
+
+    #[test]
+    fn loop_kinds_fill_a_whole_number_of_cycles() {
+        let frames = |r: &str| looped(r).0.frames();
+        // an arc: 3 s of whole cycles, each a whole number of samples
+        assert_eq!(frames("synth:arc"), 144_000);
+        assert_eq!(frames("synth:arc?freq=40"), 144_000); // 1200 samples x 120
+        assert_eq!(frames("synth:arc?freq=400"), 144_000); // 120 samples x 1200
+        assert_eq!(frames("synth:arc?freq=397"), 121 * 1190); // 396.7 Hz
+        assert_eq!(frames("synth:arc?freq=41"), 1171 * 123); // 40.99 Hz
+        // a hum: 2 s, or the whole number of cycles nearest to it
+        assert_eq!(frames("synth:hum"), 96_000);
+        assert_eq!(frames("synth:hum?freq=20"), 96_000);
+        assert_eq!(frames("synth:hum?freq=400"), 96_000);
+        assert_eq!(frames("synth:hum?freq=50.3"), 96_382); // 101 cycles
+        assert_eq!(frames("synth:hum?freq=20.3"), 96_946); // 41 cycles
+        // neither the seed nor anything but `freq` moves the length
+        assert_eq!(frames("synth:arc?seed=9&hiss=1&crackle=1&gain=1"), 144_000);
+        assert_eq!(frames("synth:hum?seed=9&harmonics=1&gain=1"), 96_000);
+    }
+
+    #[test]
+    fn a_seed_gives_another_take_of_a_loop() {
+        let rms = |s: &SoundData| (s.samples.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / s.samples.len() as f64).sqrt();
+        for name in LOOPS {
+            let first = looped(&format!("synth:{name}?seed=1")).0;
+            assert_eq!(first, looped(&format!("synth:{name}")).0, "{name}: seed 1 is the default");
+            for seed in [0, 2, 77, 1_000_000] {
+                let take = looped(&format!("synth:{name}?seed={seed}")).0;
+                assert_ne!(take.samples, first.samples, "{name}: seed {seed} is the same take");
+                assert_eq!(take.frames(), first.frames(), "{name}: a seed changes the length");
+                // a hum is the same partials at other phases: the same rms to the last digits
+                let (a, b) = (rms(&take), rms(&first));
+                let band = if name == "hum" { 1.0e-4 } else { 0.05 };
+                assert!((a / b - 1.0).abs() < band, "{name}: seed {seed} has rms {a} against {b}");
+                // the peak of an arc is its loudest pop on a crest of the hiss: it is another one
+                let (a, b) = (peak(&take), peak(&first));
+                assert!(a > b * 0.6 && a < b * 1.7, "{name}: seed {seed} has peak {a} against {b}");
+            }
+        }
+    }
+
+    /// `gain` is the last thing applied: the peak is at most `gain`, and the loop at another
+    /// gain is the same loop.
+    #[test]
+    fn loop_kinds_peak_under_their_gain() {
+        for name in LOOPS {
+            for q in ["", "&hiss=1&crackle=1", "&harmonics=1", "&harmonics=0", "&freq=400"] {
+                let (key, _) = q.trim_start_matches('&').split_once('=').unwrap_or(("gain", ""));
+                if !kind(name).params.iter().any(|p| p.name == key) {
+                    continue;
+                }
+                let full = looped(&format!("synth:{name}?gain=1{q}")).0;
+                assert!(peak(&full) > 0.4 && peak(&full) <= 1.0, "{name}{q}: peak {} at gain 1", peak(&full));
+                for gain in [0.5f32, 0.25] {
+                    let s = looped(&format!("synth:{name}?gain={gain}{q}")).0;
+                    assert!(peak(&s) <= gain, "{name}{q}: peak {} over gain {gain}", peak(&s));
+                    assert!(
+                        s.samples.iter().zip(&full.samples).all(|(a, b)| *a == *b * gain),
+                        "{name}{q}: gain {gain} is not gain 1 x {gain}"
+                    );
+                }
+            }
+        }
     }
 }
