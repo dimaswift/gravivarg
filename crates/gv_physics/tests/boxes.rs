@@ -273,3 +273,85 @@ fn collider_box_says_why_it_has_no_box() {
         Err(e) => assert!(matches!(e, NoBox::Invalid(_)), "{e:?}"),
     }
 }
+
+/// A size under zero never gives a box. JSON refuses such a collider; a `Collider` value made
+/// in Rust has passed no validator, and parry would build its shape (a ball of radius -0.5
+/// has a box whose min is over its max, which every "is there room" test passes). It is
+/// refused with the field's name, by `collider_box` and by the sync (collider status `error`).
+#[test]
+fn a_shape_with_a_negative_size_has_no_box_and_no_collider() {
+    use gv_physics::Shape;
+    let mut app = app();
+    for shape in [
+        json!({"circle": {"radius": -0.5}}),
+        json!({"cuboid": {"half_extents": [-0.5, 1.0]}}),
+        json!({"capsule": {"half_height": 0.5, "radius": -0.5}}),
+    ] {
+        let e = app.call("entity.spawn", json!({"components": {"physics.Collider": {"shape": shape}}})).expect_err("a negative size");
+        assert_eq!(e.code, gv_core::codes::INVALID_PARAMS, "{e}");
+    }
+    let at = Transform2D { pos: [1.0, 2.0], rot: 0.0 };
+    for (shape, field) in [
+        (Shape::Circle { radius: -0.5 }, "radius"),
+        (Shape::Circle { radius: 0.0 }, "radius"),
+        (Shape::Cuboid { half_extents: [-0.5, 1.0] }, "half_extents[0]"),
+        (Shape::Cuboid { half_extents: [0.5, -1.0] }, "half_extents[1]"),
+        (Shape::Cuboid { half_extents: [0.5, f32::INFINITY] }, "half_extents[1]"),
+        (Shape::Capsule { half_height: 0.5, radius: -0.5 }, "radius"),
+        (Shape::Capsule { half_height: -0.5, radius: 0.5 }, "half_height"),
+    ] {
+        let collider = Collider::new(shape.clone());
+        let e = collider_box(&app.world, &collider, &at).expect_err("no box");
+        assert!(matches!(&e, NoBox::Invalid(m) if m.contains(field) && m.contains("must be")), "{shape:?}: {e:?}");
+        // The same value as a component, written from Rust: no collider is built from it.
+        let body = spawn(&mut app, "bad", json!({"core.Transform2D": {"pos": [1.0, 2.0]}, "physics.RigidBody": {}}));
+        app.world.insert(body, collider);
+        run(&mut app, 1);
+        let info = call(&mut app, "physics.body", json!({"entity": body}));
+        assert_eq!(info["collider"]["status"], json!("error"), "{shape:?}: {info}");
+        assert!(info["collider"]["message"].as_str().is_some_and(|m| m.contains(field)), "{shape:?}: {info}");
+        assert!(info["collider"]["aabb"].is_null(), "{shape:?}: {info}");
+    }
+    // The sizes the validators allow: a capsule without a middle part is a ball.
+    let ball = Collider::new(Shape::Capsule { half_height: 0.0, radius: 0.5 });
+    assert_eq!(collider_box(&app.world, &ball, &at).expect("a box"), [[0.5, 1.5], [1.5, 2.5]]);
+}
+
+/// `physics.query_aabb {exact: false}` ("bounding boxes only") tests the box that
+/// `physics.body` reports as `collider.aabb`, the tight one: a query box beside it finds
+/// nothing, also where the collider's turned local box (parry's box of a compound or of a
+/// polyline) reaches into it. `physics.debug_shapes` picks its region the same way.
+#[test]
+fn queries_by_box_use_the_box_physics_body_reports() {
+    let mut app = app();
+    // An L of two bars and an L-shaped chain, turned by 45°: both reach up to y = 0.212 at
+    // most, their turned local boxes up to y = 1.131.
+    let bars = json!({"convex_parts": {"parts": [rect(-0.8, -0.8, 0.8, -0.5), rect(-0.8, -0.5, -0.5, 0.8)]}});
+    let chain = json!({"polyline": {"points": [[-0.8, 0.8], [-0.8, -0.8], [0.8, -0.8]]}});
+    for (name, shape, x) in [("convex_parts", bars, 0.0f32), ("polyline", chain, 10.0)] {
+        let e =
+            spawn(&mut app, name, json!({"core.Transform2D": {"pos": [x, 0.0], "rot": FRAC_PI_4}, "physics.Collider": {"shape": shape}}));
+        run(&mut app, 1);
+        let [lo, hi] = body_box(&mut app, e);
+        assert!(hi[1] < 0.25 && lo[1] < -1.0, "{name}: the reported box is the tight one: {lo:?} {hi:?}");
+        // Above the reported box, inside the turned local box.
+        let above = json!({"min": [x - 0.2, 0.5], "max": [x + 0.2, 1.0]});
+        // Around the reported box's upper right corner, where the shape has a corner too.
+        let across = json!({"min": [hi[0] - 0.3, hi[1] - 0.3], "max": [hi[0] + 0.1, hi[1] + 0.5]});
+        for exact in [true, false] {
+            let with = |q: &Value| {
+                let mut q = q.clone();
+                q["exact"] = json!(exact);
+                q
+            };
+            let found = call(&mut app, "physics.query_aabb", with(&above));
+            assert_eq!(found["count"], 0, "{name}, exact {exact}: nothing is above the reported box: {found}");
+            let found = call(&mut app, "physics.query_aabb", with(&across));
+            assert_eq!(found["count"], 1, "{name}, exact {exact}: the query box crosses the collider: {found}");
+        }
+        let shapes = call(&mut app, "physics.debug_shapes", above.clone());
+        assert_eq!(shapes["shapes"].as_array().map(Vec::len), Some(0), "{name}: {shapes}");
+        let shapes = call(&mut app, "physics.debug_shapes", across.clone());
+        assert_eq!(shapes["shapes"].as_array().map(Vec::len), Some(1), "{name}: {shapes}");
+    }
+}

@@ -1,0 +1,380 @@
+//! What measuring the joint loads and reporting impacts cost in the workshop. Measurements,
+//! ignored by default (like crates/gv_physics/tests/perf.rs; the numbers are in
+//! docs/systems/physics.md, "Performance"):
+//!
+//! ```text
+//! cargo test -p gravivarg --test perf -- --ignored --nocapture --test-threads=1
+//! ```
+//!
+//! Scenes: the rover on the marble pile of tests/workshop.rs (`rover_run`, the largest scene the
+//! workshop tests simulate: 120 bodies, 192 contact pairs, 13 joints) and a workshop at its part
+//! limit holding ropes only (85 ropes: 1020 parts, 935 joints).
+//!
+//! Method: the same simulation, bit for bit (asserted), stepped with `gv_physics::step` in
+//! variants that differ only in the work under test; every variant is built afresh and timed
+//! several times, interleaved, and the fastest run of each is compared. One variant is always
+//! run twice (the control): the difference between the two is the noise of the measurement.
+use gv_core::{App, Entity, Value, json};
+use gv_engine::{Engine, EngineConfig, Step};
+use gv_physics::{Joint, PhysicsState};
+
+const DT: f64 = 1.0 / 60.0;
+
+fn packages() -> String {
+    format!("{}/../../packages", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Paused nogpu engine set up like the game executable, loaded (tests/workshop.rs `engine`).
+fn engine(scene: Option<&str>) -> Engine {
+    let mut args: Vec<String> = ["--mode=nogpu", "--audio=off", "--paused", "--log=error", &format!("--packages={}", packages())]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.extend(scene.map(|s| format!("--scene={s}")));
+    let mut cfg = EngineConfig::from_args_and_env(&args, &|_| None).unwrap();
+    gravivarg::configure(&mut cfg);
+    let boots = cfg.scene.clone();
+    let mut e = Engine::new(cfg, move |app| gravivarg::add_plugins_for(app, "test", boots.as_deref()));
+    for i in 0..500 {
+        assert_eq!(e.frame(DT), Step::Continue);
+        let ready = scene == Some("none") || !e.app.world.find_by_name("bench").is_empty();
+        if i > 2 && ready && call(&mut e.app, "assets.stats", json!({}))["sim_pending"].as_u64() == Some(0) {
+            break;
+        }
+    }
+    e
+}
+
+fn call(app: &mut App, m: &str, p: Value) -> Value {
+    app.call(m, p).unwrap_or_else(|e| panic!("{m}: {e}"))
+}
+
+fn step(app: &mut App, ticks: u64) {
+    let r = call(app, "sim.step", json!({"ticks": ticks}));
+    assert_eq!(r["ticks_run"], json!(ticks), "sim.step stopped early: {r}");
+}
+
+fn ent(v: &Value) -> Entity {
+    serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("not an entity: {v} ({e})"))
+}
+
+fn spawn(app: &mut App, kind: &str, at: [f32; 2], layer: i32) -> Entity {
+    ent(&call(app, "build.spawn", json!({"kind": kind, "pos": at, "layer": layer}))["entity"])
+}
+
+/// The rover scene of tests/workshop.rs (`pour_marbles`, `build_rover`, `rover_run`) at the
+/// moment the rover starts to drive over the pile.
+fn rover_scene() -> Engine {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 90);
+    for row in 0..3 {
+        for i in 0..29 - (row % 2) {
+            let at = [-0.238 + 0.0165 * i as f32 + (row % 2) as f32 * 0.00825, 0.012 + 0.02 * row as f32];
+            spawn(app, "marble", at, 3);
+        }
+    }
+    step(app, 150);
+    let at = [-0.12, 0.085];
+    spawn(app, "rod_11", at, 2);
+    let mut pins = Vec::new();
+    for dx in [-0.05, 0.05] {
+        let axle = [at[0] + dx, at[1]];
+        let item = spawn(app, "motor", axle, 3);
+        let wheel = spawn(app, "wheel", axle, 4);
+        let pin = ent(&call(app, "build.use", json!({"item": item}))["entity"]);
+        assert_eq!(call(app, "build.snap", json!({"entity": wheel, "delta": -1}))["locked"], json!([pin]));
+        pins.push(pin);
+    }
+    step(app, 60);
+    for pin in pins {
+        call(app, "build.motor", json!({"anchor": pin, "on": true, "speed": -5.0, "max_torque": 0.02}));
+    }
+    step(app, 1);
+    e
+}
+
+/// A workshop at its part limit that holds ropes only: 85 ropes (12 segments each) dropped on a
+/// floor, with the workshop scene's physics settings (tests/workshop.rs `floor`).
+fn rope_scene() -> Engine {
+    let mut e = engine(Some("none"));
+    let app = &mut e.app;
+    let path = format!("{}/core/scenes/workshop.scene.json", packages());
+    let scene: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    call(app, "physics.settings", scene["resources"]["physics.Settings"].clone());
+    let c = json!({
+        "core.Transform2D": {"pos": [0.0, -0.01]},
+        "physics.RigidBody": {"kind": "fixed"},
+        "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.5, 0.01]}}, "friction": 0.8},
+    });
+    call(app, "entity.spawn", json!({"name": "floor", "components": c}));
+    for i in 0..85 {
+        let (col, layer, row) = (i % 7, (i / 7) % 8, i / 56);
+        let at = [-0.36 + 0.12 * col as f32, 0.01 + 0.012 * row as f32];
+        call(app, "build.spawn", json!({"kind": "rope", "pos": at, "layer": layer}));
+    }
+    step(app, 1);
+    e
+}
+
+fn joint_entities(app: &App) -> Vec<Entity> {
+    let mut v = app.world.store::<Joint>().entities().to_vec();
+    v.sort_unstable();
+    v
+}
+
+/// Every `physics.Joint` removed, synced away and put back: gv_physics knows the joints (and
+/// measures their load). The rapier joints are made anew, in entity order.
+fn reattach_joints(app: &mut App) -> usize {
+    let ents = joint_entities(app);
+    let specs: Vec<Joint> = ents.iter().map(|e| app.world.get_cloned::<Joint>(*e).expect("joint")).collect();
+    for e in &ents {
+        app.world.remove::<Joint>(*e);
+    }
+    gv_physics::sync_world(&mut app.world);
+    for (e, s) in ents.iter().zip(specs) {
+        app.world.insert(*e, s);
+    }
+    gv_physics::sync_world(&mut app.world);
+    assert_eq!(app.world.resource::<PhysicsState>().world.impulse_joints.len(), ents.len());
+    ents.len()
+}
+
+/// The same rapier joints, made anew in the same order, but put into the rapier world directly:
+/// gv_physics does not know them, so its step measures nothing. No sync may follow.
+fn detach_joints(app: &mut App) -> usize {
+    let ents = joint_entities(app);
+    let saved: Vec<_> = {
+        let st = app.world.resource::<PhysicsState>();
+        ents.iter()
+            .map(|e| {
+                let h = st.joint_handle(*e).expect("joint handle");
+                let j = st.world.impulse_joints.get(h).expect("rapier joint");
+                (j.body1(), j.body2(), j.data)
+            })
+            .collect()
+    };
+    for e in &ents {
+        app.world.remove::<Joint>(*e);
+    }
+    gv_physics::sync_world(&mut app.world);
+    let mut st = app.world.resource_mut::<PhysicsState>();
+    assert_eq!(st.world.impulse_joints.len(), 0);
+    for (b1, b2, data) in saved {
+        st.world.insert_impulse_joint(b1, b2, data);
+    }
+    assert_eq!(st.world.impulse_joints.len(), ents.len());
+    ents.len()
+}
+
+/// Every collider gets `patch` merged into its `physics.Collider` (an edit: it wakes its body).
+fn edit_colliders(app: &mut App, patch: &Value) -> usize {
+    let mut ents = app.world.store::<gv_physics::Collider>().entities().to_vec();
+    ents.sort_unstable();
+    for e in &ents {
+        let mut c = app.world.get_json(*e, "physics.Collider").expect("collider");
+        for (k, v) in patch.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        call(app, "entity.set", json!({"entity": e, "components": {"physics.Collider": c}}));
+    }
+    gv_physics::sync_world(&mut app.world);
+    ents.len()
+}
+
+/// Pose bits of every body, straight from rapier (the timing loops run no write-back).
+fn poses(app: &App) -> Vec<(Entity, [u32; 3])> {
+    let st = app.world.resource::<PhysicsState>();
+    let mut v: Vec<(Entity, [u32; 3])> = st
+        .body_entities()
+        .map(|e| {
+            let b = &st.world.bodies[st.body_handle(e).unwrap()];
+            (e, [b.translation().x.to_bits(), b.translation().y.to_bits(), b.rotation().angle().to_bits()])
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn awake(app: &App) -> usize {
+    app.world.resource::<PhysicsState>().world.islands.active_bodies().count()
+}
+
+/// `ticks` physics steps (`gv_physics::step`: no game systems, no sync, no write-back), the
+/// tick-local queues emptied after each as the engine does. Returns (ms per tick, impacts).
+fn time_steps(app: &mut App, ticks: usize) -> (f64, usize) {
+    let mut impacts = 0;
+    let t0 = gv_core::perf::now();
+    for _ in 0..ticks {
+        gv_physics::step(app);
+        let mut q = app.events_mut::<gv_physics::Impact>();
+        impacts += q.0.len();
+        q.0.clear();
+        drop(q);
+        app.events_mut::<gv_core::Signal>().0.clear();
+    }
+    ((gv_core::perf::now() - t0) * 1000.0 / ticks as f64, impacts)
+}
+
+struct Timing {
+    /// Fastest run, ms per tick.
+    best: f64,
+    median: f64,
+    impacts: usize,
+    awake_after: usize,
+}
+
+/// Every variant built afresh and timed over `ticks` steps, `reps` times, interleaved (the
+/// order rotates). All variants must end in the same poses.
+fn compare(variants: &[(&str, &dyn Fn() -> Engine)], reps: usize, ticks: usize) -> Vec<Timing> {
+    let n = variants.len();
+    let mut runs: Vec<Vec<f64>> = vec![Vec::new(); n];
+    let mut out: Vec<(usize, usize)> = vec![(0, 0); n];
+    for rep in 0..reps {
+        let mut reference: Option<Vec<(Entity, [u32; 3])>> = None;
+        for k in 0..n {
+            let i = (k + rep) % n;
+            let mut e = (variants[i].1)();
+            let (ms, impacts) = time_steps(&mut e.app, ticks);
+            runs[i].push(ms);
+            out[i] = (impacts, awake(&e.app));
+            let p = poses(&e.app);
+            match &reference {
+                None => reference = Some(p),
+                Some(r) => assert!(*r == p, "{}: not the same simulation as the other variants", variants[i].0),
+            }
+        }
+    }
+    runs.into_iter()
+        .zip(out)
+        .map(|(mut v, (impacts, awake_after))| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            Timing { best: v[0], median: v[v.len() / 2], impacts, awake_after }
+        })
+        .collect()
+}
+
+fn print(scene: &str, variants: &[(&str, &dyn Fn() -> Engine)], t: &[Timing], base: usize) {
+    for (i, (name, _)) in variants.iter().enumerate() {
+        eprintln!(
+            "PERF [debug (deps opt-level 3)] {scene}: {name}: step {:.4} ms (median {:.4}), {:+.2} % (medians {:+.2} %) against \"{}\"; impacts {}, awake after {}",
+            t[i].best,
+            t[i].median,
+            100.0 * (t[i].best - t[base].best) / t[base].best,
+            100.0 * (t[i].median - t[base].median) / t[base].median,
+            variants[base].0,
+            t[i].impacts,
+            t[i].awake_after
+        );
+    }
+}
+
+fn scene_stats(app: &mut App) -> String {
+    let s = call(app, "physics.stats", json!({}));
+    format!(
+        "bodies {}, colliders {}, joints {}, contact pairs {}, awake {}",
+        s["bodies"], s["colliders"], s["joints"], s["contact_pairs"], s["awake"]
+    )
+}
+
+/// Joint sampling on the rover scene: its 13 joints known to gv_physics (sampled, twice: the
+/// second is the control) against the same rapier joints unknown to it (not sampled).
+#[test]
+#[ignore]
+fn perf_joint_sampling_on_the_rover_scene() {
+    eprintln!("PERF rover scene: {}", scene_stats(&mut rover_scene().app));
+    let sampled = || {
+        let mut e = rover_scene();
+        reattach_joints(&mut e.app);
+        e
+    };
+    let unsampled = || {
+        let mut e = rover_scene();
+        detach_joints(&mut e.app);
+        e
+    };
+    let variants: [(&str, &dyn Fn() -> Engine); 3] =
+        [("joints not sampled", &unsampled), ("joints sampled", &sampled), ("joints sampled (control)", &sampled)];
+    let t = compare(&variants, 9, 120);
+    print("rover on the marble pile, 120 ticks", &variants, &t, 0);
+}
+
+/// The impact handler on the rover scene: no thresholds (twice: the control; every collider is
+/// edited in every variant, so all start awake alike), a threshold nothing reaches, one that only
+/// hits reach, and one every touching pair is above.
+#[test]
+#[ignore]
+fn perf_impacts_on_the_rover_scene() {
+    let with = |patch: Value| {
+        move || {
+            let mut e = rover_scene();
+            assert!(edit_colliders(&mut e.app, &patch) > 90);
+            e
+        }
+    };
+    let none = with(json!({"impact_signal": true}));
+    let never = with(json!({"impact_signal": true, "impact_threshold": 1e18}));
+    let hits = with(json!({"impact_signal": true, "impact_threshold": 0.5}));
+    let hits_quiet = with(json!({"impact_threshold": 0.5}));
+    let all = with(json!({"impact_signal": true, "impact_threshold": 1e-6}));
+    let variants: [(&str, &dyn Fn() -> Engine); 6] = [
+        ("no thresholds", &none),
+        ("no thresholds (control)", &none),
+        ("threshold 1e18 N on every collider (never reached)", &never),
+        ("threshold 0.5 N on every collider, with the signal", &hits),
+        ("threshold 0.5 N on every collider, events only", &hits_quiet),
+        ("threshold 1e-6 N on every collider (every touching pair above it)", &all),
+    ];
+    let t = compare(&variants, 9, 120);
+    print("rover on the marble pile, 120 ticks", &variants, &t, 0);
+}
+
+/// Joint sampling in a workshop at its part limit that holds ropes only (935 joints): while the
+/// ropes fall and settle, and once they lie still.
+#[test]
+#[ignore]
+fn perf_joint_sampling_in_a_workshop_full_of_ropes() {
+    eprintln!("PERF rope scene: {}", scene_stats(&mut rope_scene().app));
+    let sampled = || {
+        let mut e = rope_scene();
+        assert_eq!(reattach_joints(&mut e.app), 85 * 11);
+        e
+    };
+    let unsampled = || {
+        let mut e = rope_scene();
+        assert_eq!(detach_joints(&mut e.app), 85 * 11);
+        e
+    };
+    let variants: [(&str, &dyn Fn() -> Engine); 3] =
+        [("joints not sampled", &unsampled), ("joints sampled", &sampled), ("joints sampled (control)", &sampled)];
+    let t = compare(&variants, 5, 60);
+    print("85 ropes falling, 60 ticks", &variants, &t, 0);
+    // Lying still: settle each variant once, then time the same resting state in rounds.
+    let mut engines: Vec<Engine> = variants.iter().map(|(_, make)| make()).collect();
+    let mut settled = 0;
+    while settled < 3000 && engines.iter().any(|e| awake(&e.app) > 0) {
+        for e in engines.iter_mut() {
+            time_steps(&mut e.app, 100);
+        }
+        settled += 100;
+    }
+    let awake_now: Vec<usize> = engines.iter().map(|e| awake(&e.app)).collect();
+    let mut runs: Vec<Vec<f64>> = vec![Vec::new(); 3];
+    for r in 0..15 {
+        for k in 0..3 {
+            let i = (k + r) % 3;
+            runs[i].push(time_steps(&mut engines[i].app, 40).0);
+        }
+    }
+    assert!(poses(&engines[0].app) == poses(&engines[1].app) && poses(&engines[1].app) == poses(&engines[2].app));
+    let best: Vec<f64> = runs.iter().map(|v| v.iter().copied().fold(f64::MAX, f64::min)).collect();
+    for (i, (name, _)) in variants.iter().enumerate() {
+        eprintln!(
+            "PERF [debug (deps opt-level 3)] 85 ropes after {settled} ticks (awake {}): {name}: step {:.4} ms, {:+.2} % against \"{}\"",
+            awake_now[i],
+            best[i],
+            100.0 * (best[i] - best[0]) / best[0],
+            variants[0].0
+        );
+    }
+}

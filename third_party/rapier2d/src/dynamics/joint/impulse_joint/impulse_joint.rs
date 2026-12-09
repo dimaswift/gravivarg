@@ -25,14 +25,21 @@ pub struct JointAppliedImpulse {
     /// only). A joint that was not solved in a step (disabled, or a body asleep) keeps both
     /// the value and the stamp.
     pub stamp: u32,
+    /// From the point `angular` is taken about to the joint's anchor on body 2
+    /// (`local_frame2`), world axes, with body 2 where it was when the solver pass that wrote
+    /// this value began: `angular - arm × linear` is the angular impulse about the anchor.
+    /// Written with the value; not serialized (zero until the joint is solved again).
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
+    pub arm: Vector,
 }
 
 impl JointAppliedImpulse {
-    /// Starts a new measurement: zero impulse, next stamp.
+    /// Starts a new measurement: zero impulse, next stamp, the arm of this solver pass.
     #[inline]
-    pub(crate) fn begin(&mut self) {
+    pub(crate) fn begin(&mut self, arm: Vector) {
         *self = Self {
             stamp: self.stamp.wrapping_add(1),
+            arm,
             ..Self::default()
         };
     }

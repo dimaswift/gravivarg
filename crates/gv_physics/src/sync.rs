@@ -610,6 +610,13 @@ pub(crate) fn build_joint(spec: &Joint, entity_bits: u64) -> Result<rp::GenericJ
     Ok(g)
 }
 
+/// A joint the solver has no row for (no locked axis, no limit, no motor): a spring whose
+/// stiffness and damping are both under [`MIN_SPRING_GAIN`]. It applies no force, rapier never
+/// rewrites its applied impulse, so its load is zero and stays `solved: false`.
+fn applies_nothing(g: &rp::GenericJoint) -> bool {
+    g.locked_axes.is_empty() && g.limit_axes.is_empty() && g.motor_axes.is_empty()
+}
+
 fn sync_joints(st: &mut PhysicsState, world: &World) {
     let joints = world.store::<Joint>();
     // Removed joint components / despawned joint entities.
@@ -670,7 +677,10 @@ fn sync_joints(st: &mut PhysicsState, world: &World) {
                             }
                             j.data = g;
                         }
-                        (h, prev_load.unwrap_or_default())
+                        let (load, seen) = prev_load.unwrap_or_default();
+                        // A joint without a row applies nothing and the solver never visits it
+                        // again: the load it carried before the edit is not its load any more.
+                        (h, if applies_nothing(&g) { (JointLoad::default(), seen) } else { (load, seen) })
                     }
                     other => {
                         if let Some(h) = other {
@@ -693,6 +703,7 @@ fn sync_joints(st: &mut PhysicsState, world: &World) {
             }
         };
         st.joints.insert(je, entry);
+        st.loads_unsolved = false;
     }
 }
 
@@ -841,8 +852,11 @@ pub struct Impact {
     /// Normal force in newtons in the physics step where it rose above the threshold: that
     /// step's contact impulse divided by its length (`core.Time.dt` / `physics.Settings.substeps`).
     pub force: f32,
-    /// Normal impulse in N·s the pair exchanged from that step to the end of the tick. For a
-    /// body that is stopped by the hit this is about its mass × its change of speed.
+    /// Normal impulse in N·s the pair exchanged from that step to the end of the tick: the
+    /// tick's part of the hit. For a body the hit stops within the tick that is about its mass
+    /// × its change of speed. A slow hit can take two physics steps (braked in one, stopped
+    /// in the next): when the tick ends between them the impact holds what its own tick took,
+    /// and the rest gives no second impact.
     pub impulse: f32,
 }
 
@@ -978,22 +992,27 @@ fn pose_between(a: &Pose, b: &Pose, f: f32) -> Pose {
 
 /// One joint's load over a tick: the sum of what was measured after each rapier step.
 struct LoadSample {
-    joint: Entity,
-    handle: rp::ImpulseJointHandle,
     /// rapier's applied-impulse stamp at the last sample ([`JointEntry::seen`]).
     seen: u32,
-    /// Lever arm of the joint ([`joint_arm`]) before the rapier step being measured.
-    arm: Vector,
     force: Vector,
     torque: f32,
     /// rapier steps of this tick in which the joint was solved (and its numbers were finite).
     n: u32,
 }
 
+/// The samples of a tick: one per joint that exists in rapier, in entity order, and where
+/// each one is by the index of its rapier handle.
+struct Loads {
+    samples: Vec<LoadSample>,
+    /// Index into `samples` by `ImpulseJointHandle::into_raw_parts().0`; `u32::MAX` = none.
+    slot: Vec<u32>,
+}
+
 /// From the point rapier's solver takes as the origin of the joint's second body to the
 /// joint's anchor on that body, world axes. The origin is the body's centre of mass, or the
 /// world origin for a fixed body (rapier writes the rows of a fixed side in world space):
-/// `ImpulseJoint::applied.angular` is the angular impulse about that point.
+/// `ImpulseJoint::applied.angular` is the angular impulse about that point. rapier computes
+/// the same before a step (`ImpulseJoint::applied.arm`, the vendored patch).
 fn joint_arm(pw: &rp::PhysicsWorld, j: &rp::ImpulseJoint) -> Option<Vector> {
     let b2 = pw.bodies.get(j.body2())?;
     let anchor = j.data.local_frame2.translation;
@@ -1004,50 +1023,69 @@ fn joint_arm(pw: &rp::PhysicsWorld, j: &rp::ImpulseJoint) -> Option<Vector> {
     })
 }
 
-/// The joints to measure this tick: every joint that exists in rapier, in entity order.
-fn begin_loads(st: &PhysicsState) -> Vec<LoadSample> {
-    st.joints
-        .iter()
-        .filter_map(|(e, j)| {
-            Some(LoadSample { joint: *e, handle: j.handle?, seen: j.seen, arm: Vector::ZERO, force: Vector::ZERO, torque: 0.0, n: 0 })
-        })
-        .collect()
-}
-
-/// Before a rapier step: where every joint's anchor is, as the solver will see it.
-fn note_arms(pw: &rp::PhysicsWorld, loads: &mut [LoadSample]) {
-    for s in loads {
-        if let Some(arm) = pw.impulse_joints.get(s.handle).and_then(|j| joint_arm(pw, j)) {
-            s.arm = arm;
+/// A sample for every joint that exists in rapier, in entity order.
+fn begin_loads(st: &PhysicsState) -> Loads {
+    let mut loads = Loads { samples: Vec::with_capacity(st.joints.len()), slot: Vec::new() };
+    for (h, seen) in st.joints.values().filter_map(|j| Some((j.handle?, j.seen))) {
+        let index = h.into_raw_parts().0 as usize;
+        if loads.slot.len() <= index {
+            loads.slot.resize(index + 1, u32::MAX);
         }
+        loads.slot[index] = loads.samples.len() as u32;
+        loads.samples.push(LoadSample { seen, force: Vector::ZERO, torque: 0.0, n: 0 });
     }
+    loads
 }
 
 /// After a rapier step: add the wrench of every joint the solver worked on in it.
 ///
 /// rapier leaves in `ImpulseJoint::applied` the impulse the joint gave its second body in the
-/// last solver iteration of the step, `slice` seconds long, and a new stamp; a joint it did
-/// not solve (a body asleep, the joint disabled) keeps its stamp. The torque is moved from the
-/// solver's origin of the body to the joint's anchor: `τ_anchor = τ - arm × F`, with the arm
-/// where that last iteration saw it, `late` of the way from before the step to after it.
-fn sample_loads(pw: &rp::PhysicsWorld, loads: &mut [LoadSample], slice: f32, late: f32) {
-    for s in loads {
-        let Some(j) = pw.impulse_joints.get(s.handle) else { continue };
-        let applied = j.applied;
-        if applied.stamp == s.seen {
-            continue;
-        }
-        s.seen = applied.stamp;
-        let arm = match joint_arm(pw, j) {
-            Some(after) if late > 0.0 => s.arm + (after - s.arm) * late,
-            _ => s.arm,
-        };
-        let force = applied.linear / slice;
-        let torque = (applied.angular - (arm.x * applied.linear.y - arm.y * applied.linear.x)) / slice;
-        if force.x.is_finite() && force.y.is_finite() && torque.is_finite() {
-            s.force += force;
-            s.torque += torque;
-            s.n += 1;
+/// last solver iteration of the step, `slice` seconds long, the joint's arm ([`joint_arm`])
+/// as it was before the step, and a new stamp; a joint it did not solve (a body asleep, the
+/// joint disabled) keeps its stamp. The torque is moved from the solver's origin of the body
+/// to the joint's anchor: `τ_anchor = τ - arm × F`, with the arm where that last iteration saw
+/// it, `late` of the way from before the step to after it.
+///
+/// The solver works only on joints of bodies that are awake when the step ends (it puts
+/// bodies to sleep before it solves, never after), so only their joints are looked at: a
+/// sleeping joint costs nothing here, and a tick in which no joint was solved builds no
+/// samples at all.
+fn sample_loads(st: &PhysicsState, loads: &mut Option<Loads>, slice: f32, late: f32) {
+    let pw = &st.world;
+    for body in pw.islands.active_bodies() {
+        // A joint between two awake bodies comes twice; its stamp is known the second time.
+        for (_, _, h, j) in pw.impulse_joints.attached_joints(body) {
+            let applied = j.applied;
+            let Some(loads) = (match loads {
+                Some(loads) => Some(loads),
+                // No joint was solved in this tick so far: the samples are built for the first.
+                None => {
+                    let seen = st.joints.get(&Entity::from_bits(j.data.user_data as u64)).filter(|e| e.handle == Some(h)).map(|e| e.seen);
+                    if seen.is_none_or(|seen| seen == applied.stamp) {
+                        continue;
+                    }
+                    Some(loads.insert(begin_loads(st)))
+                }
+            }) else {
+                continue;
+            };
+            let slot = loads.slot.get(h.into_raw_parts().0 as usize).copied().unwrap_or(u32::MAX);
+            let Some(s) = loads.samples.get_mut(slot as usize) else { continue };
+            if applied.stamp == s.seen {
+                continue;
+            }
+            s.seen = applied.stamp;
+            let arm = match joint_arm(pw, j) {
+                Some(after) if late > 0.0 => applied.arm + (after - applied.arm) * late,
+                _ => applied.arm,
+            };
+            let force = applied.linear / slice;
+            let torque = (applied.angular - (arm.x * applied.linear.y - arm.y * applied.linear.x)) / slice;
+            if force.x.is_finite() && force.y.is_finite() && torque.is_finite() {
+                s.force += force;
+                s.torque += torque;
+                s.n += 1;
+            }
         }
     }
 }
@@ -1055,9 +1093,20 @@ fn sample_loads(pw: &rp::PhysicsWorld, loads: &mut [LoadSample], slice: f32, lat
 /// After the tick's last rapier step: the mean over the steps a joint was solved in becomes
 /// its load. A joint that was not solved keeps its numbers and is marked so. Nothing
 /// non-finite is stored.
-fn store_loads(st: &mut PhysicsState, loads: Vec<LoadSample>) {
-    for s in loads {
-        let Some(entry) = st.joints.get_mut(&s.joint) else { continue };
+fn store_loads(st: &mut PhysicsState, loads: Option<Loads>) {
+    let unsolved = std::mem::replace(&mut st.loads_unsolved, loads.is_none());
+    let entries = st.joints.values_mut().filter(|j| j.handle.is_some());
+    let Some(loads) = loads else {
+        // No joint was solved in this tick: they are marked so, once.
+        if !unsolved {
+            for entry in entries {
+                entry.load.solved = false;
+            }
+        }
+        return;
+    };
+    // The samples were made from these entries, in this order.
+    for (entry, s) in entries.zip(loads.samples) {
         entry.seen = s.seen;
         let n = s.n as f32;
         let (force, torque) = (s.force / n, s.torque / n);
@@ -1104,7 +1153,7 @@ pub fn step(app: &mut App) {
         let iterations = st.world.integration_parameters.num_solver_iterations.max(1) as f32;
         let slice = dt / substeps as f32 / iterations;
         let late = (iterations - 1.0) / iterations;
-        let mut loads = begin_loads(&st);
+        let mut loads: Option<Loads> = None;
         // rapier reports what it quarantined per step: keep the reports of every substep.
         let mut q: Vec<Entity> = Vec::new();
         for i in 1..=substeps {
@@ -1112,11 +1161,10 @@ pub fn step(app: &mut App) {
                 let pose = if i == substeps { *to } else { pose_between(from, to, i as f32 / substeps as f32) };
                 st.world.bodies[*h].set_next_kinematic_position(pose);
             }
-            note_arms(&st.world, &mut loads);
             let known_impacts = collector.impact_count();
             st.world.step_with_events(&layers::LayerHooks, &collector);
             collector.add_impulses(&st.world, known_impacts);
-            sample_loads(&st.world, &mut loads, slice, late);
+            sample_loads(&st, &mut loads, slice, late);
             let quarantine = st.world.quarantine();
             q.extend(quarantine.bodies().iter().filter_map(|h| st.entity_of_body(*h)));
             q.extend(quarantine.colliders().iter().filter_map(|h| st.entity_of_collider(*h)));

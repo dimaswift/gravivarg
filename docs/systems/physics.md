@@ -177,15 +177,21 @@ natively and as wasm):
   Huge values do not panic or produce a non-finite pose (`stiffness` 1e38 is tested); what a
   spring far stiffer than the step can follow does in between is rapier's.
 - **The integration damps a swing by itself.** rapier solves the spring implicitly, which
-  takes energy out of every turn, the more the fewer physics steps a turn has. Measured with
-  `damping: 0`: with the defaults a swing of 54 ticks a turn keeps 91 % of its amplitude per
-  turn (0.955, 0.871, 0.794 of the first drop); with the workshop's settings a swing of 9.3
-  ticks a turn (75 steps) keeps about 79 % (0.85, 0.67, 0.51, 0.39). The period is right (the
-  table above), the rest position and the load at rest are exact; a spring that has to keep
-  ringing needs many steps per turn, or energy put back.
+  takes energy out of every turn, the more the fewer solver passes a turn has. A pass is one
+  solver iteration of one physics step: a tick has `substeps` × `num_solver_iterations` of
+  them, and raising either helps alike (it is not the physics steps that count). A turn of N
+  passes keeps about exp(−2π²/N) of its amplitude. Measured with `damping: 0` on a swing of
+  54 ticks a turn: with the defaults (4 iterations, 215 passes a turn) it keeps 91 % per turn
+  (0.955, 0.871, 0.794 of the first drop); with `num_solver_iterations: 1` (54 passes) 69 %;
+  with 4 substeps of one iteration (215 passes again) 91 %. With the workshop's settings a
+  swing of 9.3 ticks a turn (75 passes) keeps about 77 % (0.85, 0.67, 0.51, 0.39). The period
+  is right (the table above), the rest position and the load at rest are exact; a spring that
+  has to keep ringing needs many passes per turn, or energy put back.
 - When both `stiffness` and `damping` are below 1e-6 (`MIN_SPRING_GAIN`) the spring applies
   nothing at all, and the two bodies move exactly as without it. (rapier turns a motor with
-  zero gains into a rigid distance lock; gv_physics takes the motor off instead.)
+  zero gains into a rigid distance lock; gv_physics takes the motor off instead.) Such a
+  spring has nothing the solver works on, so its load reads zero with `solved: false` from
+  the edit that switched it off, while its bodies move on.
 - With the anchors on one point the line has no direction and the spring applies nothing in
   that step, whatever its `rest_length`.
 
@@ -215,16 +221,21 @@ it as `load` in `physics.joint`:
   be told apart from the limit.
 - **How.** rapier is vendored with one patch (`third_party/rapier2d/VENDORED.md`): when the
   solver writes a joint's impulses back it also adds up, row by row, the linear and angular
-  impulse the row gave body 2. After each of the tick's `substeps` rapier steps gv_physics reads
-  that impulse, moves the angular part to the joint's anchor, and divides by the length of the
-  solver pass it covers, `dt / substeps / num_solver_iterations`. The load is the mean over the
-  steps of the tick in which the joint was solved. Nothing non-finite is ever stored. It is
-  simulation state (in `physics.World`): snapshots carry it.
+  impulse the row gave body 2, and notes where the joint's anchor on body 2 was before the
+  step. After each of the tick's `substeps` rapier steps gv_physics reads that impulse, moves
+  the angular part to the joint's anchor, and divides by the length of the solver pass it
+  covers, `dt / substeps / num_solver_iterations`. The load is the mean over the steps of the
+  tick in which the joint was solved. Nothing non-finite is ever stored. It is simulation
+  state (in `physics.World`): snapshots carry it.
+- **What it costs.** The step reads only the joints of bodies that are awake (the solver
+  works on no others), so a joint that sleeps costs nothing and a world at rest is not looked
+  at. Numbers under [Performance](#performance).
 - **`solved`.** True when the solver worked on the joint in the last tick. A joint whose
   bodies sleep (or are disabled) is skipped by the solver: the load keeps the last values
   measured, with `solved: false`, until it wakes. A new joint reads zero, unsolved, until its
-  first step. `joint_load` is `None` (`load: null`) for a joint that is not in the physics
-  world (see the errors above).
+  first step, and so does a spring switched off (both gains under `MIN_SPRING_GAIN`), which
+  the solver has no row for. `joint_load` is `None` (`load: null`) for a joint that is not in
+  the physics world (see the errors above).
 
 Measured against statics (`tests/joint_load.rs`, with the workshop's settings and with the
 defaults, natively and as wasm; each within 1 % of the load for forces and 2 % for torques):
@@ -438,8 +449,9 @@ not a value wrapped to ±π (`physics.body.angle` is the wrapped rapier angle).
 
 ## Non-finite state (rapier quarantine)
 
-rapier disables ("quarantines") a body or collider whose state became non-finite (e.g. an
-impulse of 3e38) and rolls the body back to its last valid pose with zero velocity. gv_physics
+rapier disables ("quarantines") a body or collider whose state became non-finite (a
+`physics.Velocity` of infinity written by a system, a solver that blew up) and rolls the body
+back to its last valid pose with zero velocity. gv_physics
 reports it: an error log naming the entities, `physics.body.quarantined` (+ `quarantine_hint`,
 `enabled: false`) and `physics.stats.quarantined` (`[{entity, body, collider}]`). Write-back keeps
 the last finite `core.Transform2D`. The next external edit of the entity's physics components (a
@@ -449,7 +461,13 @@ disables it again at the next step.
 
 Validation keeps agent and mod data out of that range: MassProps `mass` 1e-9..=1e9 and `inertia` 0
 or 1e-15..=1e12, Collider `density` 0 or 1e-9..=1e9 and `restitution` 0..=1, no degenerate
-polygons, `physics.set_gravity` / `physics.set_velocity` components at most 1e6.
+polygons, `physics.set_gravity` / `physics.set_velocity` components at most 1e6. The gravity
+in a `physics.World` that is rebuilt from components (a foreign format or rapier version) is
+held to the same 1e6, or the import is refused whole. `physics.apply_impulse` refuses an
+impulse that would take the body's velocity out of what an f32 holds (3e38 N·s on a 0.25 kg
+part), with nothing changed; it does not cap the speed (a game's top speed is
+`cap_linear_speed`, above). A shape size under zero in a `Collider` value made in Rust (JSON
+never gets that far) is refused where the shape is built: collider status `error`, no box.
 
 ## Signals
 
@@ -489,7 +507,7 @@ for hit in app.events::<gv_physics::Impact>() { /* hit.a, hit.b, hit.point, hit.
 | `point` | where they hit, world m: the pair's contact points weighted by their impulses |
 | `normal` | unit world normal from `a` to `b` |
 | `force` | newtons: the pair's normal impulse in the physics step in which the force rose above the threshold, divided by the length of that step |
-| `impulse` | N·s: the normal impulse the pair exchanged from that step to the end of the tick. For a body the hit stops, its mass × its change of speed (plus its weight × the time) |
+| `impulse` | N·s: the normal impulse the pair exchanged from that step to the end of the tick: the tick's part of the hit. For a body the hit stops within the tick, its mass × its change of speed (plus its weight × the time); see "`impulse` is the tick's part" below |
 
 and, to each of the two entities whose collider has `impact_signal: true`, the signal `impact`
 with `data = {other, point, normal, force, impulse}` (the event's numbers; `normal` points from
@@ -511,6 +529,21 @@ the receiving entity to `other`).
   4 times the force with 4 substeps, within 5 %). Choose thresholds for the project's settings, and use `impulse`
   (which does not depend on the step length) to tell how hard a hit was. `force` is not the
   peak force of a real collision, which would depend on how stiff the parts are.
+- **`impulse` is the tick's part of the hit.** A fast body is stopped within one physics
+  step: its impact holds the whole m·Δv. A slow one that a step finds just short of the
+  surface is braked in that step and stopped in the next. When the tick ends between the two
+  (with one step a tick it does), the impact holds what its own tick took, and the rest of
+  the hit, in the next tick, gives no second impact and is not added to the first. Measured
+  (`tests/mechanics.rs`:
+  a ball stopped dead by a wall, from 32 starting distances): at 1 m/s with the defaults and
+  at 0.5 m/s with the workshop's settings all 32 impacts hold m·v; at 0.3 m/s with the
+  defaults 7 of 32 hold less (down to 12.5 % of it); at 0.05 m/s with the workshop's
+  settings 3 of 32 (down to 25 %); at 45° against a wall with friction 0.8, 4 of 32 hold
+  95.5 % at 3 m/s with the defaults and none holds less at 0.8 m/s with the workshop's
+  settings. In every case the impulse is the mass × the speed into the wall that the ball
+  lost in the tick of the impact, within 1 %, and never more than the hit took. A system that
+  has to weigh slow hits in full compares the body's velocity over the ticks around the
+  impact; one that only has to tell a hard hit from a soft one can use `impulse` as it is.
 - **A resting body presses with its weight.** A threshold under m·g (or under what a stack
   or a motor presses with) is crossed once, when the load comes on, and never again while
   it stays. Keep thresholds above the loads that are not hits.
@@ -577,10 +610,10 @@ script's top-level chunk code has no world access at all, see scripting.md.)
 |---|---|---|---|
 | `physics.raycast` | no | `origin`, `dir` (any non-zero finite length), `max_dist` (1000), `mask?` (category bits), `depth_layer?`, `exclude` ([]), `include_sensors` (false), `all` (false), `solid` (true) | `{hit: {entity, point, normal, distance, sensor} \| null, hits?: [...] by distance}` |
 | `physics.query_point` | no | `point`, `mask?`, `depth_layer?`, `exclude`, `include_sensors` (true) | `{hits: [{entity, sensor, depth_layer?}], count}` |
-| `physics.query_aabb` | no | `min`, `max`, `mask?`, `depth_layer?`, `exclude`, `include_sensors` (true), `exact` (true; false = bounding boxes only) | `{hits, count}` |
+| `physics.query_aabb` | no | `min`, `max`, `mask?`, `depth_layer?`, `exclude`, `include_sensors` (true), `exact` (true; false = bounding boxes only: the collider's world box, the `collider.aabb` of `physics.body`, against the query box) | `{hits, count}` |
 | `physics.query_circle` | no | `center`, `radius` (≥ 0), `mask?`, `depth_layer?`, `layered_only` (false; needs `depth_layer`: leave out colliders on every layer), `exclude`, `include_sensors` (true) | `{hits: [{entity, distance (0 = centre inside), sensor, depth_layer?}] nearest first, count}` |
 | `physics.snap_layer` | yes | `entity`, `to` \| `delta` (exactly one), `force` (false), `tolerance?` (m; default 2 × the solver's allowed penetration), `dry_run` (false) | `{entity, from (null = was on every layer), to, moved, blocked_by: [entity]}`; not moved when blocked (unless `force`), already there, or `dry_run` |
-| `physics.apply_impulse` | yes | `entity`, `impulse` ([0,0], N·s world), `point?` (world; default COM), `angular_impulse?` | `{entity, linvel, angvel}` |
+| `physics.apply_impulse` | yes | `entity`, `impulse` ([0,0], N·s world), `point?` (world; default COM), `angular_impulse?`; refused (`INVALID_PARAMS`, nothing changed) when the body's velocity would not be a finite number after it | `{entity, linvel, angvel}` |
 | `physics.set_velocity` | yes | `entity`, `linvel?`, `angvel?` (at least one; every component ≤ 1e6 in magnitude) | `{entity, linvel, angvel}` |
 | `physics.set_gravity` | yes | `gravity` (default world `[0, -9.81]`; components ≤ 1e6 in magnitude); wakes sleeping bodies | `{gravity, previous}` |
 | `physics.settings` | yes | any `physics.Settings` field (omitted = unchanged), `reset` (false: start from rapier defaults); no field = read | `{settings, previous, changed, derived {prediction_distance, allowed_linear_error, max_corrective_velocity, contact_recycle_distance}}`; applied immediately (syncs) |
@@ -622,7 +655,9 @@ filters, entity order), for the room a new box-shaped body needs: it may rest on
 tight as the shape allows at any rotation: the union of the parts' boxes for a compound
 (`convex_parts`, an asset with several parts) and the box of the corners for a polyline. (parry's
 own box of those two is their local box turned with the body, up to √2 times too wide; that is
-what `aabb` reported before, agent-friction.md #21.)
+what `aabb` reported before, agent-friction.md #21.) `physics.query_aabb {exact: false}` and
+the region of `physics.debug_shapes` test this same box, so a collider is found by its box
+exactly where `physics.body` says the box is.
 
 `gv_physics::collider_box(&world, &collider, &at) -> Result<[[f32; 2]; 2], NoBox>` gives the
 same box `[[min x, min y], [max x, max y]]` for a `Collider` value that is not in the physics
@@ -633,8 +668,10 @@ collider-only (fixed) body spawned at `at` the two boxes are equal bit for bit, 
 shape kind (tested at 9 angles with and without a collider offset and rotation); for a body
 that moved, to rounding (its angle went through the solver). `NoBox::Loading` = the shape's
 asset is still loading (it has been requested; ask again once it is there), `NoBox::Invalid` =
-the shape cannot be built (the message a collider error would carry), the pose or the
-collider's offset is not finite, or the box is not. It never panics.
+the shape cannot be built (the message a collider error would carry; a radius or half
+extent that is not above zero is such a shape, also in a `Collider` made in Rust, which no
+JSON validator has seen), the pose or the collider's offset is not finite, or the box is not.
+It never panics, and it never answers with a box whose min is above its max.
 
 Coarse checks for a layout editor (the game's stasis mode, [editor.md](editor.md)):
 `box_outline_at(e, at)` is a body's bounding **outline** — its collider's local bounding box
@@ -647,7 +684,7 @@ separating axes and `box_overlap_area(a, b)` the area they share (it keeps growi
 in after the depth stops: a bar going into a wheel). Plain f32 arithmetic, no state change.
 
 Error codes: `INVALID_PARAMS` (bad/unknown fields, zero `dir`, `min > max`, `mask: 0`, nothing to
-change, `to` and `delta` both or neither, a layer out of the i32 range, `layered_only` without `depth_layer`, gravity or velocity above 1e6, invalid settings: `data.field` names the field, `data.current` shows the current settings), `NOT_FOUND` (dead entity), `BAD_STATE` (entity without a body, body not created yet,
+change, `to` and `delta` both or neither, a layer out of the i32 range, `layered_only` without `depth_layer`, gravity or velocity above 1e6, an impulse that overflows the body's velocity, invalid settings: `data.field` names the field, `data.current` shows the current settings), `NOT_FOUND` (dead entity), `BAD_STATE` (entity without a body, body not created yet,
 impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity without
 `physics.Joint`, `snap_layer {delta}` on a body without a depth layer), `UNSUPPORTED` (motor on a fixed joint, a rope or a spring).
 
@@ -687,6 +724,12 @@ impulse on a non-dynamic body, velocity on fixed/kinematic_position, entity with
   threshold on every collider, the recorded impacts and signals included
   (`7996a9c857fe29f0`), and `tests/spring.rs` that of a scene of springs (`63dc6137bc62e391`),
   both natively and under wasm/node.
+- Joint loads and impacts as numbers: `tests/mechanics.rs` hashes the f32 bits of everything
+  each of its 17 scenes measures (one golden per scene; the impulses of impacts by tick are
+  `81f72e18873c8622`), and `tests/state.rs` pins the state hash of a scripted scene with
+  welds, a motorized hinge, a rope, springs, thresholds and sleeping bodies, the log of its
+  impacts included (`00d0e962ffd79356` with the workshop's settings, `999288fa2880e168` with
+  the defaults). Natively and under wasm/node.
 - Substeps: the kinematic share per substep is computed with rapier's own (libm) rotation
   maths; the signals of all substeps are delivered in the canonical pair order, in step order
   within a pair.
@@ -791,13 +834,63 @@ sync/write-back and snapshots dominated (agent-friction #19). Opt-levels do not 
 (≈ 0.07 µs per collider natively in release); fine for agent queries and dozens of script queries
 per tick, not for thousands. Snapshots are ≈ 1.3 KiB per body.
 
+### What joint loads and impacts cost
+
+Both are measured as an A/B of the same simulation, bit for bit, in the native dev profile
+(`tests/perf.rs` → `perf_joint_sampling`, and `apps/gravivarg/tests/perf.rs` for the game's
+scenes; ignored tests, run alone with `--test-threads=1`). The fastest of 9 interleaved runs of
+each side is compared; a control pair of two equal sides differs by up to ±1 %.
+
+**Joint loads.** The step reads the joints of bodies that are awake, once per physics step,
+and, in a tick in which at least one joint was solved, goes over all joints once to store the
+result. 1000 bodies, each on one joint to a fixed wall, against the same rapier joints
+unknown to gv_physics:
+
+| 1000 joints | step without | measuring the loads adds |
+|---|---|---|
+| workshop settings (8 substeps), welds, all awake | 3.05 ms | 1.1–1.8 % (34–56 ns per joint per tick) |
+| workshop settings, hinges / springs, all awake | 2.78 / 2.18 ms | 0.7–2.2 % / 0.7–1.4 % |
+| workshop settings, welds, all asleep | 0.167 ms | nothing measurable (−0.7 to +0.8 %) |
+| workshop settings, 990 welds asleep, 10 awake | 0.252 ms | 4.0 % (0.010 ms a tick) |
+| defaults (1 step), welds / hinges / springs, all awake | 0.37 / 0.35 / 0.38 ms | 4.5–6.6 % / 3.9–12 % (noisy) / 4.6–7.6 % (17–21 ns per joint per tick) |
+| defaults, welds, all asleep | 0.021 ms | nothing measurable (−0.6 to +0.6 %) |
+| defaults, 990 welds asleep, 10 awake | 0.031 ms | 30 % (0.009 ms a tick) |
+
+A world at rest used to pay for every joint in every physics step (+56 % of the step with the
+workshop's settings, +179 % with the defaults, in this same test); now it pays nothing, and
+the test `sleeping_joints_cost_under_5_percent_of_the_step` holds it there. What is left is
+the pass over all joints in a tick with any joint solved: about 10 ns per joint per tick,
+which shows as a large share only of a step that is itself nearly free (the last row).
+rapier's part of the work (the anchor noted when the impulses are written back) is in both
+sides of that A/B; measured on its own it is 0.5–1.7 % of the workshop step for 1000 awake
+joints (13–40 ns per joint per tick), about 1 % with the defaults, and nothing for a joint
+that sleeps. In the game: the rover on the marble pile (120 bodies, 13 joints, 192 contact
+pairs; step 0.60 ms) shows no difference beyond the noise (−0.7 % against a control at
+−0.6 %); a workshop at its part limit holding 85 ropes (935 joints) pays 0.9 % of a 3.05 ms
+step while they fall (control +0.3 %) and nothing once they sleep.
+
+**Impacts.** A collider without `impact_threshold` costs nothing. One with a threshold makes
+rapier add up the force of every pair it touches in every physics step. On the rover scene
+(step 0.61 ms), with a threshold on every one of its 120 colliders:
+
+| thresholds on every collider | the step costs |
+|---|---|
+| 1e18 N (never reached, no impact) | +4.8 % |
+| 0.5 N (7 impacts in 120 ticks), with `impact_signal` / events only | +5.1 % / +4.4 % |
+| 1e-6 N (every touching pair rises above it: 2023 impacts in 120 ticks) | +10.9 % |
+
+So the price is paid per touching pair that has a threshold, whether or not anything hits,
+and about doubles when every pair reports. Give thresholds to the parts that need to hear of
+hits (the pair takes the lower of its two), not to every collider of a scene.
+
 ## Tests
 
 | command | what |
 |---|---|
-| `cargo test -p gv_physics` | 42 API/behaviour tests (`tests/api.rs`) + 24 depth-layer tests (`tests/layers.rs`) + 11 stability tests (`tests/stability.rs`: soft CCD stops a fast body at a moving one and ignores what the body does not touch, substeps run that many steps and move kinematic bodies evenly, signals of every substep, contact frequency against sag, solid asset colliders, `physics.overlaps`, validation, snapshot continuation with substeps, a top speed slows only what is faster and keeps direction and spin) + 8 determinism tests (`tests/determinism.rs`) + 19 joint-load tests (`tests/joint_load.rs`: the analytic loads of the table in Joint load on rapier's scalar rows and, with 70 joints of a kind, on its wide ones; both body orders, fixed and kinematic supports; sleeping keeps the last load; snapshot continuation with the same hash and loads; signs; a blow; no non-finite load; a golden hash of the wide rows) + 13 impact tests (`tests/impacts.rs`, with the workshop's settings and the defaults: one impact per landing with its force and impulse, none at rest or asleep, one more after a lift; force against substeps; every bounce above the threshold and no other; the lower threshold of a pair; edits in place; a scene with thresholds everywhere moves bit for bit like the one without; colliders with `signals: false`; the signal only to colliders that asked; tick-local queues; order by entity pair; snapshot continuation across an impact; a golden hash; hostile thresholds) + 11 spring tests (`tests/spring.rs`: the table under Joint kinds; a spring without gains applies nothing; edits in place; the API read-outs and the refused motor; hostile values; snapshot continuation; a golden hash) + 4 world-box tests (`tests/boxes.rs`: `collider_box` against `physics.body` and against the shape's own bounds for every shape kind at 9 angles; moving bodies; a turned compound; every `NoBox` case) + 3 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting; `collider_box` waits for its asset) + 5 unit tests (decode cache, payload pin, layer bits, two on box overlap depth) |
+| `cargo test -p gv_physics` | 43 API/behaviour tests (`tests/api.rs`) + 24 depth-layer tests (`tests/layers.rs`) + 11 stability tests (`tests/stability.rs`: soft CCD stops a fast body at a moving one and ignores what the body does not touch, substeps run that many steps and move kinematic bodies evenly, signals of every substep, contact frequency against sag, solid asset colliders, `physics.overlaps`, validation, snapshot continuation with substeps, a top speed slows only what is faster and keeps direction and spin) + 8 determinism tests (`tests/determinism.rs`) + 20 joint-load tests (`tests/joint_load.rs`: the analytic loads of the table in Joint load on rapier's scalar rows and, with 70 joints of a kind, on its wide ones; both body orders, fixed and kinematic supports; sleeping keeps the last load; a world asleep is not read, also restored and with a joint added, and waking one beam reads one weld; snapshot continuation with the same hash and loads; signs; a blow; no non-finite load; a golden hash of the wide rows) + 13 impact tests (`tests/impacts.rs`, with the workshop's settings and the defaults: one impact per landing with its force and impulse, none at rest or asleep, one more after a lift; force against substeps; every bounce above the threshold and no other; the lower threshold of a pair; edits in place; a scene with thresholds everywhere moves bit for bit like the one without; colliders with `signals: false`; the signal only to colliders that asked; tick-local queues; order by entity pair; snapshot continuation across an impact; a golden hash; hostile thresholds) + 13 spring tests (`tests/spring.rs`: the table under Joint kinds; a spring without gains applies nothing and one switched off reads no load; a swing is damped by the solver passes a turn has; edits in place; the API read-outs and the refused motor; hostile values; snapshot continuation; a golden hash) + 6 world-box tests (`tests/boxes.rs`: `collider_box` against `physics.body` and against the shape's own bounds for every shape kind at 9 angles; moving bodies; a turned compound; every `NoBox` case; a size under zero has no box and no collider; `query_aabb {exact: false}` and the `debug_shapes` region use the reported box) + 17 mechanics tests (`tests/mechanics.rs`: joint loads and impacts against statics and one-line dynamics in scenes where nothing is centred, with four sets of solver settings: welds at an angle, a chain of welds, free fall, a pendulum, 70 welds between moving bodies, sliders on their stops, ropes at an angle and slack, motors against friction, a spring between two bodies, impacts of one and of two moving bodies and over several contact points, the impulse of an impact's tick; every scene's measured bits are a golden hash) + 15 state tests (`tests/state.rs`: one golden hash of a scripted scene that uses loads, impacts and springs; restore-then-step from every tick; edits between ticks; a load through the life of its joint; a format-4 world and a damaged one; a foreign world's gravity out of range; no impact on waking; extreme values leave nothing non-finite and no joint solved unread; `collider_box` with hostile values; wide joint rows across the 64-joint boundary; spawn order; scenes without thresholds and springs move as before them) + 3 loading tests (`tests/loading.rs`: a corrupt `.gvcol` gives collider status `error` and never holds the gate; `[entity.spawn, sim.step]` in one batch has the collider from the first tick, also for a file created after mounting; `collider_box` waits for its asset) + 5 unit tests (decode cache, payload pin, layer bits, two on box overlap depth) |
 | `cargo wtest -p gv_physics` | the same under wasm32/node; the golden hashes must match |
-| `cargo test -p gv_physics --test perf --release -- --ignored --nocapture` | perf numbers above |
+| `cargo test -p gv_physics --test perf --release -- --ignored --nocapture --test-threads=1` | perf numbers above (without `--release`: the dev-profile numbers of the joint loads) |
+| `cargo test -p gravivarg --test perf -- --ignored --nocapture --test-threads=1` | what joint loads and impacts cost in the game's scenes (see Performance) |
 | `cargo test -p gravivarg --test showcase` | the start scene as a machine over 1200 ticks (see Showcase); native only |
 
 Covered: documented defaults of minimal JSON, component validation, rest/sleep, teleport via
@@ -855,10 +948,13 @@ compact import, every error with a hint.
   no character controller.
 - Impacts: `force` is an impulse over one physics step, so it scales with
   `physics.Settings.substeps` and is not a real peak force; a pair reports at most one impact
-  per tick; a threshold under a resting load is crossed once and then stays quiet (Impacts).
-- Springs lose amplitude to the integration (9 % a turn at 54 steps a turn, about 21 % at 75
-  steps of the workshop's settings, measured under Joint kinds); they have no limits and no
-  break force of their own.
+  per tick; `impulse` is the part of the hit that fell into the impact's tick, so a slow hit
+  that rapier spreads over two ticks reads short (down to 12.5 % measured; to carry the rest
+  over, the impact of a tick would have to be kept in the state until the next); a threshold
+  under a resting load is crossed once and then stays quiet (Impacts).
+- Springs lose amplitude to the integration (a turn of N solver passes keeps exp(−2π²/N):
+  9 % lost at 215 passes a turn, 31 % at 54, about 23 % at the 75 of the workshop's swing,
+  measured under Joint kinds); they have no limits and no break force of their own.
 - Only the integration parameters listed in `physics.Settings` are exposed; the contact
   damping ratio, prediction distance and the other tolerances follow `length_unit` (rapier's
   normalized defaults).

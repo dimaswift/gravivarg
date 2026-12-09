@@ -521,6 +521,53 @@ fn apply_impulse_set_velocity_set_gravity() {
     assert!(pos(&app, b)[1] < p[1] - 1.0, "gravity applies");
 }
 
+/// An impulse that is a finite number can still overflow the velocity of a light body
+/// (3e38 N·s on 0.25 kg is 1.2e39 m/s, more than an f32 holds). It is refused, with a hint,
+/// before anything is written: the body, `physics.Velocity` and the state hash are as they
+/// were, and a snapshot taken afterwards restores. The largest impulse that fits is taken.
+#[test]
+fn apply_impulse_refuses_an_impulse_that_overflows_the_velocity() {
+    let mut app = app();
+    zero_g(&mut app);
+    // π·0.01²·800 = 0.251 kg.
+    let ball = spawn(
+        &mut app,
+        "ball",
+        json!({"core.Transform2D": {"pos": [0.0, 1.0]}, "physics.RigidBody": {}, "physics.Velocity": {"linvel": [1.0, 2.0], "angvel": 0.5},
+               "physics.Collider": {"shape": {"circle": {"radius": 0.01}}, "density": 800.0}}),
+    );
+    run(&mut app, 1);
+    let before = app.state_hash();
+    let velocity = app.world.get_cloned::<gv_physics::Velocity>(ball).unwrap();
+    for params in [
+        json!({"entity": ball, "impulse": [0.0, -3e38]}),
+        json!({"entity": ball, "impulse": [3e38, 3e38]}),
+        json!({"entity": ball, "impulse": [1.0, 0.0], "angular_impulse": 3e38}),
+        json!({"entity": ball, "angular_impulse": -3e38}),
+        json!({"entity": ball, "impulse": [0.0, 3e38], "point": [0.005, 1.0]}),
+    ] {
+        let e = fails(&mut app, "physics.apply_impulse", params.clone(), codes::INVALID_PARAMS);
+        assert!(e.message.contains("not a finite number") && e.message.contains("kg"), "{params}: {e}");
+        assert_eq!(app.state_hash(), before, "{params}: a refused impulse changes nothing");
+        assert_eq!(app.world.get_cloned::<gv_physics::Velocity>(ball).unwrap(), velocity, "{params}");
+    }
+    // Neither does one refused for the kind of the body.
+    let wall = spawn(&mut app, "wall", json!({"core.Transform2D": {"pos": [5.0, 1.0]}, "physics.RigidBody": {"kind": "fixed"}}));
+    run(&mut app, 1);
+    let before = app.state_hash();
+    fails(&mut app, "physics.apply_impulse", json!({"entity": wall, "impulse": [1.0, 0.0]}), codes::BAD_STATE);
+    assert_eq!(app.state_hash(), before, "a refused impulse changes nothing");
+    fails(&mut app, "physics.set_velocity", json!({"entity": wall, "linvel": [1.0, 0.0]}), codes::BAD_STATE);
+    assert_eq!(app.state_hash(), before, "a refused velocity changes nothing");
+    let snap = app.snapshot().expect("snapshot");
+    let mut fresh = self::app();
+    fresh.restore(&snap).expect("the snapshot taken after the refused calls restores");
+    // A huge impulse that fits: 2e37 N·s on 0.251 kg is 8e37 m/s.
+    let r = app.call("physics.apply_impulse", json!({"entity": ball, "impulse": [2e37, 0.0]})).unwrap();
+    let v = v2(&r["linvel"]);
+    assert!(v[0].is_finite() && v[0] > 7e37 && v[1] == 2.0, "{r}");
+}
+
 #[test]
 fn set_gravity_wakes_sleeping_bodies() {
     let mut app = app();
@@ -1117,7 +1164,9 @@ fn quarantined_bodies_are_reported_and_recover() {
         json!({"core.Transform2D": {"pos": [0.0, 3.0]}, "physics.RigidBody": {}, "physics.Collider": {"shape": {"circle": {"radius": 0.5}}}}),
     );
     run(&mut app, 1);
-    app.call("physics.apply_impulse", json!({"entity": ball, "impulse": [3e38, 0.0]})).unwrap();
+    // No API call lets a velocity that is not a number through (physics.apply_impulse refuses an
+    // impulse that would overflow it): this one is written from Rust, as a system's bug would.
+    app.world.insert(ball, gv_physics::Velocity { linvel: [f32::INFINITY, 0.0], angvel: 0.0 });
     run(&mut app, 2);
     let b = body(&mut app, ball);
     assert_eq!(b["quarantined"], json!(true), "{b}");

@@ -140,12 +140,14 @@ impl JointConstraintsSet {
             .resize(num_constraints, GenericJointConstraint::invalid());
     }
 
-    pub fn writeback_impulses(&mut self, joints_all: &mut [JointGraphEdge]) {
+    pub fn writeback_impulses(&mut self, joints_all: &mut [JointGraphEdge], bodies: &RigidBodySet) {
         // [gravivarg patch] Reset `ImpulseJoint::applied` of every joint about to be written
         // (a joint has several rows, so this is a pass of its own), then add the rows up.
+        // `bodies` is read for the joints' arms (`JointAppliedImpulse::arm`).
+        let mut last = [usize::MAX; crate::math::SIMD_WIDTH];
         let (_, constraints) = self.iter_constraints_mut();
         for mut c in constraints {
-            c.begin_applied_impulse(joints_all);
+            c.begin_applied_impulse(joints_all, bodies, &mut last);
         }
         let (_, constraints) = self.iter_constraints_mut();
         for mut c in constraints {

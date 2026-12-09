@@ -869,7 +869,9 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
             let joints_all: &mut [JointGraphEdge] =
                 unsafe { core::slice::from_raw_parts_mut(ctx.joints, ctx.num_joints) };
             let joint_constraints = unsafe { &mut *ctx.joint_constraints };
-            joint_constraints.writeback_impulses(joints_all);
+            // [gravivarg patch] The body set, for `JointAppliedImpulse::arm` (read only; the
+            // bodies are written in a later stage).
+            joint_constraints.writeback_impulses(joints_all, unsafe { &*ctx.bodies });
 
             let contacts = unsafe { &mut *ctx.contact_constraints };
             for c in contacts.generic_velocity_constraints.iter_mut() {

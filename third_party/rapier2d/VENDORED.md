@@ -29,17 +29,22 @@ builders; without the rows' jacobians they are not a force or a torque.
 2. `LICENSE` added. The published package ships no licence file. This is the Apache License 2.0
    text as dimforge's `nalgebra` 0.35.0 package ships it (same author and licence, sha256
    `ceacfa4d7fa67df64ab09a56fe248c50a3bfc9bc00374d69bd74ad763b14b89c`).
-3. The applied impulse of a joint (every changed place is marked `[gravivarg patch]`; 6 files,
-   82 lines added, 4 of them blank, 2 removed):
+3. The applied impulse of a joint (every changed place is marked `[gravivarg patch]`; 7 files,
+   128 lines added, 4 of them blank, 6 removed):
    - `src/dynamics/joint/impulse_joint/impulse_joint.rs`: new `JointAppliedImpulse { linear,
-     angular, stamp }` and the field `ImpulseJoint::applied` (serialized with the joint).
-     `linear` and `angular` are the impulse the joint gave its second body in the last solver
-     substep it was solved in (`num_solver_iterations` substeps make one step), `angular` about
-     the point the solver takes as that body's origin: its centre of mass, or the world origin
-     when body 2 is fixed. `stamp` changes whenever the solver rewrites the value, so a reader
-     can tell a joint that was solved from one that was skipped (asleep, disabled) without
-     borrowing the joint set mutably (`ImpulseJointSet::get_mut` marks the joint modified and
-     invalidates the solver's cached layout).
+     angular, stamp, arm }` and the field `ImpulseJoint::applied` (serialized with the joint,
+     without `arm`). `linear` and `angular` are the impulse the joint gave its second body in
+     the last solver substep it was solved in (`num_solver_iterations` substeps make one step),
+     `angular` about the point the solver takes as that body's origin: its centre of mass, or
+     the world origin when body 2 is fixed. `stamp` changes whenever the solver rewrites the
+     value, so a reader can tell a joint that was solved from one that was skipped (asleep,
+     disabled) without borrowing the joint set mutably (`ImpulseJointSet::get_mut` marks the
+     joint modified and invalidates the solver's cached layout). `arm` goes from that origin
+     to the joint's anchor on body 2, in world axes, with the body where it was when the
+     solver pass began; a reader needs it to move `angular` to the anchor and would otherwise
+     have to visit every joint before every step to note it. It is `serde(skip)`: the bytes of
+     a serialized joint are those of the first version of this patch, and a restored joint has
+     a zero arm until it is solved again (its stamp tells a reader that it has not been).
    - `src/dynamics/joint/impulse_joint/mod.rs`: exports `JointAppliedImpulse`.
    - `src/dynamics/joint/impulse_joint/impulse_joint_set.rs`: `insert` initializes the field.
    - `src/dynamics/solver/joint_constraint/joint_velocity_constraint.rs`: both
@@ -50,20 +55,33 @@ builders; without the rows' jacobians they are not a force or a torque.
      inverse inertia times `ang_jac2`. A wide chunk with fewer than 4 joints repeats its first
      joint in the spare lanes; that joint is counted once.
    - `src/dynamics/solver/joint_constraint/any_joint_constraint.rs`: `begin_applied_impulse`
-     (zero the value, next stamp) for the joints of a row.
-   - `src/dynamics/solver/joint_constraint/joint_constraints_set.rs`: `writeback_impulses` first
-     calls `begin_applied_impulse` for every row, then writes the rows back as before. The reset
-     has to happen there: the solver caches its joint layout between steps.
+     (zero the value, next stamp, the arm) for the joints of a row. It takes the body set to
+     read body 2's pose and centre of mass, and the joints of the row begun before, so that
+     the arm is worked out once per joint and not once per row (a weld has three rows; the
+     stamp still advances once per row, as it did, because it is serialized).
+   - `src/dynamics/solver/joint_constraint/joint_constraints_set.rs`: `writeback_impulses`
+     (which now takes the body set) first calls `begin_applied_impulse` for every row, then
+     writes the rows back as before. The reset has to happen there: the solver caches its
+     joint layout between steps.
+   - `src/dynamics/solver/staged_island_solver/worker.rs`: passes the body set to
+     `writeback_impulses`. The bodies are only read there, and they still hold the poses the
+     pass began with: the solver works on its own copies and writes `next_position` later.
 
    Not covered: joints on multibody links (generic rows, `generic_joint_constraint.rs`), which
    gv_physics never creates, and 3D (the wide part is written for `dim2`; this is rapier2d only).
 
    The patch changes no simulation result: nothing reads `applied` inside rapier. It does change
    the serialized `ImpulseJoint`, and with it the bytes of `physics.World`. rapier's version
-   string does not show that, so gv_physics' `STATE_FORMAT` was bumped with it (4 → 5).
+   string does not show that, so gv_physics' `STATE_FORMAT` was bumped with it (4 → 5). The
+   arm, added later, changed neither (it is not serialized): every golden hash stayed.
+
+   Cost of the arm, measured in gv_physics' dev profile with 1000 awake joints: 13–40 ns per
+   joint per tick with 8 physics steps a tick, about 5 ns with one; nothing for a joint that
+   is not solved.
 
 Tests: `crates/gv_physics/tests/joint_load.rs` (analytic loads on scalar and wide rows, natively
-and as wasm).
+and as wasm) and `crates/gv_physics/tests/mechanics.rs` (loads in scenes where nothing is
+centred, so a wrong arm shows; golden hashes of the measured bits).
 
 ## Updating
 
@@ -73,8 +91,9 @@ and as wasm).
    against the new solver that the write-back is still the only place row impulses leave the
    solver, that `solve_generic` still applies `-lin_jac * impulse` and `-ii_ang_jac2 * impulse` to
    body 2, and how a fixed body's frame is given to the solver
-   (`GenericJoint::transform_to_solver_body_space`); gv_physics' `joint_arm` (sync.rs) depends on
-   the last one.
+   (`GenericJoint::transform_to_solver_body_space`); the arm in `begin_applied_impulse` and
+   gv_physics' `joint_arm` (sync.rs), which are the same formula, depend on the last one. Check
+   too that the body set still holds the pre-step poses when the impulses are written back.
 3. Set the new version in the root `Cargo.toml` (`=x.y.z`) and here, with the new checksum.
 4. Bump `STATE_FORMAT` in `crates/gv_physics/src/state.rs` (a rapier bump changes the save format
    anyway; CLAUDE.md) and update the golden hashes it names.

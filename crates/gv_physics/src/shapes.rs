@@ -131,12 +131,25 @@ fn solid_parts(c: &Collider2D) -> Vec<Vec<[f32; 2]>> {
     parts
 }
 
+/// A size of a shape, as the component's validators want it: a number above 0 (or 0 too when
+/// `zero_ok`). A `Shape` written from Rust has not passed them, and parry builds a ball of a
+/// negative radius without complaint (its box is then inside out).
+fn size(v: f32, zero_ok: bool, what: &str) -> Result<f32, String> {
+    if v.is_finite() && (v > 0.0 || (zero_ok && v == 0.0)) {
+        Ok(v)
+    } else {
+        Err(format!("{what} must be a number {} 0, got {v}", if zero_ok { ">=" } else { ">" }))
+    }
+}
+
 /// Build the rapier shape of a `Shape` component value.
 pub(crate) fn build_shape(world: &World, shape: &Shape) -> Built {
     let r = match shape {
-        Shape::Circle { radius } => Ok(SharedShape::ball(*radius)),
-        Shape::Cuboid { half_extents } => Ok(SharedShape::cuboid(half_extents[0], half_extents[1])),
-        Shape::Capsule { half_height, radius } => Ok(SharedShape::capsule_y(*half_height, *radius)),
+        Shape::Circle { radius } => size(*radius, false, "circle: radius").map(SharedShape::ball),
+        Shape::Cuboid { half_extents: [hx, hy] } => size(*hx, false, "cuboid: half_extents[0]")
+            .and_then(|hx| Ok(SharedShape::cuboid(hx, size(*hy, false, "cuboid: half_extents[1]")?))),
+        Shape::Capsule { half_height, radius } => size(*half_height, true, "capsule: half_height")
+            .and_then(|h| Ok(SharedShape::capsule_y(h, size(*radius, false, "capsule: radius")?))),
         Shape::Polygon { points } => hull(points, "polygon"),
         Shape::ConvexParts { parts } => parts_shape(parts, "convex_parts"),
         Shape::Segment { a, b } => {

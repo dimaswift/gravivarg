@@ -27,6 +27,10 @@ use std::collections::BTreeMap;
 /// refuses the snapshot by name before this payload is read.
 pub const STATE_FORMAT: u32 = 5;
 
+/// Largest gravity component (m/s²) `physics.set_gravity` accepts, and a snapshot whose world is
+/// rebuilt from components may carry in its envelope.
+pub(crate) const MAX_GRAVITY: f32 = 1e6;
+
 /// Collider build status of a body entry.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub(crate) enum ColState {
@@ -151,6 +155,10 @@ pub struct PhysicsState {
     /// with its original envelope versions and no payload, so re-encoding it (JSON import →
     /// postcard → restore) decodes as a rebuild again instead of silently as an empty world.
     pub(crate) rebuild_pending: bool,
+    /// No joint that exists in rapier has `load.solved` set, so a tick in which no joint is
+    /// solved has nothing to mark. Derived from `joints` and not serialized: false after a
+    /// decode and after a sync that wrote a joint, and the next such tick then looks.
+    pub(crate) loads_unsolved: bool,
 }
 
 impl Default for PhysicsState {
@@ -163,6 +171,7 @@ impl Default for PhysicsState {
             steps: 0,
             rebuilt: None,
             rebuild_pending: false,
+            loads_unsolved: false,
         }
     }
 }
@@ -225,6 +234,12 @@ impl PhysicsState {
     pub fn joint_load(&self, e: Entity) -> Option<JointLoad> {
         let j = self.joints.get(&e)?;
         j.handle.map(|_| j.load)
+    }
+    /// Every joint's load is the one of rapier's last solve of it: no joint was solved since
+    /// its load was read. Holds after every `physics.step` (which reads only the joints of
+    /// bodies that are awake); the tests check it.
+    pub fn joint_loads_are_current(&self) -> bool {
+        self.joints.values().all(|j| j.handle.and_then(|h| self.world.impulse_joints.get(h)).is_none_or(|r| r.applied.stamp == j.seen))
     }
     /// Entities with a physics body, sorted.
     pub fn body_entities(&self) -> impl Iterator<Item = Entity> + '_ {
@@ -306,6 +321,13 @@ impl PhysicsState {
     }
     fn from_payload(format: u32, rapier: &str, gravity: [f32; 2], payload: &[u8]) -> Result<Self, String> {
         if format != STATE_FORMAT || rapier != rapier2d::VERSION {
+            // The envelope's gravity is all that is taken from such a snapshot, and it is taken
+            // as it is: it has to be one `physics.set_gravity` would accept.
+            if !gravity.iter().all(|g| g.is_finite() && g.abs() <= MAX_GRAVITY) {
+                return Err(format!(
+                    "physics.World gravity {gravity:?} must be finite and at most {MAX_GRAVITY:e} m/s² per component (Earth gravity is [0, -9.81])"
+                ));
+            }
             log::warn!(
                 target: "physics",
                 "physics.World snapshot was written by format {format}/rapier {rapier} (this build: {STATE_FORMAT}/rapier {}); rebuilding the physics world from components",
@@ -331,6 +353,7 @@ impl PhysicsState {
             steps: p.steps,
             rebuilt: None,
             rebuild_pending: false,
+            loads_unsolved: false,
         })
     }
     /// Envelope versions and payload to write: a world still waiting for its rebuild keeps the

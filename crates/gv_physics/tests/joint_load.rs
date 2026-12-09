@@ -8,7 +8,7 @@
 //! Runs natively and as wasm (`cargo wtest -p gv_physics`).
 mod common;
 use common::*;
-use gv_core::{App, Entity, Time, Value, json};
+use gv_core::{App, Entity, Time, Value, codes, json};
 use gv_physics::{JointLoad, PhysicsState, Velocity};
 
 /// Gravity of a new physics world, m/s² (downwards).
@@ -654,6 +654,90 @@ fn g_a_sleeping_joint_keeps_its_last_load_marked_unsolved() {
     }
 }
 
+/// A world in which everything sleeps is not read at all (the step looks only at the joints of
+/// bodies that are awake): every weld keeps its last load, `solved: false`, tick after tick,
+/// also in an app restored from a snapshot of it and with a joint added meanwhile. Waking one
+/// beam solves its weld and no other. After every tick no joint has been solved without its
+/// load being read (`PhysicsState::joint_loads_are_current`).
+#[test]
+fn g_a_world_asleep_keeps_its_loads_and_waking_one_beam_reads_one_weld() {
+    for rig in rigs() {
+        let (mut app, wall) = world(&rig);
+        let (len, thick) = (2.0 * rig.s, 0.2 * rig.s);
+        let mut beams = Vec::new();
+        for i in 0..6 {
+            let y = i as f32 * rig.s;
+            let (beam, m) = bar(&mut app, &format!("beam {i}"), at(len / 2.0, y), len, thick, json!({}));
+            beams.push((beam, weld_end(&mut app, &format!("weld {i}"), wall, beam, len, y, i % 2 == 0), m));
+        }
+        let current = |app: &App| app.world.resource::<PhysicsState>().joint_loads_are_current();
+        let mut ticks = 0;
+        while !beams.iter().all(|b| sleeping(&app, b.0)) {
+            run(&mut app, 1);
+            ticks += 1;
+            assert!(current(&app), "{}: tick {ticks}: a joint was solved and its load not read", rig.name);
+            assert!(ticks < 600, "{}: the beams never fell asleep", rig.name);
+        }
+        // One whole tick asleep: each weld shows the weight it carried, not solved.
+        run(&mut app, 1);
+        let asleep: Vec<JointLoad> = beams.iter().map(|b| load(&app, b.1)).collect();
+        for (i, (l, (_, _, m))) in asleep.iter().zip(&beams).enumerate() {
+            // The beam is the second body of the even welds: they push it up, the odd ones pull
+            // the wall down.
+            let (weight, sign) = (m * G, if i % 2 == 0 { 1.0 } else { -1.0 });
+            assert!(
+                !l.solved && (l.force[1] - sign * weight).abs() <= 0.01 * weight,
+                "{}: weld {i} asleep: {l:?}, weight {weight}",
+                rig.name
+            );
+            assert!((l.torque - sign * weight * len / 2.0).abs() <= 0.02 * weight * len / 2.0, "{}: weld {i} asleep: {l:?}", rig.name);
+        }
+        for _ in 0..30 {
+            run(&mut app, 1);
+            let now: Vec<JointLoad> = beams.iter().map(|b| load(&app, b.1)).collect();
+            assert_eq!(now, asleep, "{}: asleep at tick {}", rig.name, app.world.tick);
+            assert!(current(&app), "{}: tick {}", rig.name, app.world.tick);
+        }
+        // The same world restored into a fresh app, and both edited and stepped side by side.
+        let snap = app.snapshot().expect("snapshot");
+        let mut fresh = common::app();
+        fresh.restore(&snap).expect("restore");
+        assert_eq!(fresh.state_hash(), app.state_hash(), "{}: restored", rig.name);
+        let mut late = None;
+        for tick in 0..90 {
+            for a in [&mut app, &mut fresh] {
+                if tick == 20 {
+                    // A beam and its weld added while everything sleeps.
+                    let y = 8.0 * rig.s;
+                    let (beam, _) = bar(a, "late beam", at(len / 2.0, y), len, thick, json!({}));
+                    late = Some(weld_end(a, "late weld", wall, beam, len, y, true));
+                }
+                if tick == 50 {
+                    // A nudge wakes one beam.
+                    call(a, "physics.apply_impulse", json!({"entity": beams[2].0, "impulse": [0.0, 1e-4 * beams[2].2 * G]}));
+                }
+                run(a, 1);
+                assert!(current(a), "{}: step {tick}: a joint was solved and its load not read", rig.name);
+            }
+            assert_eq!(app.state_hash(), fresh.state_hash(), "{}: step {tick}: the restored app diverged", rig.name);
+            for (i, (_, weld, _)) in beams.iter().enumerate() {
+                let l = load(&app, *weld);
+                assert_eq!(l, load(&fresh, *weld), "{}: step {tick}, weld {i}", rig.name);
+                if i == 2 && tick == 50 {
+                    assert!(l.solved, "{}: the woken beam's weld is solved: {l:?}", rig.name);
+                } else if i != 2 || tick < 50 {
+                    assert_eq!(l, asleep[i], "{}: step {tick}: weld {i} sleeps on", rig.name);
+                }
+            }
+            if let Some(weld) = late {
+                let l = load(&app, weld);
+                assert_eq!(l, load(&fresh, weld), "{}: step {tick}, the late weld", rig.name);
+                assert!(tick != 20 || l.solved, "{}: the late weld is solved in its first tick: {l:?}", rig.name);
+            }
+        }
+    }
+}
+
 /// Loads are simulation state: a snapshot taken while one joint sleeps and another swings
 /// restores to the same loads, and stepping on from it gives the same state hash and the same
 /// loads as stepping on without the restore. Also into a fresh app.
@@ -857,18 +941,35 @@ fn changing_the_motor_keeps_the_load_until_the_next_step() {
     );
 }
 
-/// Nothing non-finite is ever stored: an impulse that takes a welded beam to speeds near and
-/// past what an f32 holds leaves finite numbers in the load, whatever the solver made of it.
+/// Nothing non-finite is ever stored: an impulse that takes a welded beam to speeds near what
+/// an f32 holds leaves finite numbers in the load, whatever the solver made of it. An impulse
+/// that would take it past that is refused; the velocity is then written from Rust, as a
+/// system's bug would (rapier disables the body), and the load stays finite too.
 #[test]
 fn an_overflowing_body_never_leaves_a_non_finite_load() {
+    let mut refused = 0;
     for rig in rigs() {
         for impulse in [1e30f32, 1e36, 1e38, 3e38] {
             let (mut app, wall) = world(&rig);
             let (len, thick) = (2.0 * rig.s, 0.2 * rig.s);
-            let (beam, _) = bar(&mut app, "beam", at(len / 2.0, 0.0), len, thick, awake());
+            let (beam, m) = bar(&mut app, "beam", at(len / 2.0, 0.0), len, thick, awake());
             let weld = weld_end(&mut app, "weld", wall, beam, len, 0.0, true);
             run(&mut app, 5);
-            call(&mut app, "physics.apply_impulse", json!({"entity": beam, "impulse": [impulse, impulse]}));
+            let overflows = !(impulse / m).is_finite();
+            match app.call("physics.apply_impulse", json!({"entity": beam, "impulse": [impulse, impulse]})) {
+                Ok(v) => {
+                    assert!(!overflows && v["linvel"][0].is_number() && v["linvel"][1].is_number(), "{}, impulse {impulse}: {v}", rig.name)
+                }
+                Err(e) => {
+                    assert!(
+                        overflows && e.code == codes::INVALID_PARAMS && e.data.get("hint").is_some(),
+                        "{}, impulse {impulse}: {e}",
+                        rig.name
+                    );
+                    app.world.insert(beam, Velocity { linvel: [f32::INFINITY, f32::INFINITY], angvel: 0.0 });
+                    refused += 1;
+                }
+            }
             for _ in 0..10 {
                 app.step(1);
                 let l = load(&app, weld);
@@ -876,4 +977,6 @@ fn an_overflowing_body_never_leaves_a_non_finite_load() {
             }
         }
     }
+    // The workshop's 0.29 kg beam: 1e38 and 3e38 N·s are more than an f32 velocity holds.
+    assert_eq!(refused, 2);
 }

@@ -101,7 +101,7 @@ fn sync_if_in_tick(app: &mut App) {
 }
 
 /// Largest gravity component physics.set_gravity accepts (m/s²).
-const MAX_GRAVITY: f32 = 1e6;
+const MAX_GRAVITY: f32 = crate::state::MAX_GRAVITY;
 /// Largest |linvel| component (m/s) and |angvel| (rad/s) physics.set_velocity accepts.
 const MAX_SPEED: f32 = 1e6;
 
@@ -289,7 +289,9 @@ pub struct QueryAabbParams {
     /// Include sensor colliders (default true).
     #[serde(default = "yes")]
     pub include_sensors: bool,
-    /// true (default): exact shape-vs-box overlap. false: bounding boxes only (faster, conservative).
+    /// true (default): exact shape-vs-box overlap. false: bounding boxes only (faster,
+    /// conservative): the collider's world box, the `collider.aabb` of physics.body, against the
+    /// query box.
     #[serde(default = "yes")]
     pub exact: bool,
 }
@@ -1052,6 +1054,12 @@ fn query_point(app: &mut App, p: QueryPointParams) -> Result<QueryResult, ApiErr
     Ok(QueryResult { count: hits.len(), hits })
 }
 
+/// A collider's world box as `physics.body` reports it ([`shapes::world_box`]), for box tests.
+fn world_aabb(pose: &Pose, shape: &dyn rp::Shape) -> rp::Aabb {
+    let [min, max] = shapes::world_box(pose, shape);
+    rp::Aabb::new(v2(min), v2(max))
+}
+
 fn query_aabb(app: &mut App, p: QueryAabbParams) -> Result<QueryResult, ApiError> {
     check_mask("physics.query_aabb", p.mask)?;
     if p.min[0] > p.max[0] || p.min[1] > p.max[1] {
@@ -1067,7 +1075,9 @@ fn query_aabb(app: &mut App, p: QueryAabbParams) -> Result<QueryResult, ApiError
     let qpose = Pose::from_translation(qbox.center());
     let hits: Vec<QueryHit> = colliders(&st, &f)
         .filter(|(_, co, pose)| {
-            if !co.shape().compute_aabb(pose).intersects(&qbox) {
+            // The box `physics.body` reports as `collider.aabb` (tight for compounds and
+            // polylines), so "bounding boxes only" and the reported box are the same box.
+            if !world_aabb(pose, co.shape()).intersects(&qbox) {
                 return false;
             }
             if !p.exact {
@@ -1152,7 +1162,9 @@ fn apply_impulse(app: &mut App, p: ApplyImpulseParams) -> Result<VelocityResult,
     let h = synced_body(app, p.entity)?;
     let mut st = app.world.resource_mut::<PhysicsState>();
     {
-        let b = &mut st.world.bodies[h];
+        // Read through a shared borrow: rapier marks a body as modified (serialized state) as
+        // soon as it is borrowed mutably, and a refused call must change nothing.
+        let b = &st.world.bodies[h];
         if !b.is_dynamic() {
             let k = kind_name(body_kind(b));
             return Err(ApiError::bad_state(format!(
@@ -1161,15 +1173,33 @@ fn apply_impulse(app: &mut App, p: ApplyImpulseParams) -> Result<VelocityResult,
             ))
             .hint("set physics.RigidBody.kind to \"dynamic\", or move kinematic bodies with physics.set_velocity / core.Transform2D"));
         }
-        if p.impulse != [0.0, 0.0] {
-            match p.point {
-                Some(pt) => b.apply_impulse_at_point(v2(p.impulse), v2(pt), true),
-                None => b.apply_impulse(v2(p.impulse), true),
+        let kick = |b: &mut rp::RigidBody| {
+            if p.impulse != [0.0, 0.0] {
+                match p.point {
+                    Some(pt) => b.apply_impulse_at_point(v2(p.impulse), v2(pt), true),
+                    None => b.apply_impulse(v2(p.impulse), true),
+                }
             }
+            if let Some(t) = p.angular_impulse {
+                b.apply_torque_impulse(t, true);
+            }
+        };
+        // Tried on a copy first: a finite impulse can overflow the velocity of a light body, and
+        // a velocity that is not a number must never reach the body or `physics.Velocity` (a
+        // snapshot holding one is refused when it is read back).
+        let mut probe = b.clone();
+        kick(&mut probe);
+        if !(probe.linvel().is_finite() && probe.angvel().is_finite()) {
+            return Err(ApiError::invalid(format!(
+                "physics.apply_impulse: impulse {:?}{} would take entity {} (mass {:e} kg) to a velocity that is not a finite number",
+                p.impulse,
+                p.angular_impulse.map(|t| format!(" with angular_impulse {t:e}")).unwrap_or_default(),
+                p.entity,
+                b.mass()
+            ))
+            .hint("an impulse of mass × Δv N·s changes the speed by Δv: give one that fits the body's mass (physics.body shows it); nothing was changed"));
         }
-        if let Some(t) = p.angular_impulse {
-            b.apply_torque_impulse(t, true);
-        }
+        kick(&mut st.world.bodies[h]);
     }
     let (linvel, angvel) = mirror_velocity(&app.world, &mut st, p.entity, h);
     Ok(VelocityResult { entity: p.entity, linvel, angvel })
@@ -1190,8 +1220,9 @@ fn set_velocity(app: &mut App, p: SetVelocityParams) -> Result<VelocityResult, A
     let h = synced_body(app, p.entity)?;
     let mut st = app.world.resource_mut::<PhysicsState>();
     {
-        let b = &mut st.world.bodies[h];
-        match body_kind(b) {
+        // The kind is read through a shared borrow: a mutable one marks the body as modified
+        // in rapier (serialized state), and a refused call must change nothing.
+        match body_kind(&st.world.bodies[h]) {
             BodyKind::Fixed => {
                 return Err(ApiError::bad_state(format!("physics.set_velocity: entity {} is a fixed body", p.entity))
                     .hint("make it dynamic or kinematic_velocity (physics.RigidBody.kind), or teleport it via core.Transform2D"));
@@ -1205,6 +1236,7 @@ fn set_velocity(app: &mut App, p: SetVelocityParams) -> Result<VelocityResult, A
             }
             BodyKind::Dynamic | BodyKind::KinematicVelocity => {}
         }
+        let b = &mut st.world.bodies[h];
         if let Some(v) = p.linvel {
             b.set_linvel(v2(v), true);
         }
@@ -1648,7 +1680,7 @@ fn debug_shapes(app: &mut App, p: DebugShapesParams) -> Result<DebugShapes, ApiE
     let mut truncated = false;
     for (e, co, pose) in colliders(&st, &f) {
         if let Some(r) = &region
-            && !co.shape().compute_aabb(&pose).intersects(r)
+            && !world_aabb(&pose, co.shape()).intersects(r)
         {
             continue;
         }

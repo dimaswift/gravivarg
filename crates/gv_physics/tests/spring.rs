@@ -212,6 +212,48 @@ fn a_weight_swings_on_a_spring_with_the_period_of_m_and_k() {
     }
 }
 
+/// A weight let go on an undamped spring at the spring's rest length, with the given solver
+/// settings: (ticks from one top of the swing to the next, share of the amplitude left at the
+/// first top after the start).
+fn swing(settings: Value) -> (usize, f32) {
+    let rig = Rig { name: "swing", settings, s: 1.0 };
+    let (mut app, wall) = world(&rig);
+    let (w, m) = weight(&mut app, &rig, "weight", at(0.0, -rig.s));
+    let (rest, stretch, k, _) = spring_numbers(&rig, m, 0.0);
+    joint(&mut app, "spring", wall, w, json!({"spring": {"rest_length": rest, "stiffness": k}}));
+    let middle = WALL[1] - rest - stretch;
+    let mut ys = vec![pos(&app, w)[1]];
+    for _ in 0..200 {
+        run(&mut app, 1);
+        ys.push(pos(&app, w)[1]);
+    }
+    let tops: Vec<usize> = (1..ys.len() - 1).filter(|i| ys[*i] >= ys[i - 1] && ys[*i] > ys[i + 1]).collect();
+    assert!(tops.len() >= 2, "it swings: {tops:?}");
+    (tops[1] - tops[0], (ys[tops[0]] - middle) / stretch)
+}
+
+/// The integration damps a swing by itself, by the solver passes a turn has: `substeps` ×
+/// `num_solver_iterations` passes a tick, each an implicit step of the spring that keeps
+/// 1/√(1 + (ω·h)²) of the amplitude, so a turn of N passes keeps about exp(−2π²/N). A weight
+/// that stretches its spring by 0.2 m swings in 2π·√(0.2/g) = 0.897 s = 53.8 ticks: with the
+/// defaults (4 iterations) that is 215 passes and 91 % kept, with one iteration 54 passes and
+/// 69 %. Four substeps of one iteration are 215 passes again and keep what the defaults keep:
+/// it is the passes that count, not the physics steps.
+#[test]
+fn a_spring_swing_is_damped_by_the_solver_passes_a_turn_has() {
+    let kept = |passes: f32| (-2.0 * std::f32::consts::PI.powi(2) / passes).exp();
+    let (ticks_a, a) = swing(json!({})); // 1 step of 4 iterations a tick
+    let (ticks_b, b) = swing(json!({"num_solver_iterations": 1})); // 1 step of 1 iteration
+    let (ticks_c, c) = swing(json!({"substeps": 4, "num_solver_iterations": 1})); // 4 steps of 1 iteration
+    for ticks in [ticks_a, ticks_b, ticks_c] {
+        assert!((53..=55).contains(&ticks), "the period is 53.8 ticks with every setting: {ticks_a}, {ticks_b}, {ticks_c}");
+    }
+    assert!((a - kept(4.0 * 53.8)).abs() < 0.01, "defaults: {a} kept of the amplitude, expected {}", kept(4.0 * 53.8));
+    assert!((b - kept(53.8)).abs() < 0.01, "one iteration: {b} kept, expected {}", kept(53.8));
+    assert!((c - a).abs() < 0.01, "4 substeps of 1 iteration keep {c}, 1 step of 4 iterations {a}: the same number of passes");
+    assert!(b < a - 0.15, "the same physics steps a turn, a quarter of the passes: {b} kept against {a}");
+}
+
 /// With `stiffness` 0 the joint is a damper: the weight sinks at the speed where the damper's
 /// force c·v carries it, v = m·g/c, and the joint's load is then the weight.
 #[test]
@@ -265,6 +307,42 @@ fn a_spring_without_stiffness_and_damping_applies_nothing() {
             let info = call(&mut app, "physics.joint", json!({"joint": j}));
             assert_eq!(info["active"], json!(true), "{}: {info}", rig.name);
         }
+    }
+}
+
+/// A spring switched off (its stiffness and damping written to zero) has no solver row any
+/// more, so nothing measures it: from the edit on it reads no load, `solved: false`, while its
+/// weight falls. With a gain back it is measured again.
+#[test]
+fn a_spring_switched_off_reads_no_load() {
+    for rig in rigs() {
+        let (mut app, wall) = world(&rig);
+        let (w, m) = weight(&mut app, &rig, "weight", at(0.0, -1.2 * rig.s));
+        let (rest, _, k, c) = spring_numbers(&rig, m, 1.0);
+        let j = joint(&mut app, "spring", wall, w, json!({"spring": {"rest_length": rest, "stiffness": k, "damping": c}}));
+        run(&mut app, 240);
+        let hanging = load(&app, j);
+        assert!(hanging.solved && (hanging.force[1] - m * G).abs() <= 0.01 * m * G, "{}: hanging: {hanging:?}, weight {}", rig.name, m * G);
+        let patch = |app: &mut App, field: &str, value: f32| {
+            let pointer = format!("/kind/spring/{field}");
+            call(app, "entity.patch", json!({"entity": j, "component": "physics.Joint", "pointer": pointer, "value": value}));
+        };
+        patch(&mut app, "stiffness", 0.0);
+        patch(&mut app, "damping", 0.0);
+        let y = pos(&app, w)[1];
+        for tick in 1..=30 {
+            run(&mut app, 1);
+            assert_eq!(load(&app, j), JointLoad::default(), "{}: tick {tick} after the spring was switched off", rig.name);
+        }
+        assert!(pos(&app, w)[1] < y - rig.s, "{}: the weight falls: {y} -> {}", rig.name, pos(&app, w)[1]);
+        let info = call(&mut app, "physics.joint", json!({"joint": j}));
+        assert_eq!(info["load"], json!({"force": [0.0, 0.0], "torque": 0.0, "solved": false}), "{}: {info}", rig.name);
+        assert_eq!(info["active"], json!(true), "{}: {info}", rig.name);
+        // Stretched by the fall, and stiff again: it pulls the weight up.
+        patch(&mut app, "stiffness", k);
+        run(&mut app, 1);
+        let pulling = load(&app, j);
+        assert!(pulling.solved && pulling.force[1] > m * G, "{}: switched on again: {pulling:?}", rig.name);
     }
 }
 

@@ -277,3 +277,17 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     the old text. Proposal: on sync backends `ui.load` re-reads synchronously (as `load_now`
     does for the first read), so the reply already reflects the edit; or the test steps frames
     until the text changes, with a deadline.
+71. ~~**A refused physics call changed the state hash**~~ — fixed for `physics.apply_impulse`
+    and `physics.set_velocity`: rapier marks a body as modified (a list that is serialized with
+    the world) the moment it is borrowed mutably (`bodies[h]` on a `&mut` set, `get_mut`), so a
+    method that took `&mut` before validating left a refused call visible in the hash, though
+    nothing moved. Read through a shared borrow until the call is certain to go through. Tests:
+    `apply_impulse_refuses_an_impulse_that_overflows_the_velocity` (tests/api.rs).
+72. **A huge finite velocity vanishes without a word**: a dynamic body at about 3e38 m/s is
+    back at zero velocity after one step and is not quarantined (only a non-finite state is).
+    Seen while looking for a way to quarantine a body through the API; no API path produces a
+    non-finite body any more (`physics.apply_impulse` refuses the overflow), so tests write an
+    infinite `physics.Velocity` from Rust. Proposal: find where rapier's solver drops it and
+    either quarantine such a body or hold `physics.apply_impulse` to `MAX_SPEED` like
+    `physics.set_velocity` (today it only refuses a result that is not finite, because tests
+    and tools use impulses up to 1e30 N·s on purpose).
