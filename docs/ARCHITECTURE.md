@@ -34,7 +34,9 @@ crates/gv_platform      sokol_app window/loop, input events, audio device, web J
 crates/gv_control       engine side of the agent link (WebSocket dial-out, JSON-RPC pump)
 crates/gv_engine        composition root: plugins, run modes, frame loop, loading gate, input
 apps/gravivarg          the game binary (native + web): `body` (what things are made of: the
-                        materials table, mass, friction and look from it), `build` + `hand`
+                        materials table, mass, friction and look from it), `effect` (what
+                        is heard when something happens: the effects table, impact and
+                        destroy sounds from the materials), `build` + `hand`
                         plugins (the workshop: depth layers, ghost hands, building tools),
                         `editor` + `project` (stasis mode, moving parts, projects) and `sandbox`
                         (showcase extras)
@@ -133,8 +135,8 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 `JsonSchema` with `deny_unknown_fields`; `rpc.discover` is generated from the code.
 - Names: `<group>.<verb>` (engine, app, sim, world, entity, snapshot, log, perf, physics,
   script, assets, scene, bundle, save, settings, render, audio, input, control) plus the built-ins
-  `rpc.discover` and `rpc.batch`: 186 methods in the game build, which adds the groups body,
-  build, hand, editor and project (the engine logs the number at start; `rpc.discover` is
+  `rpc.discover` and `rpc.batch`: 192 methods in the game build, which adds the groups body,
+  effect, build, hand, editor and project (the engine logs the number at start; `rpc.discover` is
   authoritative).
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `host` (reads or writes
   host state: wall clock and timings, files, saves, settings, platform, runtime diagnostics;

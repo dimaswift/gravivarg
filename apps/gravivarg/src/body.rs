@@ -7,8 +7,10 @@
 //!   mounted packages, in package order (a later package adds and replaces).
 //! - [`apply`] is the one writer, for an entity with a `body.Body`, of
 //!   `physics.Collider.friction` / `.restitution`, of `physics.MassProps` mass and inertia (when
-//!   the body states a volume) and of `render.Visual.material` (when it states a look). It
-//!   writes only what differs, so applying twice changes nothing.
+//!   the body states a volume), of `render.Visual.material` (when it states a look) and of
+//!   `physics.Collider.impact_threshold` (its own, else a multiple of a dynamic body's weight:
+//!   what makes physics report the hits the `effect` plugin turns into sound). It writes only
+//!   what differs, so applying twice changes nothing.
 //! - `body.destroy` marks a body (`body.Destroy`). The tick announces it (the `destroyed`
 //!   signal), the scripts of that tick run, then it is removed through `build::delete`.
 //!
@@ -22,7 +24,7 @@ use gv_assets::{AssetId, AssetPath, Assets, LoadState, Priority};
 use gv_core::{
     ApiError, App, Component, Deserialize, Entity, JsonSchema, Plugin, Resource, Serialize, Signal, Stage, Transform2D, World, json, spec,
 };
-use gv_physics::{Collider, DepthLayer, MassMode, MassProps, sync_world};
+use gv_physics::{BodyKind, Collider, DepthLayer, MAX_IMPACT_THRESHOLD, MassMode, MassProps, RigidBody, sync_world};
 use gv_render::Visual;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -48,6 +50,19 @@ pub const MAX_VOLUME: f32 = 1.0e6;
 pub const MASS_TOLERANCE: f64 = 1.0e-6;
 /// The effect of a material that a destroyed body plays (`Material.effects`).
 pub const DESTROY_EFFECT: &str = "destroy";
+/// The effect of a material that a body plays when it hits something (`Material.effects`).
+pub const IMPACT_EFFECT: &str = "impact";
+/// A dynamic body reports a hit (`physics.Collider.impact_threshold`) when the force of a
+/// contact rises above this many times its weight. Not a whole number on purpose: a stack of
+/// n equal bodies presses with n weights, and a load that sits on the threshold would cross it
+/// again with every tremble.
+pub const IMPACT_WEIGHTS: f32 = 3.5;
+/// The gravity a body's weight is taken at for its impact threshold, m/s²: Earth's, whatever
+/// the world's gravity is set to (the threshold is state and must not follow a setting).
+pub const IMPACT_GRAVITY: f32 = 9.81;
+/// The lowest impact threshold a body is given, newtons: the lightest parts are not asked to
+/// report forces the solver's own noise reaches.
+pub const IMPACT_FLOOR: f32 = 0.05;
 /// Tick order of the system that applies every body (after `build.prepare`, before the hands).
 pub const ORDER_APPLY: i32 = 185;
 /// PostTick order of the announcement of marked bodies (before `script.signals`, 900).
@@ -138,6 +153,15 @@ mod check {
             Err(format!("volume must be > 0 and <= {MAX_VOLUME:e} m³, got {v:e} (a 20 mm cube is 8e-6)"))
         }
     }
+    pub(super) fn impact_threshold(v: f32) -> Result<f32, String> {
+        if v.is_finite() && v > 0.0 && v <= MAX_IMPACT_THRESHOLD {
+            Ok(v)
+        } else {
+            Err(format!(
+                "impact_threshold must be a force in newtons, > 0 and <= {MAX_IMPACT_THRESHOLD:e}, got {v:e} (a 40 g weight weighs 0.39 N; leave it out for {IMPACT_WEIGHTS} times the body's weight)"
+            ))
+        }
+    }
     pub(super) fn look(s: &str) -> Result<(), String> {
         if s.len() <= MAX_LOOK {
             Ok(())
@@ -199,6 +223,9 @@ mod check {
     }
     pub fn de_opt_restitution<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
         opt(d, restitution)
+    }
+    pub fn de_opt_impact_threshold<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+        opt(d, impact_threshold)
     }
     pub fn de_look<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
         let s = String::deserialize(d)?;
@@ -286,6 +313,12 @@ pub struct Body {
     /// the visual as it is (a cooked part keeps the materials baked into its mesh).
     #[serde(default, deserialize_with = "check::de_opt_look")]
     pub look: Option<String>,
+    /// How hard a hit on it must be to be reported (and heard), newtons (> 0, at most 1e18):
+    /// the `impact_threshold` of its collider. Without one a dynamic body whose mass is known
+    /// gets 3.5 times its weight (at least 0.05 N), and any other body's collider is left as
+    /// written.
+    #[serde(default, deserialize_with = "check::de_opt_impact_threshold")]
+    pub impact_threshold: Option<f32>,
 }
 impl Component for Body {
     const NAME: &'static str = "body.Body";
@@ -455,7 +488,7 @@ impl Default for Registry {
     }
 }
 
-fn in_tick(app: &App) -> bool {
+pub(crate) fn in_tick(app: &App) -> bool {
     app.running_stage().is_some_and(|s| s != Stage::Frame)
 }
 
@@ -492,7 +525,7 @@ fn table_files(assets: &Assets) -> (Vec<String>, Vec<Skipped>) {
 
 /// The bytes of a table file: read now where files can be read at once (native, node), else
 /// requested with priority critical (`Ok(None)` while they load, so the loading gates hold).
-fn read(app: &App, path: &str) -> Result<Option<Arc<[u8]>>, String> {
+pub(crate) fn read(app: &App, path: &str) -> Result<Option<Arc<[u8]>>, String> {
     let Some(mut assets) = app.world.runtime_mut::<Assets>() else { return Err("no assets".into()) };
     if assets.has_sync_io() && assets.is_mounted() {
         return match assets.load_now(path) {
@@ -688,14 +721,39 @@ struct Plan {
     /// The mass properties to store (mass and inertia of the body's volume).
     mass: Option<MassProps>,
     look: bool,
+    /// The impact threshold to give its collider.
+    threshold: Option<f32>,
     /// Why not all of it can be applied.
     problem: Option<String>,
 }
 
 impl Plan {
     fn writes(&self) -> bool {
-        self.friction.is_some() || self.restitution.is_some() || self.mass.is_some() || self.look
+        self.friction.is_some() || self.restitution.is_some() || self.mass.is_some() || self.look || self.threshold.is_some()
     }
+}
+
+/// The mass a body is known to have from its components: the one its `physics.MassProps`
+/// state for the whole body. None when physics works it out from the collider.
+fn known_mass(mass: Option<&MassProps>) -> Option<f32> {
+    mass.filter(|m| m.mode == MassMode::Replace).map(|m| m.mass)
+}
+
+fn is_dynamic(rigid: Option<&RigidBody>) -> bool {
+    rigid.is_some_and(|rb| rb.kind == BodyKind::Dynamic)
+}
+
+/// The impact threshold the collider of `body` is given: its own when it states one; else,
+/// for a dynamic body of known mass, [`IMPACT_WEIGHTS`] times its weight at
+/// [`IMPACT_GRAVITY`], at least [`IMPACT_FLOOR`]. None: not the body's to say (a fixed or
+/// kinematic body, a mass physics derives from the collider), so the collider's stays as it
+/// was written: a pair takes the threshold of its dynamic body.
+fn threshold_of(body: &Body, dynamic: bool, mass: Option<f32>) -> Option<f32> {
+    if body.impact_threshold.is_some() {
+        return body.impact_threshold;
+    }
+    let mass = mass.filter(|m| dynamic && m.is_finite() && *m > 0.0)?;
+    Some((IMPACT_WEIGHTS * IMPACT_GRAVITY * mass).clamp(IMPACT_FLOOR, MAX_IMPACT_THRESHOLD))
 }
 
 /// Is the mass a body has (`now`) the one its material and volume give (`target`), within
@@ -707,11 +765,24 @@ fn mass_stands(target: f32, now: f32) -> bool {
 
 /// Could applying `body`, made of `m`, write something? The cheap half of [`plan`], on the
 /// components at hand: false means that [`plan`] would write nothing (true: ask it).
-fn differs(body: &Body, m: &Material, collider: Option<&Collider>, mass: Option<&MassProps>, visual: Option<&Visual>) -> bool {
-    if let Some(c) = collider
-        && (c.friction != body.friction.unwrap_or(m.friction) || c.restitution != body.restitution.unwrap_or(m.restitution))
-    {
-        return true;
+fn differs(
+    body: &Body,
+    m: &Material,
+    collider: Option<&Collider>,
+    mass: Option<&MassProps>,
+    rigid: Option<&RigidBody>,
+    visual: Option<&Visual>,
+) -> bool {
+    if let Some(c) = collider {
+        if c.friction != body.friction.unwrap_or(m.friction) || c.restitution != body.restitution.unwrap_or(m.restitution) {
+            return true;
+        }
+        // The mass as stored: one that is not the volume's is caught below.
+        if let Some(t) = threshold_of(body, is_dynamic(rigid), known_mass(mass))
+            && c.impact_threshold != Some(t)
+        {
+            return true;
+        }
     }
     if let Some(volume) = body.volume
         && !mass.is_some_and(|mp| mp.mode == MassMode::Replace && mass_stands(m.density * volume, mp.mass))
@@ -770,8 +841,9 @@ fn plan(world: &World, table: &Materials, e: Entity, body: &Body) -> Plan {
         p.friction = (c.friction != friction).then_some(friction);
         p.restitution = (c.restitution != restitution).then_some(restitution);
     }
+    let stored = world.get::<MassProps>(e);
     if let Some(volume) = body.volume {
-        match mass_for(world, m.density, volume, world.get::<MassProps>(e).as_deref()) {
+        match mass_for(world, m.density, volume, stored.as_deref()) {
             Ok(mass) => p.mass = mass,
             Err(why) => p.problem = Some(why),
         }
@@ -779,15 +851,22 @@ fn plan(world: &World, table: &Materials, e: Entity, body: &Body) -> Plan {
     if let Some(look) = body.look.as_deref().filter(|l| !l.is_empty()) {
         p.look = world.get::<Visual>(e).is_some_and(|v| v.material != look);
     }
+    // The threshold of the mass it has once this plan is carried out.
+    if let Some(c) = world.get::<Collider>(e) {
+        let mass = p.mass.as_ref().map(|mp| mp.mass).or_else(|| known_mass(stored.as_deref()));
+        let dynamic = is_dynamic(world.get::<RigidBody>(e).as_deref());
+        p.threshold = threshold_of(body, dynamic, mass).filter(|t| c.impact_threshold != Some(*t));
+    }
     p
 }
 
 fn commit(world: &World, e: Entity, body: &Body, p: Plan) {
-    if (p.friction.is_some() || p.restitution.is_some())
+    if (p.friction.is_some() || p.restitution.is_some() || p.threshold.is_some())
         && let Some(mut c) = world.get_mut::<Collider>(e)
     {
         c.friction = p.friction.unwrap_or(c.friction);
         c.restitution = p.restitution.unwrap_or(c.restitution);
+        c.impact_threshold = p.threshold.or(c.impact_threshold);
     }
     if let Some(mass) = p.mass {
         world.store_mut::<MassProps>().insert(e, mass);
@@ -812,8 +891,9 @@ fn apply_in(world: &World, table: &Materials, e: Entity) -> bool {
 
 /// Make the components of `e` what its `body.Body` and the materials table say: friction and
 /// restitution of its collider (its own, else the material's), mass and inertia of its
-/// `physics.MassProps` when it states a volume (see [`mass_for`]), and the material of its
-/// `render.Visual` when it states a look. The one writer of these for an entity with a Body.
+/// `physics.MassProps` when it states a volume (see [`mass_for`]), the material of its
+/// `render.Visual` when it states a look, and the impact threshold of its collider (see
+/// [`threshold_of`]). The one writer of these for an entity with a Body.
 /// It writes a component only when a value differs and never stores a number physics refuses,
 /// so applying again changes nothing. Returns whether something was written. An entity without
 /// a Body, or a world without a table yet, is left alone.
@@ -834,6 +914,7 @@ struct Seen {
     table: u64,
     colliders: u64,
     masses: u64,
+    rigids: u64,
     visuals: u64,
 }
 
@@ -844,6 +925,7 @@ impl Seen {
             table: world.resource_version::<Materials>(),
             colliders: world.store_version::<Collider>(),
             masses: world.store_version::<MassProps>(),
+            rigids: world.store_version::<RigidBody>(),
             visuals: world.store_version::<Visual>(),
         }
     }
@@ -867,8 +949,13 @@ fn pass(app: &App) -> Option<(usize, Vec<(Entity, String)>)> {
     let table = world.try_resource::<Materials>()?;
     let (mut off, mut looked) = (Vec::new(), Vec::new());
     {
-        let (bodies, colliders, masses, visuals) =
-            (world.store::<Body>(), world.store::<Collider>(), world.store::<MassProps>(), world.store::<Visual>());
+        let (bodies, colliders, masses, rigids, visuals) = (
+            world.store::<Body>(),
+            world.store::<Collider>(),
+            world.store::<MassProps>(),
+            world.store::<RigidBody>(),
+            world.store::<Visual>(),
+        );
         // Bodies of one material tend to follow each other: the last one found is asked first.
         let mut last: Option<(&str, &Material)> = None;
         for (e, body) in bodies.iter() {
@@ -887,7 +974,7 @@ fn pass(app: &App) -> Option<(usize, Vec<(Entity, String)>)> {
                 }
                 _ => None,
             };
-            if differs(body, m, colliders.get(e), masses.get(e), visual) {
+            if differs(body, m, colliders.get(e), masses.get(e), rigids.get(e), visual) {
                 off.push(e);
             }
         }
@@ -964,18 +1051,37 @@ fn effect_of(table: &Materials, stated: Option<&str>, material: &str) -> Option<
     stated.map(str::to_string).or_else(|| table.resolve(material).and_then(|r| r.material.effects.get(DESTROY_EFFECT).cloned()))
 }
 
+/// The effect the destruction of `e` plays: the one its mark states (`body.Destroy.effect`),
+/// else the `destroy` effect of its material; None when neither names one. The one place that
+/// decides it: the `destroyed` signal carries this name and the `effect` plugin plays it, so
+/// what scripts are told and what is heard cannot differ.
+pub fn destroy_effect(world: &World, e: Entity) -> Option<String> {
+    let table = world.try_resource::<Materials>()?;
+    let stated = world.get::<Destroy>(e).and_then(|d| d.effect.clone());
+    let material = world.get::<Body>(e).map(|b| b.material.clone()).unwrap_or_default();
+    effect_of(&table, stated.as_deref(), &material)
+}
+
+/// The effect the material of `e` names for `event` ("impact", "destroy"): its body's
+/// material, or the default one for an entity without a `body.Body`. None without a table or
+/// when the material names none.
+pub fn material_effect<'a>(table: &'a Materials, body: Option<&Body>, event: &str) -> Option<&'a str> {
+    let r = table.resolve(body.map_or("", |b| b.material.as_str()))?;
+    r.material.effects.get(event).map(String::as_str)
+}
+
 /// PostTick 890: every marked body is announced, once: the `destroyed` signal {entity,
 /// material, pos, layer, effect} goes to it, and the scripts of this tick (PostTick 900) see
 /// it while it is still there. No mark outlives the tick that announced it (`remove` takes
 /// the body with it), so a mark found here has not been announced, whatever its `announced`
 /// says: one written raw with `announced: true` gets its signal like any other.
 fn announce(app: &mut App) {
-    let mut marked: Vec<(Entity, Option<String>)> = app.world.store::<Destroy>().iter().map(|(e, d)| (e, d.effect.clone())).collect();
+    let mut marked: Vec<Entity> = app.world.store::<Destroy>().entities().to_vec();
     if marked.is_empty() {
         return;
     }
     marked.sort();
-    for (e, stated) in marked {
+    for e in marked {
         let data = {
             let world = &app.world;
             let table = world.resource::<Materials>();
@@ -985,7 +1091,7 @@ fn announce(app: &mut App) {
                 "material": table.resolve(&material).map(|r| r.name.to_string()),
                 "pos": world.get::<Transform2D>(e).map(|t| t.pos),
                 "layer": world.get::<DepthLayer>(e).map(|l| l.index),
-                "effect": effect_of(&table, stated.as_deref(), &material),
+                "effect": destroy_effect(world, e),
             })
         };
         app.send_event(Signal { entity: e, name: "destroyed".into(), data });
@@ -1071,6 +1177,7 @@ enum Override {
     Friction,
     Restitution,
     Look,
+    ImpactThreshold,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1094,8 +1201,14 @@ struct SetParams {
     /// Its look: a render.Visual material key, e.g. "pm/copper".
     #[serde(default, deserialize_with = "check::de_opt_look")]
     look: Option<String>,
-    /// Values it no longer states itself: volume | friction | restitution | look. Friction and
-    /// restitution are the material's again; without a volume its mass stays as it is.
+    /// How hard a hit on it must be to be reported and heard, newtons (> 0): instead of 3.5
+    /// times its weight.
+    #[serde(default, deserialize_with = "check::de_opt_impact_threshold")]
+    impact_threshold: Option<f32>,
+    /// Values it no longer states itself: volume | friction | restitution | look |
+    /// impact_threshold. Friction and restitution are the material's again; without a volume
+    /// its mass stays as it is; its impact threshold follows its weight again (a body that is
+    /// not dynamic, or whose mass physics derives, reports no impacts of its own).
     #[serde(default)]
     clear: Vec<Override>,
 }
@@ -1144,7 +1257,8 @@ fn info_from(
     let stated = body.as_ref().map(|b| b.material.clone());
     let r =
         table.resolve(stated.as_deref().unwrap_or_default()).ok_or_else(|| ApiError::internal(format!("{method}: no default material")))?;
-    let (friction, restitution) = world.get::<Collider>(e).map(|c| (c.friction, c.restitution)).unwrap_or_default();
+    let (friction, restitution, impact_threshold) =
+        world.get::<Collider>(e).map(|c| (c.friction, c.restitution, c.impact_threshold)).unwrap_or_default();
     let stored = world.get_cloned::<MassProps>(e);
     let number = |key: &str| live.and_then(|l| l[key].as_f64()).map(|x| x as f32);
     let centre = live.and_then(|l| serde_json::from_value::<[f32; 2]>(l["local_center_of_mass"].clone()).ok());
@@ -1155,6 +1269,7 @@ fn info_from(
             ("friction", b.friction.is_some()),
             ("restitution", b.restitution.is_some()),
             ("look", b.look.is_some()),
+            ("impact_threshold", b.impact_threshold.is_some()),
         ] {
             if stated {
                 overrides.push(name.to_string());
@@ -1174,6 +1289,7 @@ fn info_from(
         center: centre.or(stored.as_ref().and_then(|m| m.center)),
         friction,
         restitution,
+        impact_threshold,
         look: world.get::<Visual>(e).map(|v| v.material.clone()).unwrap_or_default(),
         tags: r.material.tags.iter().cloned().collect(),
         overrides,
@@ -1191,9 +1307,10 @@ fn set(app: &mut App, p: SetParams) -> Result<results::BodyInfo, ApiError> {
         Override::Friction => p.friction.is_some(),
         Override::Restitution => p.restitution.is_some(),
         Override::Look => p.look.is_some(),
+        Override::ImpactThreshold => p.impact_threshold.is_some(),
     };
     if let Some(o) = p.clear.iter().find(|o| stated(**o)) {
-        let name = format!("{o:?}").to_lowercase();
+        let name = if *o == Override::ImpactThreshold { "impact_threshold".to_string() } else { format!("{o:?}").to_lowercase() };
         return Err(ApiError::invalid(format!("{M}: `{name}` is both set and in `clear`")).hint("set a value or clear it, not both"));
     }
     let body = {
@@ -1212,12 +1329,14 @@ fn set(app: &mut App, p: SetParams) -> Result<results::BodyInfo, ApiError> {
         body.friction = p.friction.or(body.friction);
         body.restitution = p.restitution.or(body.restitution);
         body.look = p.look.clone().or(body.look);
+        body.impact_threshold = p.impact_threshold.or(body.impact_threshold);
         for o in &p.clear {
             match o {
                 Override::Volume => body.volume = None,
                 Override::Friction => body.friction = None,
                 Override::Restitution => body.restitution = None,
                 Override::Look => body.look = None,
+                Override::ImpactThreshold => body.impact_threshold = None,
             }
         }
         // A mass physics would refuse is refused here, before anything is written.
@@ -1227,6 +1346,14 @@ fn set(app: &mut App, p: SetParams) -> Result<results::BodyInfo, ApiError> {
         }
         body
     };
+    // A threshold the body no longer states goes with it: `apply` gives a dynamic body the one
+    // of its weight, and leaves the collider of any other body as it finds it.
+    if p.clear.contains(&Override::ImpactThreshold)
+        && let Some(mut c) = app.world.get_mut::<Collider>(p.entity)
+        && c.impact_threshold.is_some()
+    {
+        c.impact_threshold = None;
+    }
     app.world.insert(p.entity, body);
     apply(app, p.entity);
     sync_world(&mut app.world);
@@ -1292,11 +1419,7 @@ fn destroy(app: &mut App, p: DestroyParams) -> Result<results::Destroying, ApiEr
     if !already {
         app.world.insert(p.entity, Destroy { effect: p.effect, announced: false });
     }
-    let world = &app.world;
-    let stated = world.get::<Destroy>(p.entity).and_then(|d| d.effect.clone());
-    let material = world.get::<Body>(p.entity).map(|b| b.material.clone()).unwrap_or_default();
-    let effect = effect_of(&world.resource::<Materials>(), stated.as_deref(), &material);
-    Ok(results::Destroying { entity: p.entity, effect, already })
+    Ok(results::Destroying { entity: p.entity, effect: destroy_effect(&app.world, p.entity), already })
 }
 
 fn register_api(app: &mut App) {
@@ -1345,7 +1468,7 @@ fn register_api(app: &mut App) {
         "body.set",
         spec(
             "body",
-            "Change what a body is made of or what it overrides (volume, friction, restitution, look); its mass and friction follow",
+            "Change what a body is made of or what it overrides (volume, friction, restitution, look, impact_threshold); its mass and friction follow",
         )
         .mutates()
         .returns::<results::BodyInfo>()
@@ -1375,7 +1498,7 @@ impl Plugin for BodyPlugin {
     fn build(&self, app: &mut App) {
         app.world
             .register::<Body>(
-                "What the entity is made of: {material, volume?, friction?, restitution?, look?}. Its collider's friction and restitution, its mass (with a volume) and its look follow; body.set changes it.",
+                "What the entity is made of: {material, volume?, friction?, restitution?, look?, impact_threshold?}. Its collider's friction, restitution and impact threshold, its mass (with a volume) and its look follow; body.set changes it.",
             )
             .register::<Destroy>("Marks a body to be destroyed: announced (`destroyed` signal) and removed by the next tick. body.destroy writes it.");
         app.world.register_resource::<Materials>(

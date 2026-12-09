@@ -12,6 +12,8 @@ of **depth layers**, each with a **ghost hand**, out of parts and connection too
 - `apps/gravivarg/src/hand.rs` (`hand` plugin): one hand per player.
 - `apps/gravivarg/src/body.rs` (`body` plugin): what every part is made of, and from that its
   mass, friction and look: [body.md](body.md).
+- `apps/gravivarg/src/effect.rs` (`effect` plugin): what is heard: a part that hits something
+  and a body that is destroyed sound as their materials say: [effect.md](effect.md).
 - `packages/core/scenes/workshop.scene.json`: the scene the game boots (bench, pegboard, a
   starter kit).
 - The editor on top (`editor` and `project` plugins): hand mode (running) and stasis mode
@@ -150,7 +152,7 @@ check is their box, not a circle around them.
 
 `golden_a_crane_on_wheels_lifts_a_load_and_drives_off_with_it` (tests/connect.rs) runs it: the
 load comes 3 cm off the floor, the crane drives 12 cm with it hanging and stays upright, nothing
-is inside anything, and the hash (`f4bbd4cd6a9d2e28`) is the same natively and in wasm.
+is inside anything, and the hash (`63c58f1af2ad5ba9`) is the same natively and in wasm.
 `a_parked_motor_holds_its_part_still_under_a_load` checks the parked wheels and drum, and
 `a_crane_parked_with_its_load_hanging_stays_put` #56's crane.
 
@@ -185,7 +187,7 @@ is inside anything, and the hash (`f4bbd4cd6a9d2e28`) is the same natively and i
 | `build.Fastener` | a `physics.Joint` entity | `kind`: `screw` (adjacent layers), `weld` (one layer), `link` (rope segments) |
 | `build.Kit` | a scene placeholder | `kind`, `layer`: replaced by the catalog part at its `core.Transform2D` on the first tick (in stasis: in the first frame after loading). Never before the catalog is complete |
 | `build.Cable` | a rope's `physics.Joint` entity (`build.rope`) | `ties` `[{body, local, board}]` (where it starts, the points it runs over, where it ends; `board`: a point of the board made for it), `length` (rope out, m), `drum` `{radius, angle}` (its start winds on a drum), `segments` (the entities that draw it) |
-| `body.Body` | every part, rope segment and fixture | `material`, `volume?`, `friction?`, `restitution?`, `look?`: what it is made of; its collider's friction, its mass and its look follow ([body.md](body.md)) |
+| `body.Body` | every part, rope segment and fixture | `material`, `volume?`, `friction?`, `restitution?`, `look?`, `impact_threshold?`: what it is made of; its collider's friction, its mass, its look and how hard a hit must be to be heard follow ([body.md](body.md)) |
 | `hand.Hand` | a player's hand | `player`, `layer`, `solid`, `blocked`, `angle`, `grip` `{target, joint, pin, mass, inertia}`, `note` |
 | `hand.Scroll` | a wheel gesture in progress on a hand (only while it lasts) | `tick` of its last movement |
 
@@ -357,7 +359,8 @@ the parts, with their `build.Part.kind`).
   Until then `build.catalog`, `build.spawn`, `editor.spawn`, `editor.duplicate` and
   `hand.spawn` answer BAD_STATE "the part catalog is still loading" with the hint to call
   `engine.wait_ready`. The same holds for the materials table (the `body` gate, body.md): no
-  part is made, and no placeholder expanded, before the world has it. The parts panel asks again by itself (ui.md, "Panel documents": a
+  part is made, and no placeholder expanded, before the world has it. The effects table (the
+  `effect` gate, effect.md) is read before the first tick too. The parts panel asks again by itself (ui.md, "Panel documents": a
   read-once data source whose read failed is asked again).
 - The catalog is the same natively and in wasm: the same kinds in the same order with the same
   numbers (the derived rooms are plain f32 arithmetic on the collider's box).
@@ -647,6 +650,7 @@ and its end with a signal: [body.md](body.md). `build.delete` is the silent remo
 | 500–510 | physics | |
 | 520 | `build.follow` | pins and fastener marks follow their bodies; ropes are drawn along their ties; visuals at their layer's depth |
 | PostTick 890, 910 | `body.announce`, `body.remove` | bodies marked by `body.destroy`: the `destroyed` signal, then (after the scripts, 900) the removal through `build::delete` (body.md) |
+| PostTick 880, 895, last; Frame -950 | `effect.impacts`, `effect.destroyed`, `effect.collect`; `effect.sounds` | the tick's hits and destroyed bodies become bursts of their materials' effects; a frame starts their sounds (effect.md). They write no state |
 
 Between ticks: the `build` prefetcher brings the part catalog up to date with the mounted
 packages and keeps the kinds' collider files requested; the `build` loading gate is closed
@@ -661,11 +665,12 @@ while the catalog is stale (The catalog is data).
   in entity order.
 - **Native == wasm**: the workshop tests run natively and as wasm under node
   (`cargo wtest -p gravivarg`, part of `cargo xtask check`), and five golden hashes must match
-  on both: a gear train built with the hand (`95aa5e8f81bc28ee`), a two-player session
-  (`2ed810359d6f1736`), the workshop scene with a carried wheel (`d8d551de33c2d8de`), the
-  rover on a marble pile (`5f0f12c2c9c74cf0`) and the crane on wheels (`f4bbd4cd6a9d2e28`).
-  (They changed when every part got a `body.Body` and the world its materials table; the
-  motion did not: body.md, "Determinism".) Over
+  on both: a gear train built with the hand (`dcd6ffef972030d4`), a two-player session
+  (`a2506c58421e5bce`), the workshop scene with a carried wheel (`4132a1657bbc2f18`), the
+  rover on a marble pile (`db1c15156b21b05e`) and the crane on wheels (`63c58f1af2ad5ba9`).
+  (They changed when every part got a `body.Body` and the world its materials table, and
+  again when the materials named their effects and every part's collider got its impact
+  threshold; the motion did not: body.md, "Determinism", and effect.md, "Determinism".) Over
   MCP, `tools/agent/engine_e2e.py` runs a two-player session (two hands hold a gear each, mount
   them on a motor pin and an anchor pin, the train turns at the 12:20 ratio) on native nogpu,
   native headless and the wasm build under node, and requires equal state hashes. In Chrome (windowed web, WebGL2) the same calls give a world identical to native

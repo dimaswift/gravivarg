@@ -1,0 +1,144 @@
+{
+  "doc": "The effects of the base game (docs/systems/effect.md): what a material names for `impact` and `destroy`, and what effect.emit plays. sound.ref is one sound or up to 8 variants (synth:<kind>?k=v, audio.synths; or a sound file of a package); a burst plays one of them at volume x its strength, pitch x its own pitch x (1 +- jitter). particles are read and counted, drawn from stage 3 on. A package above this one adds or replaces effects with its own tables/effects.json.",
+  "impact": {
+    "min_speed": 0.1,
+    "full_energy": 0.006,
+    "pitch_mass": 0.01,
+    "pitch_power": 0.3,
+    "refractory_ticks": 6
+  },
+  "effects": {
+    "impact_metal": {
+      "doc": "Steel or iron hits something: a short clank.",
+      "sound": {
+        "ref": [
+          "synth:clank?freq=620&decay=0.09&brightness=0.45&seed=1",
+          "synth:clank?freq=660&decay=0.08&brightness=0.5&seed=2",
+          "synth:clank?freq=590&decay=0.1&brightness=0.4&seed=3"
+        ],
+        "volume": 0.28,
+        "jitter": 0.06
+      }
+    },
+    "impact_metal_bright": {
+      "doc": "Brass, copper or aluminium hits something: higher and brighter than steel.",
+      "sound": {
+        "ref": [
+          "synth:clank?freq=980&decay=0.07&brightness=0.85&seed=4",
+          "synth:clank?freq=1040&decay=0.065&brightness=0.9&seed=5",
+          "synth:clank?freq=930&decay=0.075&brightness=0.8&seed=6"
+        ],
+        "volume": 0.3,
+        "jitter": 0.06
+      }
+    },
+    "impact_plastic": {
+      "doc": "Plastic (POM) hits something: a dry tock.",
+      "sound": {
+        "ref": [
+          "synth:thud?freq=420&decay=0.022&drop=0.3&noise=0.45&brightness=0.6&seed=1",
+          "synth:thud?freq=450&decay=0.02&drop=0.3&noise=0.5&brightness=0.65&seed=2",
+          "synth:thud?freq=395&decay=0.025&drop=0.35&noise=0.4&brightness=0.55&seed=3"
+        ],
+        "volume": 0.42,
+        "jitter": 0.07
+      }
+    },
+    "impact_rubber": {
+      "doc": "Rubber hits something: a low, dull thump.",
+      "sound": {
+        "ref": [
+          "synth:thud?freq=120&decay=0.05&drop=0.8&noise=0.1&brightness=0.1&seed=1",
+          "synth:thud?freq=128&decay=0.045&drop=0.8&noise=0.12&brightness=0.12&seed=2",
+          "synth:thud?freq=112&decay=0.055&drop=0.7&noise=0.08&brightness=0.08&seed=3"
+        ],
+        "volume": 0.3,
+        "jitter": 0.05
+      }
+    },
+    "impact_wood": {
+      "doc": "Wood is hit (the bench, a block): a knock.",
+      "sound": {
+        "ref": [
+          "synth:thud?freq=250&decay=0.04&drop=0.4&noise=0.3&brightness=0.4&seed=1",
+          "synth:thud?freq=265&decay=0.036&drop=0.4&noise=0.33&brightness=0.45&seed=2",
+          "synth:thud?freq=236&decay=0.044&drop=0.45&noise=0.27&brightness=0.38&seed=3"
+        ],
+        "volume": 0.38,
+        "jitter": 0.06
+      }
+    },
+    "impact_glass": {
+      "doc": "Glass hits something: a clink.",
+      "sound": {
+        "ref": [
+          "synth:clink?freq=2600&decay=0.035&seed=1",
+          "synth:clink?freq=2780&decay=0.032&seed=2",
+          "synth:clink?freq=2450&decay=0.038&seed=3"
+        ],
+        "volume": 0.37,
+        "jitter": 0.05
+      }
+    },
+    "destroy_metal": {
+      "doc": "A metal part breaks: a hard snap.",
+      "sound": {
+        "ref": [
+          "synth:snap?freq=320&decay=0.07&crack=0.8&seed=1",
+          "synth:snap?freq=345&decay=0.065&crack=0.85&seed=2",
+          "synth:snap?freq=298&decay=0.075&crack=0.75&seed=3"
+        ],
+        "volume": 0.5,
+        "jitter": 0.05
+      }
+    },
+    "destroy_plastic": {
+      "doc": "A plastic part breaks: a short, dry crack.",
+      "sound": {
+        "ref": [
+          "synth:snap?freq=460&decay=0.035&crack=0.9&seed=1",
+          "synth:snap?freq=500&decay=0.032&crack=0.95&seed=2",
+          "synth:snap?freq=430&decay=0.038&crack=0.85&seed=3"
+        ],
+        "volume": 0.5,
+        "jitter": 0.06
+      }
+    },
+    "destroy_rubber": {
+      "doc": "A rubber part bursts: a low pop.",
+      "sound": {
+        "ref": [
+          "synth:snap?freq=150&decay=0.06&crack=0.4&seed=1",
+          "synth:snap?freq=162&decay=0.055&crack=0.45&seed=2",
+          "synth:snap?freq=140&decay=0.065&crack=0.35&seed=3"
+        ],
+        "volume": 0.5,
+        "jitter": 0.05
+      }
+    },
+    "destroy_wood": {
+      "doc": "A wooden part breaks: a splintering crack.",
+      "sound": {
+        "ref": [
+          "synth:snap?freq=240&decay=0.05&crack=1&seed=1",
+          "synth:snap?freq=258&decay=0.046&crack=1&seed=2",
+          "synth:snap?freq=224&decay=0.054&crack=0.95&seed=3"
+        ],
+        "volume": 0.5,
+        "jitter": 0.06
+      }
+    },
+    "destroy_glass": {
+      "doc": "Glass shatters into pieces.",
+      "sound": {
+        "ref": [
+          "synth:shatter?pieces=12&dur=0.45&freq=2600&decay=0.04&seed=1",
+          "synth:shatter?pieces=14&dur=0.5&freq=2800&decay=0.038&seed=2",
+          "synth:shatter?pieces=10&dur=0.4&freq=2450&decay=0.042&seed=3"
+        ],
+        "volume": 0.5,
+        "jitter": 0.04
+      }
+    }
+  }
+}

@@ -19,7 +19,10 @@ const DT: f64 = 1.0 / 60.0;
 /// and fixture and the materials table). It was e7bca1c218470df0 until `physics.World` began
 /// to carry what a sync leaves for rapier's next step (format 6, physics.md): at tick 0 no
 /// step has run, so the scene's joints are still pending island edits, and those are state now.
-const WORKSHOP_HASH: &str = "a2b8ad95e1fd03a0";
+/// It was a2b8ad95e1fd03a0 until the materials named their effects and every part's collider
+/// got its impact threshold (stage 2 of ADR 0009, docs/systems/effect.md): poses, velocities
+/// and everything else in the state stayed bit for bit what they were.
+const WORKSHOP_HASH: &str = "362ff1c236ffb623";
 
 fn packages() -> PathBuf {
     PathBuf::from(format!("{}/../../packages", env!("CARGO_MANIFEST_DIR")))

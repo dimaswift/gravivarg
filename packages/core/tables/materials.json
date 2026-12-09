@@ -7,6 +7,7 @@
       "friction": 0.5,
       "restitution": 0.0,
       "look": "pm/steel_brushed",
+      "effects": {"impact": "impact_metal", "destroy": "destroy_metal"},
       "tags": ["conductive", "magnetic", "metal", "weldable"]
     },
     "iron": {
@@ -14,6 +15,7 @@
       "friction": 0.5,
       "restitution": 0.0,
       "look": "pm/steel_cast",
+      "effects": {"impact": "impact_metal", "destroy": "destroy_metal"},
       "tags": ["conductive", "magnetic", "metal", "weldable"]
     },
     "aluminium": {
@@ -21,6 +23,7 @@
       "friction": 0.45,
       "restitution": 0.0,
       "look": "pm/aluminium",
+      "effects": {"impact": "impact_metal_bright", "destroy": "destroy_metal"},
       "tags": ["conductive", "metal", "weldable"]
     },
     "brass": {
@@ -28,6 +31,7 @@
       "friction": 0.5,
       "restitution": 0.0,
       "look": "pm/brass",
+      "effects": {"impact": "impact_metal_bright", "destroy": "destroy_metal"},
       "tags": ["conductive", "metal"]
     },
     "copper": {
@@ -35,6 +39,7 @@
       "friction": 0.55,
       "restitution": 0.0,
       "look": "pm/copper",
+      "effects": {"impact": "impact_metal_bright", "destroy": "destroy_metal"},
       "tags": ["conductive", "metal"]
     },
     "pom": {
@@ -42,6 +47,7 @@
       "friction": 0.3,
       "restitution": 0.0,
       "look": "pm/plastic?tint=#e9e4d6",
+      "effects": {"impact": "impact_plastic", "destroy": "destroy_plastic"},
       "tags": ["insulator", "plastic"]
     },
     "rubber": {
@@ -49,6 +55,7 @@
       "friction": 1.0,
       "restitution": 0.0,
       "look": "pm/rubber",
+      "effects": {"impact": "impact_rubber", "destroy": "destroy_rubber"},
       "tags": ["elastic", "insulator"]
     },
     "wood": {
@@ -56,6 +63,7 @@
       "friction": 0.6,
       "restitution": 0.0,
       "look": "pm/wood",
+      "effects": {"impact": "impact_wood", "destroy": "destroy_wood"},
       "tags": ["flammable", "insulator", "organic"]
     },
     "glass": {
@@ -63,6 +71,7 @@
       "friction": 0.4,
       "restitution": 0.0,
       "look": "pm/glass",
+      "effects": {"impact": "impact_glass", "destroy": "destroy_glass"},
       "tags": ["brittle", "insulator", "transparent"]
     }
   }

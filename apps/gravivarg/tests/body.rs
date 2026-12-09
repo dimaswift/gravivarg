@@ -778,7 +778,7 @@ fn the_table_goes_with_the_world() {
 }
 
 /// The browser's IO on any platform: completions only in poll, no synchronous reads. The reads
-/// of materials tables are kept back until `release` is set.
+/// of the table files (materials, effects) are kept back until `release` is set.
 struct SlowTables {
     inner: SyncBackend,
     held: Vec<(IoId, IoRequest)>,
@@ -852,9 +852,9 @@ fn with_async_io_no_tick_runs_before_the_world_has_its_table() {
         gravivarg::add_plugins_for(app, "test", boots.as_deref());
     });
     // Everything but the tables arrives: the scene with its placeholders, the kinds. What is
-    // waited for is one file (core's table: the next one is asked for when it is in) and the
-    // world's table.
-    let waiting = vec![("assets", 1), ("body", 1)];
+    // waited for is two files (core's materials table and core's effects table: the next one
+    // of each is asked for when it is in), the world's table and the effects table.
+    let waiting = vec![("assets", 2), ("body", 1), ("effect", 1)];
     let mut kits = 0;
     for _ in 0..20_000 {
         assert_eq!(e.frame(DT), Step::Continue);
@@ -864,7 +864,7 @@ fn with_async_io_no_tick_runs_before_the_world_has_its_table() {
         }
         nap();
     }
-    assert_eq!((kits > 0, e.app.loading()), (true, waiting), "only the table is missing");
+    assert_eq!((kits > 0, e.app.loading()), (true, waiting), "only the tables are missing");
     for _ in 0..200 {
         assert_eq!(e.frame(DT), Step::Continue);
         nap();
@@ -1517,7 +1517,7 @@ fn a_destroyed_body_is_announced_once_and_then_removed() {
     let before = app.snapshot().unwrap();
 
     let r = call(app, "body.destroy", json!({"entity": gear}));
-    assert_eq!(r, json!({"entity": gear, "effect": null, "already": false}));
+    assert_eq!(r, json!({"entity": gear, "effect": "destroy_plastic", "already": false}), "POM's destroy effect");
     // That is all the call does: a mark. The body is there, nothing was sent, no tick ran.
     assert!(app.world.is_alive(gear));
     assert_eq!(component(app, gear, "body.Destroy"), json!({"effect": null, "announced": false}));
@@ -1525,7 +1525,7 @@ fn a_destroyed_body_is_announced_once_and_then_removed() {
     assert_eq!(reports(app, witness), Vec::<Value>::new());
     assert_eq!(
         call(app, "body.destroy", json!({"entity": gear, "effect": "pop"})),
-        json!({"entity": gear, "effect": null, "already": true}),
+        json!({"entity": gear, "effect": "destroy_plastic", "already": true}),
         "marked once"
     );
     let (marked, at, tick) = (app.snapshot().unwrap(), pos(app, gear), app.world.tick);
@@ -1539,7 +1539,7 @@ fn a_destroyed_body_is_announced_once_and_then_removed() {
         (json!(gear), json!(gear), json!("pom"), json!(0)),
         "{r}"
     );
-    assert!(r["data"].get("effect").is_none(), "POM states no destroy effect: {r}");
+    assert_eq!(r["data"]["effect"], "destroy_plastic", "the destroy effect of POM: {r}");
     let there = [f(&r["data"]["pos"][0]), f(&r["data"]["pos"][1])];
     assert!((there[0] - at[0]).abs() < 1e-3 && (there[1] - at[1]).abs() < 1e-3, "it lay at {at:?}, the signal says {there:?}");
     // The script on the body could still read all of it.
@@ -2213,4 +2213,127 @@ fn a_tick_that_asks_no_body_is_the_tick_that_asks_them_all() {
     let first = plain.iter().zip(&asked).position(|(a, b)| a != b);
     assert_eq!(first, None, "the runs part at tick {first:?}: {plain:?} / {asked:?}");
     assert_eq!(plain.iter().collect::<std::collections::BTreeSet<_>>().len(), plain.len(), "the machine is in motion");
+}
+
+// ------------------------------------------------------------------------------------ impact thresholds
+
+fn threshold(app: &App, e: Entity) -> Option<f32> {
+    app.world.get::<gv_physics::Collider>(e).unwrap_or_else(|| panic!("{e} has no collider")).impact_threshold
+}
+
+/// `body.apply` writes the impact threshold of every body that can be hit: a dynamic body
+/// whose mass is known reports hits harder than 3.5 times its weight at 9.81 m/s² (whatever
+/// the world's gravity), at least 0.05 N; a body that states a threshold has that one; a
+/// fixed body, and one whose mass physics derives from its shape, reports none of its own.
+/// It follows the mass, it is written only when it differs, and a resting world is not
+/// written at all.
+#[test]
+fn apply_writes_the_impact_threshold() {
+    let mut e = floor_over(&[]);
+    let app = &mut e.app;
+    let weight = spawn(app, "weight", [0.0, 0.009], 0);
+    let screw = spawn(app, "screw", [0.05, 0.02], 0);
+    let floor = app.world.find_by_name("floor")[0];
+    let light = {
+        let c = json!({
+            "core.Transform2D": {"pos": [0.1, 0.006]},
+            "physics.RigidBody": {"kind": "dynamic"},
+            "physics.Collider": {"shape": {"circle": {"radius": 0.005}}},
+            "physics.MassProps": {"mass": 0.0005, "center": [0.0, 0.0]},
+            "body.Body": {"material": "pom"},
+        });
+        ent(&call(app, "entity.spawn", json!({"name": "light", "components": c}))["entity"])
+    };
+    let derived = {
+        let c = json!({
+            "core.Transform2D": {"pos": [0.15, 0.006]},
+            "physics.RigidBody": {"kind": "dynamic"},
+            "physics.Collider": {"shape": {"circle": {"radius": 0.005}}},
+            "body.Body": {"material": "pom"},
+        });
+        ent(&call(app, "entity.spawn", json!({"name": "derived", "components": c}))["entity"])
+    };
+    step(app, 1);
+    let weight_of = |mass: f32| 3.5 * 9.81 * mass;
+    assert_eq!(threshold(app, weight), Some(weight_of(0.04)));
+    assert_eq!(threshold(app, screw), Some(weight_of(0.002)));
+    assert_eq!(threshold(app, light), Some(0.05), "the floor of the rule");
+    assert_eq!((threshold(app, floor), threshold(app, derived)), (None, None));
+    // body.info says what it is, and `overrides` whether the body states it itself.
+    let i = info(app, weight);
+    assert_eq!((f(&i["impact_threshold"]), i["overrides"].to_string().contains("impact_threshold")), (weight_of(0.04), false), "{i}");
+    assert_eq!(info(app, floor)["impact_threshold"], json!(null));
+    // Not the world's gravity.
+    call(app, "physics.set_gravity", json!({"gravity": [0.0, -50.0]}));
+    step(app, 2);
+    assert_eq!(threshold(app, weight), Some(weight_of(0.04)));
+    call(app, "physics.set_gravity", json!({"gravity": [0.0, -0.981]}));
+    // It follows the mass.
+    let volume = f(&info(app, weight)["volume"]);
+    call(app, "body.set", json!({"entity": weight, "material": "wood"}));
+    let mass = mass_props(app, weight).mass;
+    assert!((mass - 700.0 * volume).abs() < 1e-6 && mass < 0.01, "{mass}");
+    assert_eq!(threshold(app, weight), Some(weight_of(mass)), "body.set applies at once");
+    // A stated one wins, on a fixed body too; clearing it gives the rule back.
+    let set = call(app, "body.set", json!({"entity": weight, "impact_threshold": 0.3}));
+    assert_eq!((f(&set["impact_threshold"]), threshold(app, weight)), (0.3, Some(0.3)), "{set}");
+    assert!(set["overrides"].to_string().contains("impact_threshold"), "{set}");
+    assert_eq!(app.world.get::<gravivarg::body::Body>(weight).unwrap().impact_threshold, Some(0.3));
+    call(app, "body.set", json!({"entity": floor, "impact_threshold": 2.5}));
+    assert_eq!(threshold(app, floor), Some(2.5));
+    step(app, 3);
+    assert_eq!((threshold(app, weight), threshold(app, floor)), (Some(0.3), Some(2.5)));
+    for part in [weight, floor] {
+        let cleared = call(app, "body.set", json!({"entity": part, "clear": ["impact_threshold"]}));
+        assert!(!cleared["overrides"].to_string().contains("impact_threshold"), "{cleared}");
+        assert_eq!(app.world.get::<gravivarg::body::Body>(part).unwrap().impact_threshold, None);
+    }
+    assert_eq!((threshold(app, weight), threshold(app, floor)), (Some(weight_of(mass)), None));
+    // A snapshot holds it: the field and the collider's value come back.
+    call(app, "body.set", json!({"entity": screw, "impact_threshold": 0.7}));
+    call(app, "snapshot.save", json!({"slot": "t"}));
+    call(app, "body.set", json!({"entity": screw, "clear": ["impact_threshold"]}));
+    assert_eq!(threshold(app, screw), Some(weight_of(0.002)));
+    call(app, "snapshot.load", json!({"slot": "t"}));
+    assert_eq!((threshold(app, screw), info(app, screw)["impact_threshold"].clone()), (Some(0.7), json!(0.7f32)));
+    // What is no threshold.
+    for bad in [json!(0), json!(-1), json!(1e39), json!(2e18), json!("hard"), json!([1]), json!(true)] {
+        fails(app, "body.set", json!({"entity": screw, "impact_threshold": bad}), codes::INVALID_PARAMS);
+    }
+    fails(app, "body.set", json!({"entity": screw, "clear": ["threshold"]}), codes::INVALID_PARAMS);
+    let c =
+        json!({"body.Body": {"material": "steel", "impact_threshold": -1.0}, "physics.Collider": {"shape": {"circle": {"radius": 0.005}}}});
+    fails(app, "entity.spawn", json!({"components": c}), codes::INVALID_PARAMS);
+    // At rest nothing is written: the colliders' column stays at its version.
+    step(app, 240);
+    assert_eq!(call(app, "physics.stats", json!({}))["awake"], 0);
+    let version = app.world.store_version::<gv_physics::Collider>();
+    let hash = app.state_hash_hex();
+    step(app, 120);
+    assert_eq!(app.world.store_version::<gv_physics::Collider>(), version, "body.apply wrote a collider at rest");
+    for part in [weight, screw, light, derived, floor] {
+        assert!(!gravivarg::body::apply(app, part), "{part}: applying again writes nothing");
+    }
+    assert_eq!(app.world.store_version::<gv_physics::Collider>(), version);
+    assert_ne!(app.state_hash_hex(), hash, "(the tick counts)");
+}
+
+/// The kinds of the catalog carry no threshold in their files: the body gives every part its
+/// own when it is made, and a scene saved and loaded gives the same colliders.
+#[test]
+fn every_part_of_the_workshop_reports_hits() {
+    let mut e = engine_over(&[], None);
+    let app = &mut e.app;
+    step(app, 1);
+    let parts: Vec<Entity> = app.world.store::<gravivarg::build::Part>().iter().map(|(p, _)| p).collect();
+    assert!(parts.len() > 20);
+    for p in &parts {
+        let mass = mass_props(app, *p).mass;
+        assert_eq!(threshold(app, *p), Some((3.5 * 9.81 * mass).max(0.05)), "{p}: {} kg", mass);
+    }
+    let bench = app.world.find_by_name("bench")[0];
+    assert_eq!(threshold(app, bench), None, "the bench is fixed");
+    for hand in app.world.store::<gravivarg::hand::Hand>().iter().map(|(h, _)| h).collect::<Vec<_>>() {
+        assert_eq!(threshold(app, hand), None, "a hand has no body.Body");
+    }
 }

@@ -34,7 +34,7 @@ call body.destroy {entity: <rod>}                       # marked; the next tick 
 
 | Name | What | Fields |
 |---|---|---|
-| `body.Body` (component) | what the entity is made of | `material` (a name of the table; one the table lacks, or none, stands for the default material), `volume?` (m³, > 0, ≤ 1e6), `friction?` (0..=10), `restitution?` (0..=1), `look?` (a `render.Visual.material` key, ≤ 256 bytes) |
+| `body.Body` (component) | what the entity is made of | `material` (a name of the table; one the table lacks, or none, stands for the default material), `volume?` (m³, > 0, ≤ 1e6), `friction?` (0..=10), `restitution?` (0..=1), `look?` (a `render.Visual.material` key, ≤ 256 bytes), `impact_threshold?` (newtons, > 0, ≤ 1e18: how hard a hit on it must be to be reported and heard; without one it follows from the weight, "Applying") |
 | `body.Destroy` (component) | the mark of `body.destroy` | `effect?` (instead of the material's `destroy` effect), `announced` (the `destroyed` signal was sent: the tick's note for whoever reads the mark while the signal is delivered; a mark cannot claim it) |
 | `body.Materials` (resource) | the materials of this world | `default` (the material of a body that names none the table has; empty = no table yet), `materials: {name: Material}` (256 at most) |
 
@@ -144,8 +144,15 @@ and the table say. It is the **one writer**, for such an entity, of:
 | `physics.MassProps.mass`, `.inertia` | mass = density × volume; inertia × (new mass / old mass) | the body states a `volume` and the mass differs from density × volume by more than 1e-6 of it (`MASS_TOLERANCE`). The centre is never touched. An entity without `physics.MassProps` gets `{mass}` |
 | `physics.MassProps` of `mode: "add"` | `{mass: density × volume, mode: "replace"}` (no centre, no inertia) | the body states a `volume`: an added mass is not what the body weighs |
 | `render.Visual.material` | the body's `look` | the body states a non-empty `look` and the entity has a visual |
+| `physics.Collider.impact_threshold` | the body's own `impact_threshold`, else 3.5 × 9.81 m/s² × its mass, at least 0.05 N (`IMPACT_WEIGHTS`, `IMPACT_GRAVITY`, `IMPACT_FLOOR`) | the entity is a dynamic rigid body whose `physics.MassProps` state its whole mass (`mode: "replace"`), or the body states a threshold. A fixed or kinematic body, and one whose mass physics derives from its collider, is left as written (none: it takes the threshold of what hits it) |
 
 - It **writes only what differs**, so applying again changes nothing (the state hash stays).
+- **The impact threshold** is what makes a hit a `physics.Impact` (physics.md), which the
+  `effect` plugin turns into the sound of the two materials (effect.md, "Impacts"). It is 3.5
+  times the weight the body would have under 9.81 m/s², whatever the world's gravity: in the
+  workshop (0.981 m/s²) a resting part pushes with 1/35 of it, so rest reports nothing and a
+  fall of 7 mm does. It follows the mass: `body.set {material}` or a new density rewrites it
+  with the mass. `body::apply` returns whether it wrote anything.
 - It **never stores a number physics refuses**: when density × volume is not a mass a body
   can have (1e-9..=1e9 kg, with an inertia in range), nothing of the mass is written and
   `body.info` says why in `problem`; `body.set` refuses such a volume, and
@@ -214,15 +221,18 @@ Typed params and results (`rpc.discover {group: "body"}`); results are declared 
 |---|---|---|---|
 | `body.materials` | | `{}` | `{default, materials: {name: Material}, max_materials, skipped?: [{file, reason}]}` |
 | `body.define_material` | mutates | `{name, density, friction, restitution?, look?, effects?, tags?, props?}`: adds the material or replaces it whole | `{name, replaced, bodies, changed, refused: [entity]}`: the bodies made of it, how many changed, and those whose mass could not follow |
-| `body.info` | | `{entity}` (a body: it has a collider) | `{entity, body, material?, resolved, known, density, volume?, mass?, inertia?, center?, friction, restitution, look, tags, overrides, destroying, problem?}` |
-| `body.set` | mutates | `{entity, material?, volume?, friction?, restitution?, look?, clear?: ["volume" \| "friction" \| "restitution" \| "look"]}` | the body's `body.info` after the change |
+| `body.info` | | `{entity}` (a body: it has a collider) | `{entity, body, material?, resolved, known, density, volume?, mass?, inertia?, center?, friction, restitution, impact_threshold?, look, tags, overrides, destroying, problem?}` |
+| `body.set` | mutates | `{entity, material?, volume?, friction?, restitution?, look?, impact_threshold?, clear?: ["volume" \| "friction" \| "restitution" \| "look" \| "impact_threshold"]}` | the body's `body.info` after the change |
 | `body.destroy` | mutates | `{entity, effect?}` | `{entity, effect?, already}` |
 
 - `body.info`: `material` is what the body states, `resolved` the material that stands for
   it and `known` whether the table has the stated name (false: the default stands in).
   `mass`, `inertia` and `center` are what the physics world has for the body (what its
-  components state when it is not in the physics world yet). `overrides` lists what the body
-  states itself. `problem`: why its mass cannot be applied.
+  components state when it is not in the physics world yet). `impact_threshold` is the
+  threshold its collider has now (none: it reports only what a collider with a threshold
+  hits it with), whether the body states it or its weight gave it. `overrides` lists what
+  the body states itself (`impact_threshold` among them). `problem`: why its mass cannot be
+  applied.
 - `body.set`: an entity without a `body.Body` gets one. A `material` must be in the table
   (`unknown material 'coper'` with `data.similar` and `data.materials`); with it the body
   takes that material's look when it has one, unless the call states or clears `look`.
@@ -262,7 +272,9 @@ as the run that went on.
 - `build.delete` stays the **silent** removal for editing: no signal, no effect.
 - Hands cannot be destroyed (BAD_STATE; `hand.leave`). Marking a marked body again changes
   nothing (`already: true`).
-- The effect is only named for now: playing it is stage 2 (the `effect` plugin).
+- The effect is played by the `effect` plugin (PostTick 895, between the announcement and
+  the scripts): effect.md, "Destruction". Every shipped material names a `destroy` and an
+  `impact` effect (`packages/core/tables/effects.json`).
 
 ## Kinds and scenes
 
@@ -296,6 +308,14 @@ default material, and its components stand as written.
   spawns (components, sockets, 3 ticks later, dropped on the bench) and the whole room,
   without the bodies, equal the recording of before (tests/data/kinds_v0.json), and each body
   gives exactly the recorded mass and friction.
+- **Stage 2 changed the hashes again** and no behaviour: the materials name their effects,
+  `body.Body` got `impact_threshold`, and the colliders of dynamic bodies carry their
+  threshold (so `physics.Collider` and the bytes of `physics.World` differ). The same proof
+  was repeated on 12 094 state hashes and four binary runs (effect.md, "Determinism");
+  tests/kinds.rs now removes `body.Body` and the collider's `impact_threshold`, checks that
+  the threshold is exactly `max(3.5 × 9.81 × mass, 0.05)`, and compares the rest with
+  kinds_v0.json as before. tests/data/kinds_v1_hashes.json and registry_v1.txt were recorded
+  again (the registry text differs only by the materials' `effects`).
 
 ## Tests (`apps/gravivarg/tests/body.rs`, natively and in wasm)
 
@@ -326,6 +346,11 @@ default material, and its components stand as written.
   volume whatever its `physics.MassProps` said; a snapshot keeps its table where the packages
   differ; hostile tables, hostile values by every door and edited images are refused or
   leave a valid world; the rover's golden run moves bit for bit as before the stage.
+  `apply_writes_the_impact_threshold` (3.5 weights at 9.81 m/s², the floor, a stated one,
+  fixed bodies none, it follows the mass, a resting world is not written) and
+  `every_part_of_the_workshop_reports_hits` (the kind files carry no threshold: the body
+  gives every part its own when it is made, and a scene saved and loaded gives the same
+  colliders).
 - `tests/agent_view.rs`: what an agent is told (bundles add no materials; reads store
   nothing). `tests/kinds.rs`: the behaviour gate above. `tests/perf.rs`: the cost.
 - `crates/gv_core/tests/core.rs`: the write versions (every way of writing gives a new one;
@@ -334,8 +359,9 @@ default material, and its components stand as written.
 ## Known limits
 
 - Restitution is 0 in every built-in material; no part bounces yet.
-- A material's `effects`, `tags` and `props` are stored and listed but nothing reads them
-  yet (stage 2 plays `effects`, the tool and joint stages ask `tags`).
+- A material's `tags` and `props` are stored and listed but nothing reads them yet (the
+  tool and joint stages ask `tags`). Its `effects.impact` and `effects.destroy` are played
+  by the `effect` plugin; other events are stored for later features.
 - Volume is stated, not derived from the collider: a kind file's author computes it
   (mass / density). A body without `volume` keeps the mass of its `physics.MassProps`.
 - In the browser, a scene that patches a built-in material in part (or only names another

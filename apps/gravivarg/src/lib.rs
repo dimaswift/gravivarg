@@ -5,6 +5,7 @@ pub mod build;
 pub mod catalog;
 pub mod connect;
 pub mod editor;
+pub mod effect;
 pub mod hand;
 pub mod project;
 pub mod results;
@@ -26,15 +27,16 @@ pub fn configure(cfg: &mut gv_engine::EngineConfig) {
     }
 }
 
-/// Every game plugin, in order: the sandbox extras, bodies and materials, building (parts, tools,
-/// connectors), the players' ghost hands, the editor (stasis / hand modes, selection, start /
-/// reset) and projects.
+/// Every game plugin, in order: the sandbox extras, bodies and materials, effects (what hits
+/// and destruction sound like), building (parts, tools, connectors), the players' ghost hands,
+/// the editor (stasis / hand modes, selection, start / reset) and projects.
 /// `scene` is the scene the engine will boot (`EngineConfig::scene`; None = the package's own
 /// start scene, the showcase): the showcase gets its player marker.
 pub fn add_plugins_for(app: &mut gv_core::App, mode: &'static str, scene: Option<&str>) {
     let marker = scene.is_none_or(|s| s == SHOWCASE_SCENE);
     app.add_plugin(sandbox::SandboxPlugin { mode, marker })
         .add_plugin(body::BodyPlugin)
+        .add_plugin(effect::EffectPlugin)
         .add_plugin(build::BuildPlugin)
         .add_plugin(hand::HandPlugin)
         .add_plugin(editor::EditorPlugin)

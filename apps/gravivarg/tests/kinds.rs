@@ -5,10 +5,11 @@
 //! and what is in the way of every kind on a grid over the workshop's start scene. The tests
 //! here make all of it again and compare: every component of every part is what it was, to the
 //! last bit (mass, inertia, centre, friction, restitution, shape, mesh, material, damping,
-//! collision bits), and the one thing a part has more is its `body.Body`. Bodies and the
-//! materials table are state, so the state hashes are other ones: those with bodies are in
-//! `tests/data/kinds_v1_hashes.json` (the file's own hashes are the ones before bodies and are
-//! not compared). Runs natively and as wasm under node (`cargo wtest -p gravivarg`): the same
+//! collision bits), and the one thing a part has more is its `body.Body` and the impact
+//! threshold that gives its collider (`physics.Collider.impact_threshold`, docs/systems/body.md).
+//! Bodies, thresholds and the materials table (which names every material's effects) are state,
+//! so the state hashes are other ones: those are in `tests/data/kinds_v1_hashes.json` (the
+//! file's own hashes are the ones before bodies and are not compared). Runs natively and as wasm under node (`cargo wtest -p gravivarg`): the same
 //! files must come out on both.
 //!
 //! When what a kind is made of changes on purpose, write the files again and say so in the commit:
@@ -263,7 +264,7 @@ fn record_kinds_v1_hashes() {
     let made = capture();
     let kinds: serde_json::Map<String, Value> = made["kinds"].as_object().unwrap().iter().map(|(k, c)| (k.clone(), hashes_of(c))).collect();
     let hashes = json!({
-        "about": "State hashes of what tests/kinds.rs makes, with bodies and the materials table in the state (stage 1 of ADR 0009): do not edit by hand. kinds_v0.json holds everything else.",
+        "about": "State hashes of what tests/kinds.rs makes, with bodies and the materials table in the state (stage 1 of ADR 0009); written again in stage 2 (effects), when the materials came to name their effects and every part's collider got its impact threshold: do not edit by hand. kinds_v0.json holds everything else.",
         "kinds": kinds,
         "room": made["room"]["hash"],
     });
@@ -323,9 +324,12 @@ fn hashes_of(c: &Value) -> Value {
     })
 }
 
-/// One kind's capture without what bodies add to the state: the state hashes, and the
-/// `body.Body` of each entity, which are returned with the entity's other components.
-fn without_bodies(c: &Value) -> (Value, Vec<(Value, Value)>) {
+/// One kind's capture without what bodies add to the state: the state hashes, the
+/// `body.Body` of each entity and the impact threshold the body gives its collider
+/// (`physics.Collider.impact_threshold`: null in the file, which is from before bodies), and
+/// nothing else. The bodies are returned with their threshold and the entity's other
+/// components.
+fn without_bodies(c: &Value) -> (Value, Vec<(Value, Value, Value)>) {
     let mut c = c.clone();
     let mut bodies = Vec::new();
     for spawn in ["spawn", "named", "negzero"] {
@@ -334,7 +338,11 @@ fn without_bodies(c: &Value) -> (Value, Vec<(Value, Value)>) {
         for e in s["entities"].as_array_mut().unwrap() {
             let comps = e["components"].as_object_mut().unwrap();
             if let Some(body) = comps.remove("body.Body") {
-                bodies.push((body, Value::Object(comps.clone())));
+                let threshold = comps["physics.Collider"]
+                    .as_object_mut()
+                    .expect("a body has a collider")
+                    .insert("impact_threshold".into(), Value::Null);
+                bodies.push((body, threshold.unwrap_or(Value::Null), Value::Object(comps.clone())));
             }
         }
     }
@@ -365,7 +373,8 @@ fn every_kind_spawns_what_it_did_before() {
     assert_eq!(hashes["kinds"].as_object().unwrap().keys().collect::<Vec<_>>(), recorded, "the kinds of kinds_v1_hashes.json");
     for k in &names {
         let got = capture_kind(k);
-        let (was, _) = without_bodies(&fx["kinds"][k]);
+        let (was, none) = without_bodies(&fx["kinds"][k]);
+        assert!(none.is_empty(), "{k}: the file is from before bodies");
         let (now, bodies) = without_bodies(&got);
         same(&format!("kind {k}"), &was, &now);
         // Every part of it has a body, and no other entity has.
@@ -374,7 +383,7 @@ fn every_kind_spawns_what_it_did_before() {
             .map(|s| got[*s]["entities"].as_array().unwrap().iter().filter(|e| e["components"].get("build.Part").is_some()).count())
             .sum();
         assert!(parts >= 3 && bodies.len() == parts, "{k}: {parts} parts, {} bodies", bodies.len());
-        for (body, comps) in &bodies {
+        for (body, threshold, comps) in &bodies {
             assert!(comps.get("build.Part").is_some(), "{k}: a body.Body on something that is no part: {comps}");
             let m = &table["materials"][body["material"].as_str().unwrap()];
             assert!(m.is_object(), "{k}: {body} names no material of the table");
@@ -386,6 +395,10 @@ fn every_kind_spawns_what_it_did_before() {
                 "{k}: {density} x {volume} = {} is not its mass {mass}",
                 density * volume
             );
+            // Its collider reports hits harder than 3.5 times its weight on Earth (at least
+            // 0.05 N): the rule of `body.apply`, the body states none of its own.
+            assert_eq!(f(threshold), (3.5 * 9.81 * mass).max(0.05), "{k}: the impact threshold of {mass} kg");
+            assert_eq!(body["impact_threshold"], Value::Null, "{k}: {body}");
             // Its friction and restitution are the body's own, else the material's; no look.
             let friction = if body["friction"].is_null() { &m["friction"] } else { &body["friction"] };
             assert_eq!(f(friction), f(&comps["physics.Collider"]["friction"]), "{k}: friction of {body}");

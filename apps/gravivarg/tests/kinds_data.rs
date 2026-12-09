@@ -577,9 +577,18 @@ fn spawn_new(app: &mut App, kind: &str, pose: ([f32; 2], f32, i32, Option<&str>)
     call(app, "build.spawn", json!({"kind": kind, "pos": pos, "rot": rot, "layer": layer, "name": name}))
 }
 
+/// An entity's components without what a body adds: its `body.Body` and the impact threshold
+/// the body gives its collider (3.5 times the part's weight on Earth, at least 0.05 N:
+/// checked here), and nothing else.
 fn strip_body(comps: &Value) -> (Value, Option<Value>) {
     let mut c = comps.clone();
     let body = c.as_object_mut().unwrap().remove("body.Body");
+    if body.is_some() {
+        let mass = c["physics.MassProps"]["mass"].as_f64().expect("a part states its mass") as f32;
+        let threshold =
+            c["physics.Collider"].as_object_mut().expect("a body has a collider").insert("impact_threshold".into(), Value::Null);
+        assert_eq!(threshold, Some(json!((3.5 * 9.81 * mass).max(0.05))), "the impact threshold of a part of {mass} kg");
+    }
     (c, body)
 }
 

@@ -835,12 +835,15 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 
 | ARGS | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
-| `--scene=core:/scenes/sandbox.scene.json --mode=nogpu --ticks=N --print-hash` (this showcase) | `22aa3fd1059c3a25` | `7ae5a72eefb1e8ae` |
-| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `73339c03efd4253c` | `9a92563248f6223b` |
+| `--scene=core:/scenes/sandbox.scene.json --mode=nogpu --ticks=N --print-hash` (this showcase) | `35190131dc6c1745` | `1a82e2205b8ce71c` |
+| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `c332d937055045d3` | `9a383b3961539e48` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change, and
 when state is added: the game's `body` plugin (a `body.Body` on every part, the
-`body.Materials` table; body.md) changed all four without changing a motion. They
+`body.Materials` table; body.md) changed all four without changing a motion, and so did the
+impact thresholds of the bodies and the effect names of the materials (effect.md,
+"Determinism": the motion and collider digests of these four runs are bit-equal before and
+after). They
 are recorded here, not asserted by a test; the engine e2e goldens use no packages.
 
 ## Performance
@@ -911,6 +914,11 @@ rapier add up the force of every pair it touches in every physics step. On the r
 So the price is paid per touching pair that has a threshold, whether or not anything hits,
 and about doubles when every pair reports. Give thresholds to the parts that need to hear of
 hits (the pair takes the lower of its two), not to every collider of a scene.
+
+The game does give one to every dynamic body since its `effect` plugin (a part that hits
+something is heard): there the step costs +4.4 to +5.8 % on the rover scene and +3.5 to
++6.0 % with 85 ropes falling (effect.md, "Cost"; agent-friction.md 79 proposes the fix in
+the vendored rapier).
 
 ## Tests
 

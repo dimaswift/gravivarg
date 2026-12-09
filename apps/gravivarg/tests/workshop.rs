@@ -1125,11 +1125,11 @@ fn hands_and_grips_are_part_of_snapshots() {
 // physics or the hand change: edit a constant only when native and wasm fail with the same new
 // value.
 /// A motor, an anchor and two gears placed with the hand, then two seconds of running.
-const GOLDEN_GEAR_TRAIN_HASH: &str = "95aa5e8f81bc28ee";
+const GOLDEN_GEAR_TRAIN_HASH: &str = "dcd6ffef972030d4";
 /// `duo_session`: two players carry, hop, turn, snap, spawn and leave.
-const GOLDEN_DUO_SESSION_HASH: &str = "2ed810359d6f1736";
+const GOLDEN_DUO_SESSION_HASH: &str = "a2506c58421e5bce";
 /// The workshop scene after five seconds, then a player carries the wheel to layer 1.
-const GOLDEN_WORKSHOP_HASH: &str = "d8d551de33c2d8de";
+const GOLDEN_WORKSHOP_HASH: &str = "4132a1657bbc2f18";
 
 #[test]
 fn golden_gear_train_built_by_hand_hash() {
@@ -1935,7 +1935,7 @@ fn rover_run(app: &mut App) -> String {
 }
 
 /// The rover on the marble pile, after its trip there and back.
-const GOLDEN_ROVER_HASH: &str = "5f0f12c2c9c74cf0";
+const GOLDEN_ROVER_HASH: &str = "db1c15156b21b05e";
 
 /// A mechanism built by an agent drives over a pile of round marbles: it gets across and back,
 /// and no marble, wheel or rod is ever stuck in another.

@@ -945,8 +945,8 @@ fn a_body_with_a_volume_weighs_density_times_volume() {
 
 /// The table a world boots with is the same bytes natively and in wasm: the JSON of the
 /// resource and the state hash of the empty world that holds nothing else of the game.
-const GOLDEN_BOOT_TABLE: &str = "5a0aabe33f7ce326";
-const GOLDEN_EMPTY_WORLD: &str = "b9e98b11609a22bb";
+const GOLDEN_BOOT_TABLE: &str = "e4ad7ddb679542ed";
+const GOLDEN_EMPTY_WORLD: &str = "f070827a9799a74b";
 
 #[test]
 fn golden_boot_table_hash() {
@@ -1227,7 +1227,7 @@ fn rover_run(app: &mut App) {
 fn the_rover_golden_moves_bit_for_bit_as_before_the_stage() {
     const PRE_STAGE_MOTION_TICK_0: &str = "cb5b79f7db097895";
     const PRE_STAGE_MOTION_TICK_620: &str = "d5c86d8582c62185";
-    const GOLDEN_ROVER_HASH: &str = "5f0f12c2c9c74cf0";
+    const GOLDEN_ROVER_HASH: &str = "db1c15156b21b05e";
     let mut e = engine_over(&[], None);
     let app = &mut e.app;
     assert_eq!(motion_digest(app), PRE_STAGE_MOTION_TICK_0, "the room at tick 0");

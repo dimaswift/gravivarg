@@ -175,6 +175,36 @@ are presentation, not in the state hash, and an unknown name plays nothing.
 - `audio.Emitter` stays the engine's signal-to-sound primitive; the workshop's collision
   sounds come from materials only.
 
+**As built in stage 2** (docs/systems/effect.md is the reference; where it is more specific
+than the text above, it stands):
+
+- `EffectDef` also has `doc`; `sound.ref` is one sound or up to 8 variants, with `volume`
+  0..4, `pitch` 0.05..8, `jitter` 0..0.5 and a `bus`. The table file also holds one `impact`
+  settings object (`min_speed`, `full_energy`, `pitch_mass`, `pitch_power`,
+  `refractory_ticks`). The file rules are those of `tables/materials.json`; the table is
+  critical content behind the loading gate `effect`.
+- `effect::emit(app, Emit { effect, pos, layer, strength, dir, pitch, source })`. A tick keeps
+  its 64 strongest bursts; a frame hears the last two ticks, starts each sound once (the
+  bursts of one effect, and bursts that drew the same sound, are one: the loudest) and 12
+  sounds at most. Variant and jitter come from (tick, place in the tick), never `core.Rng`.
+- The impact system is `effect.impacts` (PostTick 880, before `body.announce`), not
+  `effect.collect` (which moves the tick's bursts to the pool, last in PostTick). It judges a
+  hit by its impulse: v = I / m (reduced mass), E = I² / 2m, strength = sqrt(E / full_energy),
+  pitch = (pitch_mass / mass)^pitch_power from `libm`. `effect.destroyed` (895) plays what
+  the `destroyed` signal names.
+- **The threshold lives in the body plugin, not in the effects table**: `body::apply` writes
+  `physics.Collider.impact_threshold` = 3.5 × 9.81 m/s² × mass (at least 0.05 N) for every
+  dynamic body with a known mass, unless `body.Body.impact_threshold` states one. It is state
+  (it decides what physics reports), so its constants are code, not runtime data.
+- **`--audio=off` is not "no audio"**: the engine keeps its offline mixer there, effects are
+  started in it and `audio.render_offline` measures them. Bursts are counted and dropped only
+  without the audio runtime or with a suspended output.
+- A hand emits no impact effect of its own; a body without a known mass is infinitely heavy.
+- `effect.define` (control only) adds a recipe to the runtime table until it is read again.
+- Deviations from the stage's budget, with numbers in effect.md: the thresholds add 4.4 to
+  5.8 % to `physics.step` on the rover scene (3 % was the limit; the fix is in rapier), and a
+  hit that straddles two ticks is weighed short (5 of 30 measured slow hits).
+
 ## 5. Machine (`machine` plugin)
 
 A **machine** is the set of bodies bound together by joints: the unit a player moves, turns,
@@ -328,7 +358,10 @@ None of them is a line of Rust of its own.
    of this stage: it arrives with `machine.copy` in stage 5 (both need gv_assets to capture
    live entities).
 2. Effects, sound: play-at-a-point and new synth kinds (gv_audio), the `effect` plugin and
-   its table, impact and destroy sounds from materials.
+   its table, impact and destroy sounds from materials. Done in two commits (gv_audio, then
+   the plugin). It added state (the materials' effect names, `body.Body.impact_threshold`,
+   the colliders' thresholds), so the golden hashes changed; motion did not (effect.md,
+   "Determinism"). Particle recipes are read, checked and counted only.
 3. Effects, sight: the sprite pipeline (gv_render, gv_gfx), particles, streams and loops.
 4. `joint`: the connector vocabulary and `connected_set`, `joint.make`, stress and breaking;
    then bending.

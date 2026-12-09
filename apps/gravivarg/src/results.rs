@@ -335,12 +335,15 @@ pub struct BodyInfo {
     pub friction: f32,
     /// The restitution of its collider.
     pub restitution: f32,
+    /// How hard a hit on it must be to be reported (and heard), newtons: the impact threshold
+    /// of its collider (null: none; a pair of bodies takes the lower of their two).
+    pub impact_threshold: Option<f32>,
     /// The material of its render.Visual ("": the ones baked into its mesh, or no visual).
     pub look: String,
     /// The tags of its material, sorted.
     pub tags: Vec<String>,
-    /// What it states itself instead of taking it from its material: volume, friction,
-    /// restitution, look.
+    /// What it states itself instead of taking it from its material or its weight: volume,
+    /// friction, restitution, look, impact_threshold.
     pub overrides: Vec<String>,
     /// It is marked for destruction (`body.destroy`): the next tick removes it.
     pub destroying: bool,
@@ -359,4 +362,245 @@ pub struct Destroying {
     pub effect: Option<String>,
     /// It was marked before this call (which then changed nothing).
     pub already: bool,
+}
+
+// ------------------------------------------------------------------------------------ effect.*
+
+/// `effect.emit`.
+#[derive(Serialize, JsonSchema)]
+pub struct Emitted {
+    /// Always true. The reply is the same whatever the effect is and whether anything is heard:
+    /// the effects table and the sound are not simulation state, so a script cannot branch on
+    /// them. `effect.recent` says what became of the burst.
+    pub emitted: bool,
+}
+
+/// One effect of `effect.list`.
+#[derive(Serialize, JsonSchema)]
+pub struct EffectRow {
+    /// Its name.
+    pub name: String,
+    /// What it is, for people.
+    pub doc: String,
+    /// The file it was read from ("api": defined with effect.define).
+    pub file: String,
+    /// The package of that file ("": none).
+    pub package: String,
+    /// How many variants its sound has (0: it has no sound).
+    pub variants: usize,
+    /// How many particle recipes it has.
+    pub particles: usize,
+}
+
+/// `effect.list`.
+#[derive(Serialize, JsonSchema)]
+pub struct EffectList {
+    /// The effects, by name.
+    pub effects: Vec<EffectRow>,
+    /// How a hit becomes a burst.
+    pub impact: crate::effect::ImpactSettings,
+    /// Most effects of a table.
+    pub max_effects: usize,
+    /// Table files that were left out (malformed, a number out of range, a sound that does not
+    /// exist; the table file of a bundle: bundles add no effects), each with why; left out
+    /// when there are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<Vec<CatalogSkipped>>,
+}
+
+/// `effect.info`.
+#[derive(Serialize, JsonSchema)]
+pub struct EffectInfo {
+    /// Its name.
+    pub name: String,
+    /// What it is, for people.
+    pub doc: String,
+    /// The file it was read from ("api": defined with effect.define).
+    pub file: String,
+    /// The package of that file ("": none).
+    pub package: String,
+    /// Its sound, the variants by their canonical keys (null: silent).
+    pub sound: Option<crate::effect::SoundDef>,
+    /// Its particle recipes (counted, not drawn yet).
+    pub particles: Vec<crate::effect::ParticleDef>,
+    /// The materials of this world that name it, as `<material>.<event>` ("steel.impact").
+    pub used_by: Vec<String>,
+    /// What it did so far.
+    pub stats: EffectCounters,
+}
+
+/// `effect.define`.
+#[derive(Serialize, JsonSchema)]
+pub struct EffectDefined {
+    /// An effect of that name was there and is replaced.
+    pub replaced: bool,
+    /// The effect as it is now.
+    pub effect: EffectInfo,
+}
+
+/// What became of a burst.
+#[derive(Serialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BurstOutcome {
+    /// Not decided yet: the next frame starts the sounds.
+    Pending,
+    /// Its sound was started.
+    Played,
+    /// Its sound was handed to the mixer and starts when its file is loaded.
+    Loading,
+    /// The same sound was started for a louder burst in the same frame.
+    Merged,
+    /// More sounds than a frame starts: the louder ones were.
+    Capped,
+    /// Older than two ticks when a frame came (fast-forward): not heard.
+    TooOld,
+    /// There is no audio, or its output is suspended.
+    NoAudio,
+    /// Nobody would hear it: out of the listener's range, or at volume 0.
+    Inaudible,
+    /// The effect has no sound.
+    Silent,
+    /// The table has no effect of that name.
+    Unknown,
+    /// The mixer did not take it (a sound that failed to load, a full queue).
+    Failed,
+    /// It gave way to a stronger burst while it waited (more than 64 waiting between ticks).
+    Dropped,
+}
+
+/// One burst of `effect.recent`.
+#[derive(Serialize, JsonSchema, Clone, Debug)]
+pub struct BurstRecord {
+    /// Its number: bursts are numbered as they are kept (pass the last one as `after`).
+    pub seq: u64,
+    /// The tick it was emitted in (between ticks: the tick that runs next).
+    pub tick: u64,
+    /// The effect.
+    pub effect: String,
+    /// Where, world [x, y] m.
+    pub pos: [f32; 2],
+    /// Its depth layer.
+    pub layer: i32,
+    /// How strong, 0..1.
+    pub strength: f32,
+    /// The pitch it was emitted with (a light part is higher).
+    pub pitch: f32,
+    /// Its direction, a unit vector ([0, 0]: none).
+    pub dir: [f32; 2],
+    /// What emitted it: impact | destroyed | api, or the name game code gave.
+    pub source: String,
+    /// The entity it is about (the part that hit, the body destroyed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity: Option<Entity>,
+    /// An impact: what the entity hit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other: Option<Entity>,
+    /// The table had the effect when it was emitted.
+    pub known: bool,
+    /// What became of it.
+    pub outcome: BurstOutcome,
+    /// The sound chosen for it (canonical key), once a frame decided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<String>,
+    /// The volume it was played at, before the listener's distance: recipe volume × strength.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f32>,
+    /// The pitch it was played at: recipe pitch × its pitch × jitter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub played_pitch: Option<f32>,
+    /// The gain the listener's distance gave, 0..1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gain: Option<f32>,
+    /// The mixer voice that plays it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<u32>,
+}
+
+/// `effect.recent`.
+#[derive(Serialize, JsonSchema)]
+pub struct EffectRecent {
+    /// The bursts, oldest first.
+    pub bursts: Vec<BurstRecord>,
+    /// Pass it as `after` to get only what came later.
+    pub next: u64,
+    /// Bursts after `after` that are no longer kept (256 are).
+    pub missed: u64,
+    /// Bursts whose sound the next frame decides.
+    pub waiting: usize,
+    /// The world's tick now.
+    pub tick: u64,
+}
+
+/// Counters of bursts. Every burst that was emitted is counted once under exactly one of the
+/// others, except the ones still waiting for a frame.
+#[derive(Serialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EffectCounters {
+    /// Bursts emitted.
+    pub emitted: u64,
+    /// Not kept: more than 64 in one tick (the strongest are kept), or more than 64 waiting
+    /// between ticks.
+    pub dropped: u64,
+    /// Sounds started.
+    pub played: u64,
+    /// Sounds handed to the mixer that start when their file is loaded.
+    pub loading: u64,
+    /// The same sound was started for a louder burst in the same frame.
+    pub merged: u64,
+    /// Over the 12 sounds a frame starts.
+    pub capped: u64,
+    /// Older than two ticks when a frame came.
+    pub too_old: u64,
+    /// No audio, or its output suspended.
+    pub no_audio: u64,
+    /// Out of the listener's range, or at volume 0.
+    pub inaudible: u64,
+    /// Effects without a sound.
+    pub silent: u64,
+    /// Names the table does not have.
+    pub unknown: u64,
+    /// The mixer did not take the sound.
+    pub failed: u64,
+    /// Particles its recipes would have made (count × strength, rounded up; drawn from stage 3).
+    pub particles: u64,
+}
+
+/// What the hits of the simulation came to (`effect.stats`).
+#[derive(Serialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImpactCounters {
+    /// Impacts physics reported (`physics.Impact`).
+    pub seen: u64,
+    /// Slower than `min_speed`: nothing.
+    pub soft: u64,
+    /// The pair made a burst less than `refractory_ticks` ago and this hit was not twice as strong.
+    pub chatter: u64,
+    /// Neither of the two names an impact effect.
+    pub mute: u64,
+    /// Impacts that made bursts (one for each of the two that names an effect).
+    pub heard: u64,
+}
+
+/// `effect.stats`.
+#[derive(Serialize, JsonSchema)]
+pub struct EffectStats {
+    /// All bursts since the start.
+    pub total: EffectCounters,
+    /// Emits refused before they became bursts: a position, strength or pitch that is no
+    /// number, a position beyond 1e6 m, a name longer than 64 bytes.
+    pub refused: u64,
+    /// The same per effect of the table (an unknown name counts under `total.unknown` only).
+    pub effects: BTreeMap<String, EffectCounters>,
+    /// What the hits came to.
+    pub impacts: ImpactCounters,
+    /// Bursts whose sound the next frame decides.
+    pub waiting: usize,
+    /// Bursts `effect.recent` holds.
+    pub recent: usize,
+    /// Pairs remembered for the chatter rule.
+    pub pairs: usize,
+    /// on | suspended | absent: whether sounds can be started.
+    pub audio: String,
+    /// Bursts kept per tick, strongest first.
+    pub max_bursts_per_tick: usize,
+    /// Sounds started per frame, loudest first.
+    pub max_sounds_per_frame: usize,
 }

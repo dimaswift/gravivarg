@@ -343,3 +343,50 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     thread at the first play (the largest shatter: 46 ms) and nothing reports it there.
     Proposal: `audio.sounds` and `audio.load` report `render_ms` for each sound (runtime state,
     never hashed), and `perf.stats` counts it.
+79. **A threshold on every body costs 4 to 6 % of the physics step** (vendored rapier,
+    gv_physics): since the `effect` plugin every dynamic body has an `impact_threshold`, and
+    rapier walks every touching pair that asks for force events in every substep (two
+    collider lookups and a sum of the pair's impulses, whether or not anything is near the
+    threshold). Measured: +4.4 to +5.8 % of `physics.step` on the rover scene, +3.5 to +6.0 %
+    with 85 ropes falling (`perf_the_thresholds_of_the_bodies`; effect.md, "Cost"). The
+    stage's budget was 3 %. Proposal: keep the pair's effective threshold with the contact
+    pair when it is created or a collider changes, and add up a pair's impulses only for
+    pairs whose manifolds carried an impulse in the substep.
+80. **`physics.Impact.impulse` is only the first tick's part of a hit** (gv_physics): a hit
+    whose contact starts late in a tick is finished in the next one, and the rest of its
+    impulse is reported nowhere. The impact rule of the `effect` plugin weighs such a hit at
+    0.43 to 0.77 of its speed: 5 of 30 slow drops measured (`measure_hits` in
+    tests/effect.rs; effect.md, "Known limits"). Proposal: gv_physics keeps a pair's impact
+    open for one more tick and publishes the sum (or a second event `ImpactMore {a, b,
+    impulse}`), so a listener can weigh the whole hit.
+81. **A motor pin runs as soon as it exists** (build): `build.use` on a motor item makes a pin
+    that is on at 3 rad/s. A rover "put down" for a test of silence drove into the wall and
+    kept making noise until its pins were turned off with `build.motor {on: false}`. Nothing
+    is wrong with the default, but the reply of `build.use` should say `on` and `speed`.
+82. **Table files report a wrong type by line and column, not by field** (body, effect): the
+    files are read with serde_json, so `"volume": "NaN"` is `invalid type: string "NaN",
+    expected f32 at line 1 column 62`: an unknown or repeated key and a number out of range
+    are named, a value of the wrong type is not. Proposal: read tables through `serde_path_to_error` (or the engine's own
+    walker) so the reason says `effects.impact_glass.sound.volume`.
+83. **`body.info.mass` and `physics.MassProps.mass` differ by an ulp** (body): the info reads
+    the physics world's mass (through f64), the component holds the f32 that was written. A
+    test that compares a derived number exactly (the impact threshold, 3.5 × 9.81 × mass)
+    has to take the component. Proposal: say which one a field is in the schema doc of
+    `body.info`, or report both.
+84. **The audio counters are in `audio.status`, there is no `audio.stats`** (gv_audio): every
+    other subsystem that counts has a `*.stats` (`world.stats`, `perf.stats`, `effect.stats`).
+    Proposal: an alias, or `voices` and `max_voices` in `perf.stats`.
+85. **The "no behaviour changed" gate also digests copies of the state it excludes**
+    (process): the gate of a stage that adds state compares every state hash of the tests in
+    parts and leaves out the components that are allowed to change. Tests whose Luau scripts
+    copy those components (or a method's reply, or a signal's data) into script variables
+    put the allowed change back into "everything else": 335 of 12 094 hashes in stage 2, all
+    in seven tests of tests/body.rs and tests/body_state.rs. It took two extra runs with
+    edited test scripts to show that nothing else differed. Proposal: the brief of such a
+    stage names those tests, or the digest hook also leaves out `script.*` variables of the
+    tests' witness scripts and compares them as JSON without the new keys.
+86. **Shares of the tick are measured with the game's own code unoptimized** (tests/perf.rs):
+    the test profile builds dependencies (rapier) at opt-level 3 and the game crate at 0, so
+    a budget like "effect systems under 1 % of the tick" is judged against a physics step
+    that is optimized while the systems are not (0.96 % on the rover scene). Proposal: a
+    `perf` profile that optimizes the game crate too, or state budgets for that profile.
