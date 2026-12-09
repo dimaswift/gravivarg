@@ -145,6 +145,51 @@ fastener, the pin), so it survives a lock that is remade.
 API (`joint.*`): `make`, `info {joint}` (the connector or the raw joint: kind, bodies, load,
 peak, limits, bent), `set {joint, strength | limits}`, `break {joint}`.
 
+**As built in stage 4** (docs/systems/joint.md is the reference; where it is more specific
+than the text above, it is what the code does). Part A, the vocabulary and the rule; nothing
+breaks yet.
+
+- **The vocabulary is `build.Fastener.kind`**, extended from `screw, weld, link` to `screw,
+  weld, link, bolt, slide, spring, dock`, saved by position (new kinds at the end, pinned by a
+  test). `tidy`, `delete`, `connectors()` and the limit of 1 024, `build.state`, the editor's
+  selection and inspector and the typed results cover every kind. `dock` is reserved: the
+  rules follow it, `joint.make` refuses it ("sockets make docks").
+- **`joint.make {kind, a, b?, at, ...}`** makes every kind but `dock` and `link`. The plugin
+  `joint` (apps/gravivarg/src/joint.rs) has no components and no systems yet: it is the API
+  group over what `build` holds. `build.fix`, `build.axle` and `build.rope` are its short
+  forms through the same makers (`connect::fasten`, `axle_as`, `rope_as`). A parameter of
+  another kind is refused, never ignored. `strength` is not there yet (it comes with stress).
+- **A slide or a spring without a second body is held to a point of the board**: a fixed body
+  without a shape, `build.BoardPoint`, made and removed with its connector. That is one more
+  component than the text above names.
+- **A sprung slide's motor is a force** (`MotorModel::Force`), so its stiffness is in N/m
+  whatever the masses; a block rests `m·g / stiffness` from the spring's rest (tested).
+- **`joint.info`** reads kind, bodies, point, layers and the load (force, magnitude, torque,
+  solved); a rope's load is its tension; a pin's lock joint answers as its hinge, a hand's
+  grip as `grip`, anything else as `raw`. `peak`, limits and `bent` come with stress.
+  `joint.list {entity?}` and `joint.connected {entity, rule}` are two reads the text above
+  did not name.
+- **`build::connected_set(world, root, rule)`** replaced `build::group_of` and
+  `editor::rigid_set`; both are kept as oracles in the tests and agree with `fastened` and
+  `tied` on the workshop scene, the rover, the crane, the gear train, the two-player session
+  and a machine with every kind. `carried` is one way through pins (host → pin → part) and
+  is what every layer change moves, not only the hand's hop: `build.snap`, `hand.hop`,
+  `hand.snap`, `editor.layer`. The cap of 2 048 stays, counted for bodies and for connectors
+  each, and a cut set is refused whole by whatever would move it.
+- **The one behaviour that changed**: a host changes layer with the parts on its pins (it was
+  refused: the part on the pin was in its way). A part still comes off its pin when it is the
+  one that changes layer. A body held to the board by a slide or a spring does not change
+  layer.
+- **The golden hashes of worlds that hold a fastener changed once**, by the layout
+  fingerprint of `build.Fastener` (three kinds to seven) and by nothing else: the tests put
+  the old fingerprint back into the saved bytes and get the hashes of before the stage.
+- **Looks**: a bolt is a six-sided head, a slide a steel rail over its travel, a spring a
+  brass band of rings stretched between its ends (not a coil; a plain line was tried and
+  could not be told from a rope). `build.follow` places them; they are not state beyond their
+  entity's transform and visual.
+- **The editor has no mode for bolts, slides and springs** until stage 7; `joint.make` is the
+  way. It selects, describes, moves and deletes them.
+
 ## 4. Effect (`effect` plugin; sprites in gv_render/gv_gfx, loops in gv_audio)
 
 An **effect** is a named recipe: a sound and any number of particle bursts.
@@ -465,7 +510,11 @@ None of them is a line of Rust of its own.
    component, `effect.Stream`, and no golden hash changed; the content (sparks, dust,
    shards, the arc) was tuned by looking at headless renders (effect.md, "Content").
 4. `joint`: the connector vocabulary and `connected_set`, `joint.make`, stress and breaking;
-   then bending.
+   then bending. Part A is done (the vocabulary, `connected_set`, `joint.make`, `joint.info`,
+   `joint.list`, `joint.connected`; §3, "As built in stage 4"): it added four kinds to
+   `build.Fastener` and the component `build.BoardPoint`, so the golden hashes of worlds with
+   a fastener changed by that fingerprint; motion did not. Stress, breaking and bending are
+   the parts that follow.
 5. `machine`: gv_assets capture of an entity list, the gv_script relay; tracking, roots,
    scripts, move / shift / copy / delete / save; the editor's machine selection and the hop.
 6. `dock`, `sense`, `power`: sockets and plugs, watches, the solver, one motor; battery,
@@ -500,7 +549,13 @@ None of them is a line of Rust of its own.
 - Twenty loops at their level budget with the loudest heap of stage 2 on top peak at 0.710,
   0.04 under the knee of the limiter: the budgets of the one-shots (0.9 a frame) and of the
   loops (0.75) are separate, and their sum is left to the limiter.
-- The hop changes for a held host: its pins and what sits on them come along.
+- The hop changes for a held host: its pins and what sits on them come along. As built
+  (stage 4) every layer change does this, also `build.snap` and `editor.layer`.
+- `connected_set` (stage 4) builds an index of every connector of the world for each
+  question: 3.6 ms for a chain of 1 024 welded parts in the test profile (1.4 to 1.7 µs a
+  member; half of what `group_of` and `rigid_set` took there), and more than they took for a
+  small set in a large world (0.36 against 0.19 ms at 128). No system asks it every tick; an
+  index kept between questions is the way to take it down when machines (stage 5) do.
 - Left for later, with the seam in place: bounce (restitution above 0), ropes that part,
   sockets that take bodies (magnets), a linear `power.Motor` (solenoid), a moving collider
   surface (conveyor belt), latching switches, series circuits, particle effects that scale

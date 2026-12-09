@@ -9,6 +9,10 @@ of **depth layers**, each with a **ghost hand**, out of parts and connection too
   layer shifts.
 - `apps/gravivarg/src/connect.rs` (part of `build`): **building by pointing** (axles, motors,
   fixings, ropes where you point; the editor's tools use it) and the workshop's **scale**.
+- `apps/gravivarg/src/joint.rs` (`joint` plugin): **one vocabulary of connectors** (weld,
+  screw, bolt, hinge, slide, spring, rope; dock reserved), made by `joint.make`, read by
+  `joint.info`, and **one rule for what is joined to what** (`build::connected_set`):
+  [joint.md](joint.md).
 - `apps/gravivarg/src/hand.rs` (`hand` plugin): one hand per player.
 - `apps/gravivarg/src/body.rs` (`body` plugin): what every part is made of, and from that its
   mass, friction and look: [body.md](body.md).
@@ -74,13 +78,19 @@ it as `result`, `help("build")` in a program as Luau return types (the shapes af
 | `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?` | Reads or sets a motor; `anchor` may be the pin or the part it drives |
 | `build.motors` | | Every motor: `{pin, part, kind, host, pos, motor, winds}` (`winds`: the ropes a drum winds) |
 | `build.workshop` | `scale?` | Reads or sets the scale (below) → `{scale, gravity}` |
-| `build.delete` | `entity` | A part, pin, screw, weld or rope → `{deleted}`: it, and the ropes, pins and fixings that went with it |
+| `build.delete` | `entity` | A part, or a connector of any kind (a pin, a screw, a bolt, a weld, a slide, a spring, a rope) → `{deleted}`: it, and the ropes, pins, fixings and board points that went with it |
+
+`build.fix`, `build.axle` and `build.rope` are the short forms of
+`joint.make {kind: "weld" | "screw" | "hinge" | "rope"}` ([joint.md](joint.md)): they find the
+bodies by pointing and then make the connector through the same code. Bolts, slides and
+springs are made by `joint.make` only.
 
 - **An axle joins two layers next to each other**: the part on layer `k` turns on the body of
   layer `k − 1` (a wheel in front of a chassis rod, a drum in front of a tower). A body behind
   it on a deeper layer only is refused with `behind` and `behind_layer` (move one of them next
-  to the other); a part fixed to what it would turn on is refused with the `fastener` that holds
-  it (it could not turn); a part that cannot move, or a pin that holds another part, is refused.
+  to the other); a part fixed to what it would turn on, or on a slide on it, is refused with the
+  `fastener` that holds it, named by its kind ("3v0 is fixed to 2v0 (bolt 5v0): it could not
+  turn"); a part that cannot move, or a pin that holds another part, is refused.
 - **Motors** hold their speed with up to `max_torque` (the drive of Motor pins below). Positive
   speed is counter-clockwise. A motor at speed 0 that is on is **parked**: it locks its part at
   the angle where it stopped (its lock becomes a fixed joint), so a hanging load does not creep
@@ -154,7 +164,7 @@ check is their box, not a circle around them.
 
 `golden_a_crane_on_wheels_lifts_a_load_and_drives_off_with_it` (tests/connect.rs) runs it: the
 load comes 3 cm off the floor, the crane drives 12 cm with it hanging and stays upright, nothing
-is inside anything, and the hash (`63c58f1af2ad5ba9`) is the same natively and in wasm.
+is inside anything, and the hash (`227c7f0f567139a4`) is the same natively and in wasm.
 `a_parked_motor_holds_its_part_still_under_a_load` checks the parked wheels and drum, and
 `a_crane_parked_with_its_load_hanging_stays_put` #56's crane.
 
@@ -164,18 +174,23 @@ is inside anything, and the hash (`63c58f1af2ad5ba9`) is the same natively and i
   the board; layer `i` is drawn at z = `i × 8 mm` (`LAYER_SPACING`).
 - Parts and hands touch only what is on their own layer. Bodies without a depth layer (bench,
   side boards, ceiling) are on every layer.
-- Bodies on different layers act on each other only through a joint: a **screw**, an **anchor
-  pin** lock, a hand's grip, or a **weld** (same layer).
-- A layer change is instant and checked (`build::shift`): every body of the group must fit where
-  it goes, else it is refused and names what is in the way (`blocked_by`). A lock or a grip does
-  not make room: a part never lands on the body it was pinned to, nor on a hand that holds it
-  and stays (both would be left inside each other once the lock or grip ends).
+- Bodies on different layers act on each other only through a joint: a **screw** or a
+  **bolt**, an **anchor pin** lock (a hinge), a **slide** or a **spring** between adjacent
+  layers, a rope, a hand's grip; a **weld** joins bodies of one layer ([joint.md](joint.md)).
+- A layer change is instant and checked (`build::shift`). It moves what the body **carries**
+  (`connected_set` with the rule `carried`): what is fastened to it, the pins it hosts, the
+  parts that turn on those pins and what is fastened to them, and so on outward; never the
+  host of the pin a part turns on. Every one of them must fit where it goes, else the change
+  is refused whole and names what is in the way (`blocked_by`). A lock or a grip does not make
+  room: a part never lands on the body it was pinned to, nor on a hand that holds it and stays
+  (both would be left inside each other once the lock or grip ends).
 - The workshop is the square |x|, |y| ≤ 10 m (`BOUNDS`): cursors are kept inside it, nothing is
   spawned outside it, and a part that leaves it is removed with what hung on it (tick 180).
 - A workshop holds at most 1024 parts (`MAX_PARTS`; a rope is 12): `build.spawn`, a hand's
-  `spawn` and scene kits are refused beyond it. It holds at most 1024 pins, screws and welds
-  (`MAX_CONNECTORS`; a used anchor, motor or screw item frees its part and leaves a connector):
-  beyond it a tool is refused and its item stays.
+  `spawn` and scene kits are refused beyond it. It holds at most 1024 connectors
+  (`MAX_CONNECTORS`: pins, screws, bolts, welds, slides, springs and ropes; a used anchor,
+  motor or screw item frees its part and leaves a connector): beyond it a tool, `joint.make`
+  and the short forms are refused, and a tool's item stays.
 - `build.spawn {force: true}` puts a part into what is in the way, into 8 bodies at most
   (`MAX_FORCED_OVERLAP`): the tenth part forced onto one spot is refused with the nine in its
   way (`blocked_by`). A hand's spawn never forces; a scene kit is put where its scene says.
@@ -186,7 +201,8 @@ is inside anything, and the hash (`63c58f1af2ad5ba9`) is the same natively and i
 |---|---|---|
 | `build.Part` | a carried thing (gear, rod, wheel, rope segment, tool item) | `kind` (catalog; written by the spawn from the kind's name), `sockets`: part-local points that lock onto a pin |
 | `build.Anchor` | a pin entity | `host` (body it is fixed to; none = the world, the pin is then a fixed body), `local` (pin position in the host's frame), `layer` (the layer it sticks into: host layer + 1), `motor` `{on, speed, max_torque}`, `lock` `{part, joint, socket}` |
-| `build.Fastener` | a `physics.Joint` entity | `kind`: `screw` (adjacent layers), `weld` (one layer), `link` (rope segments) |
+| `build.Fastener` | a `physics.Joint` entity | `kind`: `screw` (layers in front of each other), `weld` (one layer), `link` (rope segments), `bolt`, `slide`, `spring`, `dock` (reserved); saved by position in that order ([joint.md](joint.md)) |
+| `build.BoardPoint` | a fixed body without a shape | none: the point of the board a slide or a spring made without a second body is held to; made and removed with its connector |
 | `build.Kit` | a scene placeholder | `kind`, `layer`: replaced by the catalog part at its `core.Transform2D` on the first tick (in stasis: in the first frame after loading). Never before the catalog is complete |
 | `build.Cable` | a rope's `physics.Joint` entity (`build.rope`) | `ties` `[{body, local, board}]` (where it starts, the points it runs over, where it ends; `board`: a point of the board made for it), `length` (rope out, m), `drum` `{radius, angle}` (its start winds on a drum), `segments` (the entities that draw it) |
 | `body.Body` | every part, rope segment and fixture | `material`, `volume?`, `friction?`, `restitution?`, `look?`, `impact_threshold?`: what it is made of; its collider's friction, its mass, its look and how hard a hit must be to be heard follow ([body.md](body.md)) |
@@ -507,8 +523,21 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   sleeping mechanism.
 - **The top layer.** The pin of a host on layer 7 sticks out of the workshop (layer 8): nothing
   can be put on it and no hand reaches it until the host comes back down.
-- **Groups.** Bodies joined by screws, welds or rope links form one group; a layer change moves
-  the whole group or nothing. A group fastened to a fixed body does not move.
+- **Groups.** What is joined to what is answered by one function, `build::connected_set`,
+  under one of four rules (`fastened`, `carried`, `bound`, `tied`:
+  [joint.md](joint.md#one-connectivity-rule-buildconnected_setworld-root-rule);
+  `joint.connected {entity, rule}` reads it). Bodies joined by screws, bolts, welds, rope
+  links, slides, springs or docks are **fastened**. A layer change moves what a body
+  **carries**: its fastened group, the pins those bodies host, the parts on those pins and
+  their groups; all of them or none.
+  - **Holding a chassis and changing layer takes its wheels along**, still on their axles
+    (before stage 4 of ADR 0009 it was refused: the wheel was in the way of its own host).
+  - **Holding a wheel and changing layer pulls it off its axle**, as it always did, with what
+    is fastened to the wheel; the chassis stays.
+  - A group fastened to a fixed body does not move, and neither does one held to the board by
+    a slide or a spring (refused with the board point). A chassis on a pin of the board comes
+    off that pin and takes its own wheels along.
+  - A set of more than 2 048 bodies or connectors is refused whole, never moved in part.
 
 ## Tools
 
@@ -518,16 +547,17 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   bodies take one screw at a point: a second one within 7 mm of it is refused ("already screwed
   together here", the screw that is there in `data.screw`, and a hint to use this one 7 mm or
   more from it) and the item stays.
-- **Connector limit.** With `max_connectors` (1024) pins, screws and welds in the workshop every
-  tool item is refused, by `build.use` and by a hand, with `data.connectors` and
-  `data.max_connectors` and a hint to delete pins, screws or welds no longer needed; the item
-  stays and works once one is deleted.
+- **Connector limit.** With `max_connectors` (1024) connectors in the workshop (pins, screws,
+  bolts, welds, slides, springs, ropes) every tool item is refused, by `build.use` and by a
+  hand, with `data.connectors` and `data.max_connectors` and a hint to delete connectors no
+  longer needed; the item stays and works once one is deleted.
 - **Welder** (stays): joins the two nearest bodies that can move within 12 mm on its own layer.
   With only one such body within reach, it welds that one to the nearest fixed body within
   reach (the bench): to weld a part to the bench, keep other loose parts 12 mm away.
 - **Anchor / motor** (used up): see above.
-- `build.delete` / a hand's `delete` removes a part (a whole rope for one of its segments), a
-  pin, a screw or a weld; connectors of a removed body go with it.
+- `build.delete` / a hand's `delete` removes a part (a whole rope for one of its segments) or
+  a connector of any kind; connectors of a removed body go with it, and so does the board
+  point of a slide or a spring.
 
 ## The hand
 
@@ -632,11 +662,14 @@ has nothing left to sync and leaves the state hash as it was.
 | `build.catalog` | | kinds in toolbox order with `doc`, `tool`, `sockets`, the room they need (`radius`, `bar`, `box`: the half size of a block or weight, whose room check is that box, with `box_center` when it is not about the origin, `rope`) and where each comes from (`source`: its kind file, or `builtin`; `package`); `max_parts`, `max_connectors`, `max_forced_overlap`, `bounds`; `skipped` `[{file, reason}]` when kind files were skipped. BAD_STATE while the catalog is loading |
 | `build.spawn` | `kind`, `pos`, `layer` 0, `rot` 0, `name?`, `force` false | refuses when something is in the way (`blocked_by`, and the hint says the room the kind needs; with `force` only when more than 8 bodies are), outside the workshop, when it is full, or while the catalog is loading. A block or weight may touch what it rests on (0.2 mm) |
 | `build.use` | `item` | apply a tool item where it is → `{made, entity, bodies, consumed}`; refused when the workshop is full of connectors or the two bodies are already screwed together there |
-| `build.snap` | `entity`, `delta: ±1` | move a body and its group one layer (seats and locks) → `{moved, locked, released, nudged}` (`nudged`: pins that moved to let gears mesh); not a hand (`hand.hop`) |
+| `build.snap` | `entity`, `delta: ±1` | move a body and what it carries one layer (its fastened group, its pins, the parts on them: Groups above; seats and locks) → `{moved, locked, released, nudged}` (`nudged`: pins that moved to let gears mesh); not a hand (`hand.hop`), not a connector (it goes where its bodies go) |
 | `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?` | sets what is given and returns the pin; with no field it only reads (`build.state` lists motors too). A parked motor (on, speed 0) locks its part; one that stays parked keeps the angle it holds |
-| `build.delete` | `entity` | part, pin, fastener or rope → `{deleted}`, with the ropes, pins and fixings that went with a part |
-| `build.state` | | parts, anchors (lock, motor), fasteners, cables, scale, layer range |
+| `build.delete` | `entity` | part, pin, fastener of any kind or rope → `{deleted}`, with the ropes, pins, fixings and board points that went with it |
+| `build.state` | | parts, anchors (lock, motor), fasteners (`kind`: screw, weld, bolt, slide, spring, dock), cables, scale, layer range |
 | `build.axle`, `build.fix`, `build.rope`, `build.cable`, `build.motors`, `build.workshop` | | Building by pointing (above) |
+
+`joint.*` (`make`, `info`, `list`, `connected`): every kind of connector by one method, the
+load a joint carries, and what is joined to what: [joint.md](joint.md).
 
 `body.*` (`materials`, `define_material`, `info`, `set`, `destroy`): what a part is made of
 and its end with a signal: [body.md](body.md). `build.delete` is the silent removal.
@@ -645,14 +678,14 @@ and its end with a signal: [body.md](body.md). `build.delete` is the silent remo
 
 | Order | System | |
 |---|---|---|
-| 180 | `build.prepare` | the scale's gravity; kits → parts; remove parts that left the workshop; drop connectors and ropes whose bodies are gone, keep hosted pins one layer in front of their host, free locks whose part left; drums wind their ropes and every rope joint gets the length that hangs from its last point |
+| 180 | `build.prepare` | the scale's gravity; kits → parts; remove parts that left the workshop; drop connectors and ropes whose bodies are gone, fasteners that are not what they say (one warning each: joint.md, "Hostile input") and board points nothing holds; keep hosted pins one layer in front of their host, free locks whose part left; drums wind their ropes and every rope joint gets the length that hangs from its last point |
 | 185 | `body.apply` | bodies whose components were written raw get what their `body.Body` says (body.md: nothing to do while nothing was written) |
 | 200 | `hand.update` | one hand per player, stepped from that player's input in id order; then grips that no longer hold are ended |
 | 490 | `physics.sync` | |
 | 495 | `build.top_speed` | no part goes faster than `MAX_PART_SPEED` (8 m/s) into the physics step |
 | 496 | `effect.motion` | how the awake bodies move as the tick begins is remembered for the tick's hits (effect.md; runtime memory, no state) |
 | 500–510 | physics | |
-| 520 | `build.follow` | pins and fastener marks follow their bodies; ropes are drawn along their ties; visuals at their layer's depth |
+| 520 | `build.follow` | pins and fastener marks follow their bodies (a slide's rail lies along its travel, a spring's band runs between its ends); ropes are drawn along their ties; visuals at their layer's depth |
 | PostTick 890, 910 | `body.announce`, `body.remove` | bodies marked by `body.destroy`: the `destroyed` signal, then (after the scripts, 900) the removal through `build::delete` (body.md) |
 | PostTick 880, 895, 920, last; Frame -950, -940, -10 | `effect.impacts`, `effect.destroyed`, `effect.streams`, `effect.collect`; `effect.sounds`, `effect.loops`, `effect.particles` | the tick's hits and destroyed bodies become bursts of their materials' effects, and every `effect.Stream` that is on emits at its entity's pose; a frame starts their sounds, holds the loops of the streams and feeds the particles to the renderer as sprites (effect.md). They write no state: the stream system reads its component and never writes it |
 
@@ -670,13 +703,18 @@ while the catalog is stale (The catalog is data).
 - **Native == wasm**: the workshop tests run natively and as wasm under node
   (`cargo wtest -p gravivarg`, part of `cargo xtask check`), and five golden hashes must match
   on both: a gear train built with the hand (`dcd6ffef972030d4`), a two-player session
-  (`a2506c58421e5bce`), the workshop scene with a carried wheel (`4132a1657bbc2f18`), the
-  rover on a marble pile (`db1c15156b21b05e`) and the crane on wheels (`63c58f1af2ad5ba9`).
+  (`76d1c13fd472e551`), the workshop scene with a carried wheel (`a2a2bb94df33643f`), the
+  rover on a marble pile (`a07366b96eab8fdf`) and the crane on wheels (`227c7f0f567139a4`).
   (They changed when every part got a `body.Body` and the world its materials table, and
   again when the materials named their effects and every part's collider got its impact
   threshold; the motion did not: body.md, "Determinism", and effect.md, "Determinism".
   Stage 3 of the effects, particles, streams and loops, changed none of them: no shipped
-  part or scene has an `effect.Stream`, and nothing drawn or heard is state.) Over
+  part or scene has an `effect.Stream`, and nothing drawn or heard is state. Stage 4 changed
+  the four that hold a fastener, by the layout fingerprint of `build.Fastener` and by nothing
+  else, which the golden tests show by putting the old fingerprint back into the saved bytes
+  and getting `a2506c58421e5bce`, `4132a1657bbc2f18`, `db1c15156b21b05e` and
+  `63c58f1af2ad5ba9` again; the gear train holds no fastener and kept its hash: joint.md,
+  "Determinism".) Over
   MCP, `tools/agent/engine_e2e.py` runs a two-player session (two hands hold a gear each, mount
   them on a motor pin and an anchor pin, the train turns at the 12:20 ratio) on native nogpu,
   native headless and the wasm build under node, and requires equal state hashes. In Chrome (windowed web, WebGL2) the same calls give a world identical to native
@@ -694,8 +732,11 @@ while the catalog is stale (The catalog is data).
   driving a gear train built only with the hand; record/replay hash; hands and grips in
   snapshots; the four workshop `golden_*` hashes; the workshop scene's starter kit; catalog sockets
   against the cooked parts; regressions: a held part never stalls the hand, layers written far
-  out of range never overflow, the grip angle stays within one turn, a pinned part and its host
-  never land on each other, a grip ends when its part or pin leaves the hand's layer, a part
+  out of range never overflow, the grip angle stays within one turn, a host changes layer with
+  the part on its pin and neither lands on something (the one behaviour stage 4 changed: the
+  rod with a gear on its pin was refused, "blocked by" the gear, and now takes it along), the
+  sets of the golden scenes are what `group_of` and `rigid_set` gave (`tests/oracle/`), a grip
+  ends when its part or pin leaves the hand's layer, a part
   never lands on a hand that holds it (also with a grip taken in the same tick), `hand.turn`
   takes a quarter turn at most and never panics, `build.snap` refuses a hand, the workshop's
   edge and part limit, a motor at speed 0 switches off, four actions a tick. Stability (each
@@ -901,6 +942,13 @@ while the catalog is stale (The catalog is data).
   has no entity in the workshop, but it must move to `input.Players` before the showcase is
   played over a network.
 - A part cannot span two layers (one collider per body); build it from two bodies and a screw.
+- **No connector breaks yet**, whatever it carries (`joint.info` reads the load; stress and
+  breaking are the next part of stage 4), and **bolts, slides and springs are made by
+  `joint.make` only**: no tool item, no hand action and no editor tool makes them yet (stage 7).
+  A slide's or a spring's numbers cannot be changed after making: delete it and make it again.
+- **`joint.make {kind: "screw"}` joins adjacent layers; `build.fix` screws through several**
+  (the layers between): the one difference between the short form and the maker, kept so that
+  nothing built by pointing changed.
 - **A kind is one body** (the rope, made in code, is the exception). A kind file with several
   entities is skipped; machine kinds come with the machine plugin (ADR 0009).
 - **What a kind does is still code, by name**: a new kind file gives a new part (or a tool item

@@ -5,9 +5,10 @@
 //! - `build.Anchor`: a pin fixed to a host body (or to the world) that sticks into the layer in
 //!   front of it. A part that arrives on that layer with a socket over the pin is locked onto it
 //!   (revolute joint); a motor anchor drives it. Hands on the pin's layer can grab the host by it.
-//! - `build.Fastener` (on a `physics.Joint` entity): `screw` (two bodies on adjacent layers),
-//!   `weld` (two bodies on one layer), `link` (rope segments). Fastened bodies form one group
-//!   that changes layer together ([`shift`]).
+//! - `build.Fastener` (on a `physics.Joint` entity): `screw` and `bolt` (two bodies on adjacent
+//!   layers), `weld` (two bodies on one layer), `slide`, `spring`, `dock` (reserved), `link`
+//!   (rope segments). [`connected_set`] is the one answer to "what is joined to this": what a
+//!   body carries changes layer with it ([`shift`]).
 //! - Tool items (`screw`, `anchor`, `motor`, `welder`) are parts; [`use_item`] applies one where
 //!   it is.
 //! - What a part kind is (its body, sockets and room) is data: a prefab file per kind, read into
@@ -40,8 +41,9 @@ pub const BOUNDS: f32 = 10.0;
 /// Most `build.Part` entities a workshop holds (a rope is [`ROPE_SEGMENTS`] of them): spawns
 /// beyond it are refused, so no player can grow the world, and its snapshots, without end.
 pub const MAX_PARTS: usize = 1024;
-/// Most pins, screws and welds a workshop holds: a used anchor, motor or screw item frees its
-/// part and leaves a connector, which [`MAX_PARTS`] does not count.
+/// Most connectors a workshop holds ([`connectors`]: pins, ropes and fasteners of every kind
+/// but a rope's links): a used anchor, motor or screw item frees its part and leaves a
+/// connector, which [`MAX_PARTS`] does not count.
 pub const MAX_CONNECTORS: usize = 1024;
 /// Most bodies a forced spawn (`build.spawn {force: true}`) may be put into. It bounds what a
 /// pile costs: with it the parts of a full workshop overlap in at most 8 x [`MAX_PARTS`] pairs,
@@ -86,6 +88,11 @@ pub const PIN_REACH: f32 = 0.012;
 pub const WELD_REACH: f32 = 0.012;
 /// Radius of an anchor pin (m): two pins cannot share a spot.
 pub const PIN_RADIUS: f32 = 0.0035;
+/// How far a slide's rail is drawn past its travel, both ends together (m).
+pub const RAIL_PAST: f32 = 0.006;
+/// The length a spring's band is modelled at (its rings are round there), m: drawn, it is
+/// scaled along its length by the spring's length over this.
+pub const SPRING_DRAWN: f32 = 0.1;
 /// Default speed (rad/s) and torque limit (N·m) of a motor anchor.
 pub const MOTOR_SPEED: f32 = 3.0;
 pub const MOTOR_TORQUE: f32 = 0.2;
@@ -221,27 +228,103 @@ impl Component for Anchor {
     const NAME: &'static str = "build.Anchor";
 }
 
-#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+/// The kinds of connector that are a joint entity with a `build.Fastener` (the other kinds of
+/// the vocabulary are a pin, `build.Anchor`: a hinge; and a rope, `build.Cable`). The order is
+/// the saved one: new kinds are added at the end.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum FastenerKind {
     /// Fixed joint between two bodies on adjacent layers.
     Screw,
     /// Fixed joint between two bodies on the same layer.
     Weld,
-    /// Revolute joint between two rope segments.
+    /// Revolute joint between two rope segments (made with the rope, never by hand).
     Link,
+    /// Fixed joint between two bodies on adjacent layers, with a hexagonal head.
+    Bolt,
+    /// Prismatic joint: the second body slides along an axis of the first, within a travel;
+    /// with a position motor it is a sprung slide.
+    Slide,
+    /// Spring joint between a point on each body.
+    Spring,
+    /// Reserved: a plug held in a socket. Sockets make docks; nothing makes one by hand.
+    Dock,
 }
 
-/// `build.Fastener`: marks a `physics.Joint` entity as a screw, weld or rope link. Bodies joined
-/// by fasteners change layer together; despawn the entity to undo it.
+impl FastenerKind {
+    /// Every kind, in the saved order.
+    pub const ALL: [FastenerKind; 7] = [
+        FastenerKind::Screw,
+        FastenerKind::Weld,
+        FastenerKind::Link,
+        FastenerKind::Bolt,
+        FastenerKind::Slide,
+        FastenerKind::Spring,
+        FastenerKind::Dock,
+    ];
+
+    /// Its name in the API ("weld", "slide"...).
+    pub fn name(self) -> &'static str {
+        match self {
+            FastenerKind::Screw => "screw",
+            FastenerKind::Weld => "weld",
+            FastenerKind::Link => "link",
+            FastenerKind::Bolt => "bolt",
+            FastenerKind::Slide => "slide",
+            FastenerKind::Spring => "spring",
+            FastenerKind::Dock => "dock",
+        }
+    }
+
+    /// A weld, a screw or a bolt: a fixed joint.
+    pub fn rigid(self) -> bool {
+        matches!(self, FastenerKind::Screw | FastenerKind::Weld | FastenerKind::Bolt)
+    }
+
+    /// The `physics.Joint` kinds a fastener of this kind sits on, by name (for messages).
+    pub fn joint_names(self) -> &'static str {
+        match self {
+            FastenerKind::Screw | FastenerKind::Weld | FastenerKind::Bolt => "fixed",
+            FastenerKind::Link => "revolute",
+            FastenerKind::Slide => "prismatic",
+            FastenerKind::Spring => "spring",
+            FastenerKind::Dock => "fixed or revolute",
+        }
+    }
+
+    /// Is `joint` a joint a fastener of this kind sits on? A "weld" on a revolute joint is not
+    /// a weld: [`tidy`] removes it.
+    pub fn fits(self, joint: &JointKind) -> bool {
+        match self {
+            FastenerKind::Screw | FastenerKind::Weld | FastenerKind::Bolt => matches!(joint, JointKind::Fixed { .. }),
+            FastenerKind::Link => matches!(joint, JointKind::Revolute { .. }),
+            FastenerKind::Slide => matches!(joint, JointKind::Prismatic { .. }),
+            FastenerKind::Spring => matches!(joint, JointKind::Spring { .. }),
+            FastenerKind::Dock => matches!(joint, JointKind::Fixed { .. } | JointKind::Revolute { .. }),
+        }
+    }
+}
+
+/// `build.Fastener`: marks a `physics.Joint` entity as a connector of `kind`. Despawn the
+/// entity to undo it (`build.delete`). What it joins moves together as
+/// [`connected_set`] says.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Fastener {
-    /// screw | weld | link.
+    /// screw | weld | link | bolt | slide | spring | dock.
     pub kind: FastenerKind,
 }
 impl Component for Fastener {
     const NAME: &'static str = "build.Fastener";
+}
+
+/// `build.BoardPoint`: a point of the board made for a slide or a spring whose second body was
+/// left out (a fixed body without a shape, at the point). It goes with its connector.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BoardPoint {}
+impl Component for BoardPoint {
+    const NAME: &'static str = "build.BoardPoint";
 }
 
 /// `build.Kit`: scene placeholder replaced by a catalog part at the entity's `core.Transform2D`
@@ -309,36 +392,277 @@ pub fn pin_pos(world: &World, a: &Anchor) -> Option<[f32; 2]> {
     }
 }
 
-pub(crate) fn anchors(world: &World) -> Vec<(Entity, Anchor)> {
+pub fn anchors(world: &World) -> Vec<(Entity, Anchor)> {
     world.store::<Anchor>().iter().map(|(e, a)| (e, a.clone())).collect()
 }
 
 /// `(joint entity, kind, a, b)` of every fastener.
-pub(crate) fn fasteners(world: &World) -> Vec<(Entity, FastenerKind, Entity, Entity)> {
+pub fn fasteners(world: &World) -> Vec<(Entity, FastenerKind, Entity, Entity)> {
     let joints = world.store::<Joint>();
     world.store::<Fastener>().iter().filter_map(|(e, f)| joints.get(e).map(|j| (e, f.kind, j.a, j.b))).collect()
 }
 
-/// Bodies fastened to `root` (screws, welds, rope links), `root` included, sorted.
-pub fn group_of(world: &World, root: Entity) -> Vec<Entity> {
-    let links = fasteners(world);
-    let mut group = BTreeSet::from([root]);
-    let mut todo = vec![root];
-    while let Some(e) = todo.pop() {
-        for (_, _, a, b) in &links {
-            let other = if *a == e {
-                *b
-            } else if *b == e {
-                *a
-            } else {
-                continue;
-            };
-            if group.insert(other) {
-                todo.push(other);
+// ------------------------------------------------------------------------------------ connectivity
+
+/// The most bodies, and the most connectors, a [`connected_set`] holds. Nothing the `build.*`
+/// and `joint.*` methods can make comes near it ([`MAX_PARTS`], [`MAX_CONNECTORS`]); a set that
+/// would be larger is cut there and says so ([`Connected::cut`]).
+pub const MAX_SET: usize = 2048;
+
+/// What "joined to this" means: which connectors [`connected_set`] follows
+/// (docs/systems/joint.md has the picture).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Rule {
+    /// Welds, screws, bolts, rope links, slides, springs and docks.
+    Fastened,
+    /// `fastened`, plus the pins a member hosts and the parts on those pins: one way, from a
+    /// host to what turns on it, never from a part to the host of its pin. What changes layer
+    /// together.
+    Carried,
+    /// Welds, screws, bolts, rope links, slides, springs, and hinges both ways; not ropes and
+    /// not docks. A machine.
+    Bound,
+    /// `bound`, plus ropes (between the bodies they tie that can move), docks and the hands
+    /// that grip a member. What moves together in stasis.
+    Tied,
+}
+
+impl Rule {
+    pub fn name(self) -> &'static str {
+        match self {
+            Rule::Fastened => "fastened",
+            Rule::Carried => "carried",
+            Rule::Bound => "bound",
+            Rule::Tied => "tied",
+        }
+    }
+    fn follow(self) -> Follow {
+        let all = |_: FastenerKind| true;
+        match self {
+            Rule::Fastened => Follow { fastener: all, pins: Pins::No, ropes: false, hands: false },
+            Rule::Carried => Follow { fastener: all, pins: Pins::Hosted, ropes: false, hands: false },
+            Rule::Bound => Follow { fastener: |k| k != FastenerKind::Dock, pins: Pins::Both, ropes: false, hands: false },
+            Rule::Tied => Follow { fastener: all, pins: Pins::Both, ropes: true, hands: true },
+        }
+    }
+}
+
+/// How pins are followed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pins {
+    No,
+    /// From a host to its pins and the parts on them.
+    Hosted,
+    /// Host, pin and part, from any of the three.
+    Both,
+}
+
+/// What a walk follows ([`Rule::follow`]; a rope's own chain is links only, [`rope_chain`]).
+#[derive(Clone, Copy)]
+struct Follow {
+    fastener: fn(FastenerKind) -> bool,
+    pins: Pins,
+    ropes: bool,
+    hands: bool,
+}
+
+/// What [`connected_set`] found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Connected {
+    /// The bodies of the set, sorted. The root is one of them unless it is a connector.
+    pub bodies: Vec<Entity>,
+    /// The connectors inside the set, sorted: the fasteners, pins and ropes the rule followed
+    /// (and the root, when it is one).
+    pub connectors: Vec<Entity>,
+    /// The set was cut at [`MAX_SET`] bodies or connectors: there is more joined to the root
+    /// than is listed.
+    pub cut: bool,
+}
+
+impl Connected {
+    /// The bodies and the pins of the set, sorted: what a move in stasis puts somewhere else.
+    pub fn bodies_and_pins(&self, world: &World) -> Vec<Entity> {
+        let mut all: BTreeSet<Entity> = self.bodies.iter().copied().collect();
+        all.extend(self.connectors.iter().copied().filter(|c| world.has::<Anchor>(*c)));
+        all.into_iter().collect()
+    }
+}
+
+/// A connector as the walk sees it.
+enum Edge {
+    Fastener(Entity, Entity),
+    /// A pin: its host (none: the board) and the part on it.
+    Pin(Option<Entity>, Option<Entity>),
+    /// A rope: the bodies it ties that can move.
+    Rope(Vec<Entity>),
+    /// A hand (the edge's entity) and what it grips.
+    Grip(Entity),
+}
+
+/// Everything joined to `root` by the connectors `rule` follows: the one answer to "what is
+/// joined to this" (layer changes, moves in stasis, machines, `joint.connected`). `root` is a
+/// body, or a connector (a pin, a fastener, a rope): the set then starts from what the rule
+/// lets that connector join. Bodies that are gone are not followed (their connectors go at the
+/// next [`tidy`]).
+///
+/// Cost: one pass over the connectors of the world to index them by the bodies they touch (a
+/// sorted list), then each connector of each body of the set once: bodies + connectors (times
+/// the logarithm of their number), not their product. Measured in tests/perf.rs
+/// (`perf_connected_set_on_a_welded_chain`; docs/systems/joint.md, "Cost").
+pub fn connected_set(world: &World, root: Entity, rule: Rule) -> Connected {
+    walk(world, root, rule.follow())
+}
+
+/// The segments of the rope `segment` is part of: its links only (a rope screwed to a gear
+/// leaves the gear, a rope welded to a rope leaves that rope). Sorted.
+pub(crate) fn rope_chain(world: &World, segment: Entity) -> Vec<Entity> {
+    walk(world, segment, Follow { fastener: |k| k == FastenerKind::Link, pins: Pins::No, ropes: false, hands: false }).bodies
+}
+
+/// The connectors a walk may follow, and which of them touch each entity.
+struct Edges {
+    root: Entity,
+    list: Vec<(Entity, Edge)>,
+    /// (an entity, the index of a connector that touches it), sorted once all are in.
+    at: Vec<(Entity, u32)>,
+}
+
+impl Edges {
+    /// Connector `c` joins `ends`. It is found from its ends, and from itself when it is the
+    /// root (the only connector a walk starts from).
+    fn add(&mut self, c: Entity, edge: Edge, ends: impl IntoIterator<Item = Entity>) {
+        let i = self.list.len() as u32;
+        self.at.extend(ends.into_iter().map(|end| (end, i)));
+        if c == self.root {
+            self.at.push((c, i));
+        }
+        self.list.push((c, edge));
+    }
+    /// The connectors that touch `e`, in the order they were added.
+    fn of(&self, e: Entity) -> impl Iterator<Item = &(Entity, Edge)> {
+        let from = self.at.partition_point(|(x, _)| *x < e);
+        self.at[from..].iter().take_while(move |(x, _)| *x == e).map(|(_, i)| &self.list[*i as usize])
+    }
+}
+
+fn walk(world: &World, root: Entity, follow: Follow) -> Connected {
+    let mut edges = Edges { root, list: Vec::new(), at: Vec::new() };
+    {
+        let joints = world.store::<Joint>();
+        for (j, f) in world.store::<Fastener>().iter() {
+            if (follow.fastener)(f.kind)
+                && let Some(joint) = joints.get(j)
+            {
+                edges.add(j, Edge::Fastener(joint.a, joint.b), [joint.a, joint.b]);
             }
         }
     }
-    group.into_iter().collect()
+    if follow.pins != Pins::No {
+        for (pe, a) in world.store::<Anchor>().iter() {
+            let part = a.lock.as_ref().map(|l| l.part);
+            edges.add(pe, Edge::Pin(a.host, part), a.host.into_iter().chain(part));
+        }
+    }
+    if follow.ropes {
+        for (c, cable) in world.store::<crate::connect::Cable>().iter() {
+            // Not the bench or the board: a move pays rope out instead.
+            let mut tied: Vec<Entity> = cable.ties.iter().map(|t| t.body).filter(|b| is_dynamic(world, *b)).collect();
+            tied.sort();
+            tied.dedup();
+            let ends = tied.clone();
+            edges.add(c, Edge::Rope(tied), ends);
+        }
+    }
+    if follow.hands {
+        for (h, hand) in world.store::<Hand>().iter() {
+            if let Some(g) = &hand.grip {
+                edges.add(h, Edge::Grip(g.target), [g.target]);
+            }
+        }
+    }
+    // A joint from a body to itself touches it once.
+    edges.at.sort_unstable();
+    edges.at.dedup();
+    let mut out = Connected::default();
+    let (mut bodies, mut connectors) = (BTreeSet::new(), BTreeSet::new());
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![root];
+    while let Some(e) = todo.pop() {
+        if !seen.insert(e) {
+            continue;
+        }
+        // A connector as the root (or a pin on the way) is listed, never a body of the set.
+        let is_connector = world.has::<Anchor>(e) || world.has::<Fastener>(e) || world.has::<crate::connect::Cable>(e);
+        if is_connector {
+            if e == root {
+                if connectors.len() >= MAX_SET {
+                    out.cut = true;
+                    continue;
+                }
+                connectors.insert(e);
+            }
+        } else {
+            if bodies.len() >= MAX_SET {
+                out.cut = true;
+                continue;
+            }
+            bodies.insert(e);
+        }
+        for (c, edge) in edges.of(e) {
+            // Where the walk goes from `e` through this connector (nowhere: not followed).
+            let (mut next, mut tied): ([Option<Entity>; 2], &[Entity]) = ([None, None], &[]);
+            let followed = match edge {
+                // A fastener whose other body is gone joins nothing (it goes at the next tidy).
+                Edge::Fastener(a, b) => {
+                    let whole = world.is_alive(*a) && world.is_alive(*b);
+                    if whole {
+                        next = [Some(*a), Some(*b)];
+                    }
+                    whole
+                }
+                Edge::Pin(host, part) => match follow.pins {
+                    Pins::No => false,
+                    // From the host, or from the pin itself: to the part. Never from the part.
+                    Pins::Hosted => {
+                        let from_here = *host == Some(e) || *c == e;
+                        if from_here {
+                            next = [*part, None];
+                        }
+                        from_here
+                    }
+                    Pins::Both => {
+                        next = [*host, *part];
+                        true
+                    }
+                },
+                Edge::Rope(ties) => {
+                    tied = ties;
+                    true
+                }
+                // One way: a hand goes with what it grips, not the other way round.
+                Edge::Grip(target) => {
+                    if *target == e {
+                        next = [Some(*c), None];
+                    }
+                    false
+                }
+            };
+            if followed && !connectors.contains(c) {
+                if connectors.len() >= MAX_SET {
+                    out.cut = true;
+                    continue;
+                }
+                connectors.insert(*c);
+            }
+            todo.extend(
+                next.into_iter().flatten().chain(tied.iter().copied()).filter(|n| *n != e && !seen.contains(n) && world.is_alive(*n)),
+            );
+        }
+    }
+    out.bodies = bodies.into_iter().collect();
+    out.connectors = connectors.into_iter().collect();
+    out
 }
 
 // ------------------------------------------------------------------------------------ spawning
@@ -851,7 +1175,7 @@ fn lock_fits(app: &App, pin: Entity, host: Option<Entity>, pp: [f32; 2], part: E
     let clear = |e: Entity, by: [f32; 2]| {
         let (Some(t), Some(layer)) = (pose(&app.world, e), layer_of(&app.world, e)) else { return false };
         let there = Transform2D { pos: [t.pos[0] + by[0], t.pos[1] + by[1]], rot: t.rot };
-        let along = group_of(&app.world, e);
+        let along = connected_set(&app.world, e, Rule::Fastened).bodies;
         layers::blockers_at(&st, e, Some(&there), layer, tol).iter().all(|b| along.contains(b))
     };
     clear(part, pull) || host.is_some_and(|h| is_dynamic(&app.world, h) && clear(h, [-pull[0], -pull[1]]))
@@ -1012,19 +1336,61 @@ fn lock_pin(app: &mut App, pin_e: Entity) -> (bool, bool) {
     }
 }
 
+/// Why a fastener is no connector (and goes at the next [`tidy`]), if it is not one: a kind on
+/// a joint of another kind (a "weld" on a revolute joint), a joint from a body to itself, or no
+/// joint at all.
+pub(crate) fn broken_fastener(world: &World, j: Entity) -> Option<String> {
+    let kind = world.get::<Fastener>(j)?.kind;
+    let Some(joint) = world.get::<Joint>(j) else {
+        return Some(format!("a {} without a physics.Joint", kind.name()));
+    };
+    if joint.a == joint.b {
+        return Some(format!("a {} from {} to itself", kind.name(), joint.a));
+    }
+    if !kind.fits(&joint.kind) {
+        return Some(format!("a {} on a {} joint (a {} is a {} joint)", kind.name(), joint.kind_name(), kind.name(), kind.joint_names()));
+    }
+    None
+}
+
 /// Keep connectors consistent with the world: drop fasteners, pins and locks whose bodies are
-/// gone, keep hosted pins one layer in front of their host, free locks whose part left the
-/// pin's layer. Returns the pins that lost their part.
+/// gone, fasteners that are not what their kind says ([`broken_fastener`]: with one warning
+/// each, they were made by hand), and board points nothing is joined to; keep hosted pins one
+/// layer in front of their host, free locks whose part left the pin's layer. Returns the pins
+/// that lost their part.
 pub fn tidy(app: &mut App) -> Vec<Entity> {
     crate::connect::tidy_cables(app);
-    for (j, _, a, b) in fasteners(&app.world) {
-        if !app.world.is_alive(a) || !app.world.is_alive(b) {
-            app.world.despawn(j);
+    // One pass: the fasteners that are not what they say (with why), and those a body of
+    // which is gone.
+    let (mut broken, mut gone) = (Vec::new(), Vec::new());
+    {
+        let joints = app.world.store::<Joint>();
+        for (j, f) in app.world.store::<Fastener>().iter() {
+            match joints.get(j) {
+                Some(joint) if joint.a != joint.b && f.kind.fits(&joint.kind) => {
+                    if !app.world.is_alive(joint.a) || !app.world.is_alive(joint.b) {
+                        gone.push(j);
+                    }
+                }
+                _ => broken.push(j),
+            }
         }
     }
-    let dead_joints: Vec<Entity> = app.world.store::<Fastener>().iter().map(|(e, _)| e).filter(|e| !app.world.has::<Joint>(*e)).collect();
-    for j in dead_joints {
+    for j in broken {
+        if let Some(why) = broken_fastener(&app.world, j) {
+            log::warn!(target: "build", "build.Fastener {j}: {why}: removed (joint.make makes connectors)");
+        }
         app.world.despawn(j);
+    }
+    for j in gone {
+        app.world.despawn(j);
+    }
+    if !app.world.store::<BoardPoint>().is_empty() {
+        let held: BTreeSet<Entity> = fasteners(&app.world).into_iter().flat_map(|(_, _, a, b)| [a, b]).collect();
+        let loose: Vec<Entity> = app.world.store::<BoardPoint>().iter().map(|(e, _)| e).filter(|e| !held.contains(e)).collect();
+        for e in loose {
+            app.world.despawn(e);
+        }
     }
     let mut released = Vec::new();
     for (pe, a) in anchors(&app.world) {
@@ -1071,7 +1437,8 @@ impl Refused {
 /// Result of [`shift`] (`build.snap`).
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Shift {
-    /// Bodies that changed layer (the fastened group), sorted.
+    /// Bodies that changed layer (the carried set: what is fastened to the root, and the parts
+    /// on the pins its bodies host), sorted.
     pub moved: Vec<Entity>,
     /// Pins that locked a part on arrival.
     pub locked: Vec<Entity>,
@@ -1216,18 +1583,40 @@ fn seat_turn(mut depth: impl FnMut(i32) -> f32, loose: f32) -> Option<i32> {
     coarse.iter().find(|(_, x)| *x <= loose).map(|(d, _)| d * per_degree)
 }
 
-/// Move `root` and everything fastened to it `delta` layers, if every body fits where it goes.
-/// `rider` (a hand holding the group) moves along and must fit too. Parts that leave a pin's
-/// layer come off the pin; parts that arrive over a free pin lock onto it. Nothing lands on the
-/// body it was pinned to or on a hand that holds it and stays.
+/// Move `root` and everything it carries ([`Rule::Carried`]: what is fastened to it, the pins
+/// its bodies host and the parts on those pins) `delta` layers, if every body fits where it
+/// goes: all of them change layer, or none. `rider` (a hand holding the group) moves along and
+/// must fit too. A part that leaves the layer of a pin that stays comes off the pin (a wheel
+/// taken off its axle: the host of a part's pin is not carried); parts that arrive over a free
+/// pin lock onto it. Nothing lands on the body it was pinned to or on a hand that holds it and
+/// stays.
 ///
 /// A single part sent alone (no rider) onto a pin is seated: its socket is put exactly on the
 /// pin, and if it does not fit as it is, it is turned about the pin, a degree at a time up to
 /// [`SEAT_TURN`] either way, until it does (a gear's teeth find the gaps of its neighbour's).
 pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> Result<Shift, Refused> {
-    let group = group_of(&app.world, root);
+    if app.world.has::<Anchor>(root) || app.world.has::<Fastener>(root) || app.world.has::<crate::connect::Cable>(root) {
+        return Err(Refused::new(
+            format!("{root} is a connector (a pin, a fastener or a rope), not a body: it goes where its bodies go"),
+            vec![root],
+        ));
+    }
+    let set = connected_set(&app.world, root, Rule::Carried);
+    if set.cut {
+        return Err(Refused::new(
+            format!("more than {MAX_SET} bodies or connectors are joined to it: too many to move as one"),
+            Vec::new(),
+        ));
+    }
+    let group = set.bodies;
     let mut to = Vec::with_capacity(group.len());
     for e in &group {
+        if app.world.has::<BoardPoint>(*e) {
+            return Err(Refused::new(
+                format!("it is held to the board by a slide or a spring (board point {e}), which does not move"),
+                vec![*e],
+            ));
+        }
         let Some(l) = layer_of(&app.world, *e) else {
             return Err(Refused::new(format!("{e} is on every layer (no physics.DepthLayer)"), vec![*e]));
         };
@@ -1331,7 +1720,7 @@ pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> 
 pub struct Used {
     /// "screw" | "weld" | "anchor" | "motor".
     pub made: &'static str,
-    /// The connector entity (the joint of a screw or weld, the pin of an anchor or motor).
+    /// The connector entity (the joint of a screw or a weld, the pin of an anchor or a motor).
     pub entity: Entity,
     /// The bodies it connects (an anchor on the bare board has none).
     pub bodies: Vec<Entity>,
@@ -1339,29 +1728,76 @@ pub struct Used {
     pub consumed: bool,
 }
 
-/// A fixed joint between `a` and `b` as they are now, marked as a fastener of `kind` and drawn
-/// at `at` with `look` (mesh, material).
-pub(crate) fn fixed_between(app: &mut App, kind: FastenerKind, a: Entity, b: Entity, at: [f32; 2], look: (&str, &str)) -> Option<Entity> {
-    let (ta, tb) = (pose(&app.world, a)?, pose(&app.world, b)?);
-    let name = match kind {
-        FastenerKind::Screw => "screw",
-        FastenerKind::Weld => "weld",
-        FastenerKind::Link => "rope_link",
-    };
-    let j = named(app, name, at, 0.0);
-    let jk = JointKind::Fixed { anchor_a: to_local(&ta, at), anchor_b: to_local(&tb, at), angle: tb.rot - ta.rot };
-    app.world.insert(j, Joint { a, b, kind: jk, contacts_enabled: false });
-    app.world.insert(j, Fastener { kind });
-    app.world.insert(j, Visual { mesh: look.0.into(), material: look.1.into(), ..Default::default() });
-    Some(j)
+/// How a fastener kind is drawn: mesh and material of its mark. A screw is a round head, a bolt
+/// a hexagonal one, a weld a bead; a slide is a rail (1 m along X, scaled to its travel) and a
+/// spring a band of rings ([`SPRING_DRAWN`] along X, scaled to its length), both placed and
+/// scaled by [`follow`]. Links and docks have no mark of their own.
+pub(crate) fn fastener_look(kind: FastenerKind) -> Option<(&'static str, &'static str)> {
+    match kind {
+        FastenerKind::Screw => Some(("builtin:/prim/cylinder?r=0.0028&h=0.002&seg=24&bevel=0.0004", "pm/steel_brushed")),
+        FastenerKind::Bolt => Some(("builtin:/prim/cylinder?r=0.0034&h=0.0026&seg=6&bevel=0.0004", "pm/steel_cast")),
+        FastenerKind::Weld => Some(("builtin:/prim/sphere?r=0.002&seg=12", "pm/copper")),
+        FastenerKind::Slide => Some(("builtin:/prim/box?w=1&h=0.003&d=0.0012&bevel=0", "pm/steel_brushed")),
+        // A band of rings [`SPRING_DRAWN`] long, stretched to the spring's length: the rings
+        // open as it stretches and close as it is pressed, and no rope looks like it.
+        FastenerKind::Spring => Some(("builtin:/prim/plate?w=0.1&h=0.005&t=0.0012&holes=16x1&hole_r=0.0018", "pm/brass")),
+        FastenerKind::Link | FastenerKind::Dock => None,
+    }
 }
 
-/// Pins, screws and welds in the world: what [`MAX_CONNECTORS`] bounds (a rope's own links come
-/// with its segments, which are parts).
+/// The one place a weld, a screw or a bolt is made (`joint.make`, `build.fix`, the tool items,
+/// the editor): a fixed joint between `a` and `b` as they are now, marked as a fastener of
+/// `kind` and drawn at `at`. None when `kind` is not a fixed one or a body has no pose.
+pub(crate) fn fixed_between(app: &mut App, kind: FastenerKind, a: Entity, b: Entity, at: [f32; 2]) -> Option<Entity> {
+    if !kind.rigid() {
+        return None;
+    }
+    let (ta, tb) = (pose(&app.world, a)?, pose(&app.world, b)?);
+    let jk = JointKind::Fixed { anchor_a: to_local(&ta, at), anchor_b: to_local(&tb, at), angle: tb.rot - ta.rot };
+    Some(fastened_between(app, kind, Joint { a, b, kind: jk, contacts_enabled: false }, at))
+}
+
+/// A connector entity for `joint`: named after its kind, at `at`, with the kind's mark.
+pub(crate) fn fastened_between(app: &mut App, kind: FastenerKind, joint: Joint, at: [f32; 2]) -> Entity {
+    let j = named(app, kind.name(), at, 0.0);
+    app.world.insert(j, joint);
+    app.world.insert(j, Fastener { kind });
+    if let Some((mesh, material)) = fastener_look(kind) {
+        app.world.insert(j, Visual { mesh: mesh.into(), material: material.into(), ..Default::default() });
+    }
+    j
+}
+
+/// A point of the board for a connector: a fixed body without a shape at `at`
+/// (`build.BoardPoint`). It goes when nothing is joined to it any more ([`tidy`]).
+pub(crate) fn board_point(app: &mut App, at: [f32; 2]) -> Entity {
+    let e = named(app, "board_point", at, 0.0);
+    app.world.insert(e, RigidBody { kind: BodyKind::Fixed, ..RigidBody::default() });
+    app.world.insert(e, BoardPoint {});
+    e
+}
+
+/// Pins, ropes and every fastener but a rope's own links (welds, screws, bolts, slides, springs,
+/// docks) in the world: what [`MAX_CONNECTORS`] bounds (the links come with a rope's segments,
+/// which are parts).
 pub fn connectors(world: &World) -> usize {
     world.store::<Anchor>().len()
         + world.store::<Fastener>().iter().filter(|(_, f)| f.kind != FastenerKind::Link).count()
         + world.store::<crate::connect::Cable>().len()
+}
+
+/// Where the joint `j` holds its first body now, in the world (a fastener's mark follows only
+/// once a tick). Any kind of joint.
+pub(crate) fn joint_point(world: &World, j: Entity) -> Option<[f32; 2]> {
+    let joint = world.get::<Joint>(j)?;
+    let anchor_a = match &joint.kind {
+        JointKind::Revolute { anchor_a, .. }
+        | JointKind::Prismatic { anchor_a, .. }
+        | JointKind::Fixed { anchor_a, .. }
+        | JointKind::Rope { anchor_a, .. }
+        | JointKind::Spring { anchor_a, .. } => *anchor_a,
+    };
+    Some(to_world(&pose(world, joint.a)?, anchor_a))
 }
 
 /// Where fastener `j` holds body `a` now (its mark follows only once a tick).
@@ -1371,7 +1807,7 @@ pub(crate) fn fastener_pos(world: &World, j: Entity, a: Entity) -> Option<[f32; 
 }
 
 /// Apply tool item `item` where it is. Screws and anchors are used up; the welder stays.
-/// Refuses when the workshop holds [`MAX_CONNECTORS`] pins, screws and welds.
+/// Refuses when the workshop holds [`MAX_CONNECTORS`] connectors.
 pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
     let (Some(p), Some(t), Some(layer)) = (app.world.get_cloned::<Part>(item), pose(&app.world, item), layer_of(&app.world, item)) else {
         return Err(ToolRefused::new(
@@ -1390,8 +1826,8 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
     let have = connectors(&app.world);
     if have >= MAX_CONNECTORS && matches!(p.kind.as_str(), "screw" | "anchor" | "motor" | "welder") {
         return Err(ToolRefused::new(
-            format!("the workshop is full of connectors ({have} of {MAX_CONNECTORS} pins, screws and welds): delete some first"),
-            "delete pins, screws or welds you no longer need (build.delete, a hand's delete; build.state lists them): the item stays and can be used then",
+            format!("the workshop is full of connectors ({have} of {MAX_CONNECTORS}): delete some first"),
+            "delete connectors you no longer need: pins, ropes, fixings of any kind (build.delete, a hand's delete; joint.list lists them): the item stays and can be used then",
         )
         .with("connectors", json!(have))
         .with("max_connectors", json!(MAX_CONNECTORS)));
@@ -1412,8 +1848,7 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
                     doubled = Some(j);
                     continue;
                 }
-                let mesh = "builtin:/prim/cylinder?r=0.0028&h=0.002&seg=24&bevel=0.0004";
-                let Some(j) = fixed_between(app, FastenerKind::Screw, a, b, at, (mesh, "pm/steel_brushed")) else { continue };
+                let Some(j) = fixed_between(app, FastenerKind::Screw, a, b, at) else { continue };
                 app.world.despawn(item);
                 return Ok(Used { made: "screw", entity: j, bodies: vec![a, b], consumed: true });
             }
@@ -1480,8 +1915,7 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
                 )
                 .with("weld", json!(j)));
             }
-            let mesh = "builtin:/prim/sphere?r=0.002&seg=12";
-            let j = fixed_between(app, FastenerKind::Weld, a, b, at, (mesh, "pm/copper"))
+            let j = fixed_between(app, FastenerKind::Weld, a, b, at)
                 .ok_or_else(|| ToolRefused::new("a body has no pose", "the bodies to weld must have a core.Transform2D"))?;
             Ok(Used { made: "weld", entity: j, bodies: vec![a, b], consumed: false })
         }
@@ -1612,8 +2046,9 @@ pub fn set_drive(app: &mut App, pin_e: Entity, m: Option<PinMotor>) {
     }
 }
 
-/// Remove a part (a whole rope for one of its segments), a pin or a fastener, with everything
-/// that hung on it. Returns the despawned entities.
+/// Remove a part (a whole rope for one of its segments), a pin, a fastener of any kind (with the
+/// board point made for it) or a rope, with everything that hung on it. Returns the despawned
+/// entities.
 pub fn delete(app: &mut App, e: Entity) -> Vec<Entity> {
     let mut gone = Vec::new();
     if let Some(c) = crate::connect::cable_of(&app.world, e) {
@@ -1625,25 +2060,7 @@ pub fn delete(app: &mut App, e: Entity) -> Vec<Entity> {
         gone.push(e);
     } else if app.world.get::<Part>(e).is_some_and(|p| p.kind == "rope") {
         // The segments linked to this one (links only: a rope screwed to a gear leaves the gear).
-        let links: Vec<(Entity, Entity)> =
-            fasteners(&app.world).into_iter().filter(|(_, k, _, _)| *k == FastenerKind::Link).map(|(_, _, a, b)| (a, b)).collect();
-        let mut rope = BTreeSet::from([e]);
-        let mut todo = vec![e];
-        while let Some(s) = todo.pop() {
-            for (a, b) in &links {
-                let other = if *a == s {
-                    *b
-                } else if *b == s {
-                    *a
-                } else {
-                    continue;
-                };
-                if rope.insert(other) {
-                    todo.push(other);
-                }
-            }
-        }
-        gone.extend(rope);
+        gone.extend(rope_chain(&app.world, e));
     } else {
         gone.push(e);
     }
@@ -1651,6 +2068,7 @@ pub fn delete(app: &mut App, e: Entity) -> Vec<Entity> {
     let mut hung: Vec<Entity> = app.world.store::<crate::connect::Cable>().iter().map(|(c, _)| c).collect();
     hung.extend(app.world.store::<Fastener>().iter().map(|(f, _)| f));
     hung.extend(app.world.store::<Anchor>().iter().map(|(p, _)| p));
+    hung.extend(app.world.store::<BoardPoint>().iter().map(|(p, _)| p));
     for g in &gone {
         app.world.despawn(*g);
     }
@@ -1750,8 +2168,9 @@ fn set_depth(world: &World, e: Entity, z: f32) {
     }
 }
 
-/// Tick 520 (after the physics write-back): pins and fastener marks follow their bodies, and
-/// everything is drawn at its layer's depth.
+/// Tick 520 (after the physics write-back): pins and fastener marks follow their bodies (a
+/// slide's rail lies along its travel, a spring's line runs from end to end), and everything
+/// is drawn at its layer's depth.
 pub(crate) fn follow(app: &mut App) {
     for (pe, a) in anchors(&app.world) {
         let Some(pp) = pin_pos(&app.world, &a) else { continue };
@@ -1761,15 +2180,62 @@ pub(crate) fn follow(app: &mut App) {
         set_depth(&app.world, pe, layer_z(a.layer) - 0.002);
     }
     for (j, kind, a, b) in fasteners(&app.world) {
-        let Some(JointKind::Fixed { anchor_a, .. }) = app.world.get::<Joint>(j).map(|j| j.kind.clone()) else { continue };
-        let Some(ta) = pose(&app.world, a) else { continue };
-        let at = to_world(&ta, anchor_a);
-        if let Some(mut t) = app.world.get_mut::<Transform2D>(j) {
-            t.pos = at;
+        // A rope's links and a dock have no mark of their own.
+        if matches!(kind, FastenerKind::Link | FastenerKind::Dock) {
+            continue;
         }
-        // A screw's head sits on the body nearest the camera; a weld bead on its layer's face.
+        let Some(jk) = app.world.get::<Joint>(j).map(|j| j.kind.clone()) else { continue };
+        let Some(ta) = pose(&app.world, a) else { continue };
+        // A screw's or a bolt's head sits on the body nearest the camera; a weld bead, a rail
+        // and a spring on its layer's face.
         let top = [a, b].iter().filter_map(|e| layer_of(&app.world, *e)).max().unwrap_or(0);
-        set_depth(&app.world, j, layer_z(top) + if kind == FastenerKind::Screw { 0.004 } else { 0.003 });
+        let head = matches!(kind, FastenerKind::Screw | FastenerKind::Bolt);
+        let z = layer_z(top) + if head { 0.004 } else { 0.003 };
+        // The mark's pose, and its length when it is a line from one point to another.
+        let (at, line) = match (kind, jk) {
+            (FastenerKind::Screw | FastenerKind::Weld | FastenerKind::Bolt, JointKind::Fixed { anchor_a, .. }) => {
+                (Transform2D { pos: to_world(&ta, anchor_a), rot: 0.0 }, None)
+            }
+            // The rail lies on the first body, over the travel (and a little past its ends).
+            (FastenerKind::Slide, JointKind::Prismatic { axis, anchor_a, limits, .. }) => {
+                let [lo, hi] = limits.unwrap_or([0.0, 0.0]);
+                let n = (axis[0] * axis[0] + axis[1] * axis[1]).sqrt();
+                if !(n.is_finite() && n > 1e-9 && lo.is_finite() && hi.is_finite()) {
+                    continue;
+                }
+                let dir = rotate([axis[0] / n, axis[1] / n], ta.rot);
+                let (o, mid) = (to_world(&ta, anchor_a), (lo + hi) * 0.5);
+                let rot = libm::atan2f(dir[1], dir[0]);
+                (Transform2D { pos: [o[0] + dir[0] * mid, o[1] + dir[1] * mid], rot }, Some((hi - lo).abs() + RAIL_PAST))
+            }
+            // A spring is a band from one end to the other, scaled to the distance between them.
+            (FastenerKind::Spring, JointKind::Spring { anchor_a, anchor_b, .. }) => {
+                let Some(tb) = pose(&app.world, b) else { continue };
+                let (pa, pb) = (to_world(&ta, anchor_a), to_world(&tb, anchor_b));
+                let rot = if dist(pa, pb) > 1e-9 { libm::atan2f(pb[1] - pa[1], pb[0] - pa[0]) } else { 0.0 };
+                (Transform2D { pos: [(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5], rot }, Some(dist(pa, pb) / SPRING_DRAWN))
+            }
+            _ => continue,
+        };
+        if !(finite2(at.pos) && at.rot.is_finite()) {
+            continue;
+        }
+        if let Some(mut t) = app.world.get_mut::<Transform2D>(j) {
+            t.pos = at.pos;
+            // A point mark keeps its angle; a line lies along what it joins.
+            if line.is_some() {
+                t.rot = at.rot;
+            }
+        }
+        set_depth(&app.world, j, z);
+        if let Some(len) = line {
+            let len = len.clamp(1e-5, 4.0 * BOUNDS);
+            if app.world.get::<Visual>(j).is_some_and(|v| v.scale[0] != len)
+                && let Some(mut v) = app.world.get_mut::<Visual>(j)
+            {
+                v.scale[0] = len;
+            }
+        }
     }
     let parts: Vec<Entity> = app.world.store::<Part>().iter().map(|(e, _)| e).collect();
     for e in parts {
@@ -1816,7 +2282,8 @@ struct UseParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SnapParams {
-    /// A part; everything fastened to it moves along.
+    /// A part; what it carries moves along: everything fastened to it, the pins on those
+    /// bodies and the parts on those pins (`joint.connected {rule: "carried"}` lists it).
     entity: Entity,
     /// +1 = one layer toward the camera, -1 = one layer toward the board.
     delta: i32,
@@ -1842,7 +2309,8 @@ struct MotorParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DeleteParams {
-    /// A part, a pin (`build.Anchor`), a screw / weld (`build.Fastener`) or a rope (`build.Cable`).
+    /// A part, a pin (`build.Anchor`), a fastener of any kind (`build.Fastener`: a screw, weld,
+    /// bolt, slide or spring) or a rope (`build.Cable`).
     entity: Entity,
 }
 
@@ -1950,7 +2418,7 @@ fn register_api(app: &mut App) {
         "build.snap",
         spec(
             "build",
-            "Move a part and everything fastened to it one layer; parts come off pins they leave and lock onto pins they land on",
+            "Move a part and what it carries (what is fastened to it, its pins and the parts on them) one layer; a part comes off a pin that stays and locks onto pins it lands on",
         )
         .mutates()
         .returns::<Shift>()
@@ -2051,8 +2519,11 @@ impl Plugin for BuildPlugin {
             .register::<Anchor>(
                 "A pin on a host body (or the world) in depth layer `layer`: parts landing on it lock (revolute); `motor` drives them.",
             )
-            .register::<Fastener>("Marks a physics.Joint entity as screw | weld | link (rope). Fastened bodies change layer together.")
-            .register::<Kit>("Scene placeholder {kind, layer}: replaced by that catalog part on the first tick.");
+            .register::<Fastener>(
+                "Marks a physics.Joint entity as a connector: screw | weld | link (rope) | bolt | slide | spring | dock. joint.make makes them; what they join moves together (joint.connected).",
+            )
+            .register::<Kit>("Scene placeholder {kind, layer}: replaced by that catalog part on the first tick.")
+            .register::<BoardPoint>("A point of the board made for a slide or a spring with no second body: it goes with its connector.");
         crate::connect::register(app);
         app.add_system(Stage::Tick, "build.prepare", 180, prepare);
         app.add_system(Stage::Tick, "build.top_speed", 495, top_speed);

@@ -1080,7 +1080,9 @@ fn a_restore_counts_the_bursts_it_drops() {
 
 /// The three golden runs of tests/workshop.rs move bit for bit as they did at 71316bd: the
 /// motion digests were taken from a build of the commit before the stage, the state hashes
-/// are the constants the stage's commit message names.
+/// are the constants the stage's commit message names. (Stage 4 changed the state hashes of
+/// the two runs that hold a rope part, by the layout fingerprint of `build.Fastener` alone:
+/// tests/workshop.rs has what they were. The motion digests here are still those of 71316bd.)
 #[test]
 fn three_golden_runs_move_bit_for_bit_as_before_the_stage() {
     let mut e = floor();
@@ -1095,7 +1097,7 @@ fn three_golden_runs_move_bit_for_bit_as_before_the_stage() {
     spawn(&mut e.app, "gear_20", [0.1, 0.023], 0);
     step(&mut e.app, 40);
     let hash = duo_session(&mut e.app);
-    assert_eq!((e.app.world.tick, motion_digest(&e.app).as_str(), hash.as_str()), (339, "f3f2dfd674b06331", "a2506c58421e5bce"));
+    assert_eq!((e.app.world.tick, motion_digest(&e.app).as_str(), hash.as_str()), (339, "f3f2dfd674b06331", "76d1c13fd472e551"));
     let mut e = engine(None);
     assert_eq!(motion_digest(&e.app), "cb5b79f7db097895");
     let app = &mut e.app;
@@ -1105,7 +1107,7 @@ fn three_golden_runs_move_bit_for_bit_as_before_the_stage() {
     go(app, 1, [0.1, 0.16], 60);
     call(app, "hand.hop", json!({"delta": 1}));
     step(app, 20);
-    assert_eq!((app.world.tick, motion_digest(app).as_str(), app.state_hash_hex().as_str()), (414, "c95694e034b25c3b", "4132a1657bbc2f18"));
+    assert_eq!((app.world.tick, motion_digest(app).as_str(), app.state_hash_hex().as_str()), (414, "c95694e034b25c3b", "a2a2bb94df33643f"));
 }
 
 // ====================================================================================

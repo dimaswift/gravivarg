@@ -41,6 +41,9 @@ apps/gravivarg          the game binary (native + web): `body` (what things are 
                         component `effect.Stream`, its emissions and its held loop;
                         all of it presentation but that one component), `build` + `hand`
                         plugins (the workshop: depth layers, ghost hands, building tools),
+                        `joint` plugin (one vocabulary of connectors: weld, screw, bolt,
+                        hinge, slide, spring, rope, made by `joint.make`; and the one
+                        rule for what is joined to what, `build::connected_set`),
                         `editor` + `project` (stasis mode, moving parts, projects) and `sandbox`
                         (showcase extras)
 apps/gv-mcp             MCP server for agents (stdio) + engine launcher/bridge
@@ -138,9 +141,9 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 `JsonSchema` with `deny_unknown_fields`; `rpc.discover` is generated from the code.
 - Names: `<group>.<verb>` (engine, app, sim, world, entity, snapshot, log, perf, physics,
   script, assets, scene, bundle, save, settings, render, audio, input, control) plus the built-ins
-  `rpc.discover` and `rpc.batch`: 193 methods in the game build, which adds the groups body,
-  effect, build, hand, editor and project (the engine logs the number at start; `rpc.discover` is
-  authoritative).
+  `rpc.discover` and `rpc.batch`: 197 methods in the game build, which adds the groups body,
+  effect, build, joint, hand, editor and project (the engine logs the number at start;
+  `rpc.discover` is authoritative).
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `host` (reads or writes
   host state: wall clock and timings, files, saves, settings, platform, runtime diagnostics;
   refused from script hooks so the simulation depends only on simulation state, allowed from

@@ -404,7 +404,7 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
     boot), and asynchronous IO; plus the `[scripts] main` mod's `on_load` at tick 0 and a
     corrupt collider that opens the gate with collider status `error`. Natively and under node.
 - **Game:** `gravivarg --mode=nogpu --ticks=600 --print-hash` (the workshop scene) gives
-  `{"tick":600,"hash":"c332d937055045d3"}` natively, under node, and in Chrome (packages
+  `{"tick":600,"hash":"e088bc4fc1fcad92"}` natively, under node, and in Chrome (packages
   fetched over HTTP); with `--scene=core:/scenes/sandbox.scene.json` (the showcase) it gives
   `35190131dc6c1745`. 1200 ticks and the showcase's physical checks: physics.md "Showcase".
 
@@ -465,7 +465,7 @@ that cooked meshes load over HTTP and render with WebGL2. `cargo xtask web` does
 cargo xtask web                                                          # build + dist/web
 node web/smoke.mjs                                                       # windowed: start scene loaded
 node web/smoke.mjs --scene=web/smoke/parts.scene.json                    # cooked parts (screenshot)
-node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"c332d937055045d3"'
+node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"e088bc4fc1fcad92"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
 node web/smoke.mjs --regress                                             # DPR change, save after reload

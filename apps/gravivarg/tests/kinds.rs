@@ -264,7 +264,7 @@ fn record_kinds_v1_hashes() {
     let made = capture();
     let kinds: serde_json::Map<String, Value> = made["kinds"].as_object().unwrap().iter().map(|(k, c)| (k.clone(), hashes_of(c))).collect();
     let hashes = json!({
-        "about": "State hashes of what tests/kinds.rs makes, with bodies and the materials table in the state (stage 1 of ADR 0009); written again in stage 2 (effects), when the materials came to name their effects and every part's collider got its impact threshold: do not edit by hand. kinds_v0.json holds everything else.",
+        "about": "State hashes of what tests/kinds.rs makes, with bodies and the materials table in the state (stage 1 of ADR 0009); written again in stage 2 (effects), when the materials came to name their effects and every part's collider got its impact threshold; and in stage 4 (joint), when build.Fastener got four more kinds: the layout fingerprint of that column changed the hashes of the rope kind (its links) and of the room (it holds a rope), and no other: do not edit by hand. kinds_v0.json holds everything else.",
         "kinds": kinds,
         "room": made["room"]["hash"],
     });

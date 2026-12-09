@@ -9,6 +9,8 @@ use gv_core::{App, Entity, Stage, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
 use std::path::{Path, PathBuf};
 
+mod oracle;
+
 const DT: f64 = 1.0 / 60.0;
 
 // ------------------------------------------------------------------------------------ harness
@@ -169,7 +171,7 @@ fn an_agent_session_counts_what_the_real_engines_counted() {
     // discover: what the engine says about itself
     let methods = app.api.infos().count();
     println!("{methods} methods without the control plane's own");
-    assert_eq!(methods, 193, "docs/ARCHITECTURE.md: 193 methods in the game build");
+    assert_eq!(methods, 197, "docs/ARCHITECTURE.md: 197 methods in the game build");
     for (m, host, mutates, scriptable) in [
         ("effect.emit", false, false, true),
         ("effect.list", true, false, false),
@@ -307,7 +309,11 @@ fn an_agent_session_counts_what_the_real_engines_counted() {
         (Some("rev_fountain"), Some(77), Some(22)),
         "{hit}"
     );
-    assert_eq!(h, "e318e8e934afa325", "the state hash of the same session on the native headless engine (gv-mcp)");
+    assert_eq!(h, "7549450a9b09202c", "the state hash of the same session on the native headless engine (gv-mcp)");
+    // It was e318e8e934afa325 when gv-mcp ran the session, before stage 4 of ADR 0009 gave
+    // `build.Fastener` four more kinds: the layout fingerprint stored next to the column
+    // changed and no other byte did.
+    assert_eq!(oracle::hash_before_stage_4(app), "e318e8e934afa325", "only the fingerprint of build.Fastener changed");
 }
 
 /// A stream is switched from a script's hook with `gv.patch` and with `gv.call("entity.patch")`

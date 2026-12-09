@@ -15,6 +15,8 @@ use gv_engine::{Engine, EngineConfig, Step};
 use gv_render::{Sprite, SpriteBlend, SpriteShape};
 use std::path::{Path, PathBuf};
 
+mod oracle;
+
 const DT: f64 = 1.0 / 60.0;
 /// The length of a tick as the world has it (an f32): a frame of exactly this runs one tick.
 const TICK: f64 = (1.0f32 / 60.0) as f64;
@@ -529,6 +531,9 @@ enum Watch {
 struct Told {
     /// The state hash after every leg.
     hashes: Vec<String>,
+    /// The same with the layout fingerprint `build.Fastener` had before stage 4 of ADR 0009 put
+    /// back into the saved bytes (`oracle::hash_before_stage_4`): the hashes of before the stage.
+    before_stage_4: Vec<String>,
     /// The state of the script.
     kept: Value,
     stats: Value,
@@ -567,8 +572,9 @@ fn session(roots: &[PathBuf], watch: Watch) -> Told {
         _ => {}
     }
     let mut hashes = Vec::new();
+    let mut before = Vec::new();
     let mut finite = true;
-    let mut go = |e: &mut Engine, ticks: u64, hashes: &mut Vec<String>| {
+    let mut go = |e: &mut Engine, ticks: u64, hashes: &mut Vec<String>, before: &mut Vec<String>| {
         let end = e.app.world.tick + ticks;
         match watch {
             Watch::Running => {
@@ -604,8 +610,9 @@ fn session(roots: &[PathBuf], watch: Watch) -> Told {
         }
         assert_eq!(e.app.world.tick, end);
         hashes.push(e.app.state_hash_hex());
+        before.push(oracle::hash_before_stage_4(&e.app));
     };
-    go(&mut e, 60, &mut hashes);
+    go(&mut e, 60, &mut hashes, &mut before);
     let app = &mut e.app;
     let welder = streamer(app, "welder", [0.1, 0.05], json!({"effect": "arc", "rate": 60.0, "dir": [0.3, 1.0]}));
     let gear = spawn(app, "gear_12", [-0.05, 0.1], 1);
@@ -642,7 +649,7 @@ fn session(roots: &[PathBuf], watch: Watch) -> Told {
         {"at": 100, "m": "entity.despawn", "p": {"entity": doomed}},
     ]}}});
     let a = ent(&call(app, "entity.spawn", json!({"name": "actor", "components": c}))["entity"]);
-    go(&mut e, 45, &mut hashes);
+    go(&mut e, 45, &mut hashes, &mut before);
     let app = &mut e.app;
     // Between ticks, through the API.
     call(app, "entity.patch", patch("/strength", json!(0.3)));
@@ -661,24 +668,25 @@ fn session(roots: &[PathBuf], watch: Watch) -> Told {
     call(app, "render.draw", json!({"sprites": sprites, "seconds": 0.0}));
     call(app, "render.draw", json!({"sprites": [{"pos": [0.0, 0.3, 0.0], "half_length": 0.01, "blend": "add"}], "seconds": 3600.0}));
     call(app, "snapshot.save", json!({"slot": "mid"}));
-    go(&mut e, 25, &mut hashes);
+    go(&mut e, 25, &mut hashes, &mut before);
     // A part whose stream is on is destroyed; so is the gear that hums; a thing with a stream
     // is deleted; the component a drive reads is removed.
     call(&mut e.app, "body.destroy", json!({"entity": marble}));
     call(&mut e.app, "body.destroy", json!({"entity": gear}));
     call(&mut e.app, "entity.despawn", json!({"entity": nobody}));
     call(&mut e.app, "entity.remove", json!({"entity": driven, "components": ["physics.DepthLayer"]}));
-    go(&mut e, 30, &mut hashes);
+    go(&mut e, 30, &mut hashes, &mut before);
     call(&mut e.app, "entity.patch", patch("/on", json!(false)));
     call(&mut e.app, "effect.define", weld(7));
-    go(&mut e, 20, &mut hashes);
+    go(&mut e, 20, &mut hashes, &mut before);
     let kept = script_state(&mut e.app, a);
     let mut listed = recent(&mut e.app);
     let mid = adds_up(&mut e.app);
     // Back to the middle, and on.
     call(&mut e.app, "snapshot.load", json!({"slot": "mid"}));
     hashes.push(e.app.state_hash_hex());
-    go(&mut e, 60, &mut hashes);
+    before.push(oracle::hash_before_stage_4(&e.app));
+    go(&mut e, 60, &mut hashes, &mut before);
     let st = stats(&mut e.app);
     listed.extend(recent(&mut e.app));
     assert_eq!(mid.0, mid.1, "every burst went one way: {}", st["total"]);
@@ -719,6 +727,7 @@ fn session(roots: &[PathBuf], watch: Watch) -> Told {
     );
     Told {
         hashes,
+        before_stage_4: before,
         kept,
         stats: st,
         recent: fnv(json!(listed).to_string().as_bytes()),
@@ -747,6 +756,19 @@ fn counted(st: &Value) -> [u64; 7] {
 
 /// Pinned, the same natively and in wasm: the state after each leg of the session.
 const GOLDEN_STATE: [&str; 7] = [
+    "af401f8391ad8556",
+    "8d253107cc033bc9",
+    "f2a84f8b2b29f988",
+    "e7efafadee899a2d",
+    "8360c2805e8463d3",
+    "cfb9a9ca42a2a615",
+    "f723f96104e66dd6",
+];
+/// [`GOLDEN_STATE`] as it was before stage 4 of ADR 0009, which changed it by one thing: the
+/// layout fingerprint of `build.Fastener` (its kinds went from three to seven; the workshop's
+/// rope part has links). With the old fingerprint put back into the saved bytes the session
+/// still gives these (`Told::before_stage_4`): every other byte of the state is what it was.
+const STATE_BEFORE_STAGE_4: [&str; 7] = [
     "c00502af4241509d",
     "b9dfc8bf152f75ba",
     "89ec18afa8ac2ec3",
@@ -838,6 +860,7 @@ fn golden_the_session_is_the_same_however_it_is_watched() {
     }
     assert!(wrong.is_empty(), "the session depends on who watches: {wrong:#?}\nbase {:?}", base.hashes);
     assert_eq!(base.hashes, GOLDEN_STATE, "the state after each leg");
+    assert_eq!(base.before_stage_4, STATE_BEFORE_STAGE_4, "the state after each leg, but for the fingerprint of build.Fastener");
     assert_eq!((counted(&base.stats), base.emitted, base.recent, base.sprites.0, base.sprites.1), GOLDEN_COUNTED);
     eprintln!("SESSION told {} frame {drawn_frame:?}", base.told);
     assert_eq!((base.told, drawn_frame.0, drawn_frame.1), GOLDEN_TOLD);

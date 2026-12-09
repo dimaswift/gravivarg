@@ -12,6 +12,8 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+mod oracle;
+
 const DT: f64 = 1.0 / 60.0;
 /// State hash of the workshop's start scene with its `build.Kit` placeholders made into parts,
 /// in stasis at tick 0: `room` of tests/data/kinds_v1_hashes.json (tests/kinds.rs checks that
@@ -22,7 +24,11 @@ const DT: f64 = 1.0 / 60.0;
 /// It was a2b8ad95e1fd03a0 until the materials named their effects and every part's collider
 /// got its impact threshold (stage 2 of ADR 0009, docs/systems/effect.md): poses, velocities
 /// and everything else in the state stayed bit for bit what they were.
-const WORKSHOP_HASH: &str = "362ff1c236ffb623";
+/// It was 362ff1c236ffb623 until `build.Fastener` got four more kinds (stage 4 of ADR 0009,
+/// docs/systems/joint.md): the layout fingerprint stored next to the column changed and no
+/// other byte did (`oracle::hash_before_stage_4` puts the old one back and gets that hash).
+const WORKSHOP_HASH: &str = "bb1cf0ccdd63a3ce";
+const WORKSHOP_BEFORE_STAGE_4: &str = "362ff1c236ffb623";
 
 fn packages() -> PathBuf {
     PathBuf::from(format!("{}/../../packages", env!("CARGO_MANIFEST_DIR")))
@@ -482,6 +488,7 @@ fn files_that_are_not_kinds_are_skipped_and_logged() {
     // Nothing was held up: the workshop is loaded, its kit expanded to the world it always was.
     assert_eq!(app.loading(), Vec::<(&'static str, usize)>::new());
     assert_eq!(app.state_hash_hex(), WORKSHOP_HASH);
+    assert_eq!(oracle::hash_before_stage_4(app), WORKSHOP_BEFORE_STAGE_4, "only the fingerprint of build.Fastener changed");
     let cat = catalog(app);
     let mut want: Vec<&str> = CORE_KINDS.to_vec();
     want.push("good");

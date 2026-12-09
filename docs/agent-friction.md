@@ -549,3 +549,46 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     game's camera looks 5 degrees down. Fixed in the shader (render.md, "A sprite belongs
     to the plane of its centre"); the effects have a second golden at the workshop's camera
     now. Proposal: the look tools default to the camera of the start scene.
+112. **A golden hash says that the state changed, never what changed** (gv_core, the
+    goldens): four new kinds in the enum of `build.Fastener` changed its layout fingerprint,
+    and with it 22 pinned hashes in eight files of tests, each of a world that holds a rope part.
+    To show that nothing else changed took a helper that finds the fingerprint in the saved
+    bytes and puts the old one back (`tests/oracle/mod.rs`, `hash_before_stage_4`), and an
+    experiment with the old fingerprint forced in the registry. Proposal: next to the state
+    hash a **content hash** that leaves the layout fingerprints out (`--print-hash` and
+    `state_hash` both), so a change of layout alone shows as "content same, layout
+    different" without a helper, and a golden can pin both.
+113. **A list from a store changes its order when something else is deleted** (build,
+    editor): stores swap the last row into the place of a removed one, so the inspector's
+    rows of fixings jumped when another fixing was deleted, and `build.state` lists pins and
+    fasteners in that order still. Fixed where this stage touched it: `joint.list` and the
+    inspector's rows are by entity (a test deletes three connectors and reads both).
+    Proposal: `build.state` by entity too, or a store iterator in entity order for what is
+    shown to a player or an agent.
+114. **JSON takes 1e39 for an f32 and makes it infinity** (gv_core, every API param): serde
+    reads a number too large for `f32` as `inf` without an error (1e30 still fits), and NaN
+    cannot be written in JSON at all, so "refuse what is not finite" has to be written by
+    hand for every number of every method (`joint.make` takes a dozen). Proposal: a `Finite`
+    number type for params in gv_core that refuses at deserialization with the field's name
+    and the range, with its schema.
+115. **A test that undoes has to run frames** (editor): the undo history is taken between
+    frames (every 6 in stasis), so `editor.undo` right after API edits in a test that never
+    ran a frame goes back past all of them, and three deletes between two frames are one
+    step. The reply does not say what came back. Proposal: `editor.undo` answers what it took back
+    (how many entities came and went), and `editor.state` says when the history last looked.
+116. **Data spawned raw is not in the physics state until a tick, and a refused build call
+    puts it there** (item 37 again): a dock put in as data (`entity.spawn` with a
+    `physics.Joint` and a `build.Fastener`) changed the state hash across a *refused*
+    `build.snap`, because the room check syncs first. The test steps one tick after building
+    with raw data. The proposal of item 37 stands (sync at the end of the generic spawn).
+117. **A look that is wrong is found only in a picture, and the picture takes a program**
+    (items 60, 92 and 105 again): a spring drawn as a thin brass line passed every test
+    (length, place, angle) and, hanging beside a rope, could not be told from it. To see it
+    took hiding eight panels by name (`ui.show {name, shown: false}` each), a camera moved
+    by hand to the layer and a screenshot at 1280 wide; a bolt's six sides need the camera
+    closer still. Proposal: `render.screenshot {panels: false, frame: [entities]}`: no UI,
+    the camera fitted to what is named.
+118. **`build.follow` writes every part's depth and every mark every tick** (build; found
+    while measuring, not made by this stage): 1.1 ms, 18 % of the tick, in a scene of 1 024
+    welded blocks awake, the same before and after the stage. Proposal: follow only what
+    moved (the awake bodies of the physics state) and what was made in this tick.

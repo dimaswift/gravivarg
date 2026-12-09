@@ -9,7 +9,7 @@ use gv_core::{App, Entity, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
 
 const DT: f64 = 1.0 / 60.0;
-const GROUPS: [&str; 9] = ["audio", "body", "build", "effect", "entity", "physics", "scene", "sim", "snapshot"];
+const GROUPS: [&str; 10] = ["audio", "body", "build", "effect", "entity", "joint", "physics", "scene", "sim", "snapshot"];
 /// Methods of other groups that declare their result (the rest of `render` does not yet).
 const METHODS: [&str; 2] = ["render.draw", "render.stats"];
 

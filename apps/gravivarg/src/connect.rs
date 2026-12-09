@@ -398,11 +398,11 @@ pub fn part_at(app: &mut App, p: [f32; 2], movable: bool) -> Option<(Entity, i32
     None
 }
 
-fn refused(method: &str, msg: impl std::fmt::Display, hint: impl Into<String>) -> ApiError {
+pub(crate) fn refused(method: &str, msg: impl std::fmt::Display, hint: impl Into<String>) -> ApiError {
     ApiError::bad_state(format!("{method}: {msg}")).hint(hint.into())
 }
 
-fn finite(method: &str, p: [f32; 2]) -> Result<(), ApiError> {
+pub(crate) fn finite(method: &str, p: [f32; 2]) -> Result<(), ApiError> {
     if p[0].is_finite() && p[1].is_finite() && build::inside(p) {
         Ok(())
     } else {
@@ -434,13 +434,13 @@ fn the_part(app: &mut App, method: &str, at: [f32; 2], part: Option<Entity>, mov
     })
 }
 
-fn room_for_connector(method: &str, world: &World) -> Result<(), ApiError> {
+pub(crate) fn room_for_connector(method: &str, world: &World) -> Result<(), ApiError> {
     let have = build::connectors(world);
     if have >= MAX_CONNECTORS {
         return Err(refused(
             method,
             format!("the workshop is full of connectors ({have} of {MAX_CONNECTORS})"),
-            "delete some first (build.delete)",
+            "delete connectors you no longer need: pins, ropes, fixings of any kind (build.delete; joint.list lists them)",
         ));
     }
     Ok(())
@@ -458,21 +458,38 @@ pub(crate) fn pivot(world: &World, part: Entity, at: [f32; 2]) -> Option<[f32; 2
     Some(near.map_or(at, |(_, s)| s))
 }
 
-/// The screw or weld that fixes `part` to `host` (a part fixed to what it would turn on cannot
-/// turn).
-fn fixed_to(world: &World, part: Entity, host: Option<Entity>) -> Option<Entity> {
+/// The weld, screw, bolt or slide that holds `part` to `host` (a part fixed to what it would
+/// turn on, or on a slide on it, cannot turn), with its kind.
+fn fixed_to(world: &World, part: Entity, host: Option<Entity>) -> Option<(Entity, FastenerKind)> {
     let h = host?;
     build::fasteners(world)
         .into_iter()
-        .find(|(_, k, x, y)| *k != FastenerKind::Link && ((*x == part && *y == h) || (*x == h && *y == part)))
-        .map(|(j, ..)| j)
+        .find(|(_, k, x, y)| (k.rigid() || *k == FastenerKind::Slide) && ((*x == part && *y == h) || (*x == h && *y == part)))
+        .map(|(j, k, ..)| (j, k))
 }
 
-fn cannot_turn(method: &str, part: Entity, host: Entity, j: Entity) -> ApiError {
+/// The axle of `part` would go on `host` (none: the board), and the caller named another body.
+fn not_on(method: &str, part: Entity, asked: Option<Entity>, host: Option<Entity>) -> Result<(), ApiError> {
+    match asked {
+        Some(b) if host != Some(b) => {
+            let what = host.map_or("the board (nothing is right behind it there)".to_string(), |h| h.to_string());
+            Err(refused(
+                method,
+                format!("a hinge at that point puts {part} on {what}, not on {b}"),
+                "a part turns on what is on the layer right behind it at the point, or on the board: leave b out, or move the bodies so that b is right behind",
+            )
+            .with("host", json!(host)))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn cannot_turn(method: &str, part: Entity, host: Entity, (j, kind): (Entity, FastenerKind)) -> ApiError {
+    let held = if kind == FastenerKind::Slide { "slides on" } else { "is fixed to" };
     refused(
         method,
-        format!("{part} is fixed to {host} (screw or weld {j}): it could not turn"),
-        "delete that fixing first (build.delete), then put the axle",
+        format!("{part} {held} {host} ({} {j}): it could not turn", kind.name()),
+        "delete that connector first (build.delete), then put the axle",
     )
     .with("fastener", json!(j))
 }
@@ -481,13 +498,25 @@ fn cannot_turn(method: &str, part: Entity, host: Entity, j: Entity) -> ApiError 
 /// the part turns on it, driven when `motor` is given. On a pin the part already turns on, it
 /// only gives or takes the drive.
 pub fn axle(app: &mut App, at: [f32; 2], part: Option<Entity>, motor: Option<PinMotor>) -> Result<Value, ApiError> {
-    const M: &str = "build.axle";
-    finite(M, at)?;
-    let (part, layer) = the_part(app, M, at, part, true)?;
+    axle_as(app, "build.axle", at, part, motor, None)
+}
+
+/// [`axle`] for the method `m` (`build.axle`, or `joint.make` with kind hinge). `on`: the body
+/// the caller says it turns on; the axle is refused when it would go on another one.
+pub fn axle_as(
+    app: &mut App,
+    m: &str,
+    at: [f32; 2],
+    part: Option<Entity>,
+    motor: Option<PinMotor>,
+    on: Option<Entity>,
+) -> Result<Value, ApiError> {
+    finite(m, at)?;
+    let (part, layer) = the_part(app, m, at, part, true)?;
     let made = if motor.is_some() { "motor" } else { "axle" };
-    let p = pivot(&app.world, part, at).ok_or_else(|| ApiError::internal(format!("{M}: {part} has no pose")))?;
+    let p = pivot(&app.world, part, at).ok_or_else(|| ApiError::internal(format!("{m}: {part} has no pose")))?;
     if !build::near(app, p, PIN_RADIUS, layer, true, &[]).iter().any(|(e, _)| *e == part) {
-        return Err(refused(M, format!("{p:?} is not on {part}"), "point at the part where the axle goes"));
+        return Err(refused(m, format!("{p:?} is not on {part}"), "point at the part where the axle goes"));
     }
     // A pin already there.
     let here = build::anchors(&app.world)
@@ -495,14 +524,15 @@ pub fn axle(app: &mut App, at: [f32; 2], part: Option<Entity>, motor: Option<Pin
         .filter(|(_, a)| a.layer == layer)
         .find(|(_, a)| build::pin_pos(&app.world, a).is_some_and(|pp| dist(pp, p) < 2.0 * PIN_RADIUS));
     if let Some((pin, a)) = here {
+        not_on(m, part, on, a.host)?;
         match a.lock.map(|l| l.part) {
             Some(q) if q == part => {}
             Some(q) => {
-                return Err(refused(M, format!("pin {pin} holds {q} there"), "delete that pin first (build.delete), or point elsewhere"));
+                return Err(refused(m, format!("pin {pin} holds {q} there"), "delete that pin first (build.delete), or point elsewhere"));
             }
             None => {
                 if let (Some(h), Some(j)) = (a.host, fixed_to(&app.world, part, a.host)) {
-                    return Err(cannot_turn(M, part, h, j));
+                    return Err(cannot_turn(m, part, h, j));
                 }
                 let socket = pose(&app.world, part).map(|t| to_local(&t, p)).unwrap_or(p);
                 build::lock(app, pin, part, socket);
@@ -520,7 +550,7 @@ pub fn axle(app: &mut App, at: [f32; 2], part: Option<Entity>, motor: Option<Pin
         for l in (MIN_LAYER..layer.saturating_sub(1)).rev() {
             if let Some(b) = build::body_at(app, p, l, &[part]) {
                 return Err(refused(
-                    M,
+                    m,
                     format!("{b} behind {part} is on layer {l}, not on the layer right behind it ({})", layer - 1),
                     format!(
                         "an axle joins a part to what is on the layer right behind it: move {part} to layer {} or {b} to layer {}",
@@ -534,9 +564,10 @@ pub fn axle(app: &mut App, at: [f32; 2], part: Option<Entity>, motor: Option<Pin
         }
     }
     if let (Some(h), Some(j)) = (behind, fixed_to(&app.world, part, behind)) {
-        return Err(cannot_turn(M, part, h, j));
+        return Err(cannot_turn(m, part, h, j));
     }
-    room_for_connector(M, &app.world)?;
+    not_on(m, part, on, behind)?;
+    room_for_connector(m, &app.world)?;
     let pin = build::make_pin(app, p, layer, behind, motor);
     let socket = pose(&app.world, part).map(|t| to_local(&t, p)).unwrap_or(p);
     build::lock(app, pin, part, socket);
@@ -579,41 +610,54 @@ pub fn fix(app: &mut App, at: [f32; 2], part: Option<Entity>) -> Result<Value, A
             "point where the part lies over another (any layer behind) or touches one on its own layer",
         ));
     };
+    // The body behind is `a` (a screw's head sits on the one nearest the camera, `b`).
+    let (ja, jb) = if kind == FastenerKind::Screw { (b, part) } else { (part, b) };
+    let j = fasten(app, M, kind, ja, jb, at)?;
+    let made = kind.name();
+    Ok(json!({"made": made, "joint": j, "bodies": [part, b], "pos": at, "note": format!("{made}: {part} fixed to {b}")}))
+}
+
+/// The one way a weld, a screw or a bolt gets between two bodies, for the method `m`
+/// (`build.fix`, `joint.make`): refused when one turns on the other (a fixing would stop the
+/// axle), when the two are already fixed together at the point, and when the workshop is full
+/// of connectors; else made by [`build::fixed_between`]. `a` is the joint's first body (for a
+/// screw or a bolt: the one behind), `b` its second.
+pub(crate) fn fasten(app: &mut App, m: &str, kind: FastenerKind, a: Entity, b: Entity, at: [f32; 2]) -> Result<Entity, ApiError> {
     // One turning on the other: a fixing would stop the axle.
-    let axle = build::anchors(&app.world).into_iter().find(|(pe, a)| {
-        let (host, on) = (a.host.unwrap_or(*pe), a.lock.map(|l| l.part));
-        (host == b && on == Some(part)) || (host == part && on == Some(b))
+    let axle = build::anchors(&app.world).into_iter().find(|(pe, p)| {
+        let (host, on) = (p.host.unwrap_or(*pe), p.lock.map(|l| l.part));
+        (host == b && on == Some(a)) || (host == a && on == Some(b))
     });
-    if let Some((pin, a)) = axle {
-        let what = if a.motor.is_some() { "motor" } else { "axle" };
+    if let Some((pin, p)) = axle {
+        let what = if p.motor.is_some() { "motor" } else { "axle" };
+        // Named as the caller named them: the part first.
+        let (first, second) = if kind == FastenerKind::Weld { (a, b) } else { (b, a) };
         return Err(refused(
-            M,
-            format!("{part} and {b} turn on each other ({what} {pin}): a fixing would stop it"),
+            m,
+            format!("{first} and {second} turn on each other ({what} {pin}): a fixing would stop it"),
             format!(
                 "delete the {what} first (build.delete {pin}){}",
-                if a.motor.is_some() { ", or stop the motor: it then holds still" } else { "" }
+                if p.motor.is_some() { ", or stop the motor: it then holds still" } else { "" }
             ),
         )
         .with("pin", json!(pin)));
     }
-    let already = build::fasteners(&app.world).into_iter().any(|(j, k, x, y)| {
-        k != FastenerKind::Link
-            && ((x == part && y == b) || (x == b && y == part))
-            && build::fastener_pos(&app.world, j, x).is_some_and(|sp| dist(sp, at) < 2.0 * PIN_RADIUS)
+    let already = build::fasteners(&app.world).into_iter().find(|(j, k, x, y)| {
+        *k != FastenerKind::Link
+            && ((*x == a && *y == b) || (*x == b && *y == a))
+            && build::fastener_pos(&app.world, *j, *x).is_some_and(|sp| dist(sp, at) < 2.0 * PIN_RADIUS)
     });
-    if already {
-        return Err(refused(M, format!("{part} and {b} are already fixed together here"), "one fixing holds them; add another elsewhere"));
+    if let Some((j, ..)) = already {
+        let (first, second) = if kind == FastenerKind::Weld { (a, b) } else { (b, a) };
+        return Err(refused(
+            m,
+            format!("{first} and {second} are already fixed together here"),
+            "one fixing holds them; add another elsewhere",
+        )
+        .with("fastener", json!(j)));
     }
-    room_for_connector(M, &app.world)?;
-    let look = match kind {
-        FastenerKind::Screw => ("builtin:/prim/cylinder?r=0.0028&h=0.002&seg=24&bevel=0.0004", "pm/steel_brushed"),
-        _ => ("builtin:/prim/sphere?r=0.002&seg=12", "pm/copper"),
-    };
-    // The body behind is `a` (a screw's head sits on the one nearest the camera, `b`).
-    let (a, bb) = if kind == FastenerKind::Screw { (b, part) } else { (part, b) };
-    let j = build::fixed_between(app, kind, a, bb, at, look).ok_or_else(|| ApiError::internal(format!("{M}: a body has no pose")))?;
-    let made = if kind == FastenerKind::Screw { "screw" } else { "weld" };
-    Ok(json!({"made": made, "joint": j, "bodies": [part, b], "pos": at, "note": format!("{made}: {part} fixed to {b}")}))
+    room_for_connector(m, &app.world)?;
+    build::fixed_between(app, kind, a, b, at).ok_or_else(|| ApiError::internal(format!("{m}: a body has no pose")))
 }
 
 /// Where a screw pointed at `at` goes: `at` when it is inside both parts, else the nearest point
@@ -690,10 +734,14 @@ fn body_under(app: &mut App, p: [f32; 2]) -> Option<Entity> {
 /// A rope from `from` to `to` over `via`, taut plus `slack` m. Tied first to a drum (or last:
 /// it is then turned around), it winds on the drum.
 pub fn rope(app: &mut App, from: RopePoint, to: RopePoint, via: &[RopePoint], slack: f32) -> Result<Value, ApiError> {
-    const M: &str = "build.rope";
+    rope_as(app, "build.rope", from, to, via, slack)
+}
+
+/// [`rope`] for the method `m` (`build.rope`, or `joint.make` with kind rope).
+pub fn rope_as(app: &mut App, m: &str, from: RopePoint, to: RopePoint, via: &[RopePoint], slack: f32) -> Result<Value, ApiError> {
     if !(slack.is_finite() && (0.0..=MAX_ROPE).contains(&slack)) {
         return Err(
-            ApiError::invalid(format!("{M}: slack {slack} must be within 0..={MAX_ROPE} m")).hint("slack is extra rope beyond taut, m")
+            ApiError::invalid(format!("{m}: slack {slack} must be within 0..={MAX_ROPE} m")).hint("slack is extra rope beyond taut, m")
         );
     }
     let mut asked: Vec<RopePoint> = Vec::with_capacity(via.len() + 2);
@@ -701,20 +749,20 @@ pub fn rope(app: &mut App, from: RopePoint, to: RopePoint, via: &[RopePoint], sl
     asked.extend_from_slice(via);
     asked.push(to);
     if asked.len() > MAX_ROPE_POINTS {
-        return Err(ApiError::invalid(format!("{M}: {} points, at most {MAX_ROPE_POINTS}", asked.len())).hint("run it over fewer points"));
+        return Err(ApiError::invalid(format!("{m}: {} points, at most {MAX_ROPE_POINTS}", asked.len())).hint("run it over fewer points"));
     }
     let mut pts = Vec::with_capacity(asked.len());
     for rp in &asked {
         let at = rp.at();
-        finite(M, at)?;
+        finite(m, at)?;
         let body = match rp {
             RopePoint::On { body: Some(b), .. } => {
                 if !app.world.is_alive(*b) {
-                    return Err(ApiError::not_found("entity", *b).hint(format!("{M}: build.state lists the parts")));
+                    return Err(ApiError::not_found("entity", *b).hint(format!("{m}: build.state lists the parts")));
                 }
                 if pose(&app.world, *b).is_none() || !build::buildable(&app.world, *b) {
                     return Err(refused(
-                        M,
+                        m,
                         format!("{b} is not something a rope can be tied to"),
                         "tie it to a part, the bench or the board",
                     ));
@@ -752,13 +800,13 @@ pub fn rope(app: &mut App, from: RopePoint, to: RopePoint, via: &[RopePoint], sl
     if let (Some(a), Some(b)) = (key(&pts[n - 2]), key(&pts[n - 1]))
         && a == b
     {
-        return Err(refused(M, format!("the rope's last stretch ties {a} to itself"), "end it on another body"));
+        return Err(refused(m, format!("the rope's last stretch ties {a} to itself"), "end it on another body"));
     }
     let moving = pts.iter().filter_map(key).any(|b| build::is_dynamic(&app.world, b));
     if !moving {
-        return Err(refused(M, "a rope between things that cannot move holds nothing", "tie one end to a part"));
+        return Err(refused(m, "a rope between things that cannot move holds nothing", "tie one end to a part"));
     }
-    room_for_connector(M, &app.world)?;
+    room_for_connector(m, &app.world)?;
     let world_pts: Vec<[f32; 2]> = pts
         .iter()
         .map(|p| match p {
@@ -768,7 +816,7 @@ pub fn rope(app: &mut App, from: RopePoint, to: RopePoint, via: &[RopePoint], sl
         .collect();
     let taut: f32 = world_pts.windows(2).map(|w| dist(w[0], w[1])).sum();
     if taut + slack > MAX_ROPE {
-        return Err(refused(M, format!("the rope would be {:.3} m, at most {MAX_ROPE} m", taut + slack), "tie it nearer"));
+        return Err(refused(m, format!("the rope would be {:.3} m, at most {MAX_ROPE} m", taut + slack), "tie it nearer"));
     }
     // Made only now: nothing above changed the world.
     let mut ties = Vec::with_capacity(n);
@@ -913,7 +961,7 @@ struct CableParams {
     by: Option<f32>,
 }
 
-fn motor_from(method: &str, on: bool, speed: Option<f32>, max_torque: Option<f32>) -> Result<Option<PinMotor>, ApiError> {
+pub(crate) fn motor_from(method: &str, on: bool, speed: Option<f32>, max_torque: Option<f32>) -> Result<Option<PinMotor>, ApiError> {
     if !on {
         if speed.is_some() || max_torque.is_some() {
             return Err(ApiError::invalid(format!("{method}: speed and max_torque are for a motor")).hint("pass motor: true with them"));
@@ -931,7 +979,7 @@ fn motor_from(method: &str, on: bool, speed: Option<f32>, max_torque: Option<f32
     Ok(Some(PinMotor { on: true, speed, max_torque }))
 }
 
-fn settled<P, R>(f: impl Fn(&mut App, P) -> Result<R, ApiError>) -> impl Fn(&mut App, P) -> Result<R, ApiError> {
+pub(crate) fn settled<P, R>(f: impl Fn(&mut App, P) -> Result<R, ApiError>) -> impl Fn(&mut App, P) -> Result<R, ApiError> {
     move |app, p| {
         let done = f(app, p)?;
         sync_world(&mut app.world);

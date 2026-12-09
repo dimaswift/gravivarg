@@ -5,6 +5,8 @@
 use gv_core::{App, Entity, Transform2D, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
 
+mod oracle;
+
 const DT: f64 = 1.0 / 60.0;
 
 fn packages() -> String {
@@ -1124,12 +1126,21 @@ fn hands_and_grips_are_part_of_snapshots() {
 // (`cargo xtask golden` runs every `golden_*` test on both). They change whenever the parts, the
 // physics or the hand change: edit a constant only when native and wasm fail with the same new
 // value.
+//
+// Stage 4 of ADR 0009 changed the three of them that hold a fastener (the links of a rope part:
+// the one a player spawns, the one of the start scene), and only by the layout fingerprint of
+// `build.Fastener`, whose kinds went
+// from three to seven: with the old fingerprint put back into the saved bytes each world still
+// has the hash it had before the stage (`oracle::hash_before_stage_4`, the `*_BEFORE_STAGE_4`
+// constants: the goldens as they were). Every pose, velocity and joint is what it was.
 /// A motor, an anchor and two gears placed with the hand, then two seconds of running.
 const GOLDEN_GEAR_TRAIN_HASH: &str = "dcd6ffef972030d4";
 /// `duo_session`: two players carry, hop, turn, snap, spawn and leave.
-const GOLDEN_DUO_SESSION_HASH: &str = "a2506c58421e5bce";
+const GOLDEN_DUO_SESSION_HASH: &str = "76d1c13fd472e551";
+const DUO_SESSION_BEFORE_STAGE_4: &str = "a2506c58421e5bce";
 /// The workshop scene after five seconds, then a player carries the wheel to layer 1.
-const GOLDEN_WORKSHOP_HASH: &str = "4132a1657bbc2f18";
+const GOLDEN_WORKSHOP_HASH: &str = "a2a2bb94df33643f";
+const WORKSHOP_BEFORE_STAGE_4: &str = "4132a1657bbc2f18";
 
 #[test]
 fn golden_gear_train_built_by_hand_hash() {
@@ -1138,6 +1149,11 @@ fn golden_gear_train_built_by_hand_hash() {
     build_gear_train(app);
     step(app, 120);
     assert_eq!(app.state_hash_hex(), GOLDEN_GEAR_TRAIN_HASH, "gear train hash changed (native vs wasm drift, or a sim change)");
+    // It holds no fastener: stage 4 did not change its hash.
+    assert_eq!(oracle::hash_before_stage_4(app), GOLDEN_GEAR_TRAIN_HASH);
+    // What `connected_set` replaced says the same of every entity here.
+    let seen = oracle::agrees(app, "the gear train");
+    assert!(seen.tied >= 2, "a gear and the pin it turns on, twice: {seen:?}");
 }
 
 #[test]
@@ -1149,6 +1165,27 @@ fn golden_two_player_session_hash() {
     step(app, 40);
     let (hash, _) = duo_session(app);
     assert_eq!(hash, GOLDEN_DUO_SESSION_HASH, "two-player session hash changed (native vs wasm drift, or a sim change)");
+    assert_eq!(oracle::hash_before_stage_4(app), DUO_SESSION_BEFORE_STAGE_4, "only the fingerprint of build.Fastener changed");
+    let seen = oracle::agrees(app, "the two-player session");
+    assert!(seen.fastened >= 12, "the rope a player spawned is a chain of links: {seen:?}");
+}
+
+/// While the two players of the session hold things, what moves together is what it was.
+#[test]
+fn the_sets_of_a_session_with_hands_are_what_they_were() {
+    let mut e = floor();
+    let app = &mut e.app;
+    let rod = spawn(app, "rod_7", [-0.1, 0.006], 0);
+    let gear = spawn(app, "gear_20", [0.1, 0.023], 0);
+    step(app, 40);
+    pick(app, 1, rod);
+    pick(app, 2, gear);
+    go(app, 1, [-0.05, 0.1], 20);
+    let seen = oracle::agrees(app, "two hands holding");
+    assert_eq!((seen.tied, seen.largest), (2, 2), "each part with the hand that holds it (a hand alone takes nothing along): {seen:?}");
+    let (h1, h2) = (hand_entity(app, 1), hand_entity(app, 2));
+    assert_eq!(gravivarg::editor::moving_set(&app.world, rod), (vec![rod.min(h1), rod.max(h1)], false));
+    assert_eq!(gravivarg::editor::moving_set(&app.world, gear), (vec![gear.min(h2), gear.max(h2)], false));
 }
 
 #[test]
@@ -1163,6 +1200,11 @@ fn golden_workshop_scene_hash() {
     step(app, 20);
     assert_eq!(layer(app, wheel), Some(1), "{}", note(app, 1));
     assert_eq!(app.state_hash_hex(), GOLDEN_WORKSHOP_HASH, "workshop scene hash changed (native vs wasm drift, or a sim change)");
+    assert_eq!(oracle::hash_before_stage_4(app), WORKSHOP_BEFORE_STAGE_4, "only the fingerprint of build.Fastener changed");
+    // The start scene, with a wheel in a hand: `fastened` is what `group_of` was, `tied` what
+    // `rigid_set` was, for every entity.
+    let seen = oracle::agrees(app, "the workshop scene");
+    assert!(seen.roots > 30 && seen.fastened == 12 && seen.tied == 13, "the rope's twelve segments, and the wheel with its hand: {seen:?}");
 }
 
 // ------------------------------------------------------------------------------------ the scene
@@ -1354,7 +1396,10 @@ fn the_grip_angle_stays_within_one_turn() {
 
 /// A pin's host and the part locked on the pin overlap at the pin. The layer check passes
 /// bodies joined with contacts disabled, so one of them could be sent onto the other's layer;
-/// the lock then let go and left them inside each other.
+/// the lock then let go and left them inside each other. Since stage 4 of ADR 0009 the host
+/// carries its pins and their parts (`build::connected_set`, rule `carried`): sent toward the
+/// part it takes the part along, one layer ahead of it as before (this move was refused,
+/// "blocked by" the part, before that stage).
 #[test]
 fn a_pinned_part_and_its_host_cannot_land_on_each_other() {
     let mut e = space();
@@ -1369,12 +1414,24 @@ fn a_pinned_part_and_its_host_cannot_land_on_each_other() {
     let before = app.state_hash_hex();
     let err = app.call("build.snap", json!({"entity": gear, "delta": -1})).unwrap_err();
     assert_eq!(err.data["blocked_by"], json!([rod]), "{}", err.message);
+    assert_eq!(app.state_hash_hex(), before, "a refused snap changes nothing");
+    // The rod toward the gear: both go, the gear stays on the rod's pin.
+    let lock = pin(app, pin_e)["lock"].clone();
+    let both = call(app, "build.snap", json!({"entity": rod, "delta": 1}));
+    assert_eq!((both["moved"].clone(), both["released"].clone()), (json!([rod, gear]), json!([])), "{both}");
+    assert_eq!((layer(app, rod), layer(app, gear), pin(app, pin_e)["layer"].clone()), (Some(1), Some(2), json!(2)));
+    assert_eq!(pin(app, pin_e)["lock"], lock, "the same lock: nothing let go");
+    // With something where the gear would land, neither goes.
+    let above = spawn(app, "block", [0.0, 0.1], 3);
+    let before = app.state_hash_hex();
     let err = app.call("build.snap", json!({"entity": rod, "delta": 1})).unwrap_err();
-    assert_eq!(err.data["blocked_by"], json!([gear]), "{}", err.message);
-    assert_eq!(app.state_hash_hex(), before, "refused snaps change nothing");
-    // Away from each other they go: the gear up (off the pin), the rod down is the board.
+    assert_eq!(err.data["blocked_by"], json!([above]), "{}", err.message);
+    assert_eq!(app.state_hash_hex(), before, "a refused snap changes nothing");
+    call(app, "build.delete", json!({"entity": above}));
+    // Away from each other they go: the gear up (off the pin).
     call(app, "build.snap", json!({"entity": gear, "delta": 1}));
     assert!(pin(app, pin_e)["lock"].is_null());
+    assert_eq!((layer(app, rod), layer(app, gear)), (Some(1), Some(3)));
 }
 
 /// A plain grip holds a part of the hand's own layer. When another player sends the part to
@@ -1934,8 +1991,10 @@ fn rover_run(app: &mut App) -> String {
     app.state_hash_hex()
 }
 
-/// The rover on the marble pile, after its trip there and back.
-const GOLDEN_ROVER_HASH: &str = "db1c15156b21b05e";
+/// The rover on the marble pile, after its trip there and back. (Stage 4 of ADR 0009: only
+/// the fingerprint of `build.Fastener` changed, see the other goldens above.)
+const GOLDEN_ROVER_HASH: &str = "a07366b96eab8fdf";
+const ROVER_BEFORE_STAGE_4: &str = "db1c15156b21b05e";
 
 /// A mechanism built by an agent drives over a pile of round marbles: it gets across and back,
 /// and no marble, wheel or rod is ever stuck in another.
@@ -1944,6 +2003,10 @@ fn golden_rover_on_a_marble_pile_hash() {
     let mut e = engine(None);
     let hash = rover_run(&mut e.app);
     assert_eq!(hash, GOLDEN_ROVER_HASH, "rover hash changed (native vs wasm drift, or a sim change)");
+    assert_eq!(oracle::hash_before_stage_4(&e.app), ROVER_BEFORE_STAGE_4, "only the fingerprint of build.Fastener changed");
+    // The rover (a chassis, two wheels on its motor pins) among the start scene's parts.
+    let seen = oracle::agrees(&e.app, "the rover");
+    assert!(seen.tied >= 5 + 12 && seen.largest >= 5, "the rover's five and the rope's twelve: {seen:?}");
 }
 
 /// A motor pin holds its speed against a load: a rod on a motor pin is swung round against
@@ -3164,7 +3227,9 @@ fn pins_screws_and_welds_are_limited() {
     assert_eq!(count(app), (MAX_CONNECTORS - 4, 3));
     call(app, "snapshot.load", json!({"slot": "full"}));
     assert_eq!(count(app), (MAX_CONNECTORS - 3, 3));
-    let full = format!("the workshop is full of connectors ({MAX_CONNECTORS} of {MAX_CONNECTORS} pins, screws and welds)");
+    // (Until stage 4 of ADR 0009 the words were "1024 of 1024 pins, screws and welds" and
+    // "delete pins, screws or welds": the limit holds ropes, bolts, slides and springs too.)
+    let full = format!("the workshop is full of connectors ({MAX_CONNECTORS} of {MAX_CONNECTORS})");
     for (kind, at, layer) in
         [("anchor", spot(MAX_CONNECTORS), 3), ("motor", spot(MAX_CONNECTORS), 3), ("screw", [0.0, 0.2], 2), ("welder", [0.0, 0.21], 1)]
     {
@@ -3172,7 +3237,7 @@ fn pins_screws_and_welds_are_limited() {
         assert!(err.message.contains(&full), "{kind}: {err}");
         // What to do and the numbers, as the part limit gives them.
         assert_eq!((err.data["connectors"].clone(), err.data["max_connectors"].clone()), (json!(MAX_CONNECTORS), json!(MAX_CONNECTORS)));
-        assert!(err.data["hint"].as_str().is_some_and(|h| h.starts_with("delete pins, screws or welds")), "{kind}: {err}");
+        assert!(err.data["hint"].as_str().is_some_and(|h| h.starts_with("delete connectors you no longer need")), "{kind}: {err}");
     }
     assert_eq!(count(app), (MAX_CONNECTORS - 3, 3));
     assert_eq!(call(app, "build.catalog", json!({}))["max_connectors"], json!(MAX_CONNECTORS));
@@ -3269,4 +3334,19 @@ fn a_refused_spawn_leaves_the_state_as_it_was() {
             }
         }
     }
+}
+
+/// What `gravivarg --mode=nogpu --ticks=N --print-hash` prints for the game's start scene
+/// (docs/systems/engine.md, docs/systems/physics.md "Showcase"): the numbers in the documents
+/// are held here. Stage 4 of ADR 0009 changed both by the layout fingerprint of
+/// `build.Fastener` alone: with the old one back in the saved bytes they are what the
+/// documents said before the stage.
+#[test]
+fn the_start_scene_runs_to_the_hashes_the_documents_print() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    step(app, 600);
+    assert_eq!((app.state_hash_hex().as_str(), oracle::hash_before_stage_4(app).as_str()), ("e088bc4fc1fcad92", "c332d937055045d3"));
+    step(app, 600);
+    assert_eq!((app.state_hash_hex().as_str(), oracle::hash_before_stage_4(app).as_str()), ("10f10ee10536b841", "9a383b3961539e48"));
 }

@@ -34,14 +34,24 @@ simulation state, so state hashes and goldens are unchanged by the editor. `--pa
 
 ## Moving things (stasis)
 
-**What moves together** (`rigid_set`): a part with everything joined to it — bodies fastened by
-screws, welds and rope links, parts tied together by a rope (`build.rope`), pins on those bodies
-and the parts locked on them, the pins a part is locked on, and hands gripping any of it. A rope
-tied to the bench or to a point of the board does not hold a part back: the part moves alone and
-the rope pays out what the move needs (moved closer, it keeps its length and hangs slack). Picking a pin moves the part it holds (or its host).
+**What moves together** (`editor::moving_set`): the part's **tied** set, the widest of the four
+rules of `build::connected_set` ([joint.md](joint.md#one-connectivity-rule-buildconnected_setworld-root-rule);
+`joint.connected {entity, rule: "tied"}` reads it) — bodies fastened by screws, bolts, welds,
+rope links, slides, springs and docks, parts tied together by a rope (`build.rope`), pins on
+those bodies and the parts locked on them, the pins a part is locked on, and hands gripping any
+of it. A rope tied to the bench or to a point of the board does not hold a part back: the part
+moves alone and the rope pays out what the move needs (moved closer, it keeps its length and
+hangs slack). Picking a pin moves the part it holds (or its host).
 A pin fixed to the board moves with the part locked on it (its board position is updated, so the
-joint is where it was made when the simulation runs). Something joined to a fixed body (the
-bench) cannot move: BAD_STATE names it.
+joint is where it was made when the simulation runs), and so does the **point of the board** a
+slide or a spring holds a part to: the rail stays through its part and turns with it, the
+spring keeps its length. Something joined to a fixed body (the bench) cannot move: BAD_STATE
+names it. A selected fastener or rope moves nothing: it goes where its bodies go.
+
+The set has a cap of 2 048 bodies and 2 048 connectors (`MAX_SET`). A larger one is **refused
+whole** ("more than 2048 bodies or connectors are joined to it"), never moved in part;
+`editor.state` says `set_cut: true` for such a selection. Nothing the `build.*` and `joint.*`
+methods make comes near it (1 024 parts, 1 024 connectors).
 
 **Checks** (`editor.settings {check}`, per move `editor.move {check}`; the toolbar's Check):
 
@@ -74,10 +84,15 @@ their bodies, and the physics world is synced.
   then moved on to where the editor's check finds it clear too, so it can be moved and turned at
   once (`box_clear: false` when there was no such spot near). It becomes the selection.
 - `editor.duplicate {entity?}`: the same kind, turned the same, beside the original.
-- `editor.delete {entity?}`: a part with its pins and fasteners (`build.delete`); clears the
+- `editor.delete {entity?}`: a part with its pins and fasteners, or a connector of any kind (a
+  slide or a spring to the board takes its board point along) (`build.delete`); clears the
   selection.
-- `editor.layer {entity?, delta: ±1}`: the part and what moves with it, one layer back or
-  forward (`build.shift`; refused with `blocked_by` when the layer is taken there).
+- `editor.layer {entity?, delta: ±1}`: the part and what it **carries**, one layer back or
+  forward (`build.shift`; refused with `blocked_by` when the layer is taken there). Carried is
+  narrower than what a move takes: what is fastened to the part, the pins it hosts and the
+  parts on those pins, but not the host of the pin the part itself turns on, and nothing over
+  a rope. A chassis goes with its wheels; a wheel comes off its axle and goes alone. A part
+  held to the board by a slide or a spring does not change layer.
 
 ## Tools
 
@@ -102,8 +117,15 @@ at the point under the pointer on the plane of the topmost part there.
   simulation has run 180 ticks past it (`NOTE_TICKS`; 3 s); in stasis it stays.
 - After a click the editor selects what it made (the part on a new axle, the screw or weld, the
   rope), so the inspector shows its controls at once; the tool stays on for the next click.
+- **There is no tool for bolts, slides and springs yet** (stage 7 of ADR 0009 brings them):
+  make them with `joint.make` ([joint.md](joint.md#making-jointmake-kind-a-b-at-)). Once
+  made, the editor treats them as it treats a screw: `editor.select {entity}` selects one
+  (a click picks pins, ropes and parts, not a fastener's mark: that is so for screws and welds
+  too), the inspector of a part says how it is held and to what ("Bolted to 9v0", "On a slide
+  to the board", "On a spring to 12v0") with a Remove button for each row, `editor.delete`
+  removes them, undo brings them back, and their parts move with them.
 - A refused click changes nothing and the status line says why ("nothing there", "it is fixed
-  to 9v0 (screw or weld 12v0): it could not turn"...).
+  to 9v0 (screw 12v0): it could not turn"...).
 - Escape or a right click drops the rope being laid; with none, it goes back to Select; then it
   deselects.
 - Agents can click too: `editor.tool {tool?, click: [sx, sy], shift}` (normalized screen
@@ -167,9 +189,9 @@ Saves live in `.gravivarg/saves/` natively (or `$GV_DATA_DIR`), IndexedDB on the
 
 | Method | Flags | What |
 |---|---|---|
-| `editor.state {viewport?}` | host | Mode, paused, tick, time, timescale, the selection (kind, what, layer, pos, rot, deg, joined count; `axles` `[{pin, part, host, pos, motor}]` for a part or pin, `fixed` `[{entity, kind, to}]` and `ropes` for a part, `ties`, `length`, `hang`, `drum` for a rope), checkpoint, check, spawn layer, note, blocked_by, dragging, pointer, `tool`, `tool_help`, `rope` (points laid), `hover` `{part, pin, layer, at, snap}`, `undo` / `redo` counts, `scale`; with `viewport: [w, h]` (points) the overlay shapes |
+| `editor.state {viewport?}` | host | Mode, paused, tick, time, timescale, the selection (kind, what, layer, pos, rot, deg, `set`: how many move with it, `set_cut`: more than the cap are joined to it; `axles` `[{pin, part, host, pos, motor}]` for a part or pin, `fixed` `[{entity, kind, how, to}]` for a part (its fasteners by entity; `how`: "Screwed", "Welded", "Bolted", "On a slide", "On a spring", "Docked"; `to`: the other body, or "the board") and `ropes`; `kind`, `bodies` and `travel` + `sprung`, or `rest_length` + `stiffness` + `damping`, for a selected fastener; `ties`, `length`, `hang`, `drum` for a rope), checkpoint, check, spawn layer, note, blocked_by, dragging, pointer, `tool`, `tool_help`, `rope` (points laid), `hover` `{part, pin, layer, at, snap}`, `undo` / `redo` counts, `scale`; with `viewport: [w, h]` (points) the overlay shapes |
 | `editor.start` / `editor.pause` / `editor.reset` | mutates, no_rollback, control_only | Modes (above) |
-| `editor.select {entity \| null}` | mutates, no_rollback, host | Select a part, pin, screw or weld (or nothing) |
+| `editor.select {entity \| null}` | mutates, no_rollback, host | Select a part, a pin, a rope or a fastener of any kind but a rope's own links (or nothing) |
 | `editor.pick {pos, layer} \| {screen}` | host | What is under a world point on a layer (`{hit, screen}`), or under a normalized screen point, topmost (`{hit, at: {pos, layer}, tool, aim}`) |
 | `editor.move {entity?, to? \| by?, rot? \| turn?, check?, slide}` | mutates, control_only | Move (stasis only); default entity: the selection |
 | `editor.layer`, `editor.spawn`, `editor.duplicate`, `editor.delete` | mutates, control_only | Above |
@@ -196,7 +218,10 @@ Escape and right click, a rope picked and deleted, not dragged or moved), undo a
 (through the API, Ctrl+Z and Cmd+Shift+Z, after a run, refused while running and after a new
 project), a move that takes rope-tied parts along and pays rope out to the board, and the
 panels: tools, world scale, the Motors panel (back, stop, forward, free) and the inspector's
-motor and rope controls, a fixing removed from the inspector. Also: tool clicks aimed with world
+motor and rope controls, a fixing removed from the inspector. `cargo test -p gravivarg --test
+joint`: every kind of fastener selected, described and deleted, the inspector's rows in an
+order that a delete does not change, undo after deletes, and a part moved and turned in stasis
+with its slide and its spring. Also: tool clicks aimed with world
 points (`editor.tool {at, layer}`, `editor.pick`), the overlay's round outlines and the rope
 outline as drawn, a note going 180 ticks into a run, and a parked motor's part turned by a move
 in stasis holding its new angle when the run starts.
@@ -210,3 +235,8 @@ in stasis holding its new angle when the run starts.
   last Start.
 - Undo costs a state hash every 6 frames in stasis and a snapshot per edit (both a fraction of
   a millisecond for the workshop; more for worlds of thousands of bodies).
+- **No mode for bolts, slides and springs** until stage 7: `joint.make` makes them (Tools,
+  above). Their numbers (a slide's travel and spring, a spring's stiffness) are shown for a
+  selected one and cannot be edited: delete it and make it again.
+- A fastener's mark is not picked by a click (a screw's head, a slide's rail, a spring's band):
+  select it by entity or remove it from its part's inspector.

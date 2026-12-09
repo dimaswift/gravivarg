@@ -839,15 +839,21 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 | ARGS | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
 | `--scene=core:/scenes/sandbox.scene.json --mode=nogpu --ticks=N --print-hash` (this showcase) | `35190131dc6c1745` | `1a82e2205b8ce71c` |
-| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `c332d937055045d3` | `9a383b3961539e48` |
+| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `e088bc4fc1fcad92` | `10f10ee10536b841` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change, and
 when state is added: the game's `body` plugin (a `body.Body` on every part, the
 `body.Materials` table; body.md) changed all four without changing a motion, and so did the
 impact thresholds of the bodies and the effect names of the materials (effect.md,
 "Determinism": the motion and collider digests of these four runs are bit-equal before and
-after). They
-are recorded here, not asserted by a test; the engine e2e goldens use no packages.
+after). The workshop's two changed once more when `build.Fastener` got four more kinds
+(stage 4 of ADR 0009: its layout fingerprint is saved next to the column, and the start scene
+holds a rope part); with the old fingerprint put back into the saved bytes they are the
+`c332d937055045d3` and `9a383b3961539e48` of before, and the showcase, which holds no
+fastener, kept its two. The workshop's are asserted by
+`the_start_scene_runs_to_the_hashes_the_documents_print` (apps/gravivarg/tests/workshop.rs,
+natively and in wasm); the showcase's are recorded here only; the engine e2e goldens use no
+packages.
 
 ## Performance
 

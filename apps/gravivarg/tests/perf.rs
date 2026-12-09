@@ -18,6 +18,8 @@ use gv_core::{App, Entity, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
 use gv_physics::{Joint, PhysicsState};
 
+mod oracle;
+
 const DT: f64 = 1.0 / 60.0;
 
 fn packages() -> String {
@@ -806,4 +808,132 @@ fn perf_loops_of_a_frame() {
     // that and are there to show a regression. (Read with the whole component written out,
     // the megabytes cost 32 megabytes of JSON a frame.)
     assert!(rows[1] < 0.1 && rows[2] < 0.35 && rows[3] < 0.12, "{rows:?}");
+}
+
+/// Stage 4 of ADR 0009 (docs/systems/joint.md, "Cost"): what the one connectivity rule costs
+/// on a chain of welded blocks, up to as many as a workshop holds (1 024 parts, 1 023 welds),
+/// and what that many connectors cost the tick.
+///
+/// - `build::connected_set` from the chain's first block, by each rule: the median of 200
+///   calls on the engine's clock (`gv_core::perf::now`). The cost is proportional to bodies +
+///   connectors: asserted as "a member of the longest chain costs at most twice what a member
+///   of the shortest does" (measured: about the same, see joint.md).
+/// - `joint.connected` through the API (the reply's JSON included), and a layer change of the
+///   whole chain (`build.snap`: the set, a room check for every member, the move).
+/// - The tick, by the per-system clock: `build.prepare` (tidy: every fastener looked at) and
+///   `build.follow` (every mark placed) while the chain falls, all of it awake. `build.follow`
+///   costs what it did before the stage (1.10 and 1.13 ms a tick with the loop of before the
+///   stage put back, 1.14 and 1.12 ms with this one, at 1 024 blocks).
+#[test]
+#[ignore]
+fn perf_connected_set_on_a_welded_chain() {
+    use gravivarg::build::{Rule, connected_set};
+    const ROW: usize = 500;
+    let at = |i: usize| -> [f32; 2] {
+        let (row, col) = (i / ROW, i % ROW);
+        let col = if row % 2 == 0 { col } else { ROW - 1 - col };
+        [-7.5 + 0.03 * col as f32, 2.0 + 0.03 * row as f32]
+    };
+    let median = |mut t: Vec<f64>| {
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2]
+    };
+    let mut per_member = Vec::new();
+    for n in [128usize, 256, 512, 1024] {
+        let mut e = engine(Some("none"));
+        let app = &mut e.app;
+        let path = format!("{}/core/scenes/workshop.scene.json", packages());
+        let scene: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        call(app, "physics.settings", scene["resources"]["physics.Settings"].clone());
+        call(app, "physics.set_gravity", json!({"gravity": [0.0, 0.0]}));
+        let blocks: Vec<Entity> = (0..n).map(|i| spawn(app, "block", at(i), 1)).collect();
+        for i in 1..n {
+            let (p, q) = (at(i - 1), at(i));
+            call(
+                app,
+                "joint.make",
+                json!({"kind": "weld", "a": blocks[i - 1], "b": blocks[i], "at": [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5]}),
+            );
+        }
+        step(app, 2);
+        let mut line = String::new();
+        let mut tied = 0.0;
+        for rule in [Rule::Fastened, Rule::Carried, Rule::Bound, Rule::Tied] {
+            let us = median(
+                (0..200)
+                    .map(|_| {
+                        let t0 = gv_core::perf::now();
+                        let set = connected_set(&app.world, blocks[0], rule);
+                        let dt = gv_core::perf::now() - t0;
+                        assert_eq!((set.bodies.len(), set.connectors.len(), set.cut), (n, n - 1, false));
+                        dt * 1e6
+                    })
+                    .collect(),
+            );
+            line += &format!(" {} {us:.0}", rule.name());
+            tied = us;
+        }
+        // The two functions it replaced (tests/oracle: word for word, in this profile too).
+        let old = |f: fn(&gv_core::World, Entity) -> Vec<Entity>| {
+            median(
+                (0..20)
+                    .map(|_| {
+                        let t0 = gv_core::perf::now();
+                        let set = f(&app.world, blocks[0]);
+                        let dt = gv_core::perf::now() - t0;
+                        assert_eq!(set.len(), n);
+                        dt * 1e6
+                    })
+                    .collect(),
+            )
+        };
+        let (group_of, rigid_set) = (old(oracle::group_of), old(oracle::rigid_set));
+        let api = median(
+            (0..50)
+                .map(|_| {
+                    let t0 = gv_core::perf::now();
+                    let r = call(app, "joint.connected", json!({"entity": blocks[n / 2], "rule": "tied"}));
+                    let dt = gv_core::perf::now() - t0;
+                    assert_eq!(r["bodies"].as_array().unwrap().len(), n);
+                    dt * 1e6
+                })
+                .collect(),
+        );
+        let snap = median(
+            (0..6)
+                .map(|i| {
+                    let t0 = gv_core::perf::now();
+                    let r = call(app, "build.snap", json!({"entity": blocks[0], "delta": if i % 2 == 0 { 1 } else { -1 }}));
+                    let dt = gv_core::perf::now() - t0;
+                    assert_eq!(r["moved"].as_array().unwrap().len(), n);
+                    dt * 1e3
+                })
+                .collect(),
+        );
+        // The tick while all of it is awake: the chain falls as one.
+        call(app, "physics.set_gravity", json!({"gravity": [0.0, -0.981]}));
+        step(app, 5);
+        app.perf.reset();
+        let ticks = 120;
+        step(app, ticks);
+        let ms = |name: &str| app.perf.systems.get(name).unwrap_or_else(|| panic!("{name} ran")).total_ms / ticks as f64;
+        let tick = app.perf.tick.total_ms / ticks as f64;
+        let awake = awake(app);
+        eprintln!(
+            "PERF [debug (deps opt-level 3)] chain of {n} welded blocks ({} connectors): connected_set µs (median of 200):{line}; {:.3} µs a member (tied); before the stage: group_of {group_of:.0} µs, rigid_set {rigid_set:.0} µs; joint.connected {api:.0} µs; build.snap of the chain {snap:.2} ms; awake {awake}: build.prepare {:.4} ms, build.follow {:.4} ms of a {tick:.3} ms tick ({:.2} % and {:.2} %)",
+            n - 1,
+            tied / (2 * n - 1) as f64,
+            ms("build.prepare"),
+            ms("build.follow"),
+            100.0 * ms("build.prepare") / tick,
+            100.0 * ms("build.follow") / tick
+        );
+        per_member.push(tied / (2 * n - 1) as f64);
+    }
+    // Proportional to bodies + connectors: eight times the chain, at most sixteen times the cost.
+    assert!(per_member[3] < 2.0 * per_member[0], "µs a member at 128, 256, 512, 1024: {per_member:?}");
+    // In this profile (the game's own code unoptimized) a workshop full of parts in one set
+    // takes about 3.6 ms (the two functions it replaced: 7.6 ms each; at 128 parts 0.36 ms
+    // against 0.19 ms); the bound is over twice that and is there to show a regression.
+    assert!(per_member[3] * 2047.0 < 10_000.0, "connected_set of 1 024 welded parts: {:.0} µs", per_member[3] * 2047.0);
 }

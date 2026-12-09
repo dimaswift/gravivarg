@@ -72,7 +72,7 @@
       { "type": "group", "if": "{len(default(ed.selected.fixed, [])) > 0}", "children": [
         { "type": "separator" },
         { "type": "row", "id": "inspector.fixed.{f.entity}", "each": "{ed.selected.fixed}", "as": "f", "key": "{f.entity}", "children": [
-          { "type": "text", "text": "{f.kind == 'screw' ? 'Screwed' : 'Welded'} to {f.to}" },
+          { "type": "text", "text": "{f.how} to {f.to}" },
           { "type": "button", "id": "inspector.fixed.{f.entity}.remove", "label": "Remove", "small": true, "enabled": "{ed.mode == 'stasis'}",
             "tooltip": "Take the {f.kind} out",
             "on_click": { "call": "editor.delete", "params": { "entity": "{f.entity}" }, "else": { "set": "state.error", "value": "{error.message}" } } }

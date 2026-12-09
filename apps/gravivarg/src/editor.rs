@@ -24,7 +24,7 @@ use crate::build::{
     self, BOUNDS, Fastener, FastenerKind, LAYER_SPACING, MAX_LAYER, MIN_LAYER, PIN_RADIUS, Part, layer_z, to_local, to_world,
 };
 use crate::connect::{self, Cable, RopePoint};
-use crate::hand::{Hand, TURN_STEP};
+use crate::hand::TURN_STEP;
 use crate::tools::{self, Aim, Tool};
 use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, Plugin, Serialize, Stage, Transform2D, Value, World, json, spec};
 use gv_engine::input::InputView;
@@ -51,7 +51,7 @@ pub const PIN_PICK: f32 = 0.005;
 /// Rings of spots `editor.spawn` tries around the place asked for.
 pub const SPAWN_RINGS: u32 = 24;
 /// Bodies one move takes along at most.
-pub const MAX_SET: usize = 2048;
+pub const MAX_SET: usize = build::MAX_SET;
 /// Edits the editor can undo.
 pub const HISTORY_MAX: usize = 64;
 /// In stasis the world is looked at for an edit to remember at most this many frames apart.
@@ -165,8 +165,9 @@ fn mode_name(app: &App) -> &'static str {
 
 // ------------------------------------------------------------------------------------ what is what
 
-/// What an entity is to the editor: "part", "tool", "pin", "screw", "weld", "rope" or None (not
-/// editable: hands, the bench, rope links).
+/// What an entity is to the editor: "part", "tool", "pin", a fastener by its kind ("screw",
+/// "weld", "bolt", "slide", "spring", "dock"), "rope" or None (not editable: hands, the bench,
+/// rope links).
 pub fn what(world: &World, e: Entity) -> Option<&'static str> {
     if world.has::<Cable>(e) {
         return Some("rope");
@@ -178,9 +179,21 @@ pub fn what(world: &World, e: Entity) -> Option<&'static str> {
         return Some("pin");
     }
     match world.get::<Fastener>(e).map(|f| f.kind) {
-        Some(FastenerKind::Screw) => Some("screw"),
-        Some(FastenerKind::Weld) => Some("weld"),
-        _ => None,
+        Some(FastenerKind::Link) | None => None,
+        Some(k) => Some(k.name()),
+    }
+}
+
+/// How a part is held by a fastener of `kind`, as the inspector says it ("Welded to 9v0").
+fn held_how(kind: FastenerKind) -> &'static str {
+    match kind {
+        FastenerKind::Screw => "Screwed",
+        FastenerKind::Weld => "Welded",
+        FastenerKind::Bolt => "Bolted",
+        FastenerKind::Slide => "On a slide",
+        FastenerKind::Spring => "On a spring",
+        FastenerKind::Dock => "Docked",
+        FastenerKind::Link => "Linked",
     }
 }
 
@@ -218,14 +231,42 @@ pub fn describe(world: &World, e: Entity) -> Value {
             .filter(|(_, a)| a.lock.is_some_and(|l| l.part == e))
             .map(|(p, a)| axle_json(world, p, &a))
             .collect();
-        let fixed: Vec<Value> = build::fasteners(world)
+        // By entity: the order of the store changes when another fixing is deleted, and the
+        // inspector's rows must not jump.
+        let mut held: Vec<_> =
+            build::fasteners(world).into_iter().filter(|(_, k, a, b)| *k != FastenerKind::Link && (*a == e || *b == e)).collect();
+        held.sort_unstable_by_key(|(j, ..)| *j);
+        let fixed: Vec<Value> = held
             .into_iter()
-            .filter(|(_, k, a, b)| *k != FastenerKind::Link && (*a == e || *b == e))
-            .map(|(j, k, a, b)| json!({"entity": j, "kind": if k == FastenerKind::Screw { "screw" } else { "weld" }, "to": if a == e { b } else { a }}))
+            .map(|(j, k, a, b)| {
+                // A slide or a spring to the board: its other end is a point made for it.
+                let to = if a == e { b } else { a };
+                let board = world.has::<build::BoardPoint>(to);
+                json!({"entity": j, "kind": k.name(), "how": held_how(k), "to": if board { json!("the board") } else { json!(to) }})
+            })
             .collect();
         v["axles"] = json!(axles);
         v["fixed"] = json!(fixed);
         v["ropes"] = json!(connect::ropes_on(world, e).into_iter().map(|(r, _)| r).collect::<Vec<_>>());
+    }
+    if let Some(f) = world.get::<Fastener>(e)
+        && let Some(j) = world.get::<gv_physics::Joint>(e)
+    {
+        // A fastener: what it joins, and what a slide or a spring is set to.
+        v["kind"] = json!(f.kind.name());
+        v["bodies"] = json!([j.a, j.b]);
+        match &j.kind {
+            gv_physics::JointKind::Prismatic { limits, motor, .. } => {
+                v["travel"] = json!(limits);
+                v["sprung"] = json!(motor.as_ref().map(|m| json!({"stiffness": m.stiffness, "damping": m.damping, "rest": m.target_pos})));
+            }
+            gv_physics::JointKind::Spring { rest_length, stiffness, damping, .. } => {
+                v["rest_length"] = json!(rest_length);
+                v["stiffness"] = json!(stiffness);
+                v["damping"] = json!(damping);
+            }
+            _ => {}
+        }
     }
     if let Some(c) = world.get::<Cable>(e) {
         let j = connect::cable_json(world, e, &c);
@@ -241,47 +282,22 @@ fn axle_json(world: &World, pin: Entity, a: &build::Anchor) -> Value {
     json!({"pin": pin, "part": a.lock.map(|l| l.part), "host": a.host, "pos": build::pin_pos(world, a), "motor": a.motor})
 }
 
-/// Everything that moves with `root`: bodies fastened to it (screws, welds, rope links), pins
-/// on them and the parts locked on those pins, the pins a part is locked on, and hands that
-/// hold any of it. Sorted.
-pub fn rigid_set(world: &World, root: Entity) -> Vec<Entity> {
-    let links = build::fasteners(world);
-    let pins = build::anchors(world);
-    let hands: Vec<(Entity, Entity)> = world.store::<Hand>().iter().filter_map(|(e, h)| h.grip.as_ref().map(|g| (e, g.target))).collect();
-    // Ropes join the parts they tie (not the bench or the board: a move pays rope out instead).
-    let ropes: Vec<Vec<Entity>> = connect::cables(world)
-        .into_iter()
-        .map(|(_, c)| c.ties.iter().map(|t| t.body).filter(|b| build::is_dynamic(world, *b)).collect())
-        .collect();
-    let mut set = BTreeSet::new();
-    let mut todo = vec![root];
-    while let Some(e) = todo.pop() {
-        if set.len() >= MAX_SET || !set.insert(e) {
-            continue;
-        }
-        for (_, _, a, b) in &links {
-            if *a == e {
-                todo.push(*b);
-            } else if *b == e {
-                todo.push(*a);
-            }
-        }
-        for (pe, a) in &pins {
-            let locked = a.lock.as_ref().map(|l| l.part);
-            if a.host == Some(e) || locked == Some(e) {
-                todo.push(*pe);
-            }
-            if *pe == e {
-                todo.extend(a.host);
-                todo.extend(locked);
-            }
-        }
-        todo.extend(hands.iter().filter(|(_, t)| *t == e).map(|(h, _)| *h));
-        for r in ropes.iter().filter(|r| r.contains(&e)) {
-            todo.extend(r.iter().copied());
-        }
+/// Everything that moves with `root` in stasis: the bodies and the pins of its `tied` set
+/// ([`build::connected_set`]: what is fastened to it, hinges both ways, ropes, docks and the
+/// hands that hold any of it), sorted; and whether the set was cut at [`MAX_SET`]. A fastener
+/// or a rope is alone: it goes where its bodies go.
+pub fn moving_set(world: &World, root: Entity) -> (Vec<Entity>, bool) {
+    if world.has::<Fastener>(root) || world.has::<Cable>(root) {
+        return (vec![root], false);
     }
-    set.into_iter().collect()
+    let set = build::connected_set(world, root, build::Rule::Tied);
+    (set.bodies_and_pins(world), set.cut)
+}
+
+/// The refusal of a move whose set was cut: nothing is moved in part.
+fn too_many(root: Entity) -> ApiError {
+    ApiError::bad_state(format!("more than {MAX_SET} bodies or connectors are joined to {root}: too many to move as one"))
+        .hint("take some of them apart first (editor.delete a fixing or an axle): joint.connected {rule: \"tied\"} lists what is joined")
 }
 
 // ------------------------------------------------------------------------------------ moving
@@ -308,7 +324,10 @@ fn lerp(a: &Transform2D, b: &Transform2D, t: f32) -> Transform2D {
 
 /// What moves with `root`, or why it cannot move.
 fn movers(world: &World, root: Entity) -> Result<Vec<Mover>, ApiError> {
-    let set = rigid_set(world, root);
+    let (set, cut) = moving_set(world, root);
+    if cut {
+        return Err(too_many(root));
+    }
     let mut out = Vec::new();
     for e in set {
         let anchor = world.get::<build::Anchor>(e).map(|a| a.host);
@@ -316,11 +335,13 @@ fn movers(world: &World, root: Entity) -> Result<Vec<Mover>, ApiError> {
             continue; // a pin on a body goes where its body goes
         }
         let Some(from) = build::pose(world, e) else { continue };
-        let fixed = world.get::<RigidBody>(e).is_some_and(|rb| rb.kind == BodyKind::Fixed);
+        // A point of the board made for a slide or a spring goes along, as a pin of the board
+        // does: it is where its connector holds, not something that stands in the room.
+        let fixed = world.get::<RigidBody>(e).is_some_and(|rb| rb.kind == BodyKind::Fixed) && !world.has::<build::BoardPoint>(e);
         if fixed && anchor.is_none() {
             let name = world.get::<gv_core::Name>(e).map_or_else(|| e.to_string(), |n| format!("{} {e}", n.0));
             return Err(ApiError::bad_state(format!("it is joined to {name}, which is fixed"))
-                .hint("delete the screw or weld that holds it there (editor.delete), then move it")
+                .hint("delete the connector that holds it there (editor.delete: a screw, weld, bolt, slide or spring), then move it")
                 .with("fixed", json!(e)));
         }
         let check_on = world.has::<Collider>(e).then(|| world.get::<DepthLayer>(e).map(|l| l.index)).flatten();
@@ -479,9 +500,11 @@ pub fn move_root(app: &mut App, root: Entity, to: Transform2D, check: Check, sli
             .hint("parts that leave the workshop are removed"));
     }
     if app.world.has::<Fastener>(root) {
-        return Err(
-            ApiError::bad_state(format!("{root} is a screw or weld: it goes where its bodies go")).hint("move one of the bodies it joins")
-        );
+        return Err(ApiError::bad_state(format!(
+            "{root} is a {}: it goes where its bodies go",
+            what(&app.world, root).unwrap_or("fastener")
+        ))
+        .hint("move one of the bodies it joins"));
     }
     if app.world.has::<Cable>(root) {
         return Err(ApiError::bad_state(format!("{root} is a rope: it goes where what it ties goes"))
@@ -490,7 +513,7 @@ pub fn move_root(app: &mut App, root: Entity, to: Transform2D, check: Check, sli
     sync_world(&mut app.world);
     let r0 = build::pose(&app.world, root).ok_or_else(|| ApiError::bad_state(format!("{root} has no pose")).hint("pick another entity"))?;
     let ms = movers(&app.world, root)?;
-    let set: BTreeSet<Entity> = rigid_set(&app.world, root).into_iter().collect();
+    let set: BTreeSet<Entity> = moving_set(&app.world, root).0.into_iter().collect();
     let now: Vec<Vec<Hit>> = {
         let st = app.world.resource::<PhysicsState>();
         ms.iter().map(|m| m.check_on.map(|l| blockers(&st, check, m.e, &m.from, l)).unwrap_or_default()).collect()
@@ -784,8 +807,10 @@ fn reset(app: &mut App) -> Result<Value, ApiError> {
 
 fn delete(app: &mut App, e: Entity) -> Result<Value, ApiError> {
     if what(&app.world, e).is_none() {
-        return Err(ApiError::bad_state(format!("editor.delete: {e} is not a part, pin, screw or weld"))
-            .hint("entity.despawn removes anything else"));
+        return Err(ApiError::bad_state(format!(
+            "editor.delete: {e} is not a part, a pin, a fastener (screw, weld, bolt, slide, spring) or a rope"
+        ))
+        .hint("entity.despawn removes anything else"));
     }
     let gone = build::delete(app, e);
     sync_world(&mut app.world);
@@ -1267,7 +1292,7 @@ pub fn overlay(app: &App, viewport: [f32; 2]) -> Vec<Value> {
         }
     };
     if let Some(sel) = ed.selected.filter(|e| app.world.is_alive(*e)) {
-        for e in rigid_set(&app.world, sel).into_iter().take(256) {
+        for e in moving_set(&app.world, sel).0.into_iter().take(256) {
             if e != sel && what(&app.world, e).is_some() {
                 outline(e, "accent", 1.0, &mut out);
             }
@@ -1340,7 +1365,8 @@ struct EntityParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SelectParams {
-    /// A part, pin, screw or weld; null selects nothing.
+    /// A part, a pin, a fastener (screw, weld, bolt, slide, spring) or a rope; null selects
+    /// nothing.
     entity: Option<Entity>,
 }
 
@@ -1492,7 +1518,9 @@ fn state(app: &mut App, p: StateParams) -> Result<Value, ApiError> {
         "timescale": app.control.timescale,
         "selected": sel.map(|e| {
             let mut d = describe(&app.world, e);
-            d["set"] = json!(rigid_set(&app.world, e).len());
+            let (set, cut) = moving_set(&app.world, e);
+            d["set"] = json!(set.len());
+            d["set_cut"] = json!(cut);
             d
         }),
         "checkpoint": ed.checkpoint.as_ref().map(|c| json!({"tick": c.tick})),
@@ -1546,7 +1574,7 @@ fn register_api(app: &mut App) {
     );
     api.add(
         "editor.select",
-        spec("editor", "Select a part, pin, screw or weld (null: nothing)")
+        spec("editor", "Select a part, a pin, a fastener (screw, weld, bolt, slide, spring) or a rope (null: nothing)")
             .mutates()
             .no_rollback()
             .host()
@@ -1557,8 +1585,10 @@ fn register_api(app: &mut App) {
                     return Err(ApiError::not_found("entity", e).hint("build.state lists parts and pins"));
                 }
                 if what(&app.world, e).is_none() {
-                    return Err(ApiError::bad_state(format!("{e} is not a part, pin, screw or weld"))
-                        .hint("build.state lists what the editor can select"));
+                    return Err(ApiError::bad_state(format!(
+                        "{e} is not a part, a pin, a fastener (screw, weld, bolt, slide, spring) or a rope"
+                    ))
+                    .hint("build.state lists what the editor can select"));
                 }
             }
             let mut ed = editor(app);

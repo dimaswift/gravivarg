@@ -5,6 +5,8 @@
 use gv_core::{App, Entity, Transform2D, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
 
+mod oracle;
+
 const DT: f64 = 1.0 / 60.0;
 
 fn packages() -> String {
@@ -679,8 +681,12 @@ fn a_crane_parked_with_its_load_hanging_stays_put() {
     assert!(slid.abs() < 1e-4, "the crane stays put: it slid {} mm", slid * 1000.0);
 }
 
-/// The crane after its run (native and wasm must agree).
-const GOLDEN_CRANE_HASH: &str = "63c58f1af2ad5ba9";
+/// The crane after its run (native and wasm must agree). Stage 4 of ADR 0009 changed it, and
+/// only by the layout fingerprint of `build.Fastener` (its kinds went from three to seven; the
+/// crane is held together by screws): with the old fingerprint put back into the saved bytes
+/// the world has the hash it had before the stage (`oracle::hash_before_stage_4`).
+const GOLDEN_CRANE_HASH: &str = "227c7f0f567139a4";
+const CRANE_BEFORE_STAGE_4: &str = "63c58f1af2ad5ba9";
 
 #[test]
 fn golden_a_crane_on_wheels_lifts_a_load_and_drives_off_with_it() {
@@ -691,4 +697,9 @@ fn golden_a_crane_on_wheels_lifts_a_load_and_drives_off_with_it() {
     let mut again = floor(10.0);
     assert_eq!(run_crane(&mut again.app).0, hash, "two runs agree");
     assert_eq!(hash, GOLDEN_CRANE_HASH, "crane hash changed (native vs wasm drift, or a sim change)");
+    assert_eq!(oracle::hash_before_stage_4(&e.app), CRANE_BEFORE_STAGE_4, "only the fingerprint of build.Fastener changed");
+    // Screws, axles, a rope over a pulley to a load, a winch: `fastened` is what `group_of`
+    // was and `tied` what `rigid_set` was, for every entity of the crane.
+    let seen = oracle::agrees(&e.app, "the crane");
+    assert!(seen.fastened >= 2 && seen.tied >= 8 && seen.largest >= 8, "{seen:?}");
 }

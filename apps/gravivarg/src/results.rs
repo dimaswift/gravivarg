@@ -130,12 +130,13 @@ pub struct PartState {
     pub rot: Option<f32>,
 }
 
-/// A screw or weld (`build.state`).
+/// A fastener (`build.state`): a screw, weld, bolt, slide, spring or dock (a rope's own links
+/// are not listed).
 #[derive(JsonSchema)]
 pub struct FastenerState {
-    /// Its joint entity (`build.delete` removes it).
+    /// Its joint entity (`build.delete` removes it; `joint.info` reads its load).
     pub entity: Entity,
-    /// "screw" or "weld".
+    /// "screw", "weld", "bolt", "slide", "spring" or "dock".
     pub kind: FastenerKind,
     /// The first body.
     pub a: Entity,
@@ -810,4 +811,104 @@ pub struct EffectStreams {
     pub budget: f32,
     /// The world's tick now.
     pub tick: u64,
+}
+
+// ------------------------------------------------------------------------------------ joint.*
+
+/// What `joint.make` made.
+#[derive(JsonSchema)]
+pub struct Made {
+    /// The kind made: "weld", "screw", "bolt", "hinge", "slide", "spring" or "rope".
+    pub made: String,
+    /// The connector: a fastener's joint entity, a hinge's pin, a rope (`build.delete` removes
+    /// it, `joint.info` reads it).
+    pub connector: Entity,
+    /// The bodies it joins (one for a hinge, a slide, a spring or a rope end on the board).
+    pub bodies: Vec<Entity>,
+    /// Where it holds, [x, y] m.
+    pub pos: [f32; 2],
+    /// What happened, in a line.
+    pub note: String,
+}
+
+/// What a joint applied in the last tick (`joint.info`).
+#[derive(JsonSchema)]
+pub struct Load {
+    /// The force on the second body, [x, y] N (the first gets the opposite).
+    pub force: [f32; 2],
+    /// Its size, N. For a rope: the tension.
+    pub magnitude: f32,
+    /// The torque on the second body about the joint's point on it, N·m.
+    pub torque: f32,
+    /// The value is of the last tick (false: the joint sleeps and keeps an older value, was
+    /// just made, or has no joint in the physics world).
+    pub solved: bool,
+}
+
+/// A connector, or a joint that is none (`joint.info`).
+#[derive(JsonSchema)]
+pub struct JointInfo {
+    /// The connector the entity stands for: itself, the pin of a lock joint, the rope of a
+    /// stretch of its drawing. A joint that is no connector is itself.
+    pub connector: Entity,
+    /// "weld", "screw", "bolt", "hinge", "slide", "spring", "rope", "dock", "link"; "grip" for
+    /// the joint of a hand that holds something; "raw" for a `physics.Joint` nothing here made.
+    pub kind: String,
+    /// The `physics.Joint` entity that carries its load (a hinge with nothing on it has none).
+    pub joint: Option<Entity>,
+    /// That joint's kind: "fixed", "revolute", "prismatic", "spring" or "rope".
+    pub physics: Option<String>,
+    /// The first body (a hinge: what the pin is on, null = the board; a slide: what carries
+    /// the rail).
+    pub a: Option<Entity>,
+    /// The second body (a hinge: the part on the pin, null = none; a slide: what slides).
+    pub b: Option<Entity>,
+    /// Where it holds its first body now, [x, y] m (a hinge: the pin).
+    pub pos: Option<[f32; 2]>,
+    /// Depth layers of `a` and `b` (null: on every layer, or no body).
+    pub layers: [Option<i32>; 2],
+    /// What it applied in the last tick.
+    pub load: Load,
+}
+
+/// A connector in a list (`joint.list`).
+#[derive(JsonSchema)]
+pub struct ConnectorRow {
+    /// The connector entity.
+    pub connector: Entity,
+    /// "weld", "screw", "bolt", "hinge", "slide", "spring", "rope" or "dock".
+    pub kind: String,
+    /// Its first body (a hinge: the host of the pin, null = the board; a rope: where it
+    /// starts, null = the board).
+    pub a: Option<Entity>,
+    /// Its second body (a hinge: the part on the pin; a rope: where it ends).
+    pub b: Option<Entity>,
+    /// Where it is, [x, y] m.
+    pub pos: Option<[f32; 2]>,
+}
+
+/// The connectors of the world or of one body (`joint.list`).
+#[derive(JsonSchema)]
+pub struct ConnectorList {
+    /// Pins (hinges), fasteners and ropes; a rope's own links are not listed.
+    pub connectors: Vec<ConnectorRow>,
+    /// Connectors in the whole world, as the limit counts them.
+    pub count: usize,
+    /// The most there can be.
+    pub max: usize,
+}
+
+/// What is joined to an entity (`joint.connected`).
+#[derive(JsonSchema)]
+pub struct ConnectedSet {
+    /// The rule asked for.
+    pub rule: crate::build::Rule,
+    /// The bodies of the set, sorted (the entity itself, unless it is a connector).
+    pub bodies: Vec<Entity>,
+    /// The connectors the rule followed, sorted (and the entity, when it is one).
+    pub connectors: Vec<Entity>,
+    /// The set was cut at `max` bodies or connectors: there is more than is listed.
+    pub cut: bool,
+    /// The most bodies, and the most connectors, a set lists.
+    pub max: usize,
 }

@@ -7,6 +7,7 @@ pub mod connect;
 pub mod editor;
 pub mod effect;
 pub mod hand;
+pub mod joint;
 pub mod project;
 pub mod results;
 pub mod sandbox;
@@ -38,6 +39,7 @@ pub fn add_plugins_for(app: &mut gv_core::App, mode: &'static str, scene: Option
         .add_plugin(body::BodyPlugin)
         .add_plugin(effect::EffectPlugin)
         .add_plugin(build::BuildPlugin)
+        .add_plugin(joint::JointPlugin)
         .add_plugin(hand::HandPlugin)
         .add_plugin(editor::EditorPlugin)
         .add_plugin(project::ProjectPlugin { scene: new_project_scene(scene) });
