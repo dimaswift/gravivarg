@@ -7,12 +7,14 @@ use gv_render::{
     RenderFrame,
     color::srgb3_to_linear,
     frame::{Aabb, CameraFrame, INSTANCE_FLOATS, MAX_POINT_LIGHTS},
+    sprite::SPRITE_FLOATS,
 };
 use gv_ui::UiDraw;
 use sokol::{debugtext as sdtx, gfx as sg};
 use std::collections::HashMap;
 
 const INSTANCE_STRIDE: usize = INSTANCE_FLOATS * 4;
+const SPRITE_STRIDE: usize = SPRITE_FLOATS * 4;
 const VERTEX_STRIDE: i32 = 24;
 const LINE_FLOATS: usize = 7;
 /// GPU meshes unused for this many frames are destroyed.
@@ -32,6 +34,7 @@ enum PipKind {
     Opaque,
     Blend,
     Backdrop,
+    Sprites,
     Lines,
     Shadow,
     Ui,
@@ -154,7 +157,7 @@ pub struct CacheStats {
     /// Meshes whose upload failed: `transient` ones (pool/memory exhaustion) are retried.
     pub failed: usize,
     pub failed_transient: usize,
-    /// Bytes of the instance and debug-line stream buffers.
+    /// Bytes of the instance, sprite, debug-line and UI stream buffers.
     pub stream_bytes: usize,
 }
 
@@ -269,6 +272,8 @@ pub struct DrawStats {
     pub width: i32,
     pub height: i32,
     pub shadow: bool,
+    /// Sprites drawn (one instanced draw call, two triangles each).
+    pub sprites: u32,
     /// Draw calls of the UI (also counted in `draw_calls`).
     pub ui_draw_calls: u32,
 }
@@ -311,12 +316,15 @@ pub struct Renderer {
     shd_lit: sg::Shader,
     shd_shadow: sg::Shader,
     shd_backdrop: sg::Shader,
+    shd_sprite: sg::Shader,
     shd_lines: sg::Shader,
     shd_ui: sg::Shader,
     pips: HashMap<(PipKind, TargetFormat), sg::Pipeline>,
     meshes: HashMap<(AssetId, u64), GpuMesh>,
     failed_meshes: HashMap<(AssetId, u64), FailedMesh>,
     inst: Stream,
+    /// The frame's sprites (created with the first frame that has any).
+    sprites: Stream,
     lines: Stream,
     ui_vtx: Stream,
     ui_idx: Stream,
@@ -361,6 +369,7 @@ impl Renderer {
         let shd_lit = mk(shd::lit_shader_desc(backend), "lit")?;
         let shd_shadow = mk(shd::shadow_shader_desc(backend), "shadow")?;
         let shd_backdrop = mk(shd::backdrop_shader_desc(backend), "backdrop")?;
+        let shd_sprite = mk(shd::sprite_shader_desc(backend), "sprite")?;
         let shd_lines = mk(shd::lines_shader_desc(backend), "lines")?;
         let shd_ui = mk(shd::ui_shader_desc(backend), "ui")?;
         let ui_smp = sg::make_sampler(&sg::SamplerDesc {
@@ -396,12 +405,14 @@ impl Renderer {
             shd_lit,
             shd_shadow,
             shd_backdrop,
+            shd_sprite,
             shd_lines,
             shd_ui,
             pips: HashMap::new(),
             meshes: HashMap::new(),
             failed_meshes: HashMap::new(),
             inst: Stream::new(c"gv.instances"),
+            sprites: Stream::new(c"gv.sprites"),
             lines: Stream::new(c"gv.lines"),
             ui_vtx: Stream::new(c"gv.ui.vertices"),
             ui_idx: Stream::index(c"gv.ui.indices"),
@@ -430,7 +441,7 @@ impl Renderer {
             mesh_bytes,
             failed: self.failed_meshes.len(),
             failed_transient: self.failed_meshes.values().filter(|f| f.transient).count(),
-            stream_bytes: self.inst.cap + self.lines.cap + self.ui_vtx.cap + self.ui_idx.cap,
+            stream_bytes: self.inst.cap + self.sprites.cap + self.lines.cap + self.ui_vtx.cap + self.ui_idx.cap,
         }
     }
 
@@ -449,6 +460,7 @@ impl Renderer {
             sdtx::shutdown();
         }
         self.inst.destroy();
+        self.sprites.destroy();
         self.lines.destroy();
         self.ui_vtx.destroy();
         self.ui_idx.destroy();
@@ -465,7 +477,7 @@ impl Renderer {
             sg::destroy_image(s.img);
         }
         sg::destroy_sampler(self.shadow_smp);
-        for s in [self.shd_lit, self.shd_shadow, self.shd_backdrop, self.shd_lines, self.shd_ui] {
+        for s in [self.shd_lit, self.shd_shadow, self.shd_backdrop, self.shd_sprite, self.shd_lines, self.shd_ui] {
             sg::destroy_shader(s);
         }
     }
@@ -546,6 +558,29 @@ impl Renderer {
                 d.shader = self.shd_backdrop;
                 d.index_type = sg::IndexType::None;
                 d.label = c"gv.pip.backdrop".as_ptr();
+            }
+            PipKind::Sprites => {
+                // no vertex buffer: the quad's corners come from the vertex index, and the one
+                // buffer holds an instance per sprite
+                d.shader = self.shd_sprite;
+                d.index_type = sg::IndexType::None;
+                d.layout.buffers[0].stride = SPRITE_STRIDE as i32;
+                d.layout.buffers[0].step_func = sg::VertexStep::PerInstance;
+                for (slot, off) in [(shd::ATTR_SPRITE_SP_A, 0), (shd::ATTR_SPRITE_SP_B, 16), (shd::ATTR_SPRITE_SP_C, 32)] {
+                    d.layout.attrs[slot] = sg::VertexAttrState { buffer_index: 0, offset: off, format: sg::VertexFormat::Float4 };
+                }
+                // tested against the scene's depth, writing none; premultiplied output, so
+                // alpha blended and additive (alpha 0) sprites are this one blend state
+                d.depth.write_enabled = false;
+                d.colors[0].blend = sg::BlendState {
+                    enabled: true,
+                    src_factor_rgb: sg::BlendFactor::One,
+                    dst_factor_rgb: sg::BlendFactor::OneMinusSrcAlpha,
+                    src_factor_alpha: sg::BlendFactor::One,
+                    dst_factor_alpha: sg::BlendFactor::OneMinusSrcAlpha,
+                    ..Default::default()
+                };
+                d.label = c"gv.pip.sprites".as_ptr();
             }
             PipKind::Lines => {
                 d.shader = self.shd_lines;
@@ -801,6 +836,8 @@ impl Renderer {
             inst.extend_from_slice(&i.gpu());
         }
         let inst_buf = self.inst.write(&inst);
+        // the sprites are in their GPU layout already; without any, this allocates nothing
+        let sprite_buf = self.sprites.write(&frame.sprites);
         let mut line_data: Vec<f32> = Vec::with_capacity(frame.lines.len() * 2 * LINE_FLOATS);
         for l in &frame.lines {
             for p in [l.a, l.b] {
@@ -948,6 +985,23 @@ impl Renderer {
             sg::apply_bindings(&shadow_bind);
             sg::draw(0, 6, 1);
             stats.draw_calls += 1;
+        }
+
+        // unlit sprites: after everything lit (the translucent parts too), before the debug
+        // lines; one instanced draw of the whole sorted list
+        if let Some(sb) = sprite_buf {
+            let pip = self.pipeline(PipKind::Sprites, fmt);
+            sg::apply_pipeline(pip);
+            sg::apply_uniforms(shd::UB_VS_FRAME, &sg::value_as_range(&vs));
+            sg::apply_uniforms(shd::UB_FS_FRAME, &sg::value_as_range(&fs));
+            sg::apply_uniforms(shd::UB_VS_SPRITE_PARAMS, &sg::value_as_range(&sprite_params(cam, aspect, height, self.zero_to_one)));
+            let mut bind = sg::Bindings::new();
+            bind.vertex_buffers[0] = sb;
+            sg::apply_bindings(&bind);
+            sg::draw(0, 6, frame.sprites.len());
+            stats.draw_calls += 1;
+            stats.triangles += 2 * frame.sprites.len() as u64;
+            stats.sprites = frame.sprites.len() as u32;
         }
 
         if let Some(lb) = line_buf {
@@ -1134,6 +1188,23 @@ fn backdrop_rect(cam: &CameraFrame, aspect: f32, z: f32) -> [f32; 4] {
             let r = (cam.eye - cam.target).length().max(1.0) * 50.0;
             [t.x - r, t.y - r, t.x + r, t.y + r]
         }
+    }
+}
+
+/// What the sprite vertex shader needs of the camera: its right and up in the world (the
+/// quad of a sprite without an axis), the eye (the quad of one with an axis turns about the
+/// axis to face it) and the pixels per metre at clip w = 1 (nothing is drawn under a pixel).
+fn sprite_params(cam: &CameraFrame, aspect: f32, height: i32, zero_to_one: bool) -> shd::VsSpriteParams {
+    let view = cam.view();
+    let (right, up) = (view.row(0), view.row(1));
+    // the eye as the view matrix sees it (`CameraFrame::view` moves an eye that sits on its target)
+    let eye = view.inverse().w_axis;
+    let perspective = matches!(cam.projection, gv_render::Projection::Perspective { .. });
+    let px_per_m = cam.proj(aspect, zero_to_one).y_axis.y.abs() * 0.5 * height.max(1) as f32;
+    shd::VsSpriteParams {
+        sp_right: [right.x, right.y, right.z, px_per_m.max(1e-12)],
+        sp_up: [up.x, up.y, up.z, 0.0],
+        sp_eye: [eye.x, eye.y, eye.z, if perspective { 1.0 } else { 0.0 }],
     }
 }
 

@@ -8,6 +8,7 @@ use crate::{
         DebugDraw, DebugLine, DebugText, DebugToggles, MAX_DEBUG_LINES, MAX_DEBUG_TEXTS, MAX_PENDING_SCREENSHOT_PIXELS,
         MAX_PENDING_SCREENSHOTS, MAX_SCREENSHOT_SIZE, RenderSettings, RendererStatus, ScreenshotQueue, ScreenshotRequest, screenshot_size,
     },
+    sprite::{DrawSprite, MAX_DEBUG_SPRITES, Sprite, Sprites},
 };
 use glam::{Mat4, Vec2, Vec3};
 use gv_core::{ApiError, App, Entity, JsonSchema, Name, spec};
@@ -155,10 +156,14 @@ pub struct DrawParams {
     /// World-anchored text labels (at most 4096 live).
     #[serde(default)]
     pub texts: Vec<DebugText>,
-    /// Lifetime in seconds of real time (0 = the next rendered frame only).
+    /// Unlit sprites: dots, puffs and sparks, alpha blended or additive (at most 16384 live;
+    /// they are drawn sorted back to front, depth-tested against the scene).
+    #[serde(default)]
+    pub sprites: Vec<DrawSprite>,
+    /// Lifetime in seconds of real time, 0..3600 (0 = the next rendered frame only).
     #[serde(default)]
     pub seconds: f64,
-    /// Remove all previously submitted debug lines/texts first.
+    /// Remove all previously submitted debug lines, texts and sprites first.
     #[serde(default)]
     pub clear: bool,
 }
@@ -222,7 +227,7 @@ pub struct ScreenshotReply {
 /// something was drawn.
 pub fn empty_picture_hint(frame: &crate::RenderFrame) -> Option<String> {
     let s = &frame.stats;
-    if s.drawn > 0 {
+    if s.drawn > 0 || s.sprites.drawn > 0 {
         return None;
     }
     let why = if s.visuals == 0 {
@@ -483,6 +488,7 @@ fn stats_method(app: &mut App) -> Result<Value, ApiError> {
     let frame = current_frame(app);
     let status = app.world.runtime::<RendererStatus>().map(|s| s.clone()).unwrap_or_default();
     let lights = &frame.lights;
+    let (dropped, invalid) = app.world.runtime::<Sprites>().map_or((0, 0), |s| (s.dropped_total, s.invalid_total));
     Ok(json!({
         "frame": frame.frame,
         "tick": frame.tick,
@@ -491,6 +497,8 @@ fn stats_method(app: &mut App) -> Result<Value, ApiError> {
         "camera": frame.camera,
         "bounds": frame.bounds,
         "stats": frame.stats,
+        // sprites that feeders lost since startup (stats.sprites has the frame's)
+        "sprites_total": {"dropped": dropped, "invalid": invalid},
         "lights": {
             "key": lights.key, "fill": lights.fill, "points": lights.points.len(),
             "default_rig": lights.default_rig, "dropped": lights.dropped,
@@ -577,7 +585,7 @@ fn draw_method(app: &mut App, p: DrawParams) -> Result<Value, ApiError> {
     if !(p.seconds.is_finite() && (0.0..=3600.0).contains(&p.seconds)) {
         return Err(bad(format!("seconds {} out of range 0..3600", p.seconds), "0 = next frame only"));
     }
-    if p.lines.len() + p.texts.len() > 100_000 {
+    if p.lines.len() + p.texts.len() + p.sprites.len() > 100_000 {
         return Err(bad("too many items (max 100000 per call)", "split into several calls"));
     }
     for l in &p.lines {
@@ -585,16 +593,33 @@ fn draw_method(app: &mut App, p: DrawParams) -> Result<Value, ApiError> {
             return Err(bad("line endpoints must be finite", "pass [x, y, z] in metres"));
         }
     }
+    // every sprite is checked before anything is kept: one bad sprite refuses the whole call
+    let mut sprites: Vec<Sprite> = Vec::with_capacity(p.sprites.len());
+    for (i, d) in p.sprites.iter().enumerate() {
+        let s = d.sprite();
+        if let Err(fault) = s.check() {
+            let field = fault.field();
+            let got = serde_json::to_value(d).ok().and_then(|v| v.get(field).cloned()).unwrap_or(Value::Null);
+            return Err(bad(format!("sprites[{i}].{field} {}", fault.rule()), fault.hint())
+                .with("index", json!(i))
+                .with("field", json!(field))
+                // a non-finite number has no JSON form: it shows as null here
+                .with("got", got));
+        }
+        sprites.push(s);
+    }
     let mut dd = app.world.runtime_or_default::<DebugDraw>();
-    let (nl, nt) = (p.lines.len(), p.texts.len());
+    let (nl, nt, ns) = (p.lines.len(), p.texts.len(), sprites.len());
     // all or nothing: refuse before clearing or adding anything
-    let (live_l, live_t) = if p.clear { (0, 0) } else { (dd.lines.len(), dd.texts.len()) };
-    if live_l + nl > MAX_DEBUG_LINES || live_t + nt > MAX_DEBUG_TEXTS {
+    let (live_l, live_t, live_s) = if p.clear { (0, 0, 0) } else { (dd.lines.len(), dd.texts.len(), dd.sprites.len()) };
+    if live_l + nl > MAX_DEBUG_LINES || live_t + nt > MAX_DEBUG_TEXTS || live_s + ns > MAX_DEBUG_SPRITES {
         return Err(ApiError::bad_state(format!(
-            "too many live debug items: {live_l} lines + {nl} new (max {MAX_DEBUG_LINES}), {live_t} texts + {nt} new (max {MAX_DEBUG_TEXTS})"
+            "too many live debug items: {live_l} lines + {nl} new (max {MAX_DEBUG_LINES}), {live_t} texts + {nt} new (max {MAX_DEBUG_TEXTS}), \
+             {live_s} sprites + {ns} new (max {MAX_DEBUG_SPRITES})"
         ))
         .with("total_lines", json!(live_l))
         .with("total_texts", json!(live_t))
+        .with("total_sprites", json!(live_s))
         .hint("pass clear:true to replace what is drawn, use shorter 'seconds' (0 = one frame), or draw fewer items"));
     }
     if p.clear {
@@ -606,9 +631,13 @@ fn draw_method(app: &mut App, p: DrawParams) -> Result<Value, ApiError> {
     for t in p.texts {
         dd.text(t, p.seconds);
     }
+    for s in sprites {
+        dd.sprite(s, p.seconds);
+    }
     Ok(json!({
-        "lines": nl, "texts": nt, "total_lines": dd.lines.len(), "total_texts": dd.texts.len(),
-        "max_lines": MAX_DEBUG_LINES, "max_texts": MAX_DEBUG_TEXTS,
+        "lines": nl, "texts": nt, "sprites": ns,
+        "total_lines": dd.lines.len(), "total_texts": dd.texts.len(), "total_sprites": dd.sprites.len(),
+        "max_lines": MAX_DEBUG_LINES, "max_texts": MAX_DEBUG_TEXTS, "max_sprites": MAX_DEBUG_SPRITES,
     }))
 }
 
@@ -737,7 +766,7 @@ pub(crate) fn register(app: &mut App) {
     );
     api.add(
         "render.stats",
-        spec("render", "What is drawn: instances, batches, triangles, missing meshes, material errors, camera, GPU status").host(),
+        spec("render", "What is drawn: instances, batches, triangles, sprites, missing meshes, material errors, camera, GPU status").host(),
         |app, _: NoParams| stats_method(app),
     );
     api.add_deferred(
@@ -760,9 +789,14 @@ pub(crate) fn register(app: &mut App) {
     });
     api.add(
         "render.draw",
-        spec("render", "Draw debug lines/text in world space for N seconds (0 = one frame)")
+        spec("render", "Draw debug lines, text and unlit sprites (dot, puff, spark) in world space for N seconds (0 = one frame)")
             .mutates()
-            .example(json!({"lines": [{"a": [0, 0, 0], "b": [1, 1, 0], "color": [1, 0, 0, 1]}], "texts": [{"pos": [0, 1, 0], "text": "pivot"}], "seconds": 2})),
+            .example(json!({
+                "lines": [{"a": [0, 0, 0], "b": [1, 1, 0], "color": [1, 0, 0, 1]}],
+                "texts": [{"pos": [0, 1, 0], "text": "pivot"}],
+                "sprites": [{"pos": [0, 0, 0.01], "half_length": 0.02, "half_width": 0.004, "axis": [1, 1], "shape": "spark", "color": [8, 4, 1, 1], "blend": "add"}],
+                "seconds": 2
+            })),
         draw_method,
     );
     api.add(

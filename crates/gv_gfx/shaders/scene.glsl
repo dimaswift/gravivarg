@@ -492,6 +492,119 @@ void main() {
 
 @program shadow vs_shadow fs_shadow
 
+// ---------------------------------------------------------------- sprites (unlit, instanced)
+// One quad per instance, its corners from the vertex index; the shape is computed from the
+// quad's local coordinates (no textures). Colours are linear and go through finish() like
+// every lit surface. The output is premultiplied, so alpha blended and additive sprites are
+// one pipeline (One, OneMinusSrcAlpha) and one draw in one sorted order: an additive sprite
+// writes alpha 0.
+@vs vs_sprite
+@include_block vs_frame_ub
+layout(binding=4) uniform vs_sprite_params {
+    vec4 sp_right; // xyz = the camera's right (world), w = pixels per metre at clip w = 1
+    vec4 sp_up;    // xyz = the camera's up (world)
+    vec4 sp_eye;   // xyz = the eye (world), w = 1 perspective, 0 orthographic
+};
+in vec4 sp_a; // xyz = centre (world), w = half length (m)
+in vec4 sp_b; // xy = unit axis in the world's XY plane ((0, 0): face the camera), z = half width (m), w = shape
+in vec4 sp_c; // additive: rgb x a, 0; alpha blended: rgb, a
+
+out vec2 v_p;    // place in the quad, in units of the smaller half size
+out vec4 v_core; // xy = half extents of the core segment (same units), z = shape, w = 1 additive, 0 alpha blended
+out vec4 v_col;  // additive: the light (rgb), 0; alpha blended: rgb, coverage
+
+void main() {
+    int i = gl_VertexIndex;
+    vec2 corner = vec2((i == 1 || i == 2 || i == 4) ? 1.0 : -1.0, (i == 2 || i == 4 || i == 5) ? 1.0 : -1.0);
+    vec3 c = sp_a.xyz;
+    vec4 clip = view_proj * vec4(c, 1.0);
+    // a pixel at the sprite's depth, in metres
+    float px = max(clip.w, 0.0) / sp_right.w;
+    float dot_shape = sp_b.w < 0.5 ? 1.0 : 0.0;
+    // nothing is drawn smaller than a pixel or two: a smaller sprite is drawn at that size and
+    // fainter by the ratio of the areas, so it neither flickers nor vanishes between pixels
+    vec2 size = vec2(sp_a.w, sp_b.z);
+    vec2 drawn = max(size, vec2(px * mix(1.0, 0.5, dot_shape)));
+    float fade = (size.x * size.y) / (drawn.x * drawn.y);
+    // The quad reaches beyond the rim so that every pixel the shape touches lies wholly inside
+    // it (a pixel cut by the quad's edge would be dimmed by the multisampling, differently on
+    // every backend): the dot's edge is a ramp one pixel wide centred on the rim, so its last
+    // pixels end a pixel outside; a puff and a spark end at the rim, their last pixels half a
+    // pixel outside.
+    vec2 quad = drawn + vec2(px * mix(0.5, 1.0, dot_shape));
+    // a sprite without area (or one that is not a number here) is no quad at all
+    if (!(fade > 0.0)) {
+        quad = vec2(0.0);
+        fade = 0.0;
+    }
+    vec3 ax = sp_right.xyz;
+    vec3 ay = sp_up.xyz;
+    if (dot(sp_b.xy, sp_b.xy) > 0.25) {
+        // the length along the axis, the width across it and facing the eye
+        ax = vec3(sp_b.xy, 0.0);
+        vec3 to_eye = sp_eye.w > 0.5 ? sp_eye.xyz - c : cross(sp_right.xyz, sp_up.xyz);
+        vec3 side = cross(to_eye, ax);
+        float len = length(side);
+        ay = len > 1e-9 ? side / len : sp_up.xyz;
+    }
+    vec3 w = c + ax * (corner.x * quad.x) + ay * (corner.y * quad.y);
+    float m = max(min(drawn.x, drawn.y), 1e-20);
+    v_p = corner * quad / m;
+    // the blend is told by the instance's alpha, never by the faded one (which may reach 0)
+    float add = sp_c.a > 0.0 ? 0.0 : 1.0;
+    v_core = vec4(drawn / m - vec2(1.0), sp_b.w, add);
+    v_col = add > 0.5 ? vec4(sp_c.rgb * fade, 0.0) : vec4(sp_c.rgb, sp_c.a * fade);
+    gl_Position = view_proj * vec4(w, 1.0);
+}
+@end
+
+@fs fs_sprite
+@include_block fs_common
+in vec2 v_p;
+in vec4 v_core;
+in vec4 v_col;
+out vec4 frag_color;
+
+void main() {
+    int shape = int(v_core.z + 0.5);
+    float k;
+    if (shape == 2) {
+        // spark: a streak along x with its head at +x. Brightest on its centre line near the
+        // head; narrower and fainter towards the tail; round at both ends.
+        float t = clamp(0.5 + 0.5 * v_p.x / (v_core.x + 1.0), 0.0, 1.0); // 0 at the tail's tip, 1 at the head's
+        float d = length(max(abs(vec2(v_p.x, v_p.y / mix(0.4, 1.0, t))) - v_core.xy, vec2(0.0)));
+        float s = max(1.0 - d * d, 0.0);
+        k = s * s * t * sqrt(t);
+    } else {
+        // distance from the core segment: 0 on it, 1 at the rim. A disc when the half sizes
+        // are equal, else a capsule along the longer one: round ends, no corners.
+        float d = length(max(abs(v_p) - v_core.xy, vec2(0.0)));
+        if (shape == 1) {
+            // puff: falls off smoothly to nothing at the rim (no slope there, no ring)
+            float s = max(1.0 - d * d, 0.0);
+            k = s * s;
+        } else {
+            // dot: full inside, with an edge one pixel wide centred on the rim
+            float px = 0.7071 * length(vec2(length(dFdx(v_p)), length(dFdy(v_p))));
+            k = clamp(0.5 + (1.0 - d) / max(px, 1e-6), 0.0, 1.0);
+        }
+    }
+    if (k <= 0.0) {
+        discard;
+    }
+    // An alpha blended sprite covers what is behind it with its finished colour (the target
+    // holds finished colours, so a sprite of the colour behind it changes nothing and its soft
+    // edge has no halo). An additive one fades its light before the tone map, so a strong
+    // one is white-hot in its core and its own colour towards the rim.
+    float add = v_core.w > 0.5 ? 1.0 : 0.0;
+    float cov = k * v_col.a;
+    vec3 lit = finish(v_col.rgb * mix(1.0, k, add), 1.0).rgb;
+    frag_color = vec4(lit * mix(cov, 1.0, add), cov);
+}
+@end
+
+@program sprite vs_sprite fs_sprite
+
 // ---------------------------------------------------------------- debug lines (sRGB colours)
 @vs vs_lines
 @include_block vs_frame_ub

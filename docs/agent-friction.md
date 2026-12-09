@@ -412,3 +412,37 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     nothing enforces it, and for lockstep play it has to hold. Proposal (with the networking
     work): a hook gets a constant reply from `audio.play`, as it does from `effect.emit`, and
     stops its sounds by a name it chose instead of the id.
+89. **The goldens cannot see what differs between backends** (gv_gfx tests): a golden compares
+    Metal with Metal, within 8/255 on 1 % of the pixels. The sprite quads first ended half a
+    pixel outside a dot's rim, so the outer pixels of its edge were cut by the quad and
+    multisampling dimmed them by its sample pattern: invisible in every native test and
+    picture, 41/255 between Metal and WebGL2 along thin beams (the GL picture is flipped, so
+    its pattern is mirrored). Only the comparison by hand of a headless-Chrome screenshot with
+    a native one showed it (fixed in the same change; test
+    `a_dot_s_edge_does_not_depend_on_the_multisampling`). Proposal: `cargo xtask golden --web`
+    renders the golden scenes in headless Chrome and compares them with the Metal goldens
+    (largest difference, share over the tolerance), with its own tolerance for mesh edges
+    (they differ by up to 79/255 on 0.16 % of a 640×480 picture today).
+90. **Two pictures can only be compared outside the tools** (gv-mcp, xtask): `screenshot` saves
+    PNGs under `.gravivarg/shots/`, and `gv_gfx::Image::compare` / `diff_image` know how to
+    compare them, but nothing an agent can call does: the largest per-channel difference and
+    the share of pixels over 8 came from a Pillow script written for the occasion. Proposal:
+    `cargo xtask img diff a.png b.png [--tolerance 8] [--out diff.png]`, or a gv-mcp
+    `compare {a, b}` tool that returns the numbers and the diff picture.
+91. **A program for `run` cannot come from a file** (gv-mcp): the same 60-line Luau program
+    had to build the same scene in a native and in a web engine, and again in both after the
+    engines were rebuilt: four pastes of the whole text. Proposal: `run {file}` (a path under
+    the project root; the engine still gets the text), so a session keeps its programs next
+    to its notes and two engines provably ran the same one.
+92. **Item 60 again: the workshop's panels are in every screenshot**, also with
+    `--scene=none`, and a picture comparison needs them gone. What works today, from a
+    program: `for _, p in ipairs(ui.list{}.panels) do ui.show{name = p.name, shown = false} end`.
+93. ~~**`shot` ignored arguments it did not know**~~ — fixed: a bench loop passed
+    `"--sprites 1000"` as one argument (zsh does not split an unquoted variable), and `shot`
+    timed the default showcase five times without a word; only "sprites 0" and "24 draws" in
+    the output gave it away. An unknown argument or an option without its value is now an
+    error (exit code 2) that lists the options.
+94. **render.md's first known limit is out of date** (docs): "WebGL2 is compile-checked only
+    ... has not yet been run in a browser", while `cargo xtask web --smoke` and
+    `engine_launch {mode: "web"}` run it in Chrome every day. Left as it was (outside this
+    change); the sprite limits in the same list say what was checked in a browser.

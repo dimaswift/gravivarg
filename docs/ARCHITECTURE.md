@@ -256,11 +256,17 @@ programs (`agent.run`) get a second VM of their own, outside the simulation stat
 
 - gv_render (no GPU): `render.Visual` (mesh asset, material key, z, scale, tint), `render.Camera`,
   `render.Light`; the Frame-stage extraction builds a `RenderFrame` (camera, sorted instances
-  interpolated with `app.alpha()`, lights, debug primitives). Testable without a GPU.
+  interpolated with `app.alpha()`, lights, debug primitives, and the frame's **unlit sprites**:
+  dots, puffs and sparks, alpha blended or additive, sorted back to front, in their GPU
+  layout). The sprites come from the `Sprites` runtime resource, which Frame systems feed anew
+  for every frame, and from `render.draw`; they are presentation and never state. Testable
+  without a GPU.
 - gv_gfx (sokol_gfx; Metal native, WebGL2 web): mesh cache keyed by `(AssetId, generation)`,
   instanced draws via per-instance vertex buffers (WebGL2 has no base_instance/storage buffers),
   **procedural materials** (`"pm/<id>?k=v"`: brushed/cast/painted metal, rubber… computed
-  triplanar in object space — meshes need no UVs), shadow map, debug overlay.
+  triplanar in object space — meshes need no UVs), shadow map, the sprites as one instanced
+  draw after the translucent parts (shapes computed in the fragment shader, no textures),
+  debug overlay.
 - Offscreen + readback for screenshots and golden images: Metal blit to a shared buffer after
   commit (~1 ms at 720p); WebGL2 read FBO + `glReadPixels`. Headless mode runs sokol_gfx on a
   bare Metal device without a window. `render.screenshot` returns a PNG to agents.

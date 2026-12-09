@@ -7,8 +7,10 @@
 //! - Primitive meshes ([`prim`]): `builtin:/prim/<name>[?k=v]` (box, cylinder, sphere, tube,
 //!   gear, plate, arrow, quad), registered at build / generated on first use.
 //! - Extraction ([`extract`]) in the `Frame` stage → [`frame::RenderFrame`] runtime resource
-//!   (camera, sorted instances + batches, lights, debug lines/text), interpolated between the
-//!   last two ticks with `app.alpha()`.
+//!   (camera, sorted instances + batches, lights, sprites, debug lines/text), interpolated
+//!   between the last two ticks with `app.alpha()`.
+//! - Unlit sprites ([`sprite`]): the [`Sprites`] runtime resource holds what feeders (a game's
+//!   particles, markers) add for the coming frame; the extraction sorts them back to front.
 //! - Runtime settings/debug toggles ([`settings`]), never simulation state.
 //! - API ([`api`]): `render.camera|settings|debug|stats|screenshot|materials|prims|draw|pick|
 //!   project`. `render.screenshot` is deferred: the token is queued in
@@ -28,11 +30,13 @@ pub mod frame;
 pub mod material;
 pub mod prim;
 pub mod settings;
+pub mod sprite;
 
 pub use components::{Camera, Light, LightKind, Projection, Visual};
 pub use frame::{Batch, CameraFrame, Instance, RenderFrame};
 pub use material::{MaterialParams, MaterialTable};
 pub use settings::{DebugToggles, OverlayLines, RenderSettings, RendererStatus, ScreenshotQueue, ScreenshotRequest};
+pub use sprite::{Sprite, SpriteBlend, SpriteInstance, SpriteShape, Sprites};
 
 use gv_core::{App, Stage, Transform2D};
 
@@ -58,6 +62,7 @@ impl gv_core::Plugin for RenderPlugin {
         app.world.insert_runtime(RendererStatus::default());
         app.world.insert_runtime(ScreenshotQueue::default());
         app.world.insert_runtime(settings::DebugDraw::default());
+        app.world.insert_runtime(Sprites::default());
         app.world.insert_runtime(MaterialTable::default());
         app.world.insert_runtime(extract::MeshResolver::default());
         app.world.insert_runtime(extract::PrevTransforms::default());
@@ -82,11 +87,21 @@ impl gv_core::Plugin for RenderPlugin {
         });
         app.add_system(Stage::Frame, "render.extract", 0, |app| {
             let n = app.world.runtime::<RenderFrame>().map_or(0, |f| f.frame) + 1;
+            // the frame boundary of the sprites: what nobody fed again since the last frame
+            // is stale, and what this frame draws is not drawn again
+            if let Some(mut s) = app.world.runtime_mut::<Sprites>() {
+                s.begin_frame();
+            }
             let mut frame = extract::extract(app);
             frame.frame = n;
+            if let Some(mut s) = app.world.runtime_mut::<Sprites>() {
+                let fed_dropped: usize = s.feeders().iter().map(|f| f.dropped).sum();
+                s.end_frame(frame.stats.sprites.dropped.saturating_sub(fed_dropped));
+            }
             app.perf.gauge("render.instances", frame.stats.instances as f64);
             app.perf.gauge("render.batches", frame.stats.batches as f64);
             app.perf.gauge("render.triangles", frame.stats.triangles as f64);
+            app.perf.gauge("render.sprites", frame.stats.sprites.drawn as f64);
             app.perf.record_span("render.extract", frame.stats.extract_ms / 1000.0);
             app.world.insert_runtime(frame);
             if let Some(mut dd) = app.world.runtime_mut::<settings::DebugDraw>() {

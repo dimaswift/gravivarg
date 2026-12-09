@@ -1,6 +1,10 @@
 //! A showcase scene of primitives in every material family, used by the `shot` example, the
-//! golden-image tests and as a quick visual smoke test (`gv_render::demo::spawn_showcase`).
-use crate::components::{Camera, Projection, Visual};
+//! golden-image tests and as a quick visual smoke test (`gv_render::demo::spawn_showcase`), and
+//! a test card for the unlit sprites ([`spawn_sprite_card`]).
+use crate::{
+    components::{Camera, Projection, Visual},
+    sprite::{DrawSprite, SpriteBlend, SpriteShape},
+};
 use gv_core::{App, Entity, Transform2D};
 use std::f32::consts::PI;
 
@@ -66,5 +70,108 @@ pub fn spawn_showcase(app: &mut App) -> Entity {
             ..Camera::default()
         },
     );
+    cam
+}
+
+fn sprite(pos: [f32; 3], half: [f32; 2], shape: SpriteShape, blend: SpriteBlend, color: [f32; 4]) -> DrawSprite {
+    DrawSprite { pos, half_length: half[0], half_width: Some(half[1]), axis: None, shape, color, blend, layer: 0 }
+}
+
+/// The sprites of the test card ([`spawn_sprite_card`]), in the order they are submitted
+/// (which is not back to front). The game's scale: millimetres, on depth layers 8 mm apart.
+pub fn sprite_card() -> Vec<DrawSprite> {
+    use SpriteBlend::{Add, Alpha};
+    use SpriteShape::{Dot, Puff, Spark};
+    let streak = |pos, color, blend| DrawSprite { axis: Some([1.0, 0.0]), ..sprite(pos, [0.012, 0.0035], Spark, blend, color) };
+    let mut out = vec![
+        // a quarter of the picture: a large veil of smoke between the back layer and the middle one
+        sprite([0.065, -0.005, -0.004], [0.09, 0.09], Puff, Alpha, [0.78, 0.8, 0.82, 0.5]),
+        // the depth test at the plate (z = 0) and the gear (z = +8 mm):
+        // in front of the plate's corner, behind its other corner, and between the plate and the gear
+        sprite([-0.15, 0.095, 0.004], [0.007, 0.007], Dot, Alpha, [0.9, 0.1, 0.08, 1.0]),
+        sprite([-0.03, 0.095, -0.004], [0.007, 0.007], Dot, Alpha, [0.9, 0.1, 0.08, 1.0]),
+        sprite([-0.036, 0.062, 0.004], [0.011, 0.011], Puff, Alpha, [0.45, 0.04, 0.5, 0.95]),
+        sprite([-0.075, 0.03, 0.004], [0.009, 0.009], Puff, Add, [0.2, 0.9, 1.0, 1.0]),
+        // every shape in both blends over the backdrop: alpha above, additive below
+        sprite([0.0, 0.0, 0.0], [0.009, 0.009], Dot, Alpha, [0.92, 0.92, 0.88, 1.0]),
+        sprite([0.03, 0.0, 0.0], [0.011, 0.011], Puff, Alpha, [0.03, 0.03, 0.035, 0.9]),
+        streak([0.062, 0.0, 0.0], [1.0, 0.75, 0.2, 1.0], Alpha),
+        sprite([0.0, -0.03, 0.0], [0.009, 0.009], Dot, Add, [0.1, 0.35, 1.0, 1.0]),
+        sprite([0.03, -0.03, 0.0], [0.011, 0.011], Puff, Add, [1.0, 0.4, 0.08, 1.0]),
+        streak([0.062, -0.03, 0.0], [8.0, 4.0, 1.0, 1.0], Add),
+        // overlapping alpha sprites on three depth layers, submitted near, far, middle: the
+        // nearest (red) has to end up on top, the farthest (blue) at the bottom
+        sprite([-0.142, -0.028, 0.012], [0.011, 0.011], Dot, Alpha, [0.85, 0.08, 0.06, 0.85]),
+        sprite([-0.118, -0.028, -0.004], [0.011, 0.011], Dot, Alpha, [0.08, 0.15, 0.85, 0.85]),
+        sprite([-0.130, -0.038, 0.004], [0.011, 0.011], Dot, Alpha, [0.1, 0.7, 0.12, 0.85]),
+    ];
+    // streaks at twelve angles, heads outward, and two thin beams (dots with an axis)
+    let fan = [-0.105f32, -0.095];
+    for k in 0..12 {
+        let a = k as f32 * PI / 6.0;
+        let (c, s) = (a.cos(), a.sin());
+        out.push(DrawSprite {
+            axis: Some([c, s]),
+            ..sprite([fan[0] + c * 0.017, fan[1] + s * 0.017, 0.004], [0.011, 0.002], Spark, Add, [6.0, 2.6, 0.6, 1.0])
+        });
+    }
+    out.push(DrawSprite { axis: Some([0.94, 0.34]), ..sprite([-0.1, 0.0, 0.004], [0.04, 0.0012], Dot, Alpha, [0.2, 0.95, 0.9, 1.0]) });
+    out.push(DrawSprite { axis: Some([0.94, -0.34]), ..sprite([-0.1, 0.0, 0.004], [0.04, 0.0012], Dot, Add, [1.0, 0.2, 0.9, 1.0]) });
+    // on the dark block: an additive glow of rgb 8 (white-hot core), and two faint additive
+    // puffs that overlap (brighter where they do)
+    out.push(sprite([0.045, -0.095, 0.004], [0.016, 0.016], Puff, Add, [8.0, 3.0, 0.6, 1.0]));
+    out.push(sprite([0.105, -0.095, 0.004], [0.014, 0.014], Puff, Add, [0.12, 0.3, 1.0, 1.0]));
+    out.push(sprite([0.123, -0.095, 0.004], [0.014, 0.014], Puff, Add, [0.12, 0.3, 1.0, 1.0]));
+    // smaller than a pixel of a 320 x 240 picture (1.16 mm) and up: white dots of 0.1 to 1.6 mm
+    // half size, alpha blended above and additive below, in front of the dark box
+    for (i, half) in [0.0001f32, 0.0002, 0.0004, 0.0008, 0.0016].into_iter().enumerate() {
+        let x = 0.075 + i as f32 * 0.0125;
+        out.push(sprite([x, 0.088, 0.0], [half, half], Dot, Alpha, [1.0, 1.0, 1.0, 1.0]));
+        out.push(sprite([x, 0.076, 0.0], [half, half], Dot, Add, [1.0, 1.0, 1.0, 1.0]));
+        out.push(sprite([x, 0.064, 0.0], [half, half], Puff, Add, [4.0, 4.0, 4.0, 1.0]));
+    }
+    out
+}
+
+/// Spawn the sprite test card: lit parts on the three depth layers of the game (a steel plate at
+/// z = 0, a brass gear in front of it at +8 mm, a painted box behind at -8 mm, a dark block), a
+/// camera straight on (37 cm x 28 cm in view at 4:3), and the sprites of [`sprite_card`] drawn
+/// through `render.draw` for an hour. Returns the camera.
+pub fn spawn_sprite_card(app: &mut App) -> Entity {
+    let part = |mesh: &str, material: &str, z: f32| vis(mesh, material, ONE, z);
+    spawn(app, "plate", [-0.09, 0.06], 0.0, part("builtin:/prim/box?w=0.12&h=0.07&d=0.004&bevel=0.001", "pm/steel_brushed", 0.0));
+    spawn(
+        app,
+        "gear",
+        [-0.04, 0.035],
+        0.1,
+        vis("builtin:/prim/gear?teeth=14&bore=0.12", "pm/brass?brush=radial", [0.06, 0.06, 0.02], 0.008),
+    );
+    spawn(
+        app,
+        "box",
+        [0.10, 0.07],
+        0.0,
+        part("builtin:/prim/box?w=0.09&h=0.06&d=0.004&bevel=0.001", "pm/steel_painted?tint=#1f4a3a&wear=0", -0.008),
+    );
+    spawn(app, "block", [0.09, -0.095], 0.0, part("builtin:/prim/box?w=0.16&h=0.045&d=0.004&bevel=0.001", "pm/rubber", 0.0));
+    let cam = app.world.spawn_named("camera");
+    app.world.insert(
+        cam,
+        Camera {
+            projection: Projection::Perspective { fov_y: 0.6 },
+            position: [0.0, 0.0, 0.45],
+            target: [0.0, 0.0, 0.0],
+            ..Camera::default()
+        },
+    );
+    for (method, params) in [
+        ("render.settings", serde_json::json!({"backdrop_z": -0.04, "grid_spacing": 0.01})),
+        ("render.draw", serde_json::json!({"sprites": sprite_card(), "seconds": 3600})),
+    ] {
+        if let Err(e) = app.call(method, params) {
+            log::error!(target: "render", "sprite card: {method} failed: {e:?}");
+        }
+    }
     cam
 }

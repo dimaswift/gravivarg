@@ -639,6 +639,8 @@ fn build_frame(
     frame.stats.materials = table.len();
     frame.stats.material_errors = table.errors.keys().take(16).cloned().collect();
 
+    (frame.sprites, frame.stats.sprites) = crate::sprite::extract(app, &frame.camera);
+
     debug_geometry(app, &mut frame, &visual_boxes);
 
     frame.stats.extract_ms = (gv_core::perf::now() - t0) * 1000.0;
@@ -764,6 +766,7 @@ fn debug_geometry(app: &mut App, frame: &mut RenderFrame, boxes: &[(Entity, Aabb
         frame.texts.extend(dd.texts.iter().map(|(t, _)| t.clone()));
         frame.stats.debug_lines = dd.lines.len();
         frame.stats.debug_texts = dd.texts.len();
+        frame.stats.debug_sprites = dd.sprites.len();
     }
 }
 

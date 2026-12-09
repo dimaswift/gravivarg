@@ -12,6 +12,9 @@
 //!   bump mapping, directional shadow map with 3x3 hardware PCF, lit backdrop with grid,
 //!   Khronos-neutral tone mapping + sRGB encode, MSAA (window: swapchain; offscreen:
 //!   `RenderSettings.msaa`);
+//! - unlit sprites (dot, puff, spark; alpha blended or additive): one instanced pipeline, the
+//!   quad's corners from the vertex index, the shape computed in the fragment shader, one draw
+//!   of the frame's sorted list after the translucent batches;
 //! - debug lines and sokol_debugtext labels/stats overlay;
 //! - offscreen render + CPU readback (Metal blit / WebGL2 glReadPixels) → [`Image`] / PNG,
 //!   which also fulfils the deferred `render.screenshot` API method.
@@ -327,6 +330,7 @@ impl Gfx {
             s.height = st.height as u32;
             s.draw_calls = st.draw_calls;
             s.triangles = st.triangles;
+            s.sprites = st.sprites as usize;
             s.render_ms = secs * 1000.0;
             drop(s);
             app.perf.record_span("render.draw", secs);
@@ -553,7 +557,7 @@ fn overlay_lines(app: &App, f: &RenderFrame, r: &Renderer, width: i32, height: i
     let (meshes, bytes) = r.mesh_stats();
     let mut v = vec![
         format!("gravivarg  {}  {width}x{height}  frame {}  tick {}  a {:.2}", r.backend_name(), f.frame, f.tick, f.alpha),
-        format!("visuals {}  drawn {}  batches {}  tris {}", st.visuals, st.drawn, st.batches, st.triangles),
+        format!("visuals {}  drawn {}  batches {}  tris {}  sprites {}", st.visuals, st.drawn, st.batches, st.triangles, st.sprites.drawn),
         format!(
             "draws {}  render {:.2} ms  extract {:.2} ms  shot {:.1} ms",
             status.draw_calls, status.render_ms, st.extract_ms, status.screenshot_ms

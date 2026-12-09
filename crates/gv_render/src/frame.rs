@@ -4,6 +4,7 @@ use crate::{
     components::Projection,
     material::{MaterialId, MaterialParams},
     settings::{DebugLine, DebugText, DebugToggles, RenderSettings},
+    sprite::{SpriteInstance, SpriteStats},
 };
 use glam::{Mat4, Vec2, Vec3, Vec4, camera::rh::proj};
 use gv_assets::{AssetId, MeshData};
@@ -318,9 +319,14 @@ pub struct FrameStats {
     pub missing: Vec<MissingMesh>,
     /// Material keys that failed to parse (they draw the magenta fallback).
     pub material_errors: Vec<String>,
-    /// Live `render.draw` lines and texts (bounded by `MAX_DEBUG_LINES` / `MAX_DEBUG_TEXTS`).
+    /// Live `render.draw` lines, texts and sprites (bounded by `MAX_DEBUG_LINES` /
+    /// `MAX_DEBUG_TEXTS` / `MAX_DEBUG_SPRITES`).
     pub debug_lines: usize,
     pub debug_texts: usize,
+    pub debug_sprites: usize,
+    /// The unlit sprites of the frame: drawn, hidden by the camera's layers, dropped, invalid,
+    /// and who fed them.
+    pub sprites: SpriteStats,
     /// What the mesh resolver caches (generated primitives are evicted when unused).
     pub mesh_cache: MeshCacheStats,
     pub extract_ms: f64,
@@ -361,6 +367,10 @@ pub struct RenderFrame {
     pub bounds: Option<Aabb>,
     pub settings: RenderSettings,
     pub debug: DebugToggles,
+    /// Unlit sprites in the GPU layout ([`crate::sprite::SPRITE_FLOATS`] floats each), sorted
+    /// back to front for `camera`; at most [`crate::sprite::MAX_SPRITES`]. The bounds, the
+    /// shadows and picking do not know them.
+    pub sprites: Vec<SpriteInstance>,
     pub lines: Vec<DebugLine>,
     pub texts: Vec<DebugText>,
     pub stats: FrameStats,

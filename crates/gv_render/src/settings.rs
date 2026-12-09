@@ -1,6 +1,7 @@
 //! Runtime (non-simulation) render state: settings, debug toggles, renderer status, the
 //! screenshot request queue and immediate-mode debug drawing. None of this is serialized or
 //! hashed; changing it never changes the simulation.
+use crate::sprite::{MAX_DEBUG_SPRITES, Sprite};
 use gv_core::{JsonSchema, ReplyToken};
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +110,8 @@ pub struct RendererStatus {
     pub frames: u64,
     pub draw_calls: u32,
     pub triangles: u64,
+    /// Sprites the last render call drew (one instanced draw; 0 when the frame had none).
+    pub sprites: usize,
     /// Meshes resident on the GPU.
     pub gpu_meshes: usize,
     pub gpu_mesh_bytes: usize,
@@ -116,8 +119,8 @@ pub struct RendererStatus {
     /// exhausted) are retried after 60 frames or as soon as unused meshes are evicted.
     pub gpu_failed_meshes: usize,
     pub gpu_failed_transient: usize,
-    /// Bytes of the per-frame stream buffers (instances, debug lines; they shrink again after a
-    /// burst) and of the offscreen render targets held between frames.
+    /// Bytes of the per-frame stream buffers (instances, sprites, debug lines; they shrink again
+    /// after a burst) and of the offscreen render targets held between frames.
     pub gpu_stream_bytes: usize,
     pub gpu_target_bytes: usize,
     /// CPU time of the last render call (ms), excluding readback.
@@ -220,12 +223,15 @@ pub const MAX_DEBUG_LINES: usize = 262_144;
 pub const MAX_DEBUG_TEXTS: usize = 4096;
 
 /// Persistent debug items with an expiry (seconds of real time; not simulation). Bounded by
-/// [`MAX_DEBUG_LINES`] / [`MAX_DEBUG_TEXTS`]: items beyond are dropped (and counted).
+/// [`MAX_DEBUG_LINES`] / [`MAX_DEBUG_TEXTS`] / [`MAX_DEBUG_SPRITES`]: items beyond are dropped
+/// (and counted).
 #[derive(Default, Debug)]
 pub struct DebugDraw {
     pub lines: Vec<(DebugLine, f64)>,
     pub texts: Vec<(DebugText, f64)>,
-    /// Items refused because the limit was reached.
+    /// Unlit sprites (`render.draw {sprites}`), every one valid ([`Sprite::check`]).
+    pub sprites: Vec<(Sprite, f64)>,
+    /// Items refused because the limit was reached, and sprites refused as invalid.
     pub dropped: u64,
 }
 
@@ -249,13 +255,25 @@ impl DebugDraw {
         self.texts.push((t, gv_core::perf::now() + seconds.max(0.0)));
         true
     }
+    /// Add a sprite that lives for `seconds` (0 = one extracted frame). False (dropped) when it
+    /// is not valid or [`MAX_DEBUG_SPRITES`] are live.
+    pub fn sprite(&mut self, s: Sprite, seconds: f64) -> bool {
+        if self.sprites.len() >= MAX_DEBUG_SPRITES || s.check().is_err() {
+            self.dropped += 1;
+            return false;
+        }
+        self.sprites.push((s, gv_core::perf::now() + seconds.max(0.0)));
+        true
+    }
     pub fn clear(&mut self) {
         self.lines.clear();
         self.texts.clear();
+        self.sprites.clear();
     }
     /// Drop expired items (called after each extraction).
     pub fn expire(&mut self, now: f64) {
         self.lines.retain(|(_, t)| *t > now);
         self.texts.retain(|(_, t)| *t > now);
+        self.sprites.retain(|(_, t)| *t > now);
     }
 }
