@@ -35,7 +35,7 @@ read as what it is ("Content" says what each looks like).
 ## Quick start (what an agent sends)
 
 ```
-call effect.list {}                                   # 13 effects (variants, particles, loop), the impact settings
+call effect.list {}                                   # 19 effects (variants, particles, loop), the impact settings
 call effect.info {name: "impact_glass"}               # 3 clink variants, volume 0.37, 1 particle recipe (from 0.25), used_by ["glass.impact"]
 call effect.emit {effect: "impact_metal", pos: [0, 0.05], strength: 0.6, dir: [0, 1]}   # {emitted: true}, whatever the name
 call build.spawn {kind: "marble", pos: [0, 0.2], layer: 1}
@@ -543,6 +543,20 @@ Every one of these has three variants (seeds and a few percent of frequency apar
 jitter of 0.04..0.07. Two more effects run (`effect.Stream`) and have a loop instead of a
 sound: `arc` and `motor_hum`.
 
+Six more are what a **connector that breaks** plays (`joint.Stress`,
+[joint.md](joint.md#stress-a-connector-carries-a-load-and-breaks-jointstress)): the effect its
+Stress names, else `break_<kind>`, else `break`. All are the `snap` synth (a crack of noise
+over a short ringing body), three variants each:
+
+| A break of | Effect | What it is |
+|---|---|---|
+| a weld | `break_weld` | a hard crack (700 Hz, three quarters of it crack), sparks from the seam and flakes of the bead |
+| a screw | `break_screw` | a short, high tick (1150 Hz) and chips of its head |
+| a bolt | `break_bolt` | a heavier, longer crack (350 Hz) and larger chips |
+| a hinge | `break_hinge` | a round pop (440 Hz, little crack), and the clip that held the part jumps off the pin |
+| a spring | `break_spring` | a twang that rings on (660 Hz, 0.1 s decay) and a glint of wire |
+| a slide, a dock, a kind without its own | `break` | a dry snap (620 Hz) and a few chips |
+
 **What each looks like.** Parts are centimetres across, particles are millimetres and live
 tenths of a second; the workshop's gravity (0.981 m/s²) pulls a free particle 5 mm in 0.1 s.
 Judged on headless renders: every effect at three ages (3, 14 and 36 ticks for what breaks;
@@ -551,7 +565,11 @@ at the workshop's own camera; and six kinds of parts thrown at the bench at 1.6 
 0.4 m/s, 2, 5, 9 and 16 ticks after they hit, at the workshop's camera and close
 (`look_at_every_effect` and `look_at_hits` of tests/effect_look.rs). Particles at strength
 0.1 / 0.5 / 1 are the sums over the recipes (`the_shipped_effects_show_nothing_at_a_tap`
-pins them); a `hard` recipe on something soft makes fewer.
+pins them); a `hard` recipe on something soft makes fewer. The six break effects were looked
+at as they happen: a rod falling off its weld, a rod leaving its hinge, a rod sheared off a
+screw and a bolt, a block let go by a spring and by a slide, each 3, 10 and 24 (or 30) ticks
+after the break, close to the board and at the workshop's camera; `look_at_every_effect`
+renders them at 3, 10 and 24 ticks at strength 0.7 and 1, as a break emits them.
 
 | Effect | Particles at 0.1 / 0.5 / 1 | Recipes | As it looks |
 |---|---|---|---|
@@ -568,6 +586,12 @@ pins them); a `hard` recipe on something soft makes fewer.
 | `destroy_rubber` | 2 / 7 / 14 | 14 black crumbs (round dots, 3 mm, 0.9 s, 0.3 m/s, falling) | black round crumbs that spread and fall |
 | `arc` (a stream at 60 a second) | held: 3 sprites; an emission: 2 / 2 / 3 (emitted once: 5 / 5 / 6) | `held`: a halo in two layers (a blue alpha puff of 28 mm at 0.35 under a blue additive one at 0.3) and a core (additive puff, 8 mm, white-blue 2, 2.6, 4). An emission: 2 sparks (additive, cream to orange, 1.4 mm, 0.25 s, 0.4 m/s, within 1.3 rad of the stream's direction, falling); 1 smoke puff (grey, alpha 0.12, 8 to 35 mm, 1.3 s, rising) | a white core with a soft edge, about 8 mm across, in a round blue halo of nearly 3 cm that stays blue over wood and over the light board and is whole on the face of the part it burns on; the same in every frame and at the same place on a part that moves; thin cream-to-orange sparks spraying along the direction to about 3 cm and arcing down; a pale column of smoke that rises above it and thins |
 | `motor_hum` | 0 | none | nothing: a hum is heard, not seen |
+| `break_weld` | 3 / 9 / 18 (a break plays at 0.7 to 1: 13 to 18) | 14 sparks (additive, as an impact's: orange-white cooling, 1.8 mm, 0.32 s, 0.6 m/s all round, drag 5, stretched 2.5); 4 flakes of the bead (near-black alpha dots, 2.4 mm, 0.7 s, 0.18 m/s, falling) | yellow-white to orange streaks radiating from the seam, each under a centimetre, for a third of a second; a few small dark flakes that stay near the seam and fall with the part |
+| `break_screw` | 1 / 4 / 7 | 7 chips (dark grey alpha dots, 2 mm, 0.7 s, 0.22 m/s, falling) | five to seven small dark specks that spread a centimetre round the head and fall |
+| `break_bolt` | 1 / 5 / 9 | 9 larger chips (3 mm, 0.8 s) | the same, larger: dark round chips between the two rods, two or three of them falling under the lower one after a sixth of a second |
+| `break_hinge` | 2 / 3 / 5 | the clip: 1 brass dot (4 mm, stretched 2, 1 s, 0.3 m/s within half a radian of up, no drag, falling); 4 tan specks (1.6 mm, 0.5 s) | **the pin stays where it is**; one brass piece jumps straight up off it (two holes of the board up after a sixth of a second) and falls back, while the part drops away under the pin; the specks are next to nothing |
+| `break_spring` | 1 / 4 / 8 | 8 glints (additive sparks, blue-white, 1.4 mm, 0.4 s, 0.45 m/s, drag 4, stretched 3) | thin blue-white streaks from the end that let go, gone in under half a second; told from a weld's sparks by colour |
+| `break` | 1 / 3 / 6 | 6 chips (as a screw's, 2.4 mm) | a few dark specks at the point |
 
 A tap shows nothing: at strength 0.1 no impact effect makes a particle (the lowest `from` is
 0.2, the dust of wood), and a marble let go from 2 cm (strength 0.22) raises two puffs of
@@ -655,6 +679,12 @@ frequency weighted by power. `cargo test -p gravivarg --test effect measure_ -- 
 | `destroy_rubber` | 0.5 | 0.061 / 0.152 / 0.304 | 0.291..0.317 | 0.070..0.075 | 0.26..0.30 | 173..207 |
 | `destroy_wood` | 0.5 | 0.076 / 0.189 / 0.379 | 0.362..0.379 | 0.050..0.051 | 0.18..0.22 | 1097..1223 |
 | `destroy_glass` | 0.5 | 0.072 / 0.180 / 0.360 | 0.360..0.361 | 0.042..0.052 | 0.45..0.53 | 5507..5999 |
+| `break` | 0.7 | 0.079 / 0.198 / 0.397 | 0.393..0.399 | 0.094..0.095 | 0.16..0.18 | 709..819 |
+| `break_weld` | 0.6 | 0.067 / 0.168 / 0.336 | 0.336..0.348 | 0.070 | 0.25..0.29 | 918..1049 |
+| `break_screw` | 0.66 | 0.068 / 0.171 / 0.342 | 0.342..0.357 | 0.077..0.078 | 0.14..0.16 | 1451..1660 |
+| `break_bolt` | 0.69 | 0.080 / 0.200 / 0.400 | 0.399..0.400 | 0.095 | 0.35..0.39 | 392..455 |
+| `break_hinge` | 0.62 | 0.083 / 0.209 / 0.417 | 0.417..0.418 | 0.099 | 0.22..0.25 | 455..515 |
+| `break_spring` | 0.48 | 0.068 / 0.170 / 0.340 | 0.339..0.341 | 0.080 | 0.42..0.50 | 677..768 |
 
 - The level is linear in the strength (half the strength, half the peak) and nothing clips
   (`clipped: 0` in every render). The impact volumes were set so that every impact peaks near
@@ -666,6 +696,37 @@ frequency weighted by power. `cargo test -p gravivarg --test effect measure_ -- 
   the bench in the same frame** (steel, glass and plastic on wood: four sounds that ask for
   1.45 together, started at 0.9 / 1.45 of that by the level budget; every combination of
   variants) peak at 0.432 at worst.
+- **A break is heard over a hit** (`a_break_is_heard_over_the_hardest_hit_and_never_clips`).
+  A break plays at strength 0.7 (the load just over the limit) to 1 (twice the limit, and
+  every blow that breaks). Nobody on this job can hear, so "heard over" is two numbers, each
+  against every impact effect and variant at full strength: the **peak** (the hardest hit is
+  a rubber one, 0.211) and the **A-weighted level** of the first 0.2 s (the curve that says a
+  thud at 150 Hz is heard 16 dB less well than a click at 1 kHz; by it the loudest hit is a
+  steel one). The test holds every break variant at 0.7 to a peak of more than 1.1 times the
+  hardest hit's and to 1.5 dB(A) or more over the loudest hit:
+
+  | At strength 0.7 | Peak | Over the loudest hit, dB(A) | Loudest 20 ms, rms |
+  |---|---|---|---|
+  | `break` | 0.275..0.279 | +2.0..2.2 | 0.151..0.156 |
+  | `break_weld` | 0.235..0.243 | +2.1 | 0.121..0.124 |
+  | `break_screw` | 0.239..0.250 | +1.8..2.1 | 0.120..0.124 |
+  | `break_bolt` | 0.279..0.280 | +1.8..2.3 | 0.174..0.177 |
+  | `break_hinge` | 0.292..0.293 | +1.8..2.2 | 0.169..0.174 |
+  | `break_spring` | 0.237..0.238 | +5.3..5.4 | 0.150..0.152 |
+
+  At full strength each is 3.1 dB more. The first tuning of five of them failed this: their
+  peaks were 9 to 15 % over the hardest hit's and their A-weighted level 2.6 to 3.5 dB
+  **under** a steel hit's (the hinge's pop, low and round, 8.8 dB under), because a snap of
+  0.03 s has little in it for the ear. They were retuned (frequency towards 1 kHz where the
+  kind allows, longer decay, less crack for the low ones, volume) until both numbers held.
+  The raw energy of the loudest 20 ms is not what the test holds: a rubber thud has 0.127
+  there, a little more than the weld's and the screw's snap, which are 13 dB(A) over it.
+  **Nothing clips**: every break at 0.7 with the two hardest hits in one frame stays under
+  the knee (0.75); all six breaks at full strength with both hits in one frame peak at
+  0.312, no sample over full scale (a frame's sounds share the level budget of 0.9).
+  `cargo test -p gravivarg --test effect_sound measure_candidates -- --ignored --nocapture`
+  with `GV_CANDIDATES=<file>` measures candidate sounds from a JSON file the same way
+  (`{"name": {"ref": ["synth:snap?..", ..], "volume": 0.6}}`): how the six were tuned.
 - **Heaps** (tests/effect_sound.rs; the output of the mixer, the knee of its limiter is
   0.75): thirty mixed parts poured at once peak at 0.574; thirty weights one after the other
   at 0.684; thirty marbles and weights from one height (60 bursts in a tick, 3 sounds) at
@@ -685,7 +746,12 @@ low to high: rubber, wood (1.73 above it), plastic (1.48 above wood, and 1.74 sh
 (1.36 above plastic, and 3.6 times longer), the bright metals (1.73), glass (2.34); the three
 variants of an effect differ by at most 1.20 in centroid and 1.26 in length. The destroy
 effects: rubber, steel (2.26), wood (2.04), plastic (1.68, and 2.07 shorter), glass (2.39);
-variants at most 1.20 and 1.19 apart.
+variants at most 1.20 and 1.19 apart. The break effects
+(`the_breaks_of_different_kinds_are_told_apart`), from low to high: bolt (392..455 Hz,
+0.35..0.39 s), hinge (455..515 Hz, 1.4 times shorter than the bolt), spring (677..768 Hz, and
+the longest: 0.42..0.50 s), `break` (709..819 Hz, 2.4 times shorter than the spring), weld
+(918..1049 Hz, 0.25..0.29 s), screw (1451..1660 Hz, the shortest); every pair is 1.3 apart in
+centroid or in length, the variants of one at most 1.17.
 
 The parts as they are played, each at the pitch of its mass, are told apart pair by pair
 across materials, and so is every pair of impact effects at the two ends of the band the mass
@@ -757,7 +823,8 @@ Typed params and results (`rpc.discover {group: "effect"}`); results are declare
 - A burst of `effect.recent`: `{seq, tick, effect, pos, layer, strength, pitch, dir, source:
   impact | destroyed | api | stream_start | <name>, entity?, other?, known, particles,
   outcome, sound?, volume?, played_pitch?, gain?, voice?}`. `particles` is how many it made.
-  The emissions of streams are not listed. `outcome`: `pending` (the next frame decides) | `played` |
+  The emissions of streams are not listed. A connector that broke is `source: "break"` with
+  the connector as `entity` (joint.md). `outcome`: `pending` (the next frame decides) | `played` |
   `loading` | `merged` | `capped` | `too_old` | `no_audio` | `inaudible` | `silent` |
   `unknown` | `failed` | `dropped` | `settling`. Pass `next` as `after` to read on; `missed`
   counts what the list of 256 no longer holds.
@@ -959,7 +1026,8 @@ pitch, as the parts are played, at the ends of the pitch band, and destroyed; a 
 kind is one burst a body as strong as its energy; a part set down at one speed sounds the
 same whatever the phase; rolling and sliding are silent; the machines over 20 seconds; heaps
 and the level budget; every hit heard at any frame rate and speed; the same hit sounds the
-same whichever part was spawned first; where a sound is heard (the listener).
+same whichever part was spawned first; where a sound is heard (the listener); a break is
+heard over the hardest hit and never clips; the breaks of different kinds are told apart.
 
 `tests/effect_state.rs`: sessions with and without effects end in the same state, exact
 restores, the motion of the golden runs bit for bit, `scene.load {clear}` and restores

@@ -829,6 +829,66 @@ pub struct Made {
     pub pos: [f32; 2],
     /// What happened, in a line.
     pub note: String,
+    /// The `joint.Stress` it was given (`strength`, `stress`); left out: none, it never breaks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stress: Option<StressShown>,
+}
+
+/// What a connector carried: sizes (`joint.Stress`).
+#[derive(JsonSchema)]
+pub struct CarriedShown {
+    /// The size of the force, N.
+    pub force: f32,
+    /// The size of the torque about the connector's point, N·m.
+    pub torque: f32,
+}
+
+/// The `joint.Stress` of a connector: its limits and what the stress system keeps of its load
+/// (`joint.info`, `joint.list`, `joint.set`, `joint.make`).
+#[derive(JsonSchema)]
+pub struct StressShown {
+    /// The force it breaks at, N (null: no force breaks it).
+    pub break_force: Option<f32>,
+    /// The torque it breaks at, N·m (null: no torque breaks it; never counted for a hinge or
+    /// a spring).
+    pub break_torque: Option<f32>,
+    /// The ticks in a row the load must be over a limit (a tick at k times the limit counts k).
+    pub hold: u16,
+    /// The effect a break plays instead of `break_<kind>` (null: that one).
+    pub effect: Option<String>,
+    /// What it carried in the last tick the solver worked on it (a sleeping joint keeps it).
+    pub load: CarriedShown,
+    /// The largest of each since it was made or `joint.set {reset_peak}`.
+    pub peak: CarriedShown,
+    /// Ticks in a row over a limit so far; at `hold` the next tick breaks it.
+    pub over: u16,
+    /// Solved ticks left in which the load is read and not counted (a new Stress, a hinge
+    /// whose part was just put on).
+    pub quiet: u16,
+}
+
+/// What `joint.set` left on the connector.
+#[derive(JsonSchema)]
+pub struct StressSet {
+    /// The connector (the pin, when a lock joint was named).
+    pub connector: Entity,
+    /// Its kind: "weld", "screw", "bolt", "hinge", "slide" or "spring".
+    pub kind: String,
+    /// Its Stress now; null: none, it never breaks.
+    pub stress: Option<StressShown>,
+}
+
+/// What `joint.break` wrote: the connector is over its limit, the next tick breaks it.
+#[derive(JsonSchema)]
+pub struct Breaking {
+    /// The connector (the pin, when a lock joint was named).
+    pub connector: Entity,
+    /// Its kind.
+    pub kind: String,
+    /// Its count, now equal to `hold`.
+    pub over: u16,
+    /// The count it breaks at.
+    pub hold: u16,
 }
 
 /// What a joint applied in the last tick (`joint.info`).
@@ -869,6 +929,9 @@ pub struct JointInfo {
     pub layers: [Option<i32>; 2],
     /// What it applied in the last tick.
     pub load: Load,
+    /// Its `joint.Stress` (the connector's); left out: none, it never breaks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stress: Option<StressShown>,
 }
 
 /// A connector in a list (`joint.list`).
@@ -885,6 +948,9 @@ pub struct ConnectorRow {
     pub b: Option<Entity>,
     /// Where it is, [x, y] m.
     pub pos: Option<[f32; 2]>,
+    /// Its `joint.Stress`; left out: none, it never breaks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stress: Option<StressShown>,
 }
 
 /// The connectors of the world or of one body (`joint.list`).

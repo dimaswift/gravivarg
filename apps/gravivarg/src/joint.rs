@@ -17,13 +17,23 @@
 //!
 //! Everything a connector is lives in components (`physics.Joint`, `build.Fastener`,
 //! `build.Anchor`, `build.Cable`, `build.BoardPoint`): made between ticks or inside one, it is
-//! the same natively and in wasm and after a restore. Nothing here breaks yet (the next part:
-//! `joint.Stress`).
+//! the same natively and in wasm and after a restore.
+//!
+//! A connector with a `joint.Stress` carries a load and breaks ([`stress`]): `joint.make
+//! {strength | stress}` and `joint.set` give the limits, `joint.break` breaks one, `joint.info`
+//! and `joint.list` show limits, load, peak and count. Without one it never breaks.
 use crate::build::{self, Anchor, BoardPoint, Fastener, FastenerKind, MAX_CONNECTORS, MAX_SET, MIN_LAYER, PIN_RADIUS, Rule, WELD_REACH};
 use crate::connect::{self, Cable, RopePoint, refused};
 use crate::hand::Hand;
-use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, Plugin, Serialize, Value, World, json, spec};
+use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, Plugin, Serialize, Stage, Value, World, json, spec};
 use gv_physics::{Collider, Joint, JointKind, Motor, MotorModel, PhysicsState, RigidBody};
+
+pub mod stress;
+pub use stress::{Carried, Limits, Stress};
+
+/// `joint.stress` runs in Tick at this order: after `physics.writeback` (510) and
+/// `build.follow` (520).
+pub const STRESS_ORDER: i32 = 530;
 
 /// The longest travel of a slide either way from where it was made, and the longest rest length
 /// of a spring (m).
@@ -79,10 +89,10 @@ impl Kind {
     /// The parameters the kind takes besides `kind`, `a` and `at`.
     fn takes(self) -> &'static [&'static str] {
         match self {
-            Kind::Weld | Kind::Screw | Kind::Bolt => &["b"],
-            Kind::Hinge => &["b", "motor", "speed", "max_torque"],
-            Kind::Slide => &["b", "axis", "travel", "spring"],
-            Kind::Spring => &["b", "at_b", "rest_length", "stiffness", "damping"],
+            Kind::Weld | Kind::Screw | Kind::Bolt => &["b", "strength", "stress"],
+            Kind::Hinge => &["b", "motor", "speed", "max_torque", "strength", "stress"],
+            Kind::Slide => &["b", "axis", "travel", "spring", "strength", "stress"],
+            Kind::Spring => &["b", "at_b", "rest_length", "stiffness", "damping", "strength", "stress"],
             Kind::Rope => &["b", "at_b", "via", "slack"],
             Kind::Dock | Kind::Link => &[],
         }
@@ -90,7 +100,7 @@ impl Kind {
     /// An example an agent can send.
     fn example(self) -> &'static str {
         match self {
-            Kind::Weld => r#"{"kind": "weld", "a": "3v0", "b": "9v0", "at": [0.1, 0.05]}"#,
+            Kind::Weld => r#"{"kind": "weld", "a": "3v0", "b": "9v0", "at": [0.1, 0.05], "strength": 0.5}"#,
             Kind::Screw => r#"{"kind": "screw", "a": "3v0", "b": "9v0", "at": [0.1, 0.05]}"#,
             Kind::Bolt => r#"{"kind": "bolt", "a": "3v0", "b": "9v0", "at": [0.1, 0.05]}"#,
             Kind::Hinge => r#"{"kind": "hinge", "a": "9v0", "at": [0.1, 0.05], "motor": true, "speed": 2.0}"#,
@@ -175,6 +185,15 @@ struct MakeParams {
     /// rope: rope beyond taut, m (default 0).
     #[serde(default)]
     slack: Option<f32>,
+    /// Every kind but a rope: the force it breaks at, N, 1e-6..=1e6 (left out: it never
+    /// breaks). The short form of `stress`: `break_force` = strength, `break_torque` =
+    /// strength × the arm of the kind (weld 5.5 mm, screw 2.8 mm, bolt 3.4 mm, slide 6 mm); a
+    /// hinge and a spring are judged by force only.
+    #[serde(default)]
+    strength: Option<f32>,
+    /// Every kind but a rope: the limits, each stated (instead of `strength`).
+    #[serde(default)]
+    stress: Option<Limits>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -245,7 +264,7 @@ fn not_on(which: &str, e: Entity, p: [f32; 2]) -> ApiError {
 
 /// A parameter of another kind is refused, never ignored.
 fn only_its_own(kind: Kind, p: &MakeParams) -> Result<(), ApiError> {
-    let given: [(&str, bool); 13] = [
+    let given: [(&str, bool); 15] = [
         ("b", p.b.is_some()),
         ("axis", p.axis.is_some()),
         ("travel", p.travel.is_some()),
@@ -259,10 +278,18 @@ fn only_its_own(kind: Kind, p: &MakeParams) -> Result<(), ApiError> {
         ("max_torque", p.max_torque.is_some()),
         ("via", p.via.is_some()),
         ("slack", p.slack.is_some()),
+        ("strength", p.strength.is_some()),
+        ("stress", p.stress.is_some()),
     ];
     let takes = kind.takes();
     for (name, set) in given {
         if set && !takes.contains(&name) {
+            // A rope takes every other kind's limits least of all: it does not break.
+            if matches!(name, "strength" | "stress") {
+                return Err(ApiError::invalid(format!("{M}: a rope does not break: `{name}` is refused"))
+                    .hint("joint.info reads a rope's tension (load.magnitude); hang the load from a weld, a screw, a hinge or a spring with a strength to let it go at a force")
+                    .with("takes", json!(takes)));
+            }
             let of: Vec<&str> = [Kind::Hinge, Kind::Slide, Kind::Spring, Kind::Rope]
                 .into_iter()
                 .filter(|k| k.takes().contains(&name))
@@ -299,8 +326,37 @@ fn made(kind: &str, connector: Entity, bodies: &[Entity], pos: [f32; 2], note: S
     json!({"made": kind, "connector": connector, "bodies": bodies, "pos": pos, "note": note})
 }
 
-/// `joint.make`: one maker for every kind of connector that is made by hand.
+/// `joint.make`: one maker for every kind of connector that is made by hand. With `strength`
+/// or `stress` the connector gets a `joint.Stress`: checked before anything is made, given
+/// once it is.
 fn make(app: &mut App, p: MakeParams) -> Result<Value, ApiError> {
+    let want = match p.kind {
+        Kind::Dock | Kind::Link | Kind::Rope => None,
+        k => {
+            only_its_own(k, &p)?;
+            stress::asked(M, k.name(), p.strength, p.stress.as_ref())?
+        }
+    };
+    let mut made = make_kind(app, p)?;
+    let connector = entity(&made["connector"])?;
+    if let Some(want) = want {
+        let kind = made["made"].as_str().unwrap_or("").to_string();
+        stress::give(app, connector, &kind, &want);
+    }
+    with_stress(&app.world, connector, &mut made);
+    Ok(made)
+}
+
+/// `stress` of a reply or a row: there when the connector has a Stress, left out when it has
+/// none (a world without one answers as it did before there were any).
+fn with_stress(w: &World, connector: Entity, reply: &mut Value) {
+    let shown = stress::shown(w, connector);
+    if !shown.is_null() {
+        reply["stress"] = shown;
+    }
+}
+
+fn make_kind(app: &mut App, p: MakeParams) -> Result<Value, ApiError> {
     let kind = p.kind;
     match kind {
         Kind::Dock => {
@@ -686,7 +742,7 @@ fn info(app: &mut App, p: InfoParams) -> Result<Value, ApiError> {
         None => ([0.0, 0.0], 0.0, false),
     };
     let layer = |e: Option<Entity>| e.filter(|e| w.is_alive(*e)).and_then(|e| build::layer_of(w, e));
-    Ok(json!({
+    let mut reply = json!({
         "connector": s.connector,
         "kind": s.kind,
         "joint": s.joint,
@@ -696,11 +752,15 @@ fn info(app: &mut App, p: InfoParams) -> Result<Value, ApiError> {
         "pos": s.pos.filter(|p| finite2(*p)),
         "layers": [layer(s.a), layer(s.b)],
         "load": {"force": force, "magnitude": clean((force[0] * force[0] + force[1] * force[1]).sqrt()), "torque": torque, "solved": solved},
-    }))
+    });
+    with_stress(w, s.connector, &mut reply);
+    Ok(reply)
 }
 
-fn row(s: &Seen) -> Value {
-    json!({"connector": s.connector, "kind": s.kind, "a": s.a, "b": s.b, "pos": s.pos.filter(|p| finite2(*p))})
+fn row(w: &World, s: &Seen) -> Value {
+    let mut row = json!({"connector": s.connector, "kind": s.kind, "a": s.a, "b": s.b, "pos": s.pos.filter(|p| finite2(*p))});
+    with_stress(w, s.connector, &mut row);
+    row
 }
 
 fn list(app: &mut App, p: ListParams) -> Result<Value, ApiError> {
@@ -720,21 +780,15 @@ fn list(app: &mut App, p: ListParams) -> Result<Value, ApiError> {
     pins.sort_unstable_by_key(|(pin, _)| *pin);
     for (pin, a) in pins {
         if on(&[a.host, a.lock.map(|l| l.part), Some(pin)]) {
-            rows.push(row(&hinge(w, pin, &a)));
+            rows.push(row(w, &hinge(w, pin, &a)));
         }
     }
     let mut fasteners = build::fasteners(w);
     fasteners.sort_unstable_by_key(|(j, ..)| *j);
     for (j, kind, a, b) in fasteners {
         if kind != FastenerKind::Link && on(&[Some(a), Some(b), Some(j)]) {
-            rows.push(row(&Seen {
-                connector: j,
-                kind: kind.name(),
-                joint: Some(j),
-                a: Some(a),
-                b: Some(b),
-                pos: build::joint_point(w, j),
-            }));
+            let s = Seen { connector: j, kind: kind.name(), joint: Some(j), a: Some(a), b: Some(b), pos: build::joint_point(w, j) };
+            rows.push(row(w, &s));
         }
     }
     let mut cables = connect::cables(w);
@@ -752,7 +806,7 @@ fn list(app: &mut App, p: ListParams) -> Result<Value, ApiError> {
                 b: end(cable.ties.last()),
                 pos: connect::drawn_points(w, &cable).first().copied(),
             };
-            rows.push(row(&s));
+            rows.push(row(w, &s));
         }
     }
     Ok(json!({"connectors": rows, "count": build::connectors(w), "max": MAX_CONNECTORS}))
@@ -774,7 +828,7 @@ fn register_api(app: &mut App) {
         "joint.make",
         spec(
             "joint",
-            "Make a connector: weld (one layer), screw | bolt (adjacent layers, a point inside both), hinge (a part on what is behind it, or the board), slide (axis, travel, spring?), spring (at_b, stiffness), rope; b left out = the board (slide, spring, rope)",
+            "Make a connector: weld (one layer), screw | bolt (adjacent layers, a point inside both), hinge (a part on what is behind it, or the board), slide (axis, travel, spring?), spring (at_b, stiffness), rope; b left out = the board (slide, spring, rope); strength (N) or stress {..}: it breaks over that load",
         )
         .mutates()
         .returns::<crate::results::Made>()
@@ -785,7 +839,7 @@ fn register_api(app: &mut App) {
         "joint.info",
         spec(
             "joint",
-            "Read a connector (or any joint): kind, bodies, point, layers and the load it carried in the last tick (a rope: its tension)",
+            "Read a connector (or any joint): kind, bodies, point, layers, the load it carried in the last tick (a rope: its tension) and its stress (limits, load, peak, count)",
         )
         .returns::<crate::results::JointInfo>()
         .example(json!({"joint": "5v0"})),
@@ -793,7 +847,7 @@ fn register_api(app: &mut App) {
     );
     api.add(
         "joint.list",
-        spec("joint", "List the connectors of the world, or of one body: hinges (pins), welds, screws, bolts, slides, springs, ropes")
+        spec("joint", "List the connectors of the world, or of one body: hinges (pins), welds, screws, bolts, slides, springs, ropes, each with its stress")
             .returns::<crate::results::ConnectorList>()
             .example(json!({"entity": "3v0"})),
         list,
@@ -808,9 +862,29 @@ fn register_api(app: &mut App) {
         .example(json!({"entity": "3v0", "rule": "tied"})),
         connected,
     );
+    api.add(
+        "joint.set",
+        spec(
+            "joint",
+            "Give a connector limits, change them or take them away: strength (N) or stress {break_force, break_torque, hold, effect, quiet} (null: none any more); reset_peak starts its peak anew",
+        )
+        .mutates()
+        .returns::<crate::results::StressSet>()
+        .example(json!({"joint": "12v0", "strength": 0.5})),
+        stress::set,
+    );
+    api.add(
+        "joint.break",
+        spec("joint", "Break a connector: the next tick removes a fastener or frees a hinge's part, sends joint_broke to both bodies and plays the effect")
+            .mutates()
+            .returns::<crate::results::Breaking>()
+            .example(json!({"joint": "12v0"})),
+        stress::break_,
+    );
 }
 
-/// The `joint` plugin: the connector vocabulary's API. The components are the build plugin's.
+/// The `joint` plugin: the connector vocabulary's API (the connectors themselves are the build
+/// plugin's components), `joint.Stress` and the system that breaks what is overloaded.
 pub struct JointPlugin;
 
 impl Plugin for JointPlugin {
@@ -818,6 +892,10 @@ impl Plugin for JointPlugin {
         "joint"
     }
     fn build(&self, app: &mut App) {
+        app.world.register::<Stress>(
+            "On a connector (a fastener's joint, a pin): the load it breaks at {break_force, break_torque, hold, effect} and what joint.stress keeps of it {load, peak, over, quiet, joint}; yield_torque, bend_rate, max_bend and bent are reserved for bending. Without it a connector never breaks.",
+        );
+        app.add_system(Stage::Tick, "joint.stress", STRESS_ORDER, stress::stress);
         register_api(app);
     }
 }

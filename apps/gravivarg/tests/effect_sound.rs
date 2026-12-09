@@ -267,7 +267,7 @@ const PITCHES: [f32; 3] = [0.5, 1.0, 2.0];
 /// docs/systems/effect.md, "Levels": (effect, volume, peak at strength 0.2 / 0.5 / 1 of the
 /// first variant, peak over the variants, rms, length s, centroid Hz).
 #[allow(clippy::type_complexity)]
-const DOC_LEVELS: [(&str, f32, [f32; 3], [f32; 2], [f32; 2], [f32; 2], [f32; 2]); 11] = [
+const DOC_LEVELS: [(&str, f32, [f32; 3], [f32; 2], [f32; 2], [f32; 2], [f32; 2]); 17] = [
     ("impact_metal", 0.28, [0.038, 0.094, 0.188], [0.188, 0.210], [0.032, 0.035], [0.33, 0.42], [695.0, 831.0]),
     ("impact_metal_bright", 0.3, [0.039, 0.097, 0.195], [0.190, 0.202], [0.028, 0.029], [0.26, 0.30], [1434.0, 1719.0]),
     ("impact_plastic", 0.42, [0.040, 0.101, 0.202], [0.141, 0.202], [0.032, 0.041], [0.08, 0.09], [445.0, 513.0]),
@@ -279,6 +279,12 @@ const DOC_LEVELS: [(&str, f32, [f32; 3], [f32; 2], [f32; 2], [f32; 2], [f32; 2])
     ("destroy_rubber", 0.5, [0.061, 0.152, 0.304], [0.291, 0.317], [0.070, 0.075], [0.26, 0.30], [173.0, 207.0]),
     ("destroy_wood", 0.5, [0.076, 0.189, 0.379], [0.362, 0.379], [0.050, 0.051], [0.18, 0.22], [1097.0, 1223.0]),
     ("destroy_glass", 0.5, [0.072, 0.180, 0.360], [0.360, 0.361], [0.042, 0.052], [0.45, 0.53], [5507.0, 5999.0]),
+    ("break", 0.7, [0.0793, 0.1983, 0.3967], [0.3929, 0.3988], [0.0939, 0.0946], [0.159, 0.176], [709.0, 819.0]),
+    ("break_weld", 0.6, [0.0671, 0.1678, 0.3357], [0.3357, 0.3477], [0.0696, 0.0700], [0.250, 0.285], [918.0, 1049.0]),
+    ("break_screw", 0.66, [0.0683, 0.1707, 0.3415], [0.3415, 0.3570], [0.0771, 0.0779], [0.138, 0.155], [1451.0, 1660.0]),
+    ("break_bolt", 0.69, [0.0800, 0.1999, 0.3998], [0.3991, 0.3998], [0.0946, 0.0948], [0.347, 0.393], [392.0, 455.0]),
+    ("break_hinge", 0.62, [0.0834, 0.2085, 0.4170], [0.4170, 0.4180], [0.0987, 0.0989], [0.217, 0.246], [455.0, 515.5]),
+    ("break_spring", 0.48, [0.0681, 0.1701, 0.3403], [0.3392, 0.3405], [0.0797, 0.0798], [0.423, 0.497], [677.0, 768.0]),
 ];
 
 /// Every effect of the shipped table, every variant, at strengths 0.05, 0.2, 0.5 and 1 and at
@@ -592,6 +598,184 @@ fn parts_of_different_materials_are_told_apart_as_they_are_played() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+// ------------------------------------------------------------------------------------ (2) breaks
+
+/// The effects a connector plays when it breaks (`joint.Stress`): the common one and the five
+/// kinds that have their own.
+const BREAKS: [&str; 6] = ["break", "break_weld", "break_screw", "break_bolt", "break_hinge", "break_spring"];
+
+/// The rms of the loudest 20 ms of a sound (windows a quarter of that apart).
+fn loudest_20ms(x: &[f32]) -> f64 {
+    (0..x.len().saturating_sub(960)).step_by(240).map(|i| rms_of(&x[i..i + 960])).fold(0.0, f64::max)
+}
+
+/// How loud the first fifth of a second of a sound is to an ear: its power weighted by the
+/// A curve (IEC 61672: the ear hears 150 Hz 16 dB less well than 1 kHz), as a level in dB
+/// (relative: only differences mean something).
+fn a_weighted_db(x: &[f32]) -> f64 {
+    let (p, hz) = power_spectrum(&x[..9600.min(x.len())]);
+    let weight = |f: f64| {
+        let f2 = f * f;
+        let r = 12194.0f64.powi(2) * f2 * f2
+            / ((f2 + 20.6f64.powi(2)) * ((f2 + 107.7f64.powi(2)) * (f2 + 737.9f64.powi(2))).sqrt() * (f2 + 12194.0f64.powi(2)));
+        (r * 1.2589).powi(2)
+    };
+    let power: f64 = p.iter().enumerate().skip(1).map(|(k, v)| v * weight(k as f64 * hz)).sum();
+    10.0 * power.max(1e-30).log10()
+}
+
+/// What the mixer plays when `effects` (name, strength) start in one frame at the listener:
+/// (peak, samples over full scale, the samples of the first 2 s).
+fn hear_together(e: &mut Engine, effects: &[(&str, f32)]) -> (f32, u64, Vec<f32>) {
+    call(&mut e.app, "audio.stop", json!({"all": true}));
+    call(&mut e.app, "audio.render_offline", json!({"seconds": 0.05}));
+    let from = last(&mut e.app);
+    for (effect, strength) in effects {
+        call(&mut e.app, "effect.emit", json!({"effect": effect, "pos": [0.0, 0.12], "strength": strength}));
+    }
+    frame(e);
+    let b = bursts_after(&mut e.app, from);
+    assert!(b.len() == effects.len() && b.iter().all(|b| b["outcome"] == "played"), "{b:?}");
+    let (x, r) = render(&mut e.app, 2.0);
+    assert_eq!(r["voices_after"], 0);
+    (f(&r["peak"]), u(&r["clipped"]), x)
+}
+
+/// A break is heard over a hit. Nobody here can hear, so in numbers: the weakest a break
+/// plays (strength 0.7: a load just over the limit) peaks higher than the hardest hit of any
+/// material at full strength and is louder to the ear, by 1.5 dB or more of A-weighted level
+/// over the hit that is loudest by that measure (a steel one; the measure that says a thud
+/// at 150 Hz is heard 16 dB less well than a click at 1 kHz). A break that a blow caused
+/// plays at full strength (a blow breaks from twice the limit): 3 dB more. A frame starts
+/// all its sounds quieter by one factor when they add up to too much, so what is louder
+/// alone is louder together; and all six break effects at full strength with the hardest
+/// hit in one frame stay under the knee of the limiter (0.75), no sample over full scale.
+#[test]
+fn a_break_is_heard_over_the_hardest_hit_and_never_clips() {
+    let weakest = gravivarg::joint::stress::BREAK_STRENGTH;
+    assert_eq!(weakest, 0.7);
+    let mut e = workshop();
+    let at = [0.0, 0.12];
+    // The hardest hit: every impact effect, every variant, at full strength.
+    let (mut hit_peak, mut hit_db, mut hit_loud) = (0.0f32, f64::MIN, 0.0f64);
+    let (mut hardest, mut loudest) = (String::new(), String::new());
+    for name in IMPACTS {
+        for v in 0..3 {
+            let one = single(&mut e.app, name, v);
+            let (_, peak, _, clipped, x) = hear(&mut e, &one, 1.0, 1.0, at);
+            assert_eq!(clipped, 0);
+            hit_loud = hit_loud.max(loudest_20ms(&x));
+            if peak > hit_peak {
+                (hit_peak, hardest) = (peak, one.clone());
+            }
+            let db = a_weighted_db(&x);
+            if db > hit_db {
+                (hit_db, loudest) = (db, one);
+            }
+        }
+    }
+    println!(
+        "the hardest hits at full strength: {hardest} peaks at {hit_peak:.3}; {loudest} is the loudest to the ear; the loudest 20 ms of any have an rms of {hit_loud:.4}"
+    );
+    let mut wrong = Vec::new();
+    let mut singles = Vec::new();
+    for name in BREAKS {
+        let (mut peaks, mut over, mut louds) = ([f32::MAX, 0.0f32], [f64::MAX, f64::MIN], [f64::MAX, 0.0f64]);
+        for v in 0..3 {
+            let one = single(&mut e.app, name, v);
+            let (_, peak, _, clipped, x) = hear(&mut e, &one, weakest, 1.0, at);
+            let (db, loud) = (a_weighted_db(&x) - hit_db, loudest_20ms(&x));
+            peaks = [peaks[0].min(peak), peaks[1].max(peak)];
+            over = [over[0].min(db), over[1].max(db)];
+            louds = [louds[0].min(loud), louds[1].max(loud)];
+            if clipped != 0 || peak <= hit_peak * 1.1 || db < 1.5 {
+                wrong.push(format!(
+                    "{name} variant {v} at strength {weakest}: peak {peak:.3} (the hardest hit {hit_peak:.3}), {db:.1} dB over the loudest hit, {clipped} clipped"
+                ));
+            }
+            // With both of those hits in the same frame: nothing clips.
+            let (mix_peak, mix_clipped, _) = hear_together(&mut e, &[(&one, weakest), (&hardest, 1.0), (&loudest, 1.0)]);
+            if mix_clipped != 0 || mix_peak >= 0.75 {
+                wrong.push(format!("{name} variant {v} with the hardest hits: peak {mix_peak:.3}, {mix_clipped} clipped"));
+            }
+            if v == 0 {
+                singles.push(one);
+            }
+        }
+        println!(
+            "{name} at strength {weakest}: peak {:.3}..{:.3}, {:.1}..{:.1} dB(A) over the loudest hit, loudest 20 ms rms {:.4}..{:.4}",
+            peaks[0], peaks[1], over[0], over[1], louds[0], louds[1]
+        );
+    }
+    // Everything that can break in one frame, at full strength, and the hits.
+    let mut all: Vec<(&str, f32)> = singles.iter().map(|n| (n.as_str(), 1.0)).collect();
+    all.push((&hardest, 1.0));
+    all.push((&loudest, 1.0));
+    let (peak, clipped, _) = hear_together(&mut e, &all);
+    println!("six breaks at full strength and the two hardest hits in one frame: peak {peak:.3}, {clipped} clipped");
+    if clipped != 0 || peak >= 0.75 {
+        wrong.push(format!("six breaks and two hits in one frame: peak {peak:.3}, {clipped} clipped"));
+    }
+    assert!(wrong.is_empty(), "{} things wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The six break effects are six different sounds: every two lie 1.3 apart in centroid or
+/// in length, as the materials of the hits do, and the three variants of each differ by less.
+#[test]
+fn the_breaks_of_different_kinds_are_told_apart() {
+    let mut e = workshop();
+    let bands: Vec<Band> = BREAKS.iter().map(|n| band(&mut e, n, n, n, 1.0)).collect();
+    let mut wrong = confused(&bands);
+    for b in &bands {
+        println!(
+            "{}; variants {:.2} apart in centroid, {:.2} in length",
+            show_band(b),
+            b.centroid[1] / b.centroid[0],
+            b.seconds[1] / b.seconds[0]
+        );
+        if b.centroid[1] / b.centroid[0] >= APART || b.seconds[1] / b.seconds[0] >= APART {
+            wrong.push(format!("the variants of {} differ as much as kinds do", show_band(b)));
+        }
+    }
+    assert!(wrong.is_empty(), "{} things wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A tool for tuning a sound nobody can hear: `GV_CANDIDATES=<file>` names a JSON file
+/// `{"<name>": {"ref": ["synth:..", ..], "volume": 0.5}, ..}`; every variant is measured as
+/// the tests here measure the shipped ones (docs/systems/effect.md, "Levels").
+///
+/// ```text
+/// GV_CANDIDATES=/tmp/c.json cargo test -p gravivarg --test effect_sound measure_candidates -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore]
+fn measure_candidates() {
+    let Ok(path) = std::env::var("GV_CANDIDATES") else {
+        println!("GV_CANDIDATES is not set: nothing to measure");
+        return;
+    };
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut e = workshop();
+    for (name, sound) in file.as_object().unwrap() {
+        for (v, r) in sound["ref"].as_array().unwrap().iter().enumerate() {
+            let one = format!("cand_{name}_{v}");
+            call(&mut e.app, "effect.define", json!({"name": one, "sound": {"ref": r, "volume": sound["volume"]}}));
+            let (h, peak, _, clipped, x) = hear(&mut e, &one, 1.0, 1.0, [0.0, 0.12]);
+            let (_, weak, _, _, y) = hear(&mut e, &one, 0.7, 1.0, [0.0, 0.12]);
+            println!(
+                "{name} {v}: peak {peak:.3} ({:.2} of its volume, {clipped} clipped), at 0.7: peak {weak:.3}, A {:.1} dB, loudest 20 ms {:.4}; rms {:.4}, {:.3} s, centroid {:.0} Hz",
+                peak / f(&sound["volume"]),
+                a_weighted_db(&y),
+                loudest_20ms(&y),
+                h.rms,
+                h.seconds,
+                h.centroid
+            );
+            let _ = x;
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------ (3) drops

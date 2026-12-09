@@ -592,3 +592,53 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     while measuring, not made by this stage): 1.1 ms, 18 % of the tick, in a scene of 1 024
     welded blocks awake, the same before and after the stage. Proposal: follow only what
     moved (the awake bodies of the physics state) and what was made in this tick.
+119. **A method whose verb is a Lua keyword cannot be called as the declarations wrote it**
+    (gv_script, code mode): `joint.break{joint = id}` is a syntax error in Luau (`break` is a
+    keyword), and `help("joint")` printed `function joint.break(p: ...)`. Fixed in the
+    listing: a keyword verb is written `joint["break"]` in the declaration and its example
+    (`callable` in crates/gv_script/src/agent/luau.rs, with a test); scripts use
+    `gv.call("joint.break", {...})`. Proposal: a test over the registry that refuses a new
+    method whose verb is a keyword unless it is on a short list, so the next one is a choice.
+120. **A structure made in one go is not at rest, and nothing says so** (physics, joint): a
+    chain of 64 welds made between two ticks reads up to twice its static load for a second
+    (workshop settings) or for more than ten (rapier's defaults): the solver cannot hold that
+    many joints in series rigid, the chain gives, and gravity comes on all at once. Found
+    only because a gate test wanted a chain at rest; it took damping every body, stepping
+    until every link was within half a percent for a second, and taking the damping off.
+    Left open for `joint.Stress` (joint.md, "No false breaks": the quiet ticks cover sixteen
+    links in series, four with the defaults). Proposal: `sim.settle {max_ticks, tolerance}`
+    (step with damping until the joint loads stop changing, then restore the damping), or
+    joints that are made pre-loaded (a warm start from a static solve) so that a structure
+    built in stasis starts at rest.
+121. **The solver settings of a test are not those of the game unless the test says so**
+    (tests): the workshop runs 2 substeps of 8 iterations, a bare test engine rapier's
+    defaults (1 of 4), and almost every number of joint.md differs between the two (a
+    landing reads 3.0 or 2.3 times the load, a chain recoils or does not). The stress tests
+    run everything twice (`Rig::Workshop`, `Rig::Defaults` in tests/stress/mod.rs). Proposal:
+    `physics.Settings` presets by name (`workshop`, `default`) that a test engine can ask
+    for in one call, and a line in the test's banner saying which it runs.
+122. **`build.spawn {kind: "anchor"}` makes a tool item, not a pin** (build): a test that
+    wanted a pin with nothing on it had to make a hinge and take its part a layer away with
+    `build.snap`. The reply says `item: true`, which is easy to miss. Proposal: the hint of
+    `build.spawn` for tool kinds names what makes the thing itself (`joint.make {kind:
+    "hinge"}`, `build.axle`).
+123. **A type error in a component does not name the field** (gv_core, `entity.set`): a
+    `joint.Stress` with `"hold": 1.5` is refused with "invalid type: floating point `1.5`,
+    expected u16" and no path; a range error written by the component's own check does name
+    it ("hold must be 1..=600 ticks"). Proposal: deserialize components through
+    `serde_path_to_error`, so every refusal carries the JSON pointer of what was wrong.
+124. **"Louder" has no measure in the audio API, and peak says the wrong thing** (gv_audio,
+    effect): the first break sounds peaked 9 to 15 % over the hardest hit and were 2.6 to
+    8.8 dB quieter than a steel hit by A-weighted level, because a snap of 30 ms has little
+    energy where the ear is sensitive. `audio.render_offline` gives peak, rms and a hash;
+    the A-weighting, the loudest 20 ms and the comparison live in tests/effect_sound.rs
+    (`a_weighted_db`, `loudest_20ms`), and candidates were tuned with an ignored test that
+    reads a JSON file (`measure_candidates`). Proposal: `audio.render_offline` returns an
+    A-weighted level (or loudness in LUFS) next to peak and rms, and `effect.measure
+    {sound}` measures a candidate without defining an effect.
+125. **A grab that grips nothing says nothing** (hand): `hand.grab` queues input, the tick
+    grips what is under the hand on the hand's own layer, and a hand starts on layer 0. A
+    test that wanted to pull a welded rod of layer 1 got a hand with no grip and no word
+    why (`hand.state` shows `grip: null`). Proposal: `hand.state` keeps what the last grab
+    found (`last_grab: {gripped, nearest: {entity, layer}}`), so "the part is a layer in
+    front of the hand" can be read instead of guessed.

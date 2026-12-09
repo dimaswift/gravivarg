@@ -40,7 +40,7 @@ pub(crate) fn help(app: &App, name: Option<&str>) -> Result<String, ApiError> {
         out.push_str(&types.emit());
         out.push_str(&decl);
         if !info.example.is_null() {
-            out.push_str(&format!("-- example: {}{{{}}}\n", info.name, lua_fields(&info.example)));
+            out.push_str(&format!("-- example: {}{{{}}}\n", callable(info.name), lua_fields(&info.example)));
         }
         if info.name == "render.screenshot" {
             out.push_str(&format!(
@@ -100,9 +100,10 @@ fn declare(info: &MethodInfo, types: &mut Types) -> String {
     }
     let flags = if flags.is_empty() { String::new() } else { format!(" [{}]", flags.join(", ")) };
     let mut out = format!("-- {}{flags}\n", info.summary);
+    let name = callable(info.name);
     match fields(&info.params, types) {
-        Some(fields) => out.push_str(&format!("function {}(p: {{\n{fields}}})", info.name)),
-        None => out.push_str(&format!("function {}(p: {{}}?)", info.name)),
+        Some(fields) => out.push_str(&format!("function {name}(p: {{\n{fields}}})")),
+        None => out.push_str(&format!("function {name}(p: {{}}?)")),
     }
     out.push_str(&returns(&info.result, types));
     out.push('\n');
@@ -170,6 +171,15 @@ fn field_doc(s: &Json) -> String {
         parts.push(format!("(default {d})"));
     }
     if parts.is_empty() { String::new() } else { format!("  -- {}", parts.join(" ")) }
+}
+
+/// A method as a program writes it: `group.verb`, or `group["verb"]` when the verb is a Lua
+/// keyword (`joint.break{..}` does not parse; `joint["break"]{..}` does).
+fn callable(method: &str) -> String {
+    match method.split_once('.') {
+        Some((group, verb)) if KEYWORDS.contains(&verb) => format!("{group}[{}]", Json::String(verb.to_string())),
+        _ => method.to_string(),
+    }
 }
 
 /// A table key: `name` or `["until"]` for keywords and other non-identifiers.
@@ -321,6 +331,15 @@ mod tests {
         assert_eq!(ty, r#"{m: Mode?, o: string?, ["until"]: number, xs: {number}?}"#);
         assert_eq!(t.emit(), "-- How.\ntype Mode = \"a\" | \"b\"\n\n");
         assert_eq!(lua_fields(&json!({"until": {"a": [1, null]}, "x": "s"})), r#"["until"] = {a = {1, nil}}, x = "s""#);
+    }
+
+    /// A method whose verb is a Lua keyword is written the way a program can call it.
+    #[test]
+    fn a_verb_that_is_a_keyword_is_written_as_an_index() {
+        assert_eq!(callable("joint.break"), r#"joint["break"]"#);
+        assert_eq!(callable("joint.make"), "joint.make");
+        assert_eq!(callable("sim.step_until"), "sim.step_until");
+        assert_eq!(callable("help"), "help");
     }
 
     #[test]

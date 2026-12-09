@@ -641,7 +641,8 @@ fn a_parameter_of_another_kind_is_refused() {
         assert!(err.message.contains(&format!("`{key}` is a parameter of {of}, not of a {kind}")), "{err:?}");
         assert!(err.data["hint"].as_str().unwrap().contains(&format!("\"kind\": \"{kind}\"")), "the hint shows a {kind}: {err:?}");
     }
-    refused(app, "joint.make", with("weld", "strength", json!(5.0)), codes::INVALID_PARAMS);
+    // (`strength` was the unknown field here until stage 4 gave it a meaning.)
+    refused(app, "joint.make", with("weld", "toughness", json!(5.0)), codes::INVALID_PARAMS);
     for (kind, needs) in [("weld", "`b`"), ("screw", "`b`"), ("slide", "`axis`"), ("spring", "`at_b`"), ("rope", "`at_b`")] {
         let mut p = json!({"kind": kind, "a": x, "at": [0.1, 0.1]});
         if kind == "spring" || kind == "rope" {

@@ -57,7 +57,9 @@ named `run#N` (N counts programs since the VM was made), so errors and traceback
   60}`, `snapshot.save{slot = "a"}`. Control-plane methods are included. `gv.call(name,
   params)` is the same call. An API error raises a table `{code, message, method, hint, data,
   text}` (`tostring` gives `text`). `gv.try_call(name, params)` returns `nil, err` instead of
-  raising. A misspelt group member raises at once, with similar names.
+  raising. A misspelt group member raises at once, with similar names. **A verb that is a Lua
+  keyword is written as an index**: `joint["break"]{joint = id}` (`joint.break{..}` does not
+  parse); `help` writes such a method that way in its declaration and its example.
 - **Errors read like the program's own API**: hints that would send a caller to
   `rpc.discover {"method":"m"}` say `help("m")` instead, and a parameter error carries the
   method's Luau declaration (`data.declaration`) in place of its JSON schema (`params_schema`).

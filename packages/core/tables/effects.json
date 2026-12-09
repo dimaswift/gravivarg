@@ -369,6 +369,193 @@
         }
       ]
     },
+    "break": {
+      "doc": "A connector gives way under its load (joint.Stress), of a kind with no effect of its own: a dry snap and a few chips.",
+      "sound": {
+        "ref": [
+          "synth:snap?freq=620&decay=0.036&crack=0.5&seed=1",
+          "synth:snap?freq=664&decay=0.034&crack=0.5&seed=3",
+          "synth:snap?freq=578&decay=0.038&crack=0.5&seed=5"
+        ],
+        "volume": 0.7,
+        "jitter": 0.05
+      },
+      "particles": [
+        {
+          "count": 6,
+          "life": 0.7,
+          "speed": 0.2,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 1.5,
+          "size": [0.0024, 0.002],
+          "color": [[0.1, 0.1, 0.12, 1.0], [0.1, 0.1, 0.12, 0.9]],
+          "blend": "alpha",
+          "shape": "dot",
+          "stretch": 1.5
+        }
+      ]
+    },
+    "break_weld": {
+      "doc": "A weld tears: a hard crack, sparks from the seam and flakes of the bead.",
+      "sound": {
+        "ref": [
+          "synth:snap?freq=700&decay=0.06&crack=0.75&seed=1",
+          "synth:snap?freq=752&decay=0.056&crack=0.75&seed=3",
+          "synth:snap?freq=652&decay=0.064&crack=0.75&seed=5"
+        ],
+        "volume": 0.6,
+        "jitter": 0.05
+      },
+      "particles": [
+        {
+          "count": 14,
+          "life": 0.32,
+          "speed": 0.6,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 5.0,
+          "size": [0.0018, 0.0008],
+          "color": [[5.0, 2.6, 0.7, 1.0], [2.5, 0.5, 0.05, 1.0]],
+          "blend": "add",
+          "shape": "spark",
+          "stretch": 2.5
+        },
+        {
+          "count": 4,
+          "life": 0.7,
+          "speed": 0.18,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 1.5,
+          "size": [0.0024, 0.002],
+          "color": [[0.06, 0.055, 0.05, 1.0], [0.06, 0.055, 0.05, 0.9]],
+          "blend": "alpha",
+          "shape": "dot",
+          "stretch": 1.5
+        }
+      ]
+    },
+    "break_screw": {
+      "doc": "A screw shears: a short, high tick and chips of its head.",
+      "sound": {
+        "ref": [
+          "synth:snap?freq=1150&decay=0.032&crack=0.7&seed=1",
+          "synth:snap?freq=1235&decay=0.03&crack=0.7&seed=3",
+          "synth:snap?freq=1072&decay=0.034&crack=0.7&seed=5"
+        ],
+        "volume": 0.66,
+        "jitter": 0.06
+      },
+      "particles": [
+        {
+          "count": 7,
+          "life": 0.7,
+          "speed": 0.22,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 1.5,
+          "size": [0.002, 0.0016],
+          "color": [[0.1, 0.1, 0.12, 1.0], [0.1, 0.1, 0.12, 0.9]],
+          "blend": "alpha",
+          "shape": "dot",
+          "stretch": 1.5
+        }
+      ]
+    },
+    "break_bolt": {
+      "doc": "A bolt shears: a heavier crack and larger chips.",
+      "sound": {
+        "ref": [
+          "synth:snap?freq=350&decay=0.08&crack=0.5&seed=1",
+          "synth:snap?freq=376&decay=0.075&crack=0.5&seed=3",
+          "synth:snap?freq=326&decay=0.085&crack=0.5&seed=5"
+        ],
+        "volume": 0.69,
+        "jitter": 0.05
+      },
+      "particles": [
+        {
+          "count": 9,
+          "life": 0.8,
+          "speed": 0.22,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 1.5,
+          "size": [0.003, 0.0024],
+          "color": [[0.08, 0.08, 0.1, 1.0], [0.08, 0.08, 0.1, 0.9]],
+          "blend": "alpha",
+          "shape": "dot",
+          "stretch": 1.5
+        }
+      ]
+    },
+    "break_hinge": {
+      "doc": "A hinge lets its part go: a round pop, and the clip that held the part jumps off the pin.",
+      "sound": {
+        "ref": [
+          "synth:snap?freq=440&decay=0.05&crack=0.25&seed=1",
+          "synth:snap?freq=471&decay=0.047&crack=0.25&seed=2",
+          "synth:snap?freq=411&decay=0.053&crack=0.25&seed=3"
+        ],
+        "volume": 0.62,
+        "jitter": 0.05
+      },
+      "particles": [
+        {
+          "count": 1,
+          "life": 1.0,
+          "speed": 0.3,
+          "spread": 0.5,
+          "gravity": 1.0,
+          "drag": 0.0,
+          "size": [0.004, 0.004],
+          "color": [[0.62, 0.4, 0.08, 1.0], [0.62, 0.4, 0.08, 1.0]],
+          "blend": "alpha",
+          "shape": "dot",
+          "stretch": 2.0
+        },
+        {
+          "count": 4,
+          "life": 0.5,
+          "speed": 0.16,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 2.0,
+          "size": [0.0016, 0.0012],
+          "color": [[0.3, 0.26, 0.18, 1.0], [0.3, 0.26, 0.18, 0.9]],
+          "blend": "alpha",
+          "shape": "dot"
+        }
+      ]
+    },
+    "break_spring": {
+      "doc": "A spring lets go: a twang that falls as it rings, and a glint of wire.",
+      "sound": {
+        "ref": [
+          "synth:snap?freq=660&decay=0.1&crack=0.2&seed=1",
+          "synth:snap?freq=705&decay=0.092&crack=0.2&seed=2",
+          "synth:snap?freq=620&decay=0.108&crack=0.2&seed=3"
+        ],
+        "volume": 0.48,
+        "jitter": 0.04
+      },
+      "particles": [
+        {
+          "count": 8,
+          "life": 0.4,
+          "speed": 0.45,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 4.0,
+          "size": [0.0014, 0.0008],
+          "color": [[1.2, 1.4, 1.9, 1.0], [0.5, 0.6, 0.9, 0.9]],
+          "blend": "add",
+          "shape": "spark",
+          "stretch": 3.0
+        }
+      ]
+    },
     "arc": {
       "doc": "An electric arc, a weld burning: a white-blue glow that a running effect.Stream holds at its place (steady, and on the part it rides), sparks along its direction and a little smoke that rises. Made for an effect.Stream at rate 60; emitted once, the glow is a flash.",
       "loop": {

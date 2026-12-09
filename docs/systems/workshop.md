@@ -11,8 +11,9 @@ of **depth layers**, each with a **ghost hand**, out of parts and connection too
   fixings, ropes where you point; the editor's tools use it) and the workshop's **scale**.
 - `apps/gravivarg/src/joint.rs` (`joint` plugin): **one vocabulary of connectors** (weld,
   screw, bolt, hinge, slide, spring, rope; dock reserved), made by `joint.make`, read by
-  `joint.info`, and **one rule for what is joined to what** (`build::connected_set`):
-  [joint.md](joint.md).
+  `joint.info`, and **one rule for what is joined to what** (`build::connected_set`); a
+  connector with limits **carries a load and breaks** (`joint.Stress`, the `joint.stress`
+  system, `joint.set`, `joint.break`, the `joint_broke` signal): [joint.md](joint.md).
 - `apps/gravivarg/src/hand.rs` (`hand` plugin): one hand per player.
 - `apps/gravivarg/src/body.rs` (`body` plugin): what every part is made of, and from that its
   mass, friction and look: [body.md](body.md).
@@ -668,8 +669,25 @@ has nothing left to sync and leaves the state hash as it was.
 | `build.state` | | parts, anchors (lock, motor), fasteners (`kind`: screw, weld, bolt, slide, spring, dock), cables, scale, layer range |
 | `build.axle`, `build.fix`, `build.rope`, `build.cable`, `build.motors`, `build.workshop` | | Building by pointing (above) |
 
-`joint.*` (`make`, `info`, `list`, `connected`): every kind of connector by one method, the
-load a joint carries, and what is joined to what: [joint.md](joint.md).
+`joint.*` (`make`, `info`, `list`, `connected`, `set`, `break`): every kind of connector by
+one method, the load a joint carries, what is joined to what, and the limits a connector
+breaks at: [joint.md](joint.md).
+
+| Method | Params | |
+|---|---|---|
+| `joint.make` | `kind`, `a`, `b?`, `at`, the kind's own, `strength?` \| `stress?` | make a connector; with `strength` (N) or `stress {break_force?, break_torque?, hold?, effect?, quiet?}` it gets a `joint.Stress` and breaks over that load |
+| `joint.set` | `joint`, `strength?` \| `stress?` (null: no limits any more; `{}`: a gauge), `reset_peak?` | give a connector limits, change them or take them away → `{connector, kind, stress}` |
+| `joint.break` | `joint` | break it: the next tick removes a fastener or frees a hinge's part → `{connector, kind, over, hold}` |
+| `joint.info`, `joint.list` | | with `stress` (limits, load, peak, count) on a connector that has one |
+
+**Signals** a body's script can hear (`on_<name>(self, data)`, delivered at PostTick 900 of
+the tick they are born in):
+
+| Signal | To | Data |
+|---|---|---|
+| `joint_broke` | both bodies of a connector that broke (one when the other end is the board) | `{joint, kind, pos, a, b, force, torque}`: the connector (a fastener is gone by then; a hinge's pin stays), its kind and point, its two bodies (null: the board), the load that broke it in N and N·m ([joint.md](joint.md#the-system-jointstress-tick-530)) |
+| `destroyed` | a body marked by `body.destroy` | [body.md](body.md) |
+| `impact` | a body that asked for it (`physics.Collider.impact_signal`) | [physics.md](physics.md) |
 
 `body.*` (`materials`, `define_material`, `info`, `set`, `destroy`): what a part is made of
 and its end with a signal: [body.md](body.md). `build.delete` is the silent removal.
@@ -686,6 +704,7 @@ and its end with a signal: [body.md](body.md). `build.delete` is the silent remo
 | 496 | `effect.motion` | how the awake bodies move as the tick begins is remembered for the tick's hits (effect.md; runtime memory, no state) |
 | 500–510 | physics | |
 | 520 | `build.follow` | pins and fastener marks follow their bodies (a slide's rail lies along its travel, a spring's band runs between its ends); ropes are drawn along their ties; visuals at their layer's depth |
+| 530 | `joint.stress` | every connector with a `joint.Stress` whose joint was solved in this tick gets its load, its peak and its count; one that has been over a limit for `hold` ticks breaks: a fastener is removed, a hinge frees its part and keeps its pin, `joint_broke` goes to both bodies, the break effect plays (joint.md). Returns at once when the world has no Stress; a sleeping joint is neither read nor written |
 | PostTick 890, 910 | `body.announce`, `body.remove` | bodies marked by `body.destroy`: the `destroyed` signal, then (after the scripts, 900) the removal through `build::delete` (body.md) |
 | PostTick 880, 895, 920, last; Frame -950, -940, -10 | `effect.impacts`, `effect.destroyed`, `effect.streams`, `effect.collect`; `effect.sounds`, `effect.loops`, `effect.particles` | the tick's hits and destroyed bodies become bursts of their materials' effects, and every `effect.Stream` that is on emits at its entity's pose; a frame starts their sounds, holds the loops of the streams and feeds the particles to the renderer as sprites (effect.md). They write no state: the stream system reads its component and never writes it |
 
@@ -942,10 +961,12 @@ while the catalog is stale (The catalog is data).
   has no entity in the workshop, but it must move to `input.Players` before the showcase is
   played over a network.
 - A part cannot span two layers (one collider per body); build it from two bodies and a screw.
-- **No connector breaks yet**, whatever it carries (`joint.info` reads the load; stress and
-  breaking are the next part of stage 4), and **bolts, slides and springs are made by
-  `joint.make` only**: no tool item, no hand action and no editor tool makes them yet (stage 7).
-  A slide's or a spring's numbers cannot be changed after making: delete it and make it again.
+- **A connector breaks only when it was given limits** (`joint.make {strength}`,
+  `joint.set`): nothing the shipped tool items, the hand or the editor make has a
+  `joint.Stress`, so it holds whatever it carries, as before. A weld does not bend yet (the
+  next part of stage 4). **Bolts, slides and springs are made by `joint.make` only**: no tool
+  item, no hand action and no editor tool makes them yet (stage 7). A slide's or a spring's
+  numbers cannot be changed after making: delete it and make it again.
 - **`joint.make {kind: "screw"}` joins adjacent layers; `build.fix` screws through several**
   (the layers between): the one difference between the short form and the maker, kept so that
   nothing built by pointing changed.

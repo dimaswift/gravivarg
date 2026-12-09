@@ -965,8 +965,8 @@ pub(crate) fn lock(app: &mut App, pin_e: Entity, part: Entity, socket: [f32; 2])
     }
 }
 
-/// Free the part on pin `pin_e`, if any.
-fn unlock(app: &mut App, pin_e: Entity) -> bool {
+/// Free the part on pin `pin_e`, if any (the pin stays: a hinge that broke, `joint.stress`).
+pub(crate) fn unlock(app: &mut App, pin_e: Entity) -> bool {
     let lock = app.world.get_mut::<Anchor>(pin_e).and_then(|mut a| a.lock.take());
     match lock {
         Some(l) => {
@@ -1807,7 +1807,9 @@ pub(crate) fn fastener_pos(world: &World, j: Entity, a: Entity) -> Option<[f32; 
 }
 
 /// Apply tool item `item` where it is. Screws and anchors are used up; the welder stays.
-/// Refuses when the workshop holds [`MAX_CONNECTORS`] connectors.
+/// Refuses when the workshop holds [`MAX_CONNECTORS`] connectors. An item with a
+/// `joint.Stress` (its kind file states one: a weak screw, a welder that tacks) hands its
+/// limits down to the connector it makes.
 pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
     let (Some(p), Some(t), Some(layer)) = (app.world.get_cloned::<Part>(item), pose(&app.world, item), layer_of(&app.world, item)) else {
         return Err(ToolRefused::new(
@@ -1849,6 +1851,7 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
                     continue;
                 }
                 let Some(j) = fixed_between(app, FastenerKind::Screw, a, b, at) else { continue };
+                crate::joint::stress::hand_down(app, item, j);
                 app.world.despawn(item);
                 return Ok(Used { made: "screw", entity: j, bodies: vec![a, b], consumed: true });
             }
@@ -1885,6 +1888,7 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
             let is_motor = p.kind == "motor";
             let motor = is_motor.then_some(PinMotor { on: true, speed: MOTOR_SPEED, max_torque: MOTOR_TORQUE });
             let pin = make_pin(app, at, layer, host, motor);
+            crate::joint::stress::hand_down(app, item, pin);
             app.world.despawn(item);
             Ok(Used { made: if is_motor { "motor" } else { "anchor" }, entity: pin, bodies: host.into_iter().collect(), consumed: true })
         }
@@ -1917,6 +1921,7 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
             }
             let j = fixed_between(app, FastenerKind::Weld, a, b, at)
                 .ok_or_else(|| ToolRefused::new("a body has no pose", "the bodies to weld must have a core.Transform2D"))?;
+            crate::joint::stress::hand_down(app, item, j);
             Ok(Used { made: "weld", entity: j, bodies: vec![a, b], consumed: false })
         }
         other => Err(ToolRefused::new(format!("a {other} is not a tool"), "the tools are screw, anchor, motor and welder items")),

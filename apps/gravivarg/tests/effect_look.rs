@@ -361,6 +361,9 @@ fn look_at_every_effect() {
             ([3, 30, 120], [0.4, 1.0], [0.5, 1.0])
         } else if name.starts_with("destroy") {
             ([3, 14, 36], [0.4, 1.0], [0.0, 0.0])
+        } else if name.starts_with("break") {
+            // As `joint.stress` emits them: upwards, at 0.7 (at the limit) to 1 (twice over).
+            ([3, 10, 24], [0.7, 1.0], [0.0, 1.0])
         } else {
             ([2, 6, 14], [0.5, 1.0], [0.0, 1.0])
         };

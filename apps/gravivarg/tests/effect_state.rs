@@ -1607,7 +1607,7 @@ fn an_effect_defined_after_two_thousand_others_is_still_counted() {
         // The table file read again: what the API defined is gone.
         call(&mut e.app, "assets.reload", json!({"path": "core:/tables/effects.json"}));
         wait(&mut e, None);
-        assert_eq!(call(&mut e.app, "effect.list", json!({}))["effects"].as_array().unwrap().len(), 13);
+        assert_eq!(call(&mut e.app, "effect.list", json!({}))["effects"].as_array().unwrap().len(), 19);
     }
     call(&mut e.app, "effect.define", json!({"name": "late", "sound": {"ref": "synth:clink"}}));
     for _ in 0..3 {

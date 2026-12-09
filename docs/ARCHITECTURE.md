@@ -141,7 +141,7 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 `JsonSchema` with `deny_unknown_fields`; `rpc.discover` is generated from the code.
 - Names: `<group>.<verb>` (engine, app, sim, world, entity, snapshot, log, perf, physics,
   script, assets, scene, bundle, save, settings, render, audio, input, control) plus the built-ins
-  `rpc.discover` and `rpc.batch`: 197 methods in the game build, which adds the groups body,
+  `rpc.discover` and `rpc.batch`: 199 methods in the game build, which adds the groups body,
   effect, build, joint, hand, editor and project (the engine logs the number at start;
   `rpc.discover` is authoritative).
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `host` (reads or writes

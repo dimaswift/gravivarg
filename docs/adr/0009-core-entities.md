@@ -146,8 +146,8 @@ API (`joint.*`): `make`, `info {joint}` (the connector or the raw joint: kind, b
 peak, limits, bent), `set {joint, strength | limits}`, `break {joint}`.
 
 **As built in stage 4** (docs/systems/joint.md is the reference; where it is more specific
-than the text above, it is what the code does). Part A, the vocabulary and the rule; nothing
-breaks yet.
+than the text above, it is what the code does). Part A, the vocabulary and the rule; part B
+(after it) made connectors carry a load and break; bending is the part that follows.
 
 - **The vocabulary is `build.Fastener.kind`**, extended from `screw, weld, link` to `screw,
   weld, link, bolt, slide, spring, dock`, saved by position (new kinds at the end, pinned by a
@@ -158,7 +158,7 @@ breaks yet.
   `joint` (apps/gravivarg/src/joint.rs) has no components and no systems yet: it is the API
   group over what `build` holds. `build.fix`, `build.axle` and `build.rope` are its short
   forms through the same makers (`connect::fasten`, `axle_as`, `rope_as`). A parameter of
-  another kind is refused, never ignored. `strength` is not there yet (it comes with stress).
+  another kind is refused, never ignored. (`strength` and `stress` came with part B.)
 - **A slide or a spring without a second body is held to a point of the board**: a fixed body
   without a shape, `build.BoardPoint`, made and removed with its connector. That is one more
   component than the text above names.
@@ -166,7 +166,7 @@ breaks yet.
   whatever the masses; a block rests `m·g / stiffness` from the spring's rest (tested).
 - **`joint.info`** reads kind, bodies, point, layers and the load (force, magnitude, torque,
   solved); a rope's load is its tension; a pin's lock joint answers as its hinge, a hand's
-  grip as `grip`, anything else as `raw`. `peak`, limits and `bent` come with stress.
+  grip as `grip`, anything else as `raw`. (Limits, peak and count came with part B.)
   `joint.list {entity?}` and `joint.connected {entity, rule}` are two reads the text above
   did not name.
 - **`build::connected_set(world, root, rule)`** replaced `build::group_of` and
@@ -189,6 +189,57 @@ breaks yet.
   entity's transform and visual.
 - **The editor has no mode for bolts, slides and springs** until stage 7; `joint.make` is the
   way. It selects, describes, moves and deletes them.
+
+Part B, stress and breaking:
+
+- **`joint.Stress` is as the text above says, with two fields more**, both state of the rule
+  against false breaks: `quiet` (solved ticks left in which the load is read and not
+  counted: 4 for a Stress that is new and for a hinge whose part was just put on; an author
+  may state 0 to 600) and `joint` (a hinge's: the lock joint the count is of, so that a lock
+  that was remade starts anew). `load` and `peak` are sizes. The bending fields
+  (`yield_torque`, `bend_rate`, `max_bend`, `bent`) are in the layout, checked, and read by
+  nothing yet. Every field is checked whenever a Stress is read.
+- **`hold` counts a tick at k times the limit as k ticks**, so with the default `hold` of 2 a
+  load of twice the limit breaks in its tick. Without that no blow would ever break
+  anything: a blow lasts one tick (a 40 g weight dropped 5 cm on a welded beam reads 38
+  times the beam's weight for one tick, then 1). What `hold: 2` means as built: blows of up
+  to twice the limit pass, stronger ones break at once, a static overload breaks in two
+  ticks.
+- **The rule against false breaks was chosen from a measured table** (joint.md, "No false
+  breaks": 16 ways a connector comes to carry a load, with the workshop's settings and with
+  the defaults). With the workshop's settings nothing in it reads more than 0.1 % over its
+  static load; with the defaults a structure made in one go reads up to 1.35 times its load
+  in its first three ticks. Hence four quiet ticks for a new Stress, counted in solved
+  ticks. A restore, a wake, a scene load, a layer change, a move in stasis and a scale
+  change need nothing. **It does not cover a long chain made in one go** (more than sixteen
+  connectors in series with the workshop's settings, more than four with the defaults): the
+  chain gives, and its links carry up to twice their static load while it settles. That is
+  left open, with numbers and a test, in joint.md.
+- **`joint.stress` (Tick 530)** reads `PhysicsState::joint_load` and the component and
+  writes the component: nothing for a joint that sleeps, nothing at all in a world without
+  a Stress. A break removes a fastener, or frees a hinge's part and keeps the pin with its
+  limits; `joint_broke {joint, kind, pos, a, b, force, torque}` goes to both bodies in the
+  same tick; the most overloaded of a tick breaks first. The parts get no impulse: measured,
+  a freed part moves at 1.0000 of free fall.
+- **A hinge and a spring are judged by force only** (a parked motor holds a moment a million
+  times a torque limit written raw into its Stress; a spring carries no torque). A rope takes
+  no limits: refused with a hint.
+- **`strength` is `break_force`, and `break_torque` = strength × an arm of the kind**: weld
+  5.5 mm, screw 2.8 mm, bolt 3.4 mm, slide 6 mm (the sizes of the marks as they are drawn).
+  The text above did not say how a force becomes a torque limit.
+- **API**: `joint.make {strength | stress}`, `joint.set {joint, strength | stress,
+  reset_peak}` (`stress: null` takes the limits away, `{}` is a gauge), `joint.break {joint}`
+  (the count is written, the next tick breaks it: principle 5), `stress` in `joint.info` and
+  `joint.list` when the connector has one (the key is left out otherwise, so replies of
+  worlds without a Stress are what they were). A tool item whose kind file states a
+  `joint.Stress` hands it to the connector it makes; no shipped kind states one until the
+  tools of stage 7 (§6).
+- **Effects**: `break_weld`, `break_screw`, `break_bolt`, `break_hinge`, `break_spring` and
+  `break` in the effects table (the `snap` synth), at strength 0.7 at the limit to 1 at
+  twice it; looked at in headless renders, and each measured against the impacts: louder
+  than the hardest hit by peak and by A-weighted level, nothing clipped (effect.md).
+- **No golden changed.** A world without a Stress has no column of it and hashes as before;
+  one new golden pins a workshop of breaks for both rigs, natively and in wasm.
 
 ## 4. Effect (`effect` plugin; sprites in gv_render/gv_gfx, loops in gv_audio)
 
@@ -513,8 +564,10 @@ None of them is a line of Rust of its own.
    then bending. Part A is done (the vocabulary, `connected_set`, `joint.make`, `joint.info`,
    `joint.list`, `joint.connected`; §3, "As built in stage 4"): it added four kinds to
    `build.Fastener` and the component `build.BoardPoint`, so the golden hashes of worlds with
-   a fastener changed by that fingerprint; motion did not. Stress, breaking and bending are
-   the parts that follow.
+   a fastener changed by that fingerprint; motion did not. Part B is done (`joint.Stress`,
+   the `joint.stress` system, `joint.set`, `joint.break`, `joint_broke`, six break effects):
+   it added one component and one system and changed no golden. Bending is the part that
+   follows.
 5. `machine`: gv_assets capture of an entity list, the gv_script relay; tracking, roots,
    scripts, move / shift / copy / delete / save; the editor's machine selection and the hop.
 6. `dock`, `sense`, `power`: sockets and plugs, watches, the solver, one motor; battery,
@@ -556,6 +609,15 @@ None of them is a line of Rust of its own.
   member; half of what `group_of` and `rigid_set` took there), and more than they took for a
   small set in a large world (0.36 against 0.19 ms at 128). No system asks it every tick; an
   index kept between questions is the way to take it down when machines (stage 5) do.
+- `joint.stress` (stage 4): with 500 stressed welds awake 0.09 ms of a 6.6 ms tick (1.3 %)
+  in the test profile, 0.05 ms asleep, 0.0005 ms in a world without a Stress (0.10, 0.05 and
+  0.001 ms in wasm under node); a test holds ten times that. No budget was set.
+- A new connector that is overloaded breaks four ticks later than it could (the quiet ticks
+  of the rule against false breaks), and a blow of up to twice a limit passes (`hold: 2`).
+- A chain of more than sixteen connectors in series made in one go (more than four with
+  rapier's default solver) carries up to twice its static load while it settles, and breaks
+  if its limits are within that: the author gives it limits of more than twice its load,
+  states `quiet`, or sets the limits once it hangs still (joint.md, "Known limits").
 - Left for later, with the seam in place: bounce (restitution above 0), ropes that part,
   sockets that take bodies (magnets), a linear `power.Motor` (solenoid), a moving collider
   surface (conveyor belt), latching switches, series circuits, particle effects that scale
