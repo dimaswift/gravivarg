@@ -329,3 +329,17 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     gives an INVALID_PARAMS whose message repeats the string (10 068 bytes). An agent that
     sends a wrong value by mistake gets it back in its context. Proposal: clip echoed values
     in param errors (the body plugin clips what it quotes to 80 bytes).
+77. **A sound is known only by its peak, rms and hash** (gv_audio): `audio.render_offline` says
+    how loud a sound is and whether it changed, not what it is. Showing that a thud is lower
+    than a clank, or that a shatter lasts longer than a clink, took an FFT, a spectral
+    centroid, a zero-crossing rate and an audible length written into `tests/audio.rs`, which
+    an agent that drives the engine through MCP cannot reach, and nobody on such a job can
+    hear. Proposal: `audio.analyze {sound}` returning `{duration_s, audible_s, peak, rms,
+    centroid_hz, zero_crossings_hz}`, computed with `dmath` so the numbers are the same
+    natively and in wasm.
+78. **What a synth costs is measured outside the engine** (gv_audio): the only way to time a
+    render is `cargo run -p gv_audio --release --example mixer_bench`, a release profile
+    (258 MB) built for one table on a machine short of disk. The cost is paid on the main
+    thread at the first play (the largest shatter: 46 ms) and nothing reports it there.
+    Proposal: `audio.sounds` and `audio.load` report `render_ms` for each sound (runtime state,
+    never hashed), and `perf.stats` counts it.

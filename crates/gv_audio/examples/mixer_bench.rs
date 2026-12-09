@@ -60,12 +60,22 @@ fn main() {
     }
 
     println!("synth (render once, cached by canonical key):");
-    for s in ["click", "clank", "ratchet", "motor", "tone", "noise"] {
+    for s in
+        ["click", "clank", "ratchet", "motor", "tone", "noise", "thud", "clink", "shatter", "snap", "shatter?pieces=64&dur=2&decay=0.2"]
+    {
         let spec = SynthSpec::parse(s).unwrap();
+        // the first render is what the first play of a sound costs (cold caches); the best of
+        // 20 more is what the synthesis itself costs
         let t0 = Instant::now();
         let d = spec.render();
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
-        println!("  {:<44} {:>6.3} s audio in {ms:>7.3} ms", spec.canonical(), d.duration_s());
+        let first = t0.elapsed().as_secs_f64() * 1e3;
+        let mut best = f64::MAX;
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            std::hint::black_box(spec.render());
+            best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("  {:<44} {:>6.3} s audio in {first:>7.3} ms (best of 20: {best:.3} ms)", spec.canonical(), d.duration_s());
     }
 
     println!("decode:");

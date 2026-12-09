@@ -9,9 +9,12 @@
 //!   stays in-process: voices advance only through `audio.render_offline` (deterministic,
 //!   bit-identical natively and in wasm) or a *virtual* real-time output ([`set_virtual_output`]).
 //! - Sounds: `synth:<kind>?k=v` procedural sounds ([`synth`]: click, clank, ratchet, motor,
-//!   tone, noise) or asset paths decoded from gv_assets bytes ([`sound`]: WAV, Ogg Vorbis, QOA).
+//!   tone, noise, thud, clink, shatter, snap) or asset paths decoded from gv_assets bytes
+//!   ([`sound`]: WAV, Ogg Vorbis, QOA).
 //! - `audio.Emitter` makes entities play sounds when they receive a `core::Signal` (read in
 //!   `PostTick`); audio never mutates simulation state.
+//! - A one-shot at a world position ([`PlayOpts::pos`], `audio.play {pos}`, [`play_at`]) is
+//!   heard by the `audio.Listener` from where it starts: its gain and pan are worked out once.
 //!
 //! CONTRACT: [`AudioPlugin`], [`MixerHandle`] (`render(&mut self, out: &mut [f32], channels)`).
 pub mod dmath;
@@ -167,6 +170,29 @@ pub fn spatialize(l: &Listener, at: [f32; 2], src: [f32; 2]) -> (f32, f32) {
     (gain, pan)
 }
 
+/// The ears that positioned sounds are heard by: the first `audio.Listener` that has a
+/// `core.Transform2D`, and where it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ears {
+    pub listener: Listener,
+    pub at: [f32; 2],
+}
+
+/// The world's [`Ears`]. None: no listener has a `core.Transform2D`.
+pub fn ears(world: &gv_core::World) -> Option<Ears> {
+    let ls = world.store::<Listener>();
+    ls.iter().find_map(|(e, l)| world.get::<Transform2D>(e).map(|t| Ears { listener: l.clone(), at: t.pos }))
+}
+
+/// How a sound at `pos` is heard: `(gain 0..1, pan -1..1)` from [`spatialize`]. Without ears it
+/// plays centred at full volume, as a spatial emitter does without a listener. A listener or a
+/// position that is not a number is heard as nothing (gain 0).
+pub fn hear(ears: Option<&Ears>, pos: [f32; 2]) -> (f32, f32) {
+    let Some(e) = ears else { return (1.0, 0.0) };
+    let (gain, pan) = spatialize(&e.listener, e.at, pos);
+    if gain.is_finite() && pan.is_finite() { (gain.clamp(0.0, 1.0), pan.clamp(-1.0, 1.0)) } else { (0.0, 0.0) }
+}
+
 // -------------------------------------------------------------------------------------- runtime
 
 /// Where the mixer output goes.
@@ -213,6 +239,10 @@ pub struct VoiceInfo {
     pub elapsed_s: f64,
     /// Entity whose `audio.Emitter` started it (None = API/script).
     pub entity: Option<gv_core::Entity>,
+    /// World position it was started at (positioned plays only; `volume` and `pan` are what the
+    /// listener heard from there at that moment).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pos: Option<[f32; 2]>,
     #[serde(skip)]
     started_frame: u64,
 }
@@ -234,6 +264,14 @@ pub struct AudioStats {
     pub emitter_merged: u64,
     /// Emitter plays dropped (per-tick cap, suspended output, load timeout, errors).
     pub emitter_dropped: u64,
+    /// One-shots of [`play_at`] sent to the mixer.
+    pub point_plays: u64,
+    /// [`play_at`] calls dropped (suspended output, load timeout, a sound that failed or does
+    /// not exist, a full queue, numbers that are not finite).
+    pub point_dropped: u64,
+    /// Positioned plays that were not started because nothing would be heard: the source at or
+    /// beyond the listener's range (`audio.play {pos}`, [`play_at`]) or a [`play_at`] volume of 0.
+    pub inaudible: u64,
     /// Sounds that failed to load or decode.
     pub load_failures: u64,
     /// Commands refused because the mixer queue was full.
@@ -282,42 +320,94 @@ impl BankEntry {
     }
 }
 
+/// Who asked for a voice: decides how long it may wait for its sound and which counters it moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// `audio.play` and [`AudioRuntime::play`] without an entity: waits for its sound.
+    Api,
+    /// An `audio.Emitter`.
+    Emitter,
+    /// [`play_at`].
+    Point,
+}
+
 struct Pending {
     id: u32,
     key: String,
     params: VoiceParams,
     looping: Option<bool>,
-    /// Frames left before an emitter play is dropped (None = API play, waits).
+    origin: Origin,
+    /// Frames left before an emitter or [`play_at`] play is dropped (None = API play, waits).
     frames_left: Option<u32>,
 }
 
 /// Options for [`AudioRuntime::play`].
 #[derive(Clone, Copy, Debug)]
 pub struct PlayOpts {
+    /// Linear gain 0..4. A positioned play (`pos`) multiplies it by the gain of the distance.
     pub volume: f32,
+    /// Stereo balance -1..1. Not used by a positioned play (`pos`): the listener decides.
     pub pan: f32,
     pub pitch: f32,
     /// None = the sound's own hint (procedural motor loops).
     pub looping: Option<bool>,
     pub bus: Bus,
     pub entity: Option<gv_core::Entity>,
+    /// The world position the sound comes from. Its gain and pan are worked out once, when
+    /// the play is asked for, from the [`Ears`] handed to [`AudioRuntime::play`]; a source at
+    /// or beyond the listener's range is not started.
+    pub pos: Option<[f32; 2]>,
 }
 impl Default for PlayOpts {
     fn default() -> Self {
-        PlayOpts { volume: 1.0, pan: 0.0, pitch: 1.0, looping: None, bus: Bus::Sfx, entity: None }
+        PlayOpts { volume: 1.0, pan: 0.0, pitch: 1.0, looping: None, bus: Bus::Sfx, entity: None, pos: None }
     }
+}
+
+/// What became of a play (`state` of `audio.play`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayState {
+    /// Sent to the mixer.
+    Playing,
+    /// Waiting for its sound to finish loading.
+    Pending,
+    /// Not started: a positioned play at or beyond the listener's range. No voice was spent.
+    Inaudible,
 }
 
 /// Result of `audio.play`.
 #[derive(Clone, Debug, Serialize)]
 pub struct PlayResult {
-    pub voice: u32,
+    /// The voice id. None (`null`): nothing was started (`state` is `inaudible`).
+    pub voice: Option<u32>,
     /// Canonical sound key (use it with `audio.stop {sound}`).
     pub sound: String,
-    pub state: VoiceState,
+    pub state: PlayState,
     #[serde(rename = "loop")]
     pub looping: bool,
     pub duration_s: Option<f64>,
+    /// Positioned plays only: the gain the listener's distance gave, 0..1 (the voice plays at
+    /// the stated volume × this).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gain: Option<f32>,
+    /// Positioned plays only: the pan the listener heard, -1 (left) .. 1 (right).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pan: Option<f32>,
+}
+
+/// What became of a [`play_at`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointPlay {
+    /// Sent to the mixer: the voice id.
+    Playing(u32),
+    /// Waits for its asset (dropped if that takes more than 30 frames): the voice id.
+    Pending(u32),
+    /// Nothing to hear (at or beyond the listener's range, or a volume of 0): not started.
+    Inaudible,
+    /// Dropped: the output is suspended, the sound failed or does not exist, the queue is
+    /// full, or a number was not finite.
+    Dropped,
 }
 
 /// Main-thread audio state (runtime resource; never serialized, never hashed).
@@ -573,41 +663,86 @@ impl AudioRuntime {
         }
     }
 
-    /// Start a voice (or queue it until its sound has loaded).
-    pub fn play(&mut self, assets: Option<&mut Assets>, sound: &str, opts: PlayOpts) -> Result<PlayResult, ApiError> {
+    /// Start a voice (or queue it until its sound has loaded). With `opts.pos` the sound comes
+    /// from that world position: `ears` (see [`ears`]) hear it once, now, with [`hear`]; the gain
+    /// multiplies `opts.volume`, the pan replaces `opts.pan`, and a source at or beyond the
+    /// listener's range is not started (`state: inaudible`, no voice). Without `opts.pos`
+    /// `ears` is not looked at.
+    pub fn play(&mut self, assets: Option<&mut Assets>, ears: Option<&Ears>, sound: &str, opts: PlayOpts) -> Result<PlayResult, ApiError> {
+        let origin = if opts.entity.is_some() { Origin::Emitter } else { Origin::Api };
+        let heard = opts.pos.map(|pos| hear(ears, pos));
+        self.start(assets, sound, opts, heard, origin)
+    }
+
+    /// [`Self::play`] with the hearing worked out (`heard`: gain and pan of a positioned play).
+    fn start(
+        &mut self,
+        assets: Option<&mut Assets>,
+        sound: &str,
+        opts: PlayOpts,
+        heard: Option<(f32, f32)>,
+        origin: Origin,
+    ) -> Result<PlayResult, ApiError> {
         let (key, slot) = self.resolve(sound, assets)?;
-        let params =
-            VoiceParams { volume: opts.volume, pan: opts.pan, pitch: opts.pitch, looping: opts.looping.unwrap_or(false), bus: opts.bus };
-        match slot {
+        let data = match slot {
             Slot::Failed(e) => {
-                Err(ApiError::bad_state(format!("sound '{key}' failed to load: {e}")).with("error", json!(e)).hint(failed_sound_hint(&key)))
+                return Err(ApiError::bad_state(format!("sound '{key}' failed to load: {e}"))
+                    .with("error", json!(e))
+                    .hint(failed_sound_hint(&key)));
             }
-            Slot::Ready(data) => {
-                let looping = opts.looping.unwrap_or(data.loop_hint);
-                let duration_s = Some(data.duration_s());
+            Slot::Ready(data) => Some(data),
+            Slot::Loading(_) => None,
+        };
+        let (volume, pan) = match heard {
+            Some((gain, pan)) => (opts.volume * gain, pan),
+            None => (opts.volume, opts.pan),
+        };
+        let (gain, heard_pan) = (heard.map(|h| h.0), heard.map(|h| h.1));
+        let looping = opts.looping.unwrap_or(data.as_ref().is_some_and(|d| d.loop_hint));
+        let duration_s = data.as_ref().map(|d| d.duration_s());
+        let reply = |voice: Option<u32>, state: PlayState| PlayResult {
+            voice,
+            sound: key.clone(),
+            state,
+            looping,
+            duration_s,
+            gain,
+            pan: heard_pan,
+        };
+        if gain.is_some_and(|g| g <= 0.0) {
+            // at or beyond the listener's range: the sound is known and loads, no voice is spent
+            self.stats.inaudible += 1;
+            return Ok(reply(None, PlayState::Inaudible));
+        }
+        let params = VoiceParams { volume, pan, pitch: opts.pitch, looping, bus: opts.bus };
+        let info = |id: u32, state: VoiceState, started_frame: u64| VoiceInfo {
+            voice: id,
+            sound: key.clone(),
+            state,
+            bus: opts.bus,
+            volume,
+            pan,
+            pitch: opts.pitch,
+            looping,
+            duration_s,
+            elapsed_s: 0.0,
+            entity: opts.entity,
+            pos: opts.pos,
+            started_frame,
+        };
+        match data {
+            Some(data) => {
                 let id = self.next_voice_id();
-                self.send(Cmd::Play { id, sound: data, params: VoiceParams { looping, ..params } })?;
+                self.send(Cmd::Play { id, sound: data, params })?;
                 self.stats.played += 1;
-                self.voices.insert(
-                    id,
-                    VoiceInfo {
-                        voice: id,
-                        sound: key.clone(),
-                        state: VoiceState::Playing,
-                        bus: opts.bus,
-                        volume: opts.volume,
-                        pan: opts.pan,
-                        pitch: opts.pitch,
-                        looping,
-                        duration_s,
-                        elapsed_s: 0.0,
-                        entity: opts.entity,
-                        started_frame: self.ctl.shared.frames.load(Relaxed),
-                    },
-                );
-                Ok(PlayResult { voice: id, sound: key, state: VoiceState::Playing, looping, duration_s })
+                if origin == Origin::Point {
+                    self.stats.point_plays += 1;
+                }
+                let started = self.ctl.shared.frames.load(Relaxed);
+                self.voices.insert(id, info(id, VoiceState::Playing, started));
+                Ok(reply(Some(id), PlayState::Playing))
             }
-            Slot::Loading(_) => {
+            None => {
                 if self.pending.len() >= MAX_PENDING {
                     return Err(ApiError::bad_state(format!("{MAX_PENDING} voices already wait for sounds to load"))
                         .hint("preload with audio.load and play when audio.sounds reports them ready"));
@@ -618,32 +753,44 @@ impl AudioRuntime {
                     key: key.clone(),
                     params,
                     looping: opts.looping,
-                    frames_left: opts.entity.map(|_| EMITTER_PENDING_FRAMES),
+                    origin,
+                    frames_left: (origin != Origin::Api).then_some(EMITTER_PENDING_FRAMES),
                 });
-                self.voices.insert(
-                    id,
-                    VoiceInfo {
-                        voice: id,
-                        sound: key.clone(),
-                        state: VoiceState::Pending,
-                        bus: opts.bus,
-                        volume: opts.volume,
-                        pan: opts.pan,
-                        pitch: opts.pitch,
-                        looping: opts.looping.unwrap_or(false),
-                        duration_s: None,
-                        elapsed_s: 0.0,
-                        entity: opts.entity,
-                        started_frame: 0,
-                    },
-                );
-                Ok(PlayResult {
-                    voice: id,
-                    sound: key,
-                    state: VoiceState::Pending,
-                    looping: opts.looping.unwrap_or(false),
-                    duration_s: None,
-                })
+                self.voices.insert(id, info(id, VoiceState::Pending, 0));
+                Ok(reply(Some(id), PlayState::Pending))
+            }
+        }
+    }
+
+    /// [`play_at`] with the world's ears and assets handed in.
+    fn point(&mut self, assets: Option<&mut Assets>, ears: Option<&Ears>, sound: &str, pos: [f32; 2], opts: PlayOpts) -> PointPlay {
+        if !(pos[0].is_finite() && pos[1].is_finite() && opts.volume.is_finite() && opts.pitch.is_finite()) {
+            self.stats.point_dropped += 1;
+            self.warn("play_at: a position, volume or pitch that is not a finite number (the play is dropped)".into());
+            return PointPlay::Dropped;
+        }
+        if self.output.suspended {
+            self.stats.point_dropped += 1;
+            return PointPlay::Dropped;
+        }
+        // what nobody would hear costs nothing: no bank lookup, no voice
+        let (gain, pan) = hear(ears, pos);
+        let volume = opts.volume.clamp(0.0, 4.0);
+        if gain <= 0.0 || volume <= 0.0 {
+            self.stats.inaudible += 1;
+            return PointPlay::Inaudible;
+        }
+        let opts = PlayOpts { volume, pitch: opts.pitch.clamp(0.05, 8.0), looping: Some(false), entity: None, pos: Some(pos), ..opts };
+        match self.start(assets, sound, opts, Some((gain, pan)), Origin::Point) {
+            Ok(PlayResult { voice: Some(id), state: PlayState::Playing, .. }) => PointPlay::Playing(id),
+            Ok(PlayResult { voice: Some(id), .. }) => PointPlay::Pending(id),
+            Ok(_) => PointPlay::Inaudible,
+            Err(e) => {
+                self.stats.point_dropped += 1;
+                // the text of the bank's own warning for a sound that failed to load, so a
+                // sound is reported once however many plays ask for it
+                self.warn(format!("{} ({})", e.message, hint_of(&e)));
+                PointPlay::Dropped
             }
         }
     }
@@ -721,6 +868,9 @@ impl AudioRuntime {
                     match self.send(Cmd::Play { id: p.id, sound: data.clone(), params: VoiceParams { looping, ..p.params } }) {
                         Ok(()) => {
                             self.stats.played += 1;
+                            if p.origin == Origin::Point {
+                                self.stats.point_plays += 1;
+                            }
                             if let Some(v) = self.voices.get_mut(&p.id) {
                                 v.state = VoiceState::Playing;
                                 v.looping = looping;
@@ -730,6 +880,9 @@ impl AudioRuntime {
                         }
                         Err(_) => {
                             self.voices.remove(&p.id);
+                            if p.origin == Origin::Point {
+                                self.stats.point_dropped += 1;
+                            }
                         }
                     }
                 }
@@ -738,7 +891,7 @@ impl AudioRuntime {
                         if *f == 0 {
                             let p = self.pending.remove(i);
                             self.voices.remove(&p.id);
-                            self.stats.emitter_dropped += 1;
+                            self.count_dropped(p.origin);
                             continue;
                         }
                         *f -= 1;
@@ -748,11 +901,18 @@ impl AudioRuntime {
                 _ => {
                     let p = self.pending.remove(i);
                     self.voices.remove(&p.id);
-                    if p.frames_left.is_some() {
-                        self.stats.emitter_dropped += 1;
-                    }
+                    self.count_dropped(p.origin);
                 }
             }
+        }
+    }
+
+    /// A pending play that will never start (its sound took too long or failed).
+    fn count_dropped(&mut self, origin: Origin) {
+        match origin {
+            Origin::Api => {}
+            Origin::Emitter => self.stats.emitter_dropped += 1,
+            Origin::Point => self.stats.point_dropped += 1,
         }
     }
 
@@ -879,6 +1039,37 @@ pub fn insert_sound(app: &mut App, key: &str, data: SoundData) -> Result<(), Str
     Ok(())
 }
 
+/// Start a voice from Rust: [`AudioRuntime::play`] with the world's assets and [`ears`] (the
+/// `audio.play` implementation). With `opts.pos` the sound is heard from that position.
+pub fn play(app: &mut App, sound: &str, opts: PlayOpts) -> Result<PlayResult, ApiError> {
+    let ears = if opts.pos.is_some() { ears(&app.world) } else { None };
+    let mut rt = runtime(app)?;
+    let mut assets = app.world.runtime_mut::<Assets>();
+    rt.play(assets.as_deref_mut(), ears.as_ref(), sound, opts)
+}
+
+/// A one-shot at a world position, for game systems that start many of them (impacts, breaks):
+/// it never fails into its caller. The first `audio.Listener` with a `core.Transform2D` hears
+/// it once, now ([`hear`]): the gain of the distance multiplies `volume` (0..4), and the pan
+/// is fixed for the life of the voice. Without a listener it plays centred at `volume`.
+///
+/// The rules are those of emitter plays: skipped and counted while the output is suspended;
+/// an asset still loading after 30 frames is dropped; a sound that failed or does not exist is
+/// one warning for that sound, not one per play. Nothing is merged or capped here: the caller
+/// decides how many plays a tick is worth. `audio.status` counts every call under exactly one
+/// of `stats.point_plays` (sent to the mixer; a pending one when it starts), `stats.inaudible`
+/// (at or beyond the listener's range, or a volume of 0: no bank lookup and no voice) and
+/// `stats.point_dropped`. It only writes [`AudioRuntime`], never simulation state.
+pub fn play_at(app: &mut App, sound: &str, pos: [f32; 2], volume: f32, pitch: f32, bus: Bus) -> PointPlay {
+    if !app.world.has_runtime::<AudioRuntime>() {
+        return PointPlay::Dropped;
+    }
+    let ears = ears(&app.world);
+    let Some(mut rt) = app.world.runtime_mut::<AudioRuntime>() else { return PointPlay::Dropped };
+    let mut assets = app.world.runtime_mut::<Assets>();
+    rt.point(assets.as_deref_mut(), ears.as_ref(), sound, pos, PlayOpts { volume, pitch, bus, ..PlayOpts::default() })
+}
+
 // ------------------------------------------------------------------------------------- systems
 
 fn jitter(tick: u64, entity: gv_core::Entity, name: &str) -> f32 {
@@ -915,10 +1106,7 @@ fn emitter_system(app: &mut App) {
         if emitters.is_empty() {
             return;
         }
-        let listener = {
-            let ls = app.world.store::<Listener>();
-            ls.iter().find_map(|(e, l)| app.world.get::<Transform2D>(e).map(|t| (l.clone(), t.pos)))
-        };
+        let listener = ears(&app.world);
         for sig in signals.iter() {
             let Some(em) = emitters.get(sig.entity) else { continue };
             let Some(sound) = em.sounds.get(sig.name.as_ref()).or_else(|| em.sounds.get("*")) else { continue };
@@ -934,10 +1122,10 @@ fn emitter_system(app: &mut App) {
             }
             let mut pan = 0.0;
             if em.spatial
-                && let Some((l, at)) = &listener
+                && let Some(ears) = &listener
                 && let Some(t) = app.world.get::<Transform2D>(sig.entity)
             {
-                let (g, p) = spatialize(l, *at, t.pos);
+                let (g, p) = spatialize(&ears.listener, ears.at, t.pos);
                 volume *= g;
                 pan = p;
             }
@@ -977,8 +1165,8 @@ fn emitter_system(app: &mut App) {
             rt.stats.emitter_dropped += 1;
             continue;
         }
-        let opts = PlayOpts { volume: r.volume, pan: r.pan, pitch: r.pitch, looping: Some(false), bus, entity: Some(r.entity) };
-        match rt.play(assets.as_deref_mut(), &sound, opts) {
+        let opts = PlayOpts { volume: r.volume, pan: r.pan, pitch: r.pitch, looping: Some(false), bus, entity: Some(r.entity), pos: None };
+        match rt.play(assets.as_deref_mut(), None, &sound, opts) {
             Ok(_) => rt.stats.emitter_plays += 1,
             Err(e) => {
                 rt.stats.emitter_dropped += 1;
@@ -1036,9 +1224,9 @@ pub struct PlayParams {
     /// Linear gain 0..4 (default 1).
     #[serde(default = "one")]
     pub volume: f32,
-    /// Stereo balance -1 (left) .. 1 (right), default 0.
+    /// Stereo balance -1 (left) .. 1 (right), default 0. Not together with `pos`.
     #[serde(default)]
-    pub pan: f32,
+    pub pan: Option<f32>,
     /// Playback rate 0.05..8 (2 = an octave up and twice as fast), default 1.
     #[serde(default = "one")]
     pub pitch: f32,
@@ -1048,7 +1236,17 @@ pub struct PlayParams {
     /// Bus: sfx (default) | music | ui | master.
     #[serde(default)]
     pub bus: Bus,
+    /// World position `[x, y]` (metres, each within ±1e6) the sound comes from. The first
+    /// `audio.Listener` with a `core.Transform2D` hears it once, at the start: the gain of the
+    /// distance multiplies `volume` and the pan is fixed (the reply has `gain` and `pan`). At or
+    /// beyond the listener's `range` nothing is started (`state: "inaudible"`, `voice: null`).
+    /// Without a listener it plays centred at `volume`.
+    #[serde(default)]
+    pub pos: Option<[f32; 2]>,
 }
+
+/// World positions a play accepts: within this of the origin on each axis.
+pub const MAX_PLAY_POS: f32 = 1.0e6;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1226,16 +1424,26 @@ pub fn render_offline(app: &mut App, p: RenderOfflineParams) -> Result<RenderRes
 fn register_api(app: &mut App) {
     app.api.add(
         "audio.play",
-        spec("audio", "Play a sound (synth:<kind>?k=v or an asset path); returns the voice id")
+        spec("audio", "Play a sound (synth:<kind>?k=v or an asset path), with `pos` from a place in the world; returns the voice id")
             .example(json!({"sound": "synth:clank?freq=300", "volume": 0.8, "pan": -0.3})),
         |app, p: PlayParams| {
             check_range("volume", p.volume, 0.0, 4.0)?;
-            check_range("pan", p.pan, -1.0, 1.0)?;
+            let pan = check_range("pan", p.pan.unwrap_or(0.0), -1.0, 1.0)?;
             check_range("pitch", p.pitch, 0.05, 8.0)?;
-            let mut rt = runtime(app)?;
-            let mut assets = app.world.runtime_mut::<Assets>();
-            let opts = PlayOpts { volume: p.volume, pan: p.pan, pitch: p.pitch, looping: p.looping, bus: p.bus, entity: None };
-            rt.play(assets.as_deref_mut(), &p.sound, opts)
+            if let Some(pos) = p.pos {
+                if p.pan.is_some() {
+                    return Err(ApiError::invalid("pos and pan are both given").hint(
+                        "pick one: `pos` places the sound in the world and the audio.Listener decides its pan (the reply says which); \
+                         `pan` plays it unplaced at that balance",
+                    ));
+                }
+                if let Some(i) = pos.iter().position(|v| !(v.is_finite() && v.abs() <= MAX_PLAY_POS)) {
+                    return Err(ApiError::invalid(format!("pos[{i}] = {} is not a world position", pos[i]))
+                        .hint(format!("pos is [x, y] in metres, each a finite number within ±{MAX_PLAY_POS}")));
+                }
+            }
+            let opts = PlayOpts { volume: p.volume, pan, pitch: p.pitch, looping: p.looping, bus: p.bus, entity: None, pos: p.pos };
+            play(app, &p.sound, opts)
         },
     );
     app.api.add(
@@ -1454,5 +1662,98 @@ impl Plugin for AudioPlugin {
         // After assets.poll (-1000).
         app.add_system(Stage::Frame, "audio.update", -900, update_system);
         register_api(app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(rt: &AudioRuntime) -> (u64, u64, u64, u64) {
+        (rt.stats.point_plays, rt.stats.point_dropped, rt.stats.inaudible, rt.stats.played)
+    }
+
+    /// A `play_at` whose asset is still loading waits for it for 30 frames: it is counted as a
+    /// play when it starts, and as dropped when the asset takes longer or fails.
+    #[test]
+    fn pending_point_plays_start_or_are_dropped() {
+        let mut rt = AudioRuntime::new();
+        for key in ["test:/soon.wav", "test:/slow.wav", "test:/broken.wav"] {
+            rt.put(key.into(), BankEntry { slot: Slot::Loading(AssetId(7)), source: None, synth: false, used: 0 });
+        }
+        let opts = PlayOpts { volume: 0.5, ..PlayOpts::default() };
+        let mut ids = Vec::new();
+        for key in ["test:/soon.wav", "test:/slow.wav", "test:/broken.wav"] {
+            match rt.point(None, None, key, [1.0, 0.0], opts) {
+                PointPlay::Pending(id) => ids.push(id),
+                other => panic!("{key}: {other:?}"),
+            }
+        }
+        assert_eq!((stats(&rt), rt.pending.len(), rt.voices.len()), ((0, 0, 0, 0), 3, 3));
+        assert!(rt.voices.values().all(|v| v.state == VoiceState::Pending && v.pos == Some([1.0, 0.0]) && !v.looping));
+        for _ in 0..10 {
+            rt.frame(None);
+        }
+        assert_eq!((stats(&rt), rt.pending.len()), ((0, 0, 0, 0), 3), "still within their 30 frames");
+        // one arrives, one fails
+        let tone = Arc::new(SoundData::new(1, 48_000, vec![0.25; 48_000]).unwrap());
+        rt.bank.get_mut("test:/soon.wav").unwrap().slot = Slot::Ready(tone);
+        rt.bank.get_mut("test:/broken.wav").unwrap().slot = Slot::Failed("not a sound".into());
+        rt.frame(None);
+        assert_eq!((stats(&rt), rt.pending.len()), ((1, 1, 0, 1), 1));
+        assert_eq!(rt.voices.get(&ids[0]).map(|v| (v.state, v.volume, v.duration_s)), Some((VoiceState::Playing, 0.5, Some(1.0))));
+        assert!(!rt.voices.contains_key(&ids[2]));
+        // the third never comes: dropped once its 30 frames are over, and not before
+        for _ in 0..EMITTER_PENDING_FRAMES - 11 {
+            rt.frame(None);
+        }
+        assert_eq!((stats(&rt), rt.pending.len()), ((1, 1, 0, 1), 1));
+        rt.frame(None);
+        assert_eq!((stats(&rt), rt.pending.len()), ((1, 2, 0, 1), 0));
+        assert_eq!(rt.voices.keys().copied().collect::<Vec<_>>(), vec![ids[0]]);
+        // an API play of a loading sound waits for as long as it takes; an out-of-range one is
+        // not queued at all
+        let ears = Ears { listener: Listener::default(), at: [0.0, 0.0] };
+        let api = rt.play(None, Some(&ears), "test:/slow.wav", PlayOpts { pos: Some([4.0, 0.0]), ..PlayOpts::default() }).unwrap();
+        assert_eq!(
+            (api.state, api.gain, api.pan),
+            (PlayState::Pending, Some(spatialize(&ears.listener, [0.0, 0.0], [4.0, 0.0]).0), Some(0.4))
+        );
+        let far = rt.play(None, Some(&ears), "test:/slow.wav", PlayOpts { pos: Some([40.0, 0.0]), ..PlayOpts::default() }).unwrap();
+        assert_eq!((far.state, far.voice, far.gain, far.pan), (PlayState::Inaudible, None, Some(0.0), Some(1.0)));
+        for _ in 0..100 {
+            rt.frame(None);
+        }
+        assert_eq!((stats(&rt), rt.pending.len()), ((1, 2, 1, 1), 1));
+    }
+
+    #[test]
+    fn hearing_is_bounded_whatever_the_listener() {
+        assert_eq!(hear(None, [1.0e9, f32::NAN]), (1.0, 0.0), "no ears: centred at full volume");
+        let ears = |l: Listener, at: [f32; 2]| Ears { listener: l, at };
+        let e = ears(Listener::default(), [0.0, 0.0]);
+        assert_eq!(hear(Some(&e), [0.0, 3.0]), (1.0, 0.0));
+        assert_eq!(hear(Some(&e), [-30.0, 0.0]), (0.0, -1.0));
+        assert_eq!(hear(Some(&e), [5.0, 0.0]), spatialize(&e.listener, e.at, [5.0, 0.0]));
+        // numbers that are not numbers, in the listener, where it is or in the source: gain 0
+        // or a finite gain and pan, never a NaN
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0, 1.0e30];
+        for &range in &bad {
+            for &inner in &bad {
+                for &pan_width in &bad {
+                    for &x in &bad {
+                        for at in [[x, 0.0], [0.0, x]] {
+                            let (g, p) = hear(Some(&ears(Listener { range, inner, pan_width }, at)), [1.0, 2.0]);
+                            assert!((0.0..=1.0).contains(&g) && (-1.0..=1.0).contains(&p), "{range} {inner} {pan_width} {at:?}: {g} {p}");
+                            let (g, p) = hear(Some(&ears(Listener { range, inner, pan_width }, [1.0, 2.0])), at);
+                            assert!(
+                                (0.0..=1.0).contains(&g) && (-1.0..=1.0).contains(&p),
+                                "{range} {inner} {pan_width} from {at:?}: {g} {p}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

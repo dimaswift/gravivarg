@@ -96,6 +96,60 @@ const KINDS: &[KindDef] = &[
             p("seed", 1.0, 0.0, 1_000_000.0, "noise seed"),
         ],
     },
+    KindDef {
+        name: "thud",
+        doc: "Dull hit: a sine body whose pitch falls as it dies, and a short low-passed noise burst (wood, plastic, rubber, a part landing)",
+        params: &[
+            p("freq", 180.0, 40.0, 2000.0, "pitch the body settles at, Hz"),
+            p("decay", 0.08, 0.01, 0.4, "decay time constant of the body, s"),
+            p("drop", 0.5, 0.0, 2.0, "how far above freq the pitch starts: at freq x (1 + drop)"),
+            p("noise", 0.3, 0.0, 1.0, "level of the contact noise against the body"),
+            p(
+                "brightness",
+                0.4,
+                0.0,
+                1.0,
+                "0 dull (rubber) .. 1 bright (hard wood): noise cutoff 300 Hz .. 6 kHz and the level of the second mode",
+            ),
+            p("gain", 0.8, 0.0, 1.0, "output level"),
+            p("seed", 1.0, 0.0, 1_000_000.0, "noise seed"),
+        ],
+    },
+    KindDef {
+        name: "clink",
+        doc: "Glassy ping: four high inharmonic partials with a fast attack and a short ring, and a tick of noise (glass, ceramic, a small piece of metal)",
+        params: &[
+            p("freq", 2600.0, 500.0, 12000.0, "lowest partial, Hz"),
+            p("decay", 0.04, 0.005, 0.4, "decay time constant of the lowest partial, s (higher ones die sooner)"),
+            p("spread", 1.0, 0.2, 2.0, "how far apart the partials are: at 1 they sit at 1 : 2.32 : 4.25 : 6.63"),
+            p("gain", 0.7, 0.0, 1.0, "output level"),
+            p("seed", 1.0, 0.0, 1_000_000.0, "partial phases and detune, noise seed"),
+        ],
+    },
+    KindDef {
+        name: "shatter",
+        doc: "Something breaks into pieces: a crack of noise, then `pieces` clinks of varied pitch that land ever more sparsely over `dur`",
+        params: &[
+            p("pieces", 14.0, 1.0, 64.0, "number of pieces (rounded)"),
+            p("dur", 0.6, 0.05, 2.0, "time over which the pieces land, s (half of them in its first quarter)"),
+            p("freq", 2600.0, 500.0, 12000.0, "middle pitch of the pieces, Hz"),
+            p("decay", 0.05, 0.005, 0.2, "longest ring of a piece, s (time constant; pieces ring 0.5 .. 1 of it)"),
+            p("spread", 0.7, 0.0, 2.0, "pitch range of the pieces, octaves either way"),
+            p("gain", 0.8, 0.0, 1.0, "output level (the peak is 0.9 x gain)"),
+            p("seed", 1.0, 0.0, 1_000_000.0, "when the pieces land, their pitch, level and ring"),
+        ],
+    },
+    KindDef {
+        name: "snap",
+        doc: "A joint or a rod breaks: a crack of 1 to 3 ms of white noise and a short low body after it",
+        params: &[
+            p("freq", 220.0, 60.0, 2000.0, "pitch the body settles at, Hz (it starts 40 % higher)"),
+            p("decay", 0.06, 0.01, 0.4, "decay time constant of the body, s"),
+            p("crack", 0.7, 0.0, 1.0, "level of the crack against the body, and its length: 1 ms .. 3 ms"),
+            p("gain", 0.8, 0.0, 1.0, "output level"),
+            p("seed", 1.0, 0.0, 1_000_000.0, "noise seed"),
+        ],
+    },
 ];
 
 /// A validated procedural sound description.
@@ -221,6 +275,10 @@ impl SynthSpec {
             "ratchet" => ratchet(self),
             "motor" => motor(self.get("rpm"), self.get("teeth"), self.get("load"), self.get("gain"), self.get("seed")),
             "tone" => tone(self.get("freq"), self.get("dur"), self.get("wave"), self.get("gain")),
+            "thud" => thud(self),
+            "clink" => clink(self.get("freq"), self.get("decay"), self.get("spread"), self.get("gain"), self.get("seed")),
+            "shatter" => shatter(self),
+            "snap" => snap(self.get("freq"), self.get("decay"), self.get("crack"), self.get("gain"), self.get("seed")),
             _ => noise(self.get("dur"), self.get("color"), self.get("decay"), self.get("gain"), self.get("seed")),
         };
         let mut d = SoundData { channels: 1, rate: SYNTH_RATE, samples, loop_hint: false };
@@ -436,6 +494,210 @@ fn noise(dur: f32, color: f32, decay: f32, gain: f32, seed: f32) -> Vec<f32> {
         .collect()
 }
 
+// ------------------------------------------------------------- things that hit and break
+
+/// One-pole low-pass coefficient for a cutoff in Hz.
+fn lowpass_k(hz: f32) -> f32 {
+    1.0 - dmath::exp(-std::f32::consts::TAU * hz / R)
+}
+
+/// Uniform in [0, 1).
+fn unit(ns: &mut u32) -> f32 {
+    (dmath::noise(ns) + 1.0) * 0.5
+}
+
+/// The end of every impact kind, which arrives here at unit gain: no offset, no click at the
+/// end, never over full scale, and exactly linear in `gain`.
+/// - a 20 Hz DC blocker takes out what a decaying low sine leaves below hearing (it lowers the
+///   first half-wave of a body and raises the second, by up to 5 %);
+/// - the last 4 ms fade to zero (the envelopes are at e^-8 there);
+/// - what is left of the mean goes out as one raised-cosine bump over the whole sound (zero at
+///   both ends), so the samples add up to nothing;
+/// - a sound the blocker pushed over full scale is scaled back to it, so the peak is at most
+///   `gain` once the gain is applied, last.
+fn settle(x: &mut [f32], gain: f32) {
+    let n = x.len();
+    const POLE: f32 = 1.0 - std::f32::consts::TAU * 20.0 / R;
+    let (mut x1, mut y1) = (0.0f32, 0.0f32);
+    for s in x.iter_mut() {
+        let y = *s - x1 + POLE * y1;
+        x1 = *s;
+        y1 = y;
+        *s = y;
+    }
+    let ramp = frames_for(0.004).min(n / 2).max(1);
+    for (i, s) in x.iter_mut().rev().take(ramp).enumerate() {
+        *s *= i as f32 / ramp as f32;
+    }
+    if n > 2 {
+        let bump = |i: usize| 0.5 - 0.5 * dmath::cos_turns(i as f32 / (n - 1) as f32);
+        let sum: f64 = x.iter().map(|&v| v as f64).sum();
+        let area: f64 = (0..n).map(|i| bump(i) as f64).sum();
+        if area > 0.0 {
+            let k = sum / area;
+            for (i, s) in x.iter_mut().enumerate() {
+                *s = (*s as f64 - k * bump(i) as f64) as f32;
+            }
+        }
+    }
+    let peak = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let over = peak.max(1.0);
+    for s in x.iter_mut() {
+        *s = *s / over * gain;
+    }
+}
+
+fn thud(spec: &SynthSpec) -> Vec<f32> {
+    let (freq, decay, drop) = (spec.get("freq"), spec.get("decay"), spec.get("drop"));
+    let (noise_mix, brightness) = (spec.get("noise"), spec.get("brightness"));
+    let n = frames_for(decay * 8.0 + 0.01);
+    let mut ns = seed_u32(spec.get("seed"));
+    let mut env = Decay::new(decay);
+    // the pitch settles from freq x (1 + drop) to freq within a fifth of the decay
+    let mut glide = Decay::new(decay * 0.2);
+    // the second mode of a bar, dying 2.5 times sooner: the knock of wood, none for rubber
+    const MODE2: f32 = 2.756;
+    let mode2 = 0.35 * brightness;
+    let mut env2 = Decay::new(decay * 0.4);
+    // the contact: noise through two one-pole low-passes, 300 Hz (dull) .. 6 kHz (bright),
+    // brought back up to an rms of about 0.3 at any cutoff, and gone within a few ms
+    let k = lowpass_k(300.0 * dmath::exp2(brightness * 4.3));
+    let makeup = 5.0 * dmath::exp2(-2.06 * brightness);
+    let mut burst = Decay::new((decay * 0.1).clamp(0.002, 0.012));
+    let (mut lp1, mut lp2) = (0.0f32, 0.0f32);
+    let (mut ph, mut ph2) = (0.0f32, 0.0f32);
+    let mut out: Vec<f32> = (0..n)
+        .map(|_| {
+            let inc = freq * (1.0 + drop * glide.next()) / R;
+            let body = (dmath::sin_turns(ph) * env.next() + dmath::sin_turns(ph2) * env2.next() * mode2) / (1.0 + mode2);
+            ph += inc;
+            if ph >= 1.0 {
+                ph -= 1.0;
+            }
+            ph2 += inc * MODE2;
+            if ph2 >= 1.0 {
+                ph2 -= 1.0;
+            }
+            lp1 += (dmath::noise(&mut ns) - lp1) * k;
+            lp2 += (lp1 - lp2) * k;
+            let contact = (lp2 * makeup).clamp(-1.0, 1.0) * burst.next();
+            body * (1.0 - noise_mix) + contact * noise_mix
+        })
+        .collect();
+    settle(&mut out, spec.get("gain"));
+    out
+}
+
+/// Partials of a small stiff piece: (offset from the lowest one, which `spread` scales; level).
+const PING_MODES: [(f32, f32); 4] = [(0.0, 1.0), (1.32, 0.7), (3.25, 0.5), (5.63, 0.35)];
+
+/// Adds one struck glassy piece to `out` from frame `start`, never over `level`: the first
+/// `modes` partials at freq x (1 + spread x offset), the upper ones detuned by up to 2 %, each
+/// at its own phase, with a quarter-millisecond attack; partial i dies 1 + 0.7 i times sooner.
+#[allow(clippy::too_many_arguments)]
+fn ping(out: &mut [f32], start: usize, freq: f32, decay: f32, spread: f32, level: f32, modes: usize, ns: &mut u32) {
+    let attack = frames_for(0.00025);
+    let n = frames_for(decay * 8.0).min(out.len().saturating_sub(start));
+    let mut parts: Vec<(f32, f32, Decay, f32)> = Vec::with_capacity(modes); // (phase, inc, env, amp)
+    for (i, &(offset, amp)) in PING_MODES.iter().take(modes).enumerate() {
+        let detune = if i == 0 { 1.0 } else { 1.0 + 0.02 * dmath::noise(ns) };
+        let phase = unit(ns);
+        let f = freq * (1.0 + spread * offset) * detune;
+        if f <= 0.45 * R {
+            parts.push((phase, f / R, Decay::new(decay / (1.0 + 0.7 * i as f32)), amp));
+        }
+    }
+    let norm = level / parts.iter().map(|m| m.3).sum::<f32>().max(1.0);
+    for (j, o) in out.iter_mut().skip(start).take(n).enumerate() {
+        let mut s = 0.0;
+        for m in parts.iter_mut() {
+            s += dmath::sin_turns(m.0) * m.2.next() * m.3;
+            m.0 += m.1;
+            if m.0 >= 1.0 {
+                m.0 -= 1.0;
+            }
+        }
+        let rise = if j < attack { j as f32 / attack as f32 } else { 1.0 };
+        *o += s * rise * norm;
+    }
+}
+
+fn clink(freq: f32, decay: f32, spread: f32, gain: f32, seed: f32) -> Vec<f32> {
+    let n = frames_for(decay * 8.0 + 0.005);
+    let mut ns = seed_u32(seed);
+    let mut out = vec![0.0f32; n];
+    ping(&mut out, 0, freq, decay, spread, 0.85, PING_MODES.len(), &mut ns);
+    // the contact itself: 2 ms of noise with its lows taken out (white minus a 2 kHz low-pass)
+    let k = lowpass_k(2000.0);
+    let mut tick = Decay::new(0.0003);
+    let mut lp = 0.0f32;
+    for o in out.iter_mut().take(frames_for(0.002)) {
+        let w = dmath::noise(&mut ns);
+        lp += (w - lp) * k;
+        *o += (w - lp) * 0.5 * tick.next() * 0.15;
+    }
+    settle(&mut out, gain);
+    out
+}
+
+fn shatter(spec: &SynthSpec) -> Vec<f32> {
+    let pieces = spec.get("pieces").round().max(1.0) as usize;
+    let (dur, freq, decay, spread) = (spec.get("dur"), spec.get("freq"), spec.get("decay"), spec.get("spread"));
+    let n = frames_for(dur + decay * 8.0 + 0.01);
+    let mut ns = seed_u32(spec.get("seed"));
+    let mut out = vec![0.0f32; n];
+    // the crack: white noise that is gone in 30 ms
+    let mut crack = Decay::new(0.004);
+    for o in out.iter_mut().take(frames_for(0.03)) {
+        *o = dmath::noise(&mut ns) * crack.next();
+    }
+    for k in 0..pieces {
+        // piece k lands in its own slice of 0..1, squared: half of them in the first quarter
+        let u = (k as f32 + unit(&mut ns)) / pieces as f32;
+        let at = dur * u * u;
+        let f = (freq * dmath::exp2(spread * dmath::noise(&mut ns))).min(0.4 * R);
+        // later pieces are the small ones that travelled: quieter
+        let level = (0.35 + 0.65 * unit(&mut ns)) * (1.0 - 0.6 * u);
+        let ring = decay * (0.5 + 0.5 * unit(&mut ns));
+        ping(&mut out, (at * R) as usize, f, ring, 1.0, level, 3, &mut ns);
+    }
+    // pieces pile up on each other: bring the peak to 0.9 (x gain) whatever landed together
+    let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1.0e-6);
+    for o in out.iter_mut() {
+        *o *= 0.9 / peak;
+    }
+    settle(&mut out, spec.get("gain"));
+    out
+}
+
+fn snap(freq: f32, decay: f32, crack: f32, gain: f32, seed: f32) -> Vec<f32> {
+    // a harder snap cracks longer: 1 ms .. 3 ms
+    let crack_n = frames_for(0.001 + 0.002 * crack);
+    let n = frames_for(decay * 8.0 + 0.008);
+    let mut ns = seed_u32(seed);
+    let mut env = Decay::new(decay);
+    // the body starts 40 % sharp and settles as the stress lets go
+    let mut glide = Decay::new(decay * 0.15);
+    let body_level = 1.0 - 0.5 * crack;
+    let mut ph = 0.0f32;
+    let mut out: Vec<f32> = (0..n)
+        .map(|i| {
+            // the crack falls from full level to nothing while the body comes in under it
+            let t = (i as f32 / crack_n as f32).min(1.0);
+            let w = 1.0 - t;
+            let c = if i < crack_n { dmath::noise(&mut ns) * w * w } else { 0.0 };
+            let body = dmath::sin_turns(ph) * env.next() * t;
+            ph += freq * (1.0 + 0.4 * glide.next()) / R;
+            if ph >= 1.0 {
+                ph -= 1.0;
+            }
+            c * crack + body * body_level
+        })
+        .collect();
+    settle(&mut out, gain);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +759,220 @@ mod tests {
         let d = describe();
         assert_eq!(d.as_array().unwrap().len(), KINDS.len());
         assert!(d[0]["params"].as_array().unwrap().iter().any(|p| p["name"] == "freq"));
+        // every parameter of every kind states a range that holds its default, and says what it is
+        for k in KINDS {
+            assert!(!k.doc.is_empty(), "{}", k.name);
+            for p in k.params {
+                assert!(p.min < p.max && (p.min..=p.max).contains(&p.default) && !p.doc.is_empty(), "{}.{}", k.name, p.name);
+            }
+        }
+    }
+
+    /// The kinds for things that hit and break.
+    const IMPACT_KINDS: [&str; 4] = ["thud", "clink", "shatter", "snap"];
+
+    fn kind(name: &str) -> &'static KindDef {
+        KINDS.iter().find(|k| k.name == name).unwrap()
+    }
+
+    fn reference(k: &KindDef, values: &[(usize, f32)]) -> String {
+        let q: Vec<String> = values.iter().map(|&(i, v)| format!("{}={v}", k.params[i].name)).collect();
+        format!("synth:{}?{}", k.name, q.join("&"))
+    }
+
+    /// What every impact sound must be, whatever its parameters: finite and within ±1, under
+    /// 4 s, silent in its last 2 ms (no click at the end) and without an offset. Returns the
+    /// sound, the level its last 2 ms reach and its mean as a fraction of its peak.
+    fn measured(reference: &str) -> (SoundData, f32, f64) {
+        let s = SynthSpec::parse(reference).unwrap_or_else(|e| panic!("{reference}: {e:?}")).render();
+        let x = &s.samples;
+        assert!(x.iter().all(|v| v.is_finite() && v.abs() <= 1.0), "{reference}: a sample is not within ±1");
+        assert!(s.duration_s() < 4.0 && x.len() > 96, "{reference}: {} s", s.duration_s());
+        let tail = x[x.len() - 96..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(tail < 1e-3, "{reference}: the last 2 ms reach {tail}");
+        let peak = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let mean = (x.iter().map(|&v| v as f64).sum::<f64>() / x.len() as f64).abs();
+        assert!(mean <= 1e-3 * peak as f64, "{reference}: mean {mean} against a peak of {peak}");
+        let offset = if peak > 0.0 { mean / peak as f64 } else { 0.0 };
+        (s, tail, offset)
+    }
+
+    fn settled(reference: &str) -> SoundData {
+        measured(reference).0
+    }
+
+    fn peak(s: &SoundData) -> f32 {
+        s.samples.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    }
+
+    #[test]
+    fn impact_kinds_are_bounded_settled_and_centred_at_every_end() {
+        let mut rng = 0x1234_5678u32;
+        let mut renders = 0;
+        // the worst over everything rendered here: (last 2 ms, mean / peak, peak)
+        let mut worst = (0.0f32, 0.0f64, 0.0f32);
+        let mut settled = |r: &str| {
+            let (s, tail, offset) = measured(r);
+            worst = (worst.0.max(tail), worst.1.max(offset), worst.2.max(peak(&s)));
+            s
+        };
+        for name in IMPACT_KINDS {
+            let k = kind(name);
+            assert!(peak(&settled(&format!("synth:{name}"))) > 0.3, "{name} at its defaults");
+            // every parameter at each end of its range, the others at their defaults: still a sound
+            for (i, p) in k.params.iter().enumerate() {
+                for end in [p.min, p.max] {
+                    let r = reference(k, &[(i, end)]);
+                    let s = settled(&r);
+                    renders += 1;
+                    if p.name != "gain" {
+                        assert!(peak(&s) > 0.05, "{r} is silent");
+                    } else if end == 0.0 {
+                        assert_eq!(peak(&s), 0.0, "{r}");
+                    }
+                }
+            }
+            // all at once: every minimum, every maximum, and 12 corners picked by a fixed sequence
+            let all = |f: &mut dyn FnMut(&ParamDef) -> f32| k.params.iter().enumerate().map(|(i, p)| (i, f(p))).collect::<Vec<_>>();
+            settled(&reference(k, &all(&mut |p| p.min)));
+            settled(&reference(k, &all(&mut |p| p.max)));
+            for _ in 0..12 {
+                let corner = all(&mut |p| if dmath::noise(&mut rng) < 0.0 { p.min } else { p.max });
+                settled(&reference(k, &corner));
+            }
+            renders += 14;
+        }
+        assert_eq!(renders, 2 * (7 + 5 + 7 + 5) + 4 * 14);
+        eprintln!("over {renders} renders: the last 2 ms reach {:e}, the mean {:e} of the peak, the peak {}", worst.0, worst.1, worst.2);
+        // far inside what is asked for (1e-3 and 1e-3); a bare body at gain 1 is held to full scale
+        assert!(worst.0 < 2e-4 && worst.1 < 1e-8 && worst.2 == 1.0, "{worst:?}");
+    }
+
+    /// `gain` is applied last, to a sound that never passes full scale: the peak is at most
+    /// `gain`, and a sound at another gain is the same sound, sample by sample.
+    #[test]
+    fn impact_kinds_are_linear_in_gain_and_peak_under_it() {
+        for name in IMPACT_KINDS {
+            let k = kind(name);
+            // the loudest each kind gets: only its body or only its noise, and the defaults
+            for q in ["", "&noise=0&brightness=0", "&noise=1&brightness=1", "&crack=0", "&crack=1", "&freq=500", "&pieces=64"] {
+                let (key, _) = q.trim_start_matches('&').split_once('=').unwrap_or(("gain", ""));
+                if !k.params.iter().any(|p| p.name == key) {
+                    continue;
+                }
+                let at = |gain: f32| settled(&format!("synth:{name}?gain={gain}{q}"));
+                let full = at(1.0);
+                let top = peak(&full);
+                assert!(top > 0.5 && top <= 1.0, "{name}{q}: peak {top} at gain 1");
+                for gain in [0.5f32, 0.8, 0.3] {
+                    let s = at(gain);
+                    assert!(
+                        s.samples.iter().zip(&full.samples).all(|(a, b)| *a == *b * gain),
+                        "{name}{q}: gain {gain} is not gain 1 x {gain}"
+                    );
+                    assert!(peak(&s) <= gain, "{name}{q}: peak {} over gain {gain}", peak(&s));
+                }
+            }
+        }
+        // the peak of a shatter is 0.9 x gain, whatever its pieces do
+        for q in ["", "&pieces=1", "&pieces=64&dur=0.05", "&seed=5"] {
+            let top = peak(&settled(&format!("synth:shatter?gain=1{q}")));
+            assert!((top - 0.9).abs() < 0.01, "shatter{q}: {top}");
+        }
+    }
+
+    /// What settling costs a bare body (no contact noise, no second mode), against the same
+    /// decaying sine left alone: the blocker takes 1.2 dB off the lowest one (40 Hz), and from
+    /// 80 Hz up it is the onset that costs: its second half-wave comes out up to 5 % over the
+    /// first and is held to full scale. With the contact noise of the defaults nothing is held.
+    #[test]
+    fn settling_costs_a_bare_body_about_half_a_decibel() {
+        let db = |freq: f32| {
+            let s = settled(&format!("synth:thud?freq={freq}&drop=0&noise=0&brightness=0&decay=0.4&gain=1"));
+            let n = SYNTH_RATE as usize / 10;
+            let rms = |x: &mut dyn Iterator<Item = f32>| (x.map(|v| v as f64 * v as f64).sum::<f64>() / n as f64).sqrt();
+            let mut env = Decay::new(0.4);
+            let alone = rms(&mut (0..n).map(|i| dmath::sin_turns(freq * i as f32 / R) * env.next()));
+            (20.0 * (rms(&mut s.samples[..n].iter().copied()) / alone).log10(), peak(&s))
+        };
+        let costs: Vec<(f32, f64, f32)> = [40.0, 80.0, 180.0, 500.0, 2000.0].iter().map(|&f| (f, db(f).0, db(f).1)).collect();
+        eprintln!("a bare thud body against an unfiltered one (Hz, dB, peak): {costs:?}");
+        assert!((-1.3..-1.0).contains(&costs[0].1) && costs[0].2 < 0.95, "{costs:?}");
+        for c in &costs[1..] {
+            assert!((-0.6..0.0).contains(&c.1) && c.2 == 1.0, "{costs:?}");
+        }
+        // the defaults at gain 1 stay clear of full scale: nothing is scaled back
+        for name in IMPACT_KINDS {
+            let top = peak(&settled(&format!("synth:{name}?gain=1")));
+            assert!(top < 0.95, "{name}: {top}");
+        }
+    }
+
+    #[test]
+    fn impact_kind_lengths_follow_their_parameters() {
+        let frames = |r: &str| settled(r).frames();
+        let secs = |x: f32| frames_for(x);
+        // a body or a ring is given 8 time constants, then a few ms to fade
+        assert_eq!(frames("synth:thud"), secs(0.08 * 8.0 + 0.01));
+        assert_eq!(frames("synth:thud?decay=0.2"), secs(0.2 * 8.0 + 0.01));
+        assert_eq!(frames("synth:clink"), secs(0.04 * 8.0 + 0.005));
+        assert_eq!(frames("synth:clink?decay=0.1"), secs(0.1 * 8.0 + 0.005));
+        assert_eq!(frames("synth:snap"), secs(0.06 * 8.0 + 0.008));
+        assert_eq!(frames("synth:snap?decay=0.3"), secs(0.3 * 8.0 + 0.008));
+        // shatter: the time the pieces land in, then the longest ring
+        assert_eq!(frames("synth:shatter"), secs(0.6 + 0.05 * 8.0 + 0.01));
+        assert_eq!(frames("synth:shatter?dur=1.5"), secs(1.5 + 0.05 * 8.0 + 0.01));
+        assert_eq!(frames("synth:shatter?decay=0.1"), secs(0.6 + 0.1 * 8.0 + 0.01));
+        // neither the number of pieces nor the seed moves the end
+        assert_eq!(frames("synth:shatter?pieces=64&seed=9"), frames("synth:shatter"));
+        // the longest of each stays under 4 s
+        for (r, longest) in [
+            ("synth:thud?decay=0.4", 3.21),
+            ("synth:clink?decay=0.4", 3.205),
+            ("synth:shatter?dur=2&decay=0.2", 3.61),
+            ("synth:snap?decay=0.4", 3.208),
+        ] {
+            let s = settled(r).duration_s();
+            assert!((s - longest).abs() < 1e-3 && s < 4.0, "{r}: {s} s");
+        }
+    }
+
+    #[test]
+    fn a_seed_gives_another_take_of_the_same_sound() {
+        let rms = |s: &SoundData| (s.samples.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / s.samples.len() as f64).sqrt();
+        for name in IMPACT_KINDS {
+            let first = settled(&format!("synth:{name}?seed=1"));
+            assert_eq!(first, settled(&format!("synth:{name}")), "{name}: seed 1 is the default");
+            for seed in [0, 2, 77, 1_000_000] {
+                let take = settled(&format!("synth:{name}?seed={seed}"));
+                assert_ne!(take.samples, first.samples, "{name}: seed {seed} is the same take");
+                assert_eq!(take.frames(), first.frames(), "{name}: a seed changes the length");
+                let (a, b) = (rms(&take), rms(&first));
+                assert!(a > b * 0.6 && a < b * 1.6, "{name}: seed {seed} has rms {a} against {b}");
+                let (a, b) = (peak(&take), peak(&first));
+                assert!(a > b * 0.7 && a < b * 1.4, "{name}: seed {seed} has peak {a} against {b}");
+            }
+        }
+    }
+
+    /// What `settle` is for: without it a low, short thud is a lopsided pulse.
+    #[test]
+    fn settle_takes_out_the_offset_and_the_end() {
+        // a decaying rectified 37 Hz wave: a mean of a quarter of its peak and a cut-off end
+        let mut x: Vec<f32> = (0..4800).map(|i| dmath::sin_turns(37.0 * i as f32 / R).abs() * dmath::exp(-(i as f32) / 2400.0)).collect();
+        let mean = |x: &[f32]| x.iter().map(|&v| v as f64).sum::<f64>() / x.len() as f64;
+        assert!(mean(&x) > 0.2 && x[4799].abs() > 0.01, "{} {}", mean(&x), x[4799]);
+        settle(&mut x, 1.0);
+        assert!(mean(&x).abs() < 1e-7, "{}", mean(&x));
+        // the cut-off end is a 4 ms ramp to nothing now (a sound still loud there stays loud up
+        // to the ramp: the kinds give their envelopes 8 time constants before it)
+        assert!(x[4799].abs() < 1e-6 && x[4799 - 48].abs() < 0.26 * 0.13, "{} {}", x[4799], x[4799 - 48]);
+        assert!(x.iter().all(|v| v.abs() <= 1.0));
+        // full-scale noise comes back to full scale, not over it
+        let mut ns = 7u32;
+        let mut x: Vec<f32> = (0..4800).map(|i| if dmath::noise(&mut ns) < 0.0 || i % 97 == 0 { -1.0 } else { 1.0 }).collect();
+        settle(&mut x, 1.0);
+        let peak = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert_eq!(peak, 1.0);
     }
 }
