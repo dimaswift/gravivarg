@@ -457,7 +457,7 @@ const GOLDEN_SYNTH_HASHES: [(&str, &str, &str); 10] = [
 
 #[test]
 fn synth_kinds_match_golden() {
-    let kinds = gv_audio::synth::describe();
+    let kinds = serde_json::to_value(gv_audio::synth::describe()).unwrap();
     let mut got = Vec::new();
     for k in kinds.as_array().unwrap() {
         let kind = k["kind"].as_str().unwrap();

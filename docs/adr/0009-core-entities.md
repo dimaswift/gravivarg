@@ -181,17 +181,22 @@ than the text above, it stands):
 - `EffectDef` also has `doc`; `sound.ref` is one sound or up to 8 variants, with `volume`
   0..4, `pitch` 0.05..8, `jitter` 0..0.5 and a `bus`. The table file also holds one `impact`
   settings object (`min_speed`, `full_energy`, `pitch_mass`, `pitch_power`,
-  `refractory_ticks`). The file rules are those of `tables/materials.json`; the table is
+  `refractory_ticks`, `settle_ticks`). The file rules are those of `tables/materials.json`; the table is
   critical content behind the loading gate `effect`.
 - `effect::emit(app, Emit { effect, pos, layer, strength, dir, pitch, source })`. A tick keeps
-  its 64 strongest bursts; a frame hears the last two ticks, starts each sound once (the
-  bursts of one effect, and bursts that drew the same sound, are one: the loudest) and 12
-  sounds at most. Variant and jitter come from (tick, place in the tick), never `core.Rng`.
+  its 64 strongest bursts; a frame hears the ticks it may have run (`max_ticks_per_update`,
+  8 by default), starts each sound once (the bursts of one effect, and bursts that drew the
+  same sound, are one: the loudest) and 12 sounds at most, within a level budget of 0.9.
+  Variant and jitter come from (tick, place in the tick), never `core.Rng`.
 - The impact system is `effect.impacts` (PostTick 880, before `body.announce`), not
   `effect.collect` (which moves the tick's bursts to the pool, last in PostTick). It judges a
   hit by its impulse: v = I / m (reduced mass), E = I² / 2m, strength = sqrt(E / full_energy),
-  pitch = (pitch_mass / mass)^pitch_power from `libm`. `effect.destroyed` (895) plays what
-  the `destroyed` signal names.
+  pitch = (pitch_mass / mass)^pitch_power from `libm`, within 0.88..1.14 (the mass moves the
+  pitch by less than the materials are apart). I is the whole hit: what `physics.Impact`
+  reports plus what the next tick will take and what the step before took, for which
+  `effect.motion` (Tick 496) remembers how the awake bodies moved when the tick began. The
+  hits of the 30 ticks after a scene was loaded are its parts settling: counted, not played.
+  `effect.destroyed` (895) plays what the `destroyed` signal names.
 - **The threshold lives in the body plugin, not in the effects table**: `body::apply` writes
   `physics.Collider.impact_threshold` = 3.5 × 9.81 m/s² × mass (at least 0.05 N) for every
   dynamic body with a known mass, unless `body.Body.impact_threshold` states one. It is state
@@ -200,10 +205,15 @@ than the text above, it stands):
   started in it and `audio.render_offline` measures them. Bursts are counted and dropped only
   without the audio runtime or with a suspended output.
 - A hand emits no impact effect of its own; a body without a known mass is infinitely heavy.
-- `effect.define` (control only) adds a recipe to the runtime table until it is read again.
-- Deviations from the stage's budget, with numbers in effect.md: the thresholds add 4.4 to
-  5.8 % to `physics.step` on the rover scene (3 % was the limit; the fix is in rapier), and a
-  hit that straddles two ticks is weighed short (5 of 30 measured slow hits).
+- `effect.define` (control only) adds a recipe over the files' table: it stays while the
+  packages are mounted again (a bundle being written) and goes when a table file is read
+  again.
+- Deviations from the stage's budget, with numbers in effect.md ("Cost", "Known limits"):
+  the thresholds add about 5 % to `physics.step` (3.0 to 6.8 % measured; 3 % was the limit;
+  the fix is in rapier; a test holds it under 8 %); the effect systems take 1.2 % of the tick on the rover scene
+  (1 % was the limit: the memory of the whole-hit rule is a walk over the awake bodies in
+  every tick, and the way under it is for gv_physics to report the speed a pair closed at);
+  and a hit closing at under 0.143 m/s can go unreported by physics (1 of 100 at 0.13 m/s).
 
 ## 5. Machine (`machine` plugin)
 
@@ -380,6 +390,13 @@ None of them is a line of Rust of its own.
   joint kind, physics state format 5). Every workshop golden hash changes, each time on
   purpose and said so in the commit.
 - rapier is vendored (`third_party/rapier2d`, one patch, recorded like sokol's).
+- A threshold on every dynamic body (stage 2: a part that hits something is heard) costs
+  about 5 % of `physics.step` (3.0 to 6.8 % measured on the rover scene, 4.6 to 5.4 % with 85
+  ropes falling; the stage's budget was 3 %). `perf_the_thresholds_of_the_bodies` holds it
+  under 8 %. The way to get it back is in the vendored rapier: keep a pair's threshold with
+  the pair and add up its impulses only when a manifold carried one (agent-friction.md 79).
+  Not accepted, and open: the effect systems take 1.2 % of the tick on the rover scene
+  against a limit of 1 % (effect.md, "Cost").
 - The hop changes for a held host: its pins and what sits on them come along.
 - Left for later, with the seam in place: bounce (restitution above 0), ropes that part,
   sockets that take bodies (magnets), a linear `power.Motor` (solenoid), a moving collider

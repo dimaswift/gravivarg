@@ -463,7 +463,10 @@ fn perf_body_apply_share_of_the_tick() {
 /// the scene as the game makes it against the same scene with every threshold taken off
 /// (twice: the control). Every collider is edited twice in every variant, so all start awake
 /// alike. The rover on the marble pile, and the part limit in ropes while they fall.
-/// docs/systems/effect.md, "Cost".
+/// docs/systems/effect.md, "Cost": 5 to 6 % of `physics.step` (rapier sums the contact
+/// forces of a pair in every step for a collider that has a threshold), and under 8 %: the
+/// median run with the thresholds against the median runs without, on each scene (two runs
+/// of the same scene differ by about 1 %).
 #[test]
 #[ignore]
 fn perf_the_thresholds_of_the_bodies() {
@@ -482,6 +485,9 @@ fn perf_the_thresholds_of_the_bodies() {
     type Scene = (&'static str, fn() -> Engine, usize, usize);
     let scenes: [Scene; 2] =
         [("rover on the marble pile, 120 ticks", rover_scene, 9, 120), ("85 ropes falling, 60 ticks", rope_scene, 5, 60)];
+    /// What the thresholds may cost at most, as a part of `physics.step`.
+    const THRESHOLDS_COST: f64 = 0.08;
+    let mut over = Vec::new();
     for (name, scene, reps, ticks) in scenes {
         eprintln!("PERF {name}: {}", scene_stats(&mut scene().app));
         let without = move || variant(scene, false);
@@ -490,19 +496,33 @@ fn perf_the_thresholds_of_the_bodies() {
             [("no thresholds", &without), ("no thresholds (control)", &without), ("the thresholds of the bodies", &with)];
         let t = compare(&variants, reps, ticks);
         print(name, &variants, &t, 0);
+        let base = (t[0].median + t[1].median) / 2.0;
+        let cost = (t[2].median - base) / base;
+        eprintln!("PERF {name}: the thresholds cost {:.2} % of physics.step (medians)", 100.0 * cost);
+        if cost >= THRESHOLDS_COST {
+            over.push(format!(
+                "{name}: the thresholds cost {:.2} % of physics.step, the bound is {} %",
+                100.0 * cost,
+                100.0 * THRESHOLDS_COST
+            ));
+        }
     }
+    assert!(over.is_empty(), "{}", over.join("\n"));
 }
 
-/// What the effect systems cost: `effect.impacts`, `effect.destroyed` and `effect.collect`
-/// (PostTick) as a share of the whole tick, timed by the engine's own per-system clock over
-/// real ticks, on the rover driving over the marble pile (about 100 bursts a second) and on
-/// the part limit in ropes. Together they must stay under 1 % of the tick
-/// (docs/systems/effect.md, "Cost").
+/// What the effect systems cost: `effect.motion` (Tick), `effect.impacts`, `effect.destroyed`
+/// and `effect.collect` (PostTick) as a share of the whole tick, timed by the engine's own
+/// per-system clock over real ticks, on the rover driving over the marble pile (about 100
+/// bursts a second) and on the part limit in ropes. Together they must stay under 1 % of the
+/// tick (docs/systems/effect.md, "Cost"). **It fails on the rover scene** since the hits are
+/// weighed whole (1.13..1.20 % measured; the document says what would bring it under): the
+/// limit stands as it was set.
 #[test]
 #[ignore]
 fn perf_effect_systems_share_of_the_tick() {
     let scenes: [(&str, &dyn Fn() -> Engine, u64); 2] =
         [("rover on the marble pile", &rover_scene, 300), ("85 ropes on a floor (the part limit)", &rope_scene, 300)];
+    let mut over = Vec::new();
     for (name, scene, ticks) in scenes {
         let mut shares = Vec::new();
         let mut line = String::new();
@@ -516,19 +536,21 @@ fn perf_effect_systems_share_of_the_tick() {
             let tick = app.perf.tick.clone();
             let mut total = 0.0;
             let mut parts = Vec::new();
-            for system in ["effect.impacts", "effect.destroyed", "effect.collect"] {
+            for system in ["effect.motion", "effect.impacts", "effect.destroyed", "effect.collect"] {
                 let s = app.perf.systems.get(system).unwrap_or_else(|| panic!("{system} ran")).clone();
                 assert_eq!(s.count, ticks);
                 total += s.total_ms;
                 parts.push(format!("{system} {:.5}", s.total_ms / ticks as f64));
             }
             shares.push(total / tick.total_ms);
-            let bursts = call(app, "effect.stats", json!({}))["total"]["emitted"].as_u64().unwrap() - before;
+            let stats = call(app, "effect.stats", json!({}));
+            let bursts = stats["total"]["emitted"].as_u64().unwrap() - before;
             line = format!(
-                "{} ms of a {:.3} ms tick ({}), {bursts} bursts in {ticks} ticks",
+                "{} ms of a {:.3} ms tick ({}), {bursts} bursts in {ticks} ticks (impacts since the scene was made: {})",
                 parts.join(", "),
                 tick.total_ms / ticks as f64,
-                scene_stats(app)
+                scene_stats(app),
+                stats["impacts"]
             );
         }
         shares.sort_by(|a, b| a.total_cmp(b));
@@ -538,6 +560,9 @@ fn perf_effect_systems_share_of_the_tick() {
             100.0 * shares[2],
             100.0 * shares[4]
         );
-        assert!(shares[2] < 0.01, "{name}: the effect systems take {:.3} % of the tick (median of 5)", 100.0 * shares[2]);
+        if shares[2] >= 0.01 {
+            over.push(format!("{name}: the effect systems take {:.3} % of the tick (median of 5)", 100.0 * shares[2]));
+        }
     }
+    assert!(over.is_empty(), "{}", over.join("\n"));
 }

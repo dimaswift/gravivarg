@@ -1,5 +1,5 @@
-//! Every method of the groups agents use most (entity, physics, build, body, sim, snapshot,
-//! scene) declares its result type (`MethodSpec::returns`: `rpc.discover` shows it as `result`, agent
+//! Every method of the groups agents use most (entity, physics, build, body, effect, audio,
+//! sim, snapshot, scene) declares its result type (`MethodSpec::returns`: `rpc.discover` shows it as `result`, agent
 //! programs as the Luau return type), and returns exactly that: each method is called with its
 //! example on a small workshop, and the reply must fit the declared schema with every field
 //! declared (`gv_core::conform`, strict). Runs natively and as wasm under node
@@ -8,7 +8,7 @@ use gv_core::{App, Entity, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
 
 const DT: f64 = 1.0 / 60.0;
-const GROUPS: [&str; 8] = ["body", "build", "effect", "entity", "physics", "scene", "sim", "snapshot"];
+const GROUPS: [&str; 9] = ["audio", "body", "build", "effect", "entity", "physics", "scene", "sim", "snapshot"];
 
 fn packages() -> String {
     format!("{}/../../packages", env!("CARGO_MANIFEST_DIR"))
@@ -49,8 +49,8 @@ fn spawn(app: &mut App, kind: &str, at: [f32; 2], layer: i32, rot: f32) -> Entit
 /// The world the examples run in, and what their placeholder ids stand for: two rods crossed
 /// at the examples' point (0.1, 0.05) on layers 0 and 1, a wheel on a running motor (its pin and
 /// lock joint, a revolute joint with a motor: a parked motor's lock is a fixed joint), a weight
-/// on a rope, a gear alone on layer 2, a screw one layer in front of the rods, and a snapshot
-/// slot "before".
+/// on a rope, a gear alone on layer 2, a screw one layer in front of the rods, a snapshot
+/// slot "before", and three looping voices (the audio examples' voice 3 is the third).
 struct Fixture {
     ids: Vec<(&'static str, Entity)>,
     item: Entity,
@@ -76,6 +76,10 @@ fn fixture(app: &mut App) -> Fixture {
         .map(|a| ent(&a["lock"]["joint"]))
         .expect("the wheel locks onto its pin");
     call(app, "snapshot.save", json!({"slot": "before"}));
+    // The mixer is not simulation state: these play on through every restore below.
+    let voices: Vec<Value> =
+        (0..3).map(|_| call(app, "audio.play", json!({"sound": "synth:motor", "loop": true, "volume": 0.1}))["voice"].clone()).collect();
+    assert_eq!(voices, [json!(1), json!(2), json!(3)]);
     let _ = weight;
     Fixture { ids: vec![("0v0", rod), ("3v0", rod), ("5v0", lock), ("9v0", gear), ("12v0", pin), ("40v0", rope)], item }
 }

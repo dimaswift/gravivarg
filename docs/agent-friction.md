@@ -343,22 +343,27 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     thread at the first play (the largest shatter: 46 ms) and nothing reports it there.
     Proposal: `audio.sounds` and `audio.load` report `render_ms` for each sound (runtime state,
     never hashed), and `perf.stats` counts it.
-79. **A threshold on every body costs 4 to 6 % of the physics step** (vendored rapier,
+79. **A threshold on every body costs about 5 % of the physics step** (vendored rapier,
     gv_physics): since the `effect` plugin every dynamic body has an `impact_threshold`, and
     rapier walks every touching pair that asks for force events in every substep (two
     collider lookups and a sum of the pair's impulses, whether or not anything is near the
-    threshold). Measured: +4.4 to +5.8 % of `physics.step` on the rover scene, +3.5 to +6.0 %
-    with 85 ropes falling (`perf_the_thresholds_of_the_bodies`; effect.md, "Cost"). The
+    threshold). Measured: +3.0 to +6.8 % of `physics.step` on the rover scene, +4.6 to
+    +5.4 % with 85 ropes falling, by the medians of five runs
+    (`perf_the_thresholds_of_the_bodies`, which asserts under 8 %; effect.md, "Cost"). The
     stage's budget was 3 %. Proposal: keep the pair's effective threshold with the contact
     pair when it is created or a collider changes, and add up a pair's impulses only for
     pairs whose manifolds carried an impulse in the substep.
-80. **`physics.Impact.impulse` is only the first tick's part of a hit** (gv_physics): a hit
-    whose contact starts late in a tick is finished in the next one, and the rest of its
-    impulse is reported nowhere. The impact rule of the `effect` plugin weighs such a hit at
-    0.43 to 0.77 of its speed: 5 of 30 slow drops measured (`measure_hits` in
-    tests/effect.rs; effect.md, "Known limits"). Proposal: gv_physics keeps a pair's impact
-    open for one more tick and publishes the sum (or a second event `ImpactMore {a, b,
-    impulse}`), so a listener can weigh the whole hit.
+80. **`physics.Impact.impulse` is only a part of a slow hit** (gv_physics): the step before
+    the one that passed the threshold and the tick after the report are not in it, and a hit
+    whose two steps both stay under the threshold is no impact at all. The `effect` plugin
+    now adds the two missing parts itself (effect.md, "Impacts": the whole hit; 90 slow hits
+    weighed at 0.93..1.11 of their speed, where 15 were at 0.43..0.77), at the price of a
+    walk over the awake bodies in every tick (`effect.motion`: 2.4 µs for 89 bodies, which
+    puts the effect systems at 1.2 % of the rover tick, over their 1 %), and it cannot hear
+    what was never reported (1 of 100 hits at 0.13 m/s; effect.md, "Known limits").
+    Proposal: gv_physics reports with an impact the speed the pair closed at when their
+    contact began (it has the bodies in hand before the solver brakes them) and judges a hit
+    by the impulse of its first two steps; then the game needs no memory of its own.
 81. **A motor pin runs as soon as it exists** (build): `build.use` on a motor item makes a pin
     that is on at 3 rad/s. A rover "put down" for a test of silence drove into the wall and
     kept making noise until its pins were turned off with `build.motor {on: false}`. Nothing
@@ -388,5 +393,13 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
 86. **Shares of the tick are measured with the game's own code unoptimized** (tests/perf.rs):
     the test profile builds dependencies (rapier) at opt-level 3 and the game crate at 0, so
     a budget like "effect systems under 1 % of the tick" is judged against a physics step
-    that is optimized while the systems are not (0.96 % on the rover scene). Proposal: a
-    `perf` profile that optimizes the game crate too, or state budgets for that profile.
+    that is optimized while the systems are not (1.2 % on the rover scene since the effect
+    systems remember how the bodies move; a lookup of a store or a runtime resource by type
+    is 90 ns there, a lookup in a map of ten names 110 ns). Proposal: a `perf` profile that
+    optimizes the game crate too, or state budgets for that profile.
+87. **`assets.reload {force: true}` answers before its reloads are done** (gv_assets): the
+    reply is `{reloads_started: n}`. Only Critical files are read at once (on sync
+    backends); the others go through the IO queue over the next frames with the old data
+    visible until then, so "reload, then look" can see what was there before.
+    `assets.reload {path}` waits for its file (not on the web backend). Proposal: the reply
+    names what is still being read, or `engine.wait_ready` waits for it.

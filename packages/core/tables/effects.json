@@ -4,8 +4,9 @@
     "min_speed": 0.1,
     "full_energy": 0.006,
     "pitch_mass": 0.01,
-    "pitch_power": 0.3,
-    "refractory_ticks": 6
+    "pitch_power": 0.08,
+    "refractory_ticks": 6,
+    "settle_ticks": 30
   },
   "effects": {
     "impact_metal": {
@@ -36,9 +37,9 @@
       "doc": "Plastic (POM) hits something: a dry tock.",
       "sound": {
         "ref": [
-          "synth:thud?freq=420&decay=0.022&drop=0.3&noise=0.45&brightness=0.6&seed=1",
-          "synth:thud?freq=450&decay=0.02&drop=0.3&noise=0.5&brightness=0.65&seed=2",
-          "synth:thud?freq=395&decay=0.025&drop=0.35&noise=0.4&brightness=0.55&seed=3"
+          "synth:thud?freq=420&decay=0.0185&drop=0.3&noise=0.45&brightness=0.6&seed=1",
+          "synth:thud?freq=450&decay=0.017&drop=0.3&noise=0.5&brightness=0.65&seed=2",
+          "synth:thud?freq=395&decay=0.0205&drop=0.35&noise=0.4&brightness=0.55&seed=3"
         ],
         "volume": 0.42,
         "jitter": 0.07
@@ -84,21 +85,21 @@
       "doc": "A metal part breaks: a hard snap.",
       "sound": {
         "ref": [
-          "synth:snap?freq=320&decay=0.07&crack=0.8&seed=1",
-          "synth:snap?freq=345&decay=0.065&crack=0.85&seed=2",
-          "synth:snap?freq=298&decay=0.075&crack=0.75&seed=3"
+          "synth:snap?freq=320&decay=0.07&crack=0.7&seed=1",
+          "synth:snap?freq=345&decay=0.065&crack=0.7&seed=3",
+          "synth:snap?freq=298&decay=0.075&crack=0.7&seed=5"
         ],
         "volume": 0.5,
         "jitter": 0.05
       }
     },
     "destroy_plastic": {
-      "doc": "A plastic part breaks: a short, dry crack.",
+      "doc": "A plastic part breaks: a short, dry, high crack.",
       "sound": {
         "ref": [
-          "synth:snap?freq=460&decay=0.035&crack=0.9&seed=1",
-          "synth:snap?freq=500&decay=0.032&crack=0.95&seed=2",
-          "synth:snap?freq=430&decay=0.038&crack=0.85&seed=3"
+          "synth:snap?freq=700&decay=0.02&crack=0.9&seed=1",
+          "synth:snap?freq=760&decay=0.0185&crack=0.9&seed=3",
+          "synth:snap?freq=650&decay=0.0215&crack=0.9&seed=5"
         ],
         "volume": 0.5,
         "jitter": 0.06
@@ -121,8 +122,8 @@
       "sound": {
         "ref": [
           "synth:snap?freq=240&decay=0.05&crack=1&seed=1",
-          "synth:snap?freq=258&decay=0.046&crack=1&seed=2",
-          "synth:snap?freq=224&decay=0.054&crack=0.95&seed=3"
+          "synth:snap?freq=258&decay=0.046&crack=1&seed=3",
+          "synth:snap?freq=224&decay=0.054&crack=1&seed=6"
         ],
         "volume": 0.5,
         "jitter": 0.06
@@ -134,7 +135,7 @@
         "ref": [
           "synth:shatter?pieces=12&dur=0.45&freq=2600&decay=0.04&seed=1",
           "synth:shatter?pieces=14&dur=0.5&freq=2800&decay=0.038&seed=2",
-          "synth:shatter?pieces=10&dur=0.4&freq=2450&decay=0.042&seed=3"
+          "synth:shatter?pieces=10&dur=0.4&freq=2450&decay=0.042&seed=2"
         ],
         "volume": 0.5,
         "jitter": 0.04

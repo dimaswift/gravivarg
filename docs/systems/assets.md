@@ -392,6 +392,11 @@ hostile header cannot size a multi-GiB read (or panic on wasm32).
   - From the control plane, a sync backend reads the file at once; a read that fails is an
     error (NOT_FOUND with `reason`, `hint`, `similar`), never "pending".
   - On the web backend (or while packages mount), `scene.load` returns `{"pending": true}`.
+- **Who needs to know that a scene was loaded** reads the runtime counters
+  `gv_assets::scene::SceneLoads { loaded, cleared }`: the scene loads the control plane made
+  between ticks (the start scene, `scene.load`, a project made new), and how many of them
+  replaced the world. They only grow and are never state. The game's effect pool empties
+  itself by them and lets a loaded scene settle in silence (effect.md).
     The file is requested as Critical, and the load is applied by `pump` before the gate
     opens. If the read or the scene fails then, the load is dropped, logged, and listed in
     `scene.list` `failed_loads` (`SceneErrors`, the 16 most recent plus a total); gv_engine

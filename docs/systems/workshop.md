@@ -647,6 +647,7 @@ and its end with a signal: [body.md](body.md). `build.delete` is the silent remo
 | 200 | `hand.update` | one hand per player, stepped from that player's input in id order; then grips that no longer hold are ended |
 | 490 | `physics.sync` | |
 | 495 | `build.top_speed` | no part goes faster than `MAX_PART_SPEED` (8 m/s) into the physics step |
+| 496 | `effect.motion` | how the awake bodies move as the tick begins is remembered for the tick's hits (effect.md; runtime memory, no state) |
 | 500–510 | physics | |
 | 520 | `build.follow` | pins and fastener marks follow their bodies; ropes are drawn along their ties; visuals at their layer's depth |
 | PostTick 890, 910 | `body.announce`, `body.remove` | bodies marked by `body.destroy`: the `destroyed` signal, then (after the scripts, 900) the removal through `build::delete` (body.md) |

@@ -333,8 +333,8 @@ or buttons add `similar` suggestions. Recording is capped at 32 768 ticks, about
 
 The game adds `build.prepare` (Tick 180), `body.apply` (Tick 185), `hand.update` (Tick 200),
 `build.follow` (Tick 520), `body.announce` / `body.remove` (PostTick 890 / 910, around
-`script.signals`), and the effect systems (`effect.impacts` PostTick 880, `effect.destroyed`
-895, `effect.collect` last; `effect.sounds` Frame -950), see [workshop.md](workshop.md#systems),
+`script.signals`), and the effect systems (`effect.motion` Tick 496; `effect.impacts`
+PostTick 880, `effect.destroyed` 895, `effect.collect` last; `effect.sounds` Frame -950), see [workshop.md](workshop.md#systems),
 [body.md](body.md) and [effect.md](effect.md). The sandbox
 adds these:
 

@@ -452,7 +452,8 @@ pub enum BurstOutcome {
     Merged,
     /// More sounds than a frame starts: the louder ones were.
     Capped,
-    /// Older than two ticks when a frame came (fast-forward): not heard.
+    /// Older than the ticks a frame hears when one came (a fast-forward; `max_ticks_per_update`
+    /// ticks back, 8 by default): not heard.
     TooOld,
     /// There is no audio, or its output is suspended.
     NoAudio,
@@ -466,6 +467,9 @@ pub enum BurstOutcome {
     Failed,
     /// It gave way to a stronger burst while it waited (more than 64 waiting between ticks).
     Dropped,
+    /// A hit of the ticks a scene's parts settle in after it was loaded
+    /// (`impact.settle_ticks`): not played.
+    Settling,
 }
 
 /// One burst of `effect.recent`.
@@ -537,9 +541,11 @@ pub struct EffectRecent {
 pub struct EffectCounters {
     /// Bursts emitted.
     pub emitted: u64,
-    /// Not kept: more than 64 in one tick (the strongest are kept), or more than 64 waiting
-    /// between ticks.
+    /// Not kept: more than 64 in one tick (the strongest are kept), more than 64 waiting
+    /// between ticks, or still waiting for a frame when the world was restored or replaced.
     pub dropped: u64,
+    /// Hits of the ticks a scene's parts settle in after it was loaded: not played.
+    pub settling: u64,
     /// Sounds started.
     pub played: u64,
     /// Sounds handed to the mixer that start when their file is loaded.
@@ -548,7 +554,7 @@ pub struct EffectCounters {
     pub merged: u64,
     /// Over the 12 sounds a frame starts.
     pub capped: u64,
-    /// Older than two ticks when a frame came.
+    /// Older than the ticks a frame hears when one came (`max_ticks_per_update` back, 8 by default).
     pub too_old: u64,
     /// No audio, or its output suspended.
     pub no_audio: u64,

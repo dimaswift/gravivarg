@@ -557,7 +557,10 @@ the receiving entity to `other`).
   settings. In every case the impulse is the mass × the speed into the wall that the ball
   lost in the tick of the impact, within 1 %, and never more than the hit took. A system that
   has to weigh slow hits in full compares the body's velocity over the ticks around the
-  impact; one that only has to tell a hard hit from a soft one can use `impulse` as it is.
+  impact (the game's `effect` plugin does: effect.md, "Impacts"); one that only has to tell a
+  hard hit from a soft one can use `impulse` as it is. A hit whose steps all stay under the
+  threshold is no impact at all: in the workshop one that closes at under 0.143 m/s
+  (2 × 3.5 × 9.81 / 480) can go unreported (effect.md, "Known limits").
 - **A resting body presses with its weight.** A threshold under m·g (or under what a stack
   or a motor presses with) is crossed once, when the load comes on, and never again while
   it stays. Keep thresholds above the loads that are not hits.
@@ -916,9 +919,10 @@ and about doubles when every pair reports. Give thresholds to the parts that nee
 hits (the pair takes the lower of its two), not to every collider of a scene.
 
 The game does give one to every dynamic body since its `effect` plugin (a part that hits
-something is heard): there the step costs +4.4 to +5.8 % on the rover scene and +3.5 to
-+6.0 % with 85 ropes falling (effect.md, "Cost"; agent-friction.md 79 proposes the fix in
-the vendored rapier).
+something is heard): there the step costs about 5 % more (+3.0 to +6.8 % on the rover scene
+and +4.6 to +5.4 % with 85 ropes falling, by the medians of five runs;
+`perf_the_thresholds_of_the_bodies` in the game's tests/perf.rs asserts it stays under 8 %;
+effect.md, "Cost"; agent-friction.md 79 proposes the fix in the vendored rapier).
 
 ## Tests
 

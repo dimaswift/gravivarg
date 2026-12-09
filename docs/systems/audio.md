@@ -108,7 +108,11 @@ The four impact kinds (thud, clink, shatter, snap) end the same way, whatever th
   the same sound at another gain is the same samples times that gain (tested bit for bit).
   At the defaults nothing is held (peaks 0.65 to 0.90 at gain 1);
 - a `seed` changes the take (noise, phases, detune, where and how the pieces of a shatter
-  land), never the length; its rms stays within 0.6 .. 1.6 of seed 1.
+  land), never the length. At the defaults, and for the recipes the game ships, its rms
+  stays within 0.6 .. 1.6 of seed 1 (measured over 200 seeds: 0.62 .. 1.28 for a shatter,
+  within 6 % for the other three kinds). Where a parameter leaves one random thing to carry
+  the whole sound it is wider, up to 0.85 .. 2.0: a thud that is all contact noise
+  (`noise=1`: 0.86 .. 1.69) and a shatter of one piece (`pieces=1`: 0.88 .. 2.0).
 
 **Example: the start scene.** In `core:/scenes/sandbox.scene.json`, the `motor` joint entity
 carries an `audio.Emitter` with two sounds:
@@ -159,6 +163,9 @@ All methods are in group `audio`. None of them changes simulation state, so none
 simulation never reads back), but their replies and errors (an ended voice, a sound still
 loading) are host state: use `gv.try_call` and never branch on them, or prefer
 `audio.Emitter` + signals. `audio.voices/status/sounds/load` are `host` (refused from hooks).
+Every method declares its result (`rpc.discover {group: "audio"}` shows the schema, an agent
+program sees the return type), and the game's tests/api_results.rs holds every reply of the
+group to what is declared.
 
 | Method | Params | Returns / notes |
 |---|---|---|

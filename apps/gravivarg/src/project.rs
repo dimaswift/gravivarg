@@ -136,8 +136,8 @@ fn new(app: &mut App, name: Option<String>) -> Result<Value, ApiError> {
     };
     app.control.paused = true;
     editor::forget(app);
-    // Nothing of the project before is heard in the new one.
-    crate::effect::forget(app);
+    // Nothing of the project before is heard in the new one: the effect pool empties itself
+    // when it sees that a scene replaced the world (effect.rs, `pool_now`).
     editor::expand_kits_in_stasis(app);
     projects(app).current = name.clone();
     Ok(json!({"name": name, "scene": scene, "pending": r.get("pending"), "mode": "stasis"}))

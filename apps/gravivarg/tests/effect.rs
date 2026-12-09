@@ -251,65 +251,94 @@ fn sound_of(e: &mut Engine, effect: &str, variant: usize, strength: f32, pitch: 
     (heard(&x), r)
 }
 
-/// How well a hit is weighed (effect.md, "Known limits"): a part let go a gap above the bench
-/// of the settled workshop, the speed it closes at (from its speed and height at the start of
-/// the tick it touches in), and the speed the impact rule made of the impulse physics reported
-/// (strength back to I / m). `cargo test -p gravivarg --test effect measure_ -- --ignored --nocapture`.
-#[test]
-#[ignore]
-fn measure_hits() {
+/// One part of `kind` let go `gap` above where it rests on the bench of the settled workshop
+/// (snapshot slot "rest"): the speed it closes at (from its speed and height at the start of
+/// the tick it touches in), its mass, and the strengths of its bursts.
+fn let_go(app: &mut App, kind: &str, rest: f32, gap: f32) -> (f32, f32, Vec<f32>) {
     let height = |app: &App, e: Entity| app.world.get::<gv_core::Transform2D>(e).unwrap().pos[1];
+    call(app, "snapshot.load", json!({"slot": "rest"}));
+    let from = last(app);
+    let part = ent(&call(app, "build.spawn", json!({"kind": kind, "pos": [0.0, rest + gap], "layer": 1, "force": true}))["entity"]);
+    let mass = f(&call(app, "body.info", json!({"entity": part}))["mass"]);
+    // The speed of the tick before and the height it ended at: when a tick falls less than
+    // gravity alone would have it, the bench was touched in it.
+    let (mut closing, mut before, mut y) = (f32::NAN, 0.0f32, height(app, part));
+    for _ in 0..600 {
+        step(app, 1);
+        let now = height(app, part);
+        let v = (now - y) * 60.0;
+        if v > before - 0.008 {
+            closing = (before * before + 2.0 * 0.981 * (y - rest).max(0.0)).sqrt();
+            step(app, 30);
+            break;
+        }
+        (before, y) = (v, now);
+    }
+    let mine = bursts_after(app, from).iter().filter(|b| b["entity"] == json!(part)).map(|b| f(&b["strength"])).collect();
+    (closing, mass, mine)
+}
+
+/// The gaps of `slow_hits_are_weighed_whole_whichever_tick_they_land_in`: 1 to 200 mm, the
+/// small ones a millimetre apart, so the contact starts at every phase of a tick.
+fn hit_gaps() -> Vec<f32> {
+    (1..=7).map(|i| i as f32 * 0.001).chain((4..=30).map(|i| i as f32 * 0.002)).chain([0.1, 0.2]).collect()
+}
+
+/// A hit is weighed whole whichever tick it lands in (effect.md, "Impacts": the rest of a hit
+/// that straddles two ticks is added). A marble, a weight and a wheel let go 1 to 200 mm above
+/// the bench (0.14 to 2 m/s): every one that closes at `HEARD_FROM` or faster is heard exactly
+/// once, and the speed the rule made of it (its strength back to a speed) is within
+/// `WEIGHED` of the speed it closed at. A slower one (down to `min_speed`, 0.1 m/s) is heard
+/// once or not at all, and never weighed above the band.
+#[test]
+fn slow_hits_are_weighed_whole_whichever_tick_they_land_in() {
+    /// From this closing speed on physics reports every hit (effect.md, "Known limits").
+    const HEARD_FROM: f32 = 0.15;
+    /// Weighed speed over closing speed.
+    const WEIGHED: (f32, f32) = (0.85, 1.15);
+    let mut e = workshop();
+    let app = &mut e.app;
+    call(app, "snapshot.save", json!({"slot": "rest"}));
+    let mut wrong = Vec::new();
+    let (mut lowest, mut highest, mut hits) = (f32::MAX, f32::MIN, 0);
     for kind in ["marble", "weight", "wheel"] {
-        // Where it rests.
         let rest = {
-            let mut e = workshop();
-            let part = spawn(&mut e.app, kind, [0.0, 0.05], 1);
-            step(&mut e.app, 400);
-            height(&e.app, part)
+            call(app, "snapshot.load", json!({"slot": "rest"}));
+            let part = spawn(app, kind, [0.0, 0.05], 1);
+            step(app, 400);
+            app.world.get::<gv_core::Transform2D>(part).unwrap().pos[1]
         };
         println!("| {kind} | gap mm | closes at m/s | weighed as m/s | ratio | strength | bursts of the part |");
-        let (mut heard, mut short) = (0, 0);
-        let gaps = (1..=7).map(|i| i as f32 * 0.001).chain((4..=30).map(|i| i as f32 * 0.002)).chain([0.1, 0.2]);
-        for gap in gaps {
-            let mut e = workshop();
-            let app = &mut e.app;
-            let from = last(app);
-            let part = ent(&call(app, "build.spawn", json!({"kind": kind, "pos": [0.0, rest + gap], "layer": 1, "force": true}))["entity"]);
-            let mass = f(&call(app, "body.info", json!({"entity": part}))["mass"]);
-            // The speed of the tick before and the height it ended at: when a tick falls less
-            // than gravity alone would have it, the bench was touched in it.
-            let (mut closing, mut before, mut y) = (f32::NAN, 0.0f32, height(app, part));
-            for _ in 0..600 {
-                step(app, 1);
-                let now = height(app, part);
-                let v = (now - y) * 60.0;
-                if v > before - 0.008 {
-                    closing = (before * before + 2.0 * 0.981 * (y - rest).max(0.0)).sqrt();
-                    step(app, 30);
-                    break;
-                }
-                (before, y) = (v, now);
+        for gap in hit_gaps() {
+            let (closing, mass, mine) = let_go(app, kind, rest, gap);
+            let what = format!("{kind} let go {:.0} mm up, closing at {closing:.3} m/s", gap * 1000.0);
+            if mine.len() > 1 {
+                wrong.push(format!("{what}: heard {} times: {mine:?}", mine.len()));
             }
-            let bursts = bursts_after(app, from);
-            let mine: Vec<&Value> = bursts.iter().filter(|b| b["entity"] == json!(part)).collect();
-            match mine.first() {
-                Some(b) => {
-                    let weighed = f(&b["strength"]) * (2.0 * 0.006 / mass).sqrt();
-                    heard += 1;
-                    short += usize::from(weighed < 0.9 * closing && f(&b["strength"]) < 1.0);
-                    println!(
-                        "| {kind} | {:.0} | {closing:.3} | {weighed:.3} | {:.2} | {:.3} | {} |",
-                        gap * 1000.0,
-                        weighed / closing,
-                        f(&b["strength"]),
-                        mine.len()
-                    );
+            let Some(strength) = mine.first().copied() else {
+                println!("| {kind} | {:.0} | {closing:.3} | - | - | - | 0 |", gap * 1000.0);
+                if closing >= HEARD_FROM {
+                    wrong.push(format!("{what}: not heard"));
                 }
-                None => println!("| {kind} | {:.0} | {closing:.3} | - | - | - | 0 |", gap * 1000.0),
+                continue;
+            };
+            let weighed = strength * (2.0 * 0.006 / mass).sqrt();
+            let ratio = weighed / closing;
+            println!("| {kind} | {:.0} | {closing:.3} | {weighed:.3} | {ratio:.2} | {strength:.3} | {} |", gap * 1000.0, mine.len());
+            hits += 1;
+            if strength < 1.0 {
+                (lowest, highest) = (lowest.min(ratio), highest.max(ratio));
+                if !(WEIGHED.0..=WEIGHED.1).contains(&ratio) {
+                    wrong.push(format!("{what}: weighed as {weighed:.3} m/s, {ratio:.2} of it"));
+                }
+            } else if weighed < WEIGHED.0 * closing.min((2.0 * 0.006 / mass).sqrt()) {
+                wrong.push(format!("{what}: at full strength and weighed as {weighed:.3} m/s"));
             }
         }
-        println!("{kind}: {heard} hits heard, {short} of them weighed at under 0.9 of the speed they closed at");
     }
+    println!("{hits} hits heard, weighed at {lowest:.3}..{highest:.3} of the speed they closed at");
+    assert!(wrong.is_empty(), "{} of {hits} hits wrong:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(hits >= 80, "{hits}");
 }
 
 /// Tuning: every effect in numbers. `cargo test -p gravivarg --test effect measure_ -- --ignored --nocapture`.
@@ -566,9 +595,9 @@ fn workshop() -> Engine {
 /// What the three scenes of `golden_rest_is_silent` emit while they settle: (ticks until everything
 /// sleeps, bursts, impacts heard, digest of the bursts). Pinned: the same natively and in wasm.
 const GOLDEN_SETTLING: [(&str, u64, u64, u64, &str); 3] = [
-    ("workshop start", 95, 38, 19, "63f8286b5ec44406"),
-    ("parked rover", 46, 4, 2, "5a48b72a35dd476b"),
-    ("stack of ten weights", 38, 8, 4, "bb67a8fe265c0877"),
+    ("workshop start", 95, 38, 19, "54f384465deb4cf5"),
+    ("parked rover", 46, 4, 2, "282f428e9cdc17c5"),
+    ("stack of ten weights", 38, 8, 4, "6ec6d757ce25fda4"),
 ];
 
 /// Rest is silent. The workshop's start scene, a rover put down with its motors off and a
@@ -620,6 +649,83 @@ fn golden_rest_is_silent() {
     assert_eq!(got, GOLDEN_SETTLING);
 }
 
+// ------------------------------------------------------------------------------------ settling
+
+/// The impact bursts since `from`: their ticks (first, last) and their outcomes.
+fn hits_since(app: &mut App, from: u64) -> ((u64, u64), Vec<String>) {
+    let b: Vec<Value> = bursts_after(app, from).into_iter().filter(|b| b["source"] == "impact").collect();
+    let ticks: Vec<u64> = b.iter().map(|b| u(&b["tick"])).collect();
+    let span = (ticks.iter().copied().min().unwrap_or(0), ticks.iter().copied().max().unwrap_or(0));
+    (span, b.iter().map(|b| s(&b["outcome"]).to_string()).collect())
+}
+
+/// A scene's parts settle when it is loaded, and that is not heard: the hits of the first
+/// `impact.settle_ticks` ticks (30) after a scene load of the control plane (the start scene,
+/// `scene.load`, `project.new`) are listed and counted as `settling` and no frame plays them.
+/// Measured: the workshop's start is 38 bursts in ticks 4 to 21. Only hits are muted: what an
+/// agent or a script emits and what is destroyed is heard in those ticks too. A restore starts
+/// no such window and ends one: it puts back a world as it was. The setting changes no state.
+#[test]
+fn a_loaded_scene_settles_in_silence() {
+    let mut e = engine(None);
+    call(&mut e.app, "snapshot.save", json!({"slot": "start"}));
+    play(&mut e, 120);
+    let (span, outcomes) = hits_since(&mut e.app, 0);
+    assert_eq!((span, outcomes.len()), ((4, 21), 38), "the start scene settles: {outcomes:?}");
+    assert!(outcomes.iter().all(|o| o == "settling"), "{outcomes:?}");
+    let st = stats(&mut e.app);
+    assert_eq!((u(&st["total"]["settling"]), u(&st["total"]["played"]), u(&st["impacts"]["heard"])), (38, 0, 19), "{st}");
+    accounted(&st);
+    assert_eq!(call(&mut e.app, "audio.status", json!({}))["stats"]["played"], 0, "no voice was started");
+    assert!(span.1 < u(&call(&mut e.app, "effect.list", json!({}))["impact"]["settle_ticks"]));
+    let quiet = e.app.state_hash_hex();
+    // Past those ticks a hit is a hit.
+    let from = last(&mut e.app);
+    spawn(&mut e.app, "marble", [0.0, 0.14], 1);
+    play(&mut e, 60);
+    assert_eq!(hits_since(&mut e.app, from).1, ["played", "played"], "a marble dropped after the scene settled");
+    let dropped = e.app.state_hash_hex();
+
+    // The scene loaded again, over the old world: its parts settle again, in silence; an
+    // emit and a destroyed part of those ticks are heard.
+    call(&mut e.app, "scene.load", json!({"path": "core:/scenes/workshop.scene.json", "clear": true}));
+    let from = last(&mut e.app);
+    let loaded = e.app.world.tick;
+    call(&mut e.app, "effect.emit", json!({"effect": "impact_metal", "pos": [0.0, 0.1]}));
+    let marble = spawn(&mut e.app, "marble", [0.0, 0.14], 1);
+    call(&mut e.app, "body.destroy", json!({"entity": marble}));
+    play(&mut e, 60);
+    let all = bursts_after(&mut e.app, from);
+    let of = |source: &str| -> Vec<&str> { all.iter().filter(|b| b["source"] == source).map(|b| s(&b["outcome"])).collect() };
+    assert_eq!((of("api"), of("destroyed")), (vec!["played"], vec!["played"]), "{all:?}");
+    let (span, outcomes) = hits_since(&mut e.app, from);
+    assert!(outcomes.len() >= 30 && outcomes.iter().all(|o| o == "settling"), "{outcomes:?}");
+    assert!(span.0 >= loaded && span.1 < loaded + 30, "{span:?} after a load at tick {loaded}");
+
+    // A restore is no load: the world of tick 0 put back settles as it did, and is heard.
+    call(&mut e.app, "snapshot.load", json!({"slot": "start"}));
+    let from = last(&mut e.app);
+    play(&mut e, 120);
+    let (span, outcomes) = hits_since(&mut e.app, from);
+    assert_eq!((span, outcomes.len()), ((4, 21), 38));
+    assert!(outcomes.iter().all(|o| o != "settling") && outcomes.iter().any(|o| o == "played"), "{outcomes:?}");
+    assert_eq!(e.app.state_hash_hex(), quiet, "the same world, heard or not");
+
+    // The setting is not state: with settle_ticks 0 the start is heard and the hashes are the same.
+    let root = tmp("settle");
+    package(&root, "loud", &[("tables/effects.json", json!({"impact": {"settle_ticks": 0}, "effects": {}}).to_string())]);
+    let mut loud = engine_over(&[&root], None);
+    assert_eq!(call(&mut loud.app, "effect.list", json!({}))["impact"]["settle_ticks"], 0);
+    play(&mut loud, 120);
+    let (span, outcomes) = hits_since(&mut loud.app, 0);
+    assert_eq!((span, outcomes.len()), ((4, 21), 38));
+    assert!(outcomes.iter().all(|o| o != "settling") && outcomes.iter().any(|o| o == "played"), "{outcomes:?}");
+    assert_eq!(loud.app.state_hash_hex(), quiet, "settle_ticks changed the simulation");
+    spawn(&mut loud.app, "marble", [0.0, 0.14], 1);
+    play(&mut loud, 60);
+    assert_eq!(loud.app.state_hash_hex(), dropped, "settle_ticks changed the simulation");
+}
+
 // ------------------------------------------------------------------------------------ drops
 
 /// A part of `kind` let go `h` above the bench of the settled workshop (layer 1, where
@@ -646,7 +752,7 @@ fn first_hit(bursts: &[Value], part: Entity) -> (Value, Value) {
 
 /// Strengths of the marble's first hit from the five heights, and the digest of all the
 /// bursts of the five drops. Pinned: the same natively and in wasm.
-const GOLDEN_MARBLE_DROPS: ([&str; 5], &str) = (["0.2194", "0.2742", "0.3510", "0.4058", "0.4607"], "24fb6dc58845abc4");
+const GOLDEN_MARBLE_DROPS: ([&str; 5], &str) = (["0.2194", "0.2742", "0.3510", "0.4058", "0.4607"], "86092bb21e48eaef");
 
 /// A marble dropped on the bench from five heights is heard once: at its first hit one burst
 /// of glass for the marble and one of wood for the bench, at the same place and strength, and
@@ -666,8 +772,9 @@ fn golden_a_dropped_marble_is_heard_once_and_louder_from_higher() {
         assert_eq!((&mine["strength"], &mine["pos"], &mine["layer"]), (&other["strength"], &other["pos"], &json!(1)));
         assert_eq!(other["layer"], 0, "the bench sounds on its own layer");
         assert!((mine["known"] == true) && (other["known"] == true));
-        // The marble's pitch is (10 g / 5.4 g) ^ 0.3; the bench has no mass to speak of.
-        assert!((f(&mine["pitch"]) - 1.2031).abs() < 1e-3 && f(&other["pitch"]) == 0.5, "{mine} {other}");
+        // The marble's pitch is (10 g / 5.4 g) ^ 0.08; the bench has no mass to speak of: as
+        // low as the mass makes a sound.
+        assert!((f(&mine["pitch"]) - 1.0505).abs() < 1e-3 && f(&other["pitch"]) == 0.88, "{mine} {other}");
         // Along the normal, each its own way: the bench is hit downwards.
         assert!((f(&mine["dir"][1]) + f(&other["dir"][1])).abs() < 1e-6 && f(&mine["dir"][1]).abs() > 0.99, "{mine} {other}");
         assert!(f(&mine["pos"][1]).abs() < 0.002 && f(&mine["pos"][0]).abs() < 0.002, "at the contact: {mine}");
@@ -703,15 +810,18 @@ fn heavy_parts_are_louder_and_lower() {
     assert!(f(&weight["strength"]) > 2.0 * f(&screw["strength"]), "{} against {}", weight["strength"], screw["strength"]);
     assert!(f(&weight["volume"]) > 2.0 * f(&screw["volume"]), "{} against {}", weight["volume"], screw["volume"]);
     assert!((f(&weight["volume"]) - 0.28 * f(&weight["strength"])).abs() < 1e-6, "volume = recipe volume x strength: {weight}");
-    // (10 g / mass) ^ 0.3, kept within 0.5..2.
+    // (10 g / mass) ^ 0.08, kept within 0.88..1.14.
     for (burst, mass) in [(&weight, 0.04f32), (&screw, 0.002), (&small, 0.00323), (&large, 0.0265)] {
-        let want = (0.01 / mass).powf(0.3).clamp(0.5, 2.0);
+        let want = (0.01 / mass).powf(0.08).clamp(0.88, 1.14);
         assert!((f(&burst["pitch"]) - want).abs() < 2e-3, "pitch {} for {mass} kg, expected {want}", burst["pitch"]);
         // What was played: the recipe's pitch (1) x the burst's x a jitter of at most 7 %.
         let ratio = f(&burst["played_pitch"]) / f(&burst["pitch"]);
         assert!((ratio - 1.0).abs() <= 0.0701, "jitter {ratio}");
     }
-    assert!(f(&screw["pitch"]) > 2.0 * f(&weight["pitch"]) && f(&small["pitch"]) > 1.5 * f(&large["pitch"]));
+    // Lower, and by less than the materials are apart: 2 g against 40 g is 1.27, the whole
+    // band 1.295.
+    assert!(f(&screw["pitch"]) > 1.25 * f(&weight["pitch"]) && f(&small["pitch"]) > 1.15 * f(&large["pitch"]));
+    assert!(f(&screw["pitch"]) < 1.3 * f(&weight["pitch"]));
 }
 
 // ------------------------------------------------------------------------------------ rates
@@ -838,7 +948,7 @@ fn a_destroyed_body_is_heard_as_its_material_says() {
             (stated.unwrap_or("destroy_glass"), "destroyed", marble, None)
         );
         assert_eq!((&b["pos"], &b["layer"], f(&b["strength"]), &b["dir"]), (&at, &json!(1), 1.0, &json!([0.0, 0.0])));
-        assert!((f(&b["pitch"]) - 1.2031).abs() < 1e-3, "pitched by its 5.4 g: {b}");
+        assert!((f(&b["pitch"]) - 1.0505).abs() < 1e-3, "pitched by its 5.4 g: {b}");
         assert!(!e.app.world.is_alive(marble), "and it is gone");
         // The part next to it is deleted: no sound.
         call(&mut e.app, "build.delete", json!({"entity": block}));
@@ -1049,7 +1159,7 @@ fn the_state_hash_does_not_depend_on_the_table_or_on_audio() {
         let t = &deaf["total"];
         assert_eq!(
             (u(&t["emitted"]), u(&t["played"]), u(&t["no_audio"]), s(&deaf["audio"])),
-            (emitted, 0, emitted - u(&t["merged"]) - u(&t["too_old"]), state),
+            (emitted, 0, emitted - u(&t["merged"]) - u(&t["too_old"]) - u(&t["settling"]), state),
             "{deaf}"
         );
         assert_eq!(u(&t["merged"]), 0, "nothing is merged when nothing is started: {deaf}");
@@ -1071,9 +1181,9 @@ fn the_state_hash_does_not_depend_on_the_table_or_on_audio() {
         assert_eq!(list["impact"], shipped_impact, "{name}");
         let t = &st["total"];
         assert_eq!(
-            (u(&t["emitted"]), u(&t["unknown"]), u(&t["played"])),
+            (u(&t["emitted"]), u(&t["unknown"]) + u(&t["settling"]), u(&t["played"])),
             (emitted, emitted, 0),
-            "{name}: every burst names an effect nobody has: {st}"
+            "{name}: every burst names an effect nobody has (the hits of the start settle whatever they name): {st}"
         );
         assert_eq!(st["effects"], json!({}), "{name}");
     }
@@ -1085,7 +1195,7 @@ fn the_state_hash_does_not_depend_on_the_table_or_on_audio() {
 fn accounted(st: &Value) {
     let t = &st["total"];
     let decided: u64 =
-        ["played", "loading", "merged", "capped", "too_old", "no_audio", "inaudible", "silent", "unknown", "failed", "dropped"]
+        ["played", "loading", "merged", "capped", "too_old", "no_audio", "inaudible", "silent", "unknown", "failed", "dropped", "settling"]
             .iter()
             .map(|k| u(&t[*k]))
             .sum();
@@ -1094,8 +1204,8 @@ fn accounted(st: &Value) {
 
 /// A noisy scene (the rover ploughing through the marble pile, a gear train rattling at
 /// 10 rad/s) fast-forwarded 5 000 ticks without a frame: the pool never holds more than the
-/// bursts of three ticks, the list the last 256, the chatter memory stays small, and every
-/// burst is accounted for. With frames again a frame starts 12 sounds at most and the mixer
+/// bursts of nine ticks (the eight a frame hears and the one that runs), the list the last
+/// 256, the chatter memory stays small, and every burst is accounted for. With frames again a frame starts 12 sounds at most and the mixer
 /// stays under its 64 voices. A restore empties the pool and leaves the counters.
 #[test]
 fn a_fast_forward_keeps_the_pool_small_and_a_restore_empties_it() {
@@ -1113,7 +1223,7 @@ fn a_fast_forward_keeps_the_pool_small_and_a_restore_empties_it() {
         drive(app, pins, if leg % 2 == 0 { -5.0 } else { 5.0 });
         step(app, 200);
         let st = stats(app);
-        assert!(u(&st["waiting"]) <= 3 * 64 && u(&st["recent"]) <= 256 && u(&st["pairs"]) <= 1024, "leg {leg}: {st}");
+        assert!(u(&st["waiting"]) <= 9 * 64 && u(&st["recent"]) <= 256 && u(&st["pairs"]) <= 1024, "leg {leg}: {st}");
         accounted(&st);
     }
     let st = stats(app);
@@ -1187,7 +1297,8 @@ fn a_tick_keeps_its_64_strongest_bursts() {
     assert_eq!(kept, want);
     assert!(recent(app).iter().all(|b| b["tick"] == 3 && b["source"] == "test" && b["outcome"] == "pending"));
     // Between ticks: 70 bursts, each stronger than the one before; the 6 weakest give way.
-    step(app, 5);
+    // (Nine ticks on, no frame can hear the bursts of tick 3 any more: they wait no longer.)
+    step(app, 9);
     let from = last(app);
     for i in 0..70 {
         call(app, "effect.emit", json!({"effect": "impact_wood", "pos": [i, 0], "strength": (i + 1) as f32 / 70.0}));
@@ -1225,7 +1336,7 @@ fn outcomes(app: &mut App, from: u64) -> Vec<String> {
 /// What a frame does with the bursts that wait: the same sound is started once (the bursts
 /// of one effect are one sound, and so are effects that chose the same sound: the loudest
 /// wins, the others are merged), the 12 loudest sounds are started and the rest capped; a
-/// burst older than two ticks is not heard any more; an effect without a sound is silent and
+/// burst older than the ticks a frame may run is not heard any more; an effect without a sound is silent and
 /// its particles are counted; with the output suspended everything is counted and nothing
 /// started.
 #[test]
@@ -1249,12 +1360,16 @@ fn a_frame_starts_each_sound_once_and_twelve_at_most() {
     assert_eq!(got, want);
     let b = bursts_after(app, from);
     let info = call(app, "effect.info", json!({"name": "t19"}));
-    assert_eq!(
-        (&b[19]["sound"], f(&b[19]["volume"]), f(&b[19]["gain"]), b[19]["voice"].is_u64()),
-        (&info["sound"]["ref"][0], 0.5, 1.0, true),
-        "{}",
-        b[19]
-    );
+    // The level budget: the twelve started ask for 0.5 x (9 + .. + 20) / 20 = 4.35 together,
+    // so each is started at 0.9 / 4.35 of its volume.
+    let quieter = 0.9f32 / 4.35;
+    assert_eq!((&b[19]["sound"], f(&b[19]["gain"]), b[19]["voice"].is_u64()), (&info["sound"]["ref"][0], 1.0, true), "{}", b[19]);
+    for (i, burst) in b.iter().enumerate().skip(8) {
+        let want = 0.5 * (i + 1) as f32 / 20.0 * quieter;
+        assert!((f(&burst["volume"]) - want).abs() < 1e-6, "burst {i} at {}, the budget says {want}", burst["volume"]);
+    }
+    let started: f32 = b[8..].iter().map(|x| f(&x["volume"])).sum();
+    assert!((started - 0.9).abs() < 1e-5, "what a frame starts adds up to 0.9 at most: {started}");
     assert!(s(&b[19]["sound"]).starts_with("synth:clink?") && f(&b[19]["played_pitch"]) == 1.0, "no jitter stated: {}", b[19]);
     assert_eq!((b[0].get("voice"), f(&b[0]["volume"])), (None, 0.025), "a capped one says what it would have been: {}", b[0]);
     // One effect three times: the loudest is the one that plays.
@@ -1277,17 +1392,23 @@ fn a_frame_starts_each_sound_once_and_twelve_at_most() {
     frame(&mut e);
     let app = &mut e.app;
     assert_eq!(outcomes(app, from), ["merged", "played", "played"]);
-    // Two ticks later a burst is still heard, three ticks later it is too old.
-    for (ticks, outcome) in [(2, "played"), (3, "too_old")] {
+    // A frame hears as many ticks back as a frame may run (`max_ticks_per_update`, 8 by
+    // default, 64 at most): eight ticks later a burst is still heard, nine ticks later it is
+    // too old.
+    for (most, ticks, outcome) in
+        [(8, 8, "played"), (8, 9, "too_old"), (2, 2, "played"), (2, 3, "too_old"), (64, 64, "played"), (64, 65, "too_old")]
+    {
         let app = &mut e.app;
+        call(app, "sim.set", json!({"max_ticks_per_update": most}));
         let from = last(app);
         emit(app, "t07", 1.0);
         step(app, ticks);
-        assert_eq!(outcomes(app, from), [if ticks == 2 { "pending" } else { "too_old" }], "before any frame");
+        assert_eq!(outcomes(app, from), [if ticks == most { "pending" } else { "too_old" }], "before any frame");
         frame(&mut e);
-        assert_eq!(outcomes(&mut e.app, from), [outcome], "after {ticks} ticks");
+        assert_eq!(outcomes(&mut e.app, from), [outcome], "after {ticks} ticks, hearing {most}");
     }
     let app = &mut e.app;
+    call(app, "sim.set", json!({"max_ticks_per_update": 8}));
     // No sound: silent, and its particles are counted (count x strength, rounded up).
     let dust = call(
         app,
@@ -1410,9 +1531,10 @@ fn the_api_lists_describes_and_defines_effects() {
             f(&impact["full_energy"]),
             f(&impact["pitch_mass"]),
             f(&impact["pitch_power"]),
-            u(&impact["refractory_ticks"])
+            u(&impact["refractory_ticks"]),
+            u(&impact["settle_ticks"])
         ),
-        (0.1, 0.006, 0.01, 0.3, 6)
+        (0.1, 0.006, 0.01, 0.08, 6, 30)
     );
     // Every material names an impact and a destroy effect the table has.
     let materials = call(app, "body.materials", json!({}));
@@ -1507,11 +1629,18 @@ fn the_api_lists_describes_and_defines_effects() {
         (305, 256, 64, 12),
         "{st}"
     );
-    // The table read again: what the API defined is gone, the file's recipe is back.
+    // The packages mounted again (no file changed): what the API defined stays.
     call(app, "assets.reload", json!({}));
     wait(&mut e, None);
     let app = &mut e.app;
+    assert_eq!(s(&call(app, "effect.info", json!({"name": "ping"}))["file"]), "api");
+    assert_eq!(u(&call(app, "effect.info", json!({"name": "ping"}))["stats"]["emitted"]), 305, "and its counters");
+    // The table file read again: what the API defined is gone, the file's recipe is back.
+    call(app, "assets.reload", json!({"path": "core:/tables/effects.json"}));
+    wait(&mut e, None);
+    let app = &mut e.app;
     fails(app, "effect.info", json!({"name": "ping"}), codes::NOT_FOUND);
+    assert_eq!(stats(app)["effects"].get("ping"), None, "an effect the table no longer has is not counted by name");
     let back = call(app, "effect.info", json!({"name": "impact_metal"}));
     assert_eq!((s(&back["file"]), back["sound"]["ref"].as_array().unwrap().len()), ("core:/tables/effects.json", 3));
     assert_eq!(u(&back["stats"]["emitted"]), 35, "the counters stay: {back}");
@@ -1846,9 +1975,10 @@ fn table_files_add_replace_and_are_left_out_whole() {
             f(&impact["full_energy"]),
             f(&impact["pitch_mass"]),
             f(&impact["pitch_power"]),
-            u(&impact["refractory_ticks"])
+            u(&impact["refractory_ticks"]),
+            u(&impact["settle_ticks"])
         ),
-        (0.2, 0.01, 0.01, 0.3, 3)
+        (0.2, 0.01, 0.01, 0.08, 3, 30)
     );
     let whoosh = call(app, "effect.info", json!({"name": "whoosh"}));
     assert_eq!(whoosh["sound"]["ref"][1], "louder:/sounds/blip.wav", "{whoosh}");
@@ -1943,7 +2073,7 @@ fn single(app: &mut App, effect: &str, variant: usize) -> String {
 /// the strength is half the level. Three parts that hit the bench in the same frame (steel,
 /// glass and plastic on wood: four sounds, whatever variants they draw) stay under 0.9.
 #[test]
-fn no_effect_clips_and_three_parts_in_a_frame_stay_under_0_9() {
+fn no_effect_clips_and_three_parts_in_a_frame_stay_under_the_knee() {
     let mut e = workshop();
     let list = call(&mut e.app, "effect.list", json!({}));
     let mut loudest = 0.0f32;
@@ -1977,14 +2107,16 @@ fn no_effect_clips_and_three_parts_in_a_frame_stay_under_0_9() {
                     single(&mut e.app, "impact_wood", other),
                 ];
                 // A 40 g weight, a marble and a small gear, each as it pitches; the bench low.
+                // They ask for 0.28 + 0.37 + 0.42 + 0.38 = 1.45 together: the level budget
+                // starts them at 0.9 / 1.45 of that, under the knee of the limiter.
                 let bursts = [
-                    (names[0].as_str(), 1.0, 0.66, 0.0),
-                    (names[1].as_str(), 1.0, 1.2, 0.0),
-                    (names[2].as_str(), 1.0, 1.4, 0.0),
-                    (names[3].as_str(), 1.0, 0.5, 0.0),
+                    (names[0].as_str(), 1.0, 0.895, 0.0),
+                    (names[1].as_str(), 1.0, 1.05, 0.0),
+                    (names[2].as_str(), 1.0, 1.095, 0.0),
+                    (names[3].as_str(), 1.0, 0.88, 0.0),
                 ];
                 let (peak, clipped) = peak_of(&mut e, &bursts);
-                assert!(clipped == 0 && peak < 0.9, "variants {metal} {glass} {other}: peak {peak}, {clipped} clipped");
+                assert!(clipped == 0 && peak < 0.75, "variants {metal} {glass} {other}: peak {peak}, {clipped} clipped");
                 worst = worst.max(peak);
             }
         }
@@ -1999,7 +2131,7 @@ fn no_effect_clips_and_three_parts_in_a_frame_stay_under_0_9() {
 /// the marble destroyed; 150 ticks, a frame and 1/60 s of the offline mixer after each. The
 /// hash of everything the mixer played, the ticks with sound in them, and the bursts. The
 /// same natively and in wasm.
-const GOLDEN_DROP_SCENE: (&str, usize, &str) = ("7990b37440625e2a", 91, "3affa51920aa9bef");
+const GOLDEN_DROP_SCENE: (&str, usize, &str) = ("7701f02e6ca1b227", 79, "ab0130bf2b6cd4c7");
 
 #[test]
 fn golden_render_of_a_drop_scene() {
@@ -2094,7 +2226,7 @@ fn the_impact_rule() {
     assert_eq!(b.len(), 2);
     let want = (0.001f32 / 0.006).sqrt();
     for (burst, effect, me, other, layer, pitch, dir) in
-        [(&b[0], "impact_metal", steel, glass, 2, (0.01f32 / 0.04).powf(0.3), 1.0), (&b[1], "impact_glass", glass, steel, 3, 1.0, -1.0)]
+        [(&b[0], "impact_metal", steel, glass, 2, (0.01f32 / 0.04).powf(0.08), 1.0), (&b[1], "impact_glass", glass, steel, 3, 1.0, -1.0)]
     {
         assert_eq!(
             (s(&burst["effect"]), ent(&burst["entity"]), ent(&burst["other"]), &burst["layer"], &burst["pos"]),
@@ -2111,7 +2243,7 @@ fn the_impact_rule() {
     for (other, effect) in [(wall, "impact_wood"), (wall2, "impact_wood"), (derived, "impact_rubber")] {
         let (b, counted) = tick(app, &[hit(steel, other, 0.0041, 0.0)]);
         assert_eq!((counted, b.len()), ([1, 0, 0, 0], 2), "{b:?}");
-        assert_eq!((s(&b[0]["effect"]), s(&b[1]["effect"]), f(&b[1]["pitch"])), ("impact_metal", effect, 0.5));
+        assert_eq!((s(&b[0]["effect"]), s(&b[1]["effect"]), f(&b[1]["pitch"])), ("impact_metal", effect, 0.88));
         assert!((f(&b[0]["strength"]) - (0.0041f32 * 0.0041 / 0.08 / 0.006).sqrt()).abs() < 1e-6, "{}", b[0]);
         let (b, counted) = tick(app, &[hit(steel, other, 0.0039, 1.0e9)]);
         assert_eq!((counted, b.len()), ([0, 1, 0, 0], 0), "under min_speed, whatever the force says");

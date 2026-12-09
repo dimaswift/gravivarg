@@ -8,9 +8,9 @@
 //! - [`apply`] is the one writer, for an entity with a `body.Body`, of
 //!   `physics.Collider.friction` / `.restitution`, of `physics.MassProps` mass and inertia (when
 //!   the body states a volume), of `render.Visual.material` (when it states a look) and of
-//!   `physics.Collider.impact_threshold` (its own, else a multiple of a dynamic body's weight:
-//!   what makes physics report the hits the `effect` plugin turns into sound). It writes only
-//!   what differs, so applying twice changes nothing.
+//!   `physics.Collider.impact_threshold` (its own, else a multiple of a dynamic body's weight,
+//!   else none: what makes physics report the hits the `effect` plugin turns into sound). It
+//!   writes only what differs, so applying twice changes nothing.
 //! - `body.destroy` marks a body (`body.Destroy`). The tick announces it (the `destroyed`
 //!   signal), the scripts of that tick run, then it is removed through `build::delete`.
 //!
@@ -721,8 +721,8 @@ struct Plan {
     /// The mass properties to store (mass and inertia of the body's volume).
     mass: Option<MassProps>,
     look: bool,
-    /// The impact threshold to give its collider.
-    threshold: Option<f32>,
+    /// The impact threshold to give its collider (`Some(None)`: none, where it holds one).
+    threshold: Option<Option<f32>>,
     /// Why not all of it can be applied.
     problem: Option<String>,
 }
@@ -745,9 +745,10 @@ fn is_dynamic(rigid: Option<&RigidBody>) -> bool {
 
 /// The impact threshold the collider of `body` is given: its own when it states one; else,
 /// for a dynamic body of known mass, [`IMPACT_WEIGHTS`] times its weight at
-/// [`IMPACT_GRAVITY`], at least [`IMPACT_FLOOR`]. None: not the body's to say (a fixed or
-/// kinematic body, a mass physics derives from the collider), so the collider's stays as it
-/// was written: a pair takes the threshold of its dynamic body.
+/// [`IMPACT_GRAVITY`], at least [`IMPACT_FLOOR`]. None: it has none (a fixed or kinematic
+/// body, a mass physics derives from the collider), and its collider is given none: a pair
+/// takes the threshold of its dynamic body. So the threshold follows what the body is now,
+/// not what it was (a part made fixed does not keep the weight it had).
 fn threshold_of(body: &Body, dynamic: bool, mass: Option<f32>) -> Option<f32> {
     if body.impact_threshold.is_some() {
         return body.impact_threshold;
@@ -778,9 +779,7 @@ fn differs(
             return true;
         }
         // The mass as stored: one that is not the volume's is caught below.
-        if let Some(t) = threshold_of(body, is_dynamic(rigid), known_mass(mass))
-            && c.impact_threshold != Some(t)
-        {
+        if c.impact_threshold != threshold_of(body, is_dynamic(rigid), known_mass(mass)) {
             return true;
         }
     }
@@ -855,7 +854,8 @@ fn plan(world: &World, table: &Materials, e: Entity, body: &Body) -> Plan {
     if let Some(c) = world.get::<Collider>(e) {
         let mass = p.mass.as_ref().map(|mp| mp.mass).or_else(|| known_mass(stored.as_deref()));
         let dynamic = is_dynamic(world.get::<RigidBody>(e).as_deref());
-        p.threshold = threshold_of(body, dynamic, mass).filter(|t| c.impact_threshold != Some(*t));
+        let threshold = threshold_of(body, dynamic, mass);
+        p.threshold = (c.impact_threshold != threshold).then_some(threshold);
     }
     p
 }
@@ -866,7 +866,9 @@ fn commit(world: &World, e: Entity, body: &Body, p: Plan) {
     {
         c.friction = p.friction.unwrap_or(c.friction);
         c.restitution = p.restitution.unwrap_or(c.restitution);
-        c.impact_threshold = p.threshold.or(c.impact_threshold);
+        if let Some(threshold) = p.threshold {
+            c.impact_threshold = threshold;
+        }
     }
     if let Some(mass) = p.mass {
         world.store_mut::<MassProps>().insert(e, mass);
@@ -1347,13 +1349,7 @@ fn set(app: &mut App, p: SetParams) -> Result<results::BodyInfo, ApiError> {
         body
     };
     // A threshold the body no longer states goes with it: `apply` gives a dynamic body the one
-    // of its weight, and leaves the collider of any other body as it finds it.
-    if p.clear.contains(&Override::ImpactThreshold)
-        && let Some(mut c) = app.world.get_mut::<Collider>(p.entity)
-        && c.impact_threshold.is_some()
-    {
-        c.impact_threshold = None;
-    }
+    // of its weight, and any other body none.
     app.world.insert(p.entity, body);
     apply(app, p.entity);
     sync_world(&mut app.world);

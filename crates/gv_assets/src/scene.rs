@@ -600,6 +600,10 @@ pub fn load_scene(app: &mut App, path: &str, clear: bool) -> Result<SceneLoad, A
     for &e in &old {
         app.world.despawn(e);
     }
+    if !tick && let Some(mut loads) = app.world.runtime_mut::<SceneLoads>() {
+        loads.loaded += 1;
+        loads.cleared += u64::from(clear);
+    }
     log::info!(
         target: "assets",
         "scene {path}: spawned {} entities{}{}",
@@ -811,6 +815,20 @@ pub fn spawn_resolved(app: &mut App, prefab: &ResolvedPrefab, at: Option<Placeme
         root.name = name;
     }
     spawn_specs(app, specs, &prefab.scopes, Some((at.unwrap_or_default(), 0)), &[])
+}
+
+/// The scenes the control plane loaded (between ticks: the start scene, `scene.load` of an
+/// agent or the game; a load a script does inside a tick is not counted): how many, and how
+/// many of them replaced the world (`clear`). Runtime, never state, and it only grows: what a
+/// plugin that remembers something of the world outside the state (the game's effect pool)
+/// compares with what it last saw, to know that a world was loaded or replaced. No stage runs
+/// for a scene load (`Stage::PostRestore` is for a world put back).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneLoads {
+    /// Scenes instantiated between ticks.
+    pub loaded: u64,
+    /// Those of them that replaced every entity.
+    pub cleared: u64,
 }
 
 /// Pending scene loads (async backends), applied by [`apply_pending`]. Control-plane state:
@@ -1409,6 +1427,7 @@ fn listed(s: &Spawned) -> Vec<SpawnedEntity> {
 pub(crate) fn register(app: &mut App) {
     app.world.insert_runtime(PendingScenes::default());
     app.world.insert_runtime(SceneErrors::default());
+    app.world.insert_runtime(SceneLoads::default());
     app.add_system(gv_core::Stage::PostRestore, "assets.drop_pending_scenes", 0, drop_pending_on_restore);
     let api = &mut app.api;
     api.add(

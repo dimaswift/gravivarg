@@ -196,20 +196,22 @@ pub fn hear(ears: Option<&Ears>, pos: [f32; 2]) -> (f32, f32) {
 // -------------------------------------------------------------------------------------- runtime
 
 /// Where the mixer output goes.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, JsonSchema, PartialEq)]
 pub struct OutputInfo {
     /// `"none"` (no device: voices advance only via `audio.render_offline`), `"virtual"` (real-time
     /// clock, no sound), `"attached"` (handed to a device that has not reported yet), or the
     /// device backend (`"coreaudio"`, `"webaudio"`).
     pub backend: String,
+    /// The device's sample rate, Hz.
     pub sample_rate: u32,
+    /// Its channels.
     pub channels: u32,
     /// Web: the AudioContext waits for a user gesture (click/key); emitter sounds are skipped.
     pub suspended: bool,
 }
 
 /// State of a voice in `audio.voices`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceState {
     /// Sent to the mixer.
@@ -221,16 +223,23 @@ pub enum VoiceState {
 }
 
 /// One voice as the main thread sees it.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct VoiceInfo {
+    /// The voice id.
     pub voice: u32,
     /// Canonical sound key.
     pub sound: String,
+    /// playing | pending | stopping.
     pub state: VoiceState,
+    /// Its mixer bus.
     pub bus: Bus,
+    /// Linear gain, 0..4.
     pub volume: f32,
+    /// -1 (left) .. 1 (right).
     pub pan: f32,
+    /// Playback rate, 0.05..8.
     pub pitch: f32,
+    /// It loops until it is stopped.
     #[serde(rename = "loop")]
     pub looping: bool,
     /// Sound length in seconds at pitch 1 (None while pending).
@@ -248,11 +257,13 @@ pub struct VoiceInfo {
 }
 
 /// Counters since startup.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, JsonSchema)]
 pub struct AudioStats {
     /// Voices sent to the mixer.
     pub played: u64,
+    /// Voices that played to their end.
     pub finished: u64,
+    /// Voices ended by `audio.stop`.
     pub stopped: u64,
     /// Ended early because all voice slots were busy.
     pub stolen: u64,
@@ -365,7 +376,7 @@ impl Default for PlayOpts {
 }
 
 /// What became of a play (`state` of `audio.play`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlayState {
     /// Sent to the mixer.
@@ -377,15 +388,18 @@ pub enum PlayState {
 }
 
 /// Result of `audio.play`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct PlayResult {
     /// The voice id. None (`null`): nothing was started (`state` is `inaudible`).
     pub voice: Option<u32>,
     /// Canonical sound key (use it with `audio.stop {sound}`).
     pub sound: String,
+    /// playing | pending (its file is loading) | inaudible (not started).
     pub state: PlayState,
+    /// It loops until it is stopped.
     #[serde(rename = "loop")]
     pub looping: bool,
+    /// Sound length in seconds at pitch 1 (null while its file loads).
     pub duration_s: Option<f64>,
     /// Positioned plays only: the gain the listener's distance gave, 0..1 (the voice plays at
     /// the stated volume × this).
@@ -1329,22 +1343,180 @@ pub struct RenderOfflineParams {
 }
 
 /// Result of `audio.render_offline`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct RenderResult {
+    /// Frames rendered.
     pub frames: usize,
+    /// The rate they were rendered at, Hz.
     pub sample_rate: u32,
+    /// 1 (mono) or 2 (stereo).
     pub channels: u32,
     /// Max |sample| of the output (after the limiter, ≤ 1).
     pub peak: f32,
+    /// Root mean square of the output samples.
     pub rms: f64,
     /// Samples whose mix exceeded 1.0 before the limiter.
     pub clipped: u64,
     /// FNV-1a of the f32 output bits (deterministic: identical natively and in wasm).
     pub hash: String,
+    /// Voices the mixer played when the render began.
     pub voices_before: usize,
+    /// Voices still playing when it ended.
     pub voices_after: usize,
+    /// The output as a base64 16-bit WAV (`wav: true` only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wav_base64: Option<String>,
+}
+
+/// Result of `audio.stop`.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct StopResult {
+    /// The voices that were stopped (they fade out over `fade` seconds).
+    pub stopped: Vec<u32>,
+}
+
+/// Result of `audio.voices`.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct VoicesResult {
+    /// How many voices are listed.
+    pub count: usize,
+    /// Most voices the mixer plays at once.
+    pub max: usize,
+    /// The live voices, by id.
+    pub voices: Vec<VoiceInfo>,
+}
+
+/// Result of `audio.set_bus`.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct BusResult {
+    /// The bus.
+    pub bus: Bus,
+    /// Its gain now.
+    pub volume: f32,
+    /// Its gain before.
+    pub previous: f32,
+}
+
+/// The sound bank in numbers (`audio.status`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct BankStatus {
+    /// Sounds ready to play.
+    pub ready: usize,
+    /// Sounds whose file is loading.
+    pub loading: usize,
+    /// Sounds that failed to load or decode.
+    pub failed: usize,
+    /// Bytes of PCM the ready sounds hold.
+    pub bytes: usize,
+    /// Of those, bytes of synthesized sounds (dropped when idle, past 64 MiB).
+    pub synth_bytes: usize,
+}
+
+/// The mixer in numbers (`audio.status`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct MixerStatus {
+    /// Frames rendered since the start.
+    pub frames_rendered: u64,
+    /// The same in seconds of output.
+    pub seconds_rendered: f64,
+    /// Voices active after the last render.
+    pub active_voices: u32,
+    /// Max |sample| before the limiter since the start.
+    pub peak: f32,
+    /// Samples whose mix exceeded 1.0 before the limiter.
+    pub clipped: u64,
+    /// Voice-end events lost (stays 0).
+    pub events_dropped: u64,
+    /// Render calls.
+    pub callbacks: u64,
+    /// Time spent rendering per second of output, 0..1.
+    pub cpu_load: f64,
+}
+
+/// Result of `audio.status`.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct StatusResult {
+    /// Where the mixer output goes.
+    pub output: OutputInfo,
+    /// The rate the mixer renders at, Hz.
+    pub mixer_rate: u32,
+    /// The gain of every bus, by name (master, sfx, music, ui).
+    pub buses: BTreeMap<String, f32>,
+    /// Live voices (`audio.voices` lists them).
+    pub voices: usize,
+    /// Plays that wait for their sound to load.
+    pub pending: usize,
+    /// Most voices the mixer plays at once.
+    pub max_voices: usize,
+    /// The sound bank.
+    pub sounds: BankStatus,
+    /// The mixer.
+    pub mixer: MixerStatus,
+    /// Counters since startup.
+    pub stats: AudioStats,
+    /// What went wrong so far, each said once (a sound that failed, a play that was dropped).
+    pub warnings: Vec<String>,
+}
+
+/// ready | loading | failed: a sound of the bank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundState {
+    /// Decoded or synthesized: a play starts at once.
+    Ready,
+    /// Its file is loading.
+    Loading,
+    /// It could not be loaded or decoded (`error`, `hint`).
+    Failed,
+}
+
+/// A sound of the bank (`audio.sounds`, `audio.load`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct SoundEntry {
+    /// Its canonical key (for `audio.load`: what was asked, when that is no sound).
+    pub sound: String,
+    /// ready | loading | failed.
+    pub state: SoundState,
+    /// A ready sound: 1 (mono) or 2 (stereo).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u16>,
+    /// A ready sound: its sample rate, Hz.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    /// A ready sound: its length in seconds at pitch 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    /// A ready sound: bytes of PCM it holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<usize>,
+    /// A ready sound: it is made to loop (a play loops unless it says otherwise).
+    #[serde(rename = "loop", skip_serializing_if = "Option::is_none")]
+    pub looping: Option<bool>,
+    /// A failed sound: why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// A failed sound: what to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl SoundEntry {
+    fn of(sound: &str, state: SoundState) -> Self {
+        SoundEntry {
+            sound: sound.to_string(),
+            state,
+            channels: None,
+            sample_rate: None,
+            duration_s: None,
+            bytes: None,
+            looping: None,
+            error: None,
+            hint: None,
+        }
+    }
+    fn failed(sound: &str, error: String, hint: String) -> Self {
+        SoundEntry { error: Some(error), hint: Some(hint), ..Self::of(sound, SoundState::Failed) }
+    }
 }
 
 fn check_range(name: &str, v: f32, lo: f32, hi: f32) -> Result<f32, ApiError> {
@@ -1359,13 +1531,18 @@ fn runtime(app: &App) -> Result<std::cell::RefMut<'_, AudioRuntime>, ApiError> {
     app.world.runtime_mut::<AudioRuntime>().ok_or_else(|| ApiError::internal("AudioRuntime missing").hint("add gv_audio::AudioPlugin"))
 }
 
-fn sound_entry(key: &str, slot: &Slot) -> Value {
+fn sound_entry(key: &str, slot: &Slot) -> SoundEntry {
     match slot {
-        Slot::Ready(d) => {
-            json!({"sound": key, "state": "ready", "channels": d.channels, "sample_rate": d.rate, "duration_s": d.duration_s(), "bytes": d.bytes(), "loop": d.loop_hint})
-        }
-        Slot::Loading(_) => json!({"sound": key, "state": "loading"}),
-        Slot::Failed(e) => json!({"sound": key, "state": "failed", "error": e, "hint": failed_sound_hint(key)}),
+        Slot::Ready(d) => SoundEntry {
+            channels: Some(d.channels),
+            sample_rate: Some(d.rate),
+            duration_s: Some(d.duration_s()),
+            bytes: Some(d.bytes()),
+            looping: Some(d.loop_hint),
+            ..SoundEntry::of(key, SoundState::Ready)
+        },
+        Slot::Loading(_) => SoundEntry::of(key, SoundState::Loading),
+        Slot::Failed(e) => SoundEntry::failed(key, e.clone(), failed_sound_hint(key)),
     }
 }
 
@@ -1424,7 +1601,8 @@ pub fn render_offline(app: &mut App, p: RenderOfflineParams) -> Result<RenderRes
 fn register_api(app: &mut App) {
     app.api.add(
         "audio.play",
-        spec("audio", "Play a sound (synth:<kind>?k=v or an asset path), with `pos` from a place in the world; returns the voice id")
+        spec("audio", "Play a sound (synth:<kind>?k=v or an asset path), with `pos` from a place in the world; returns the voice id (null: out of the listener's range, nothing started)")
+            .returns::<PlayResult>()
             .example(json!({"sound": "synth:clank?freq=300", "volume": 0.8, "pan": -0.3})),
         |app, p: PlayParams| {
             check_range("volume", p.volume, 0.0, 4.0)?;
@@ -1449,6 +1627,7 @@ fn register_api(app: &mut App) {
     app.api.add(
         "audio.stop",
         spec("audio", "Stop voices: one voice, every voice of a sound, a bus, or all (with fade)")
+            .returns::<StopResult>()
             .example(json!({"voice": 3, "fade": 0.1})),
         |app, p: StopParams| {
             let selectors = p.voice.is_some() as u8 + p.sound.is_some() as u8 + p.bus.is_some() as u8 + p.all as u8;
@@ -1484,12 +1663,14 @@ fn register_api(app: &mut App) {
                     }
                 }
             }
-            Ok(json!({ "stopped": stopped }))
+            Ok(StopResult { stopped })
         },
     );
     app.api.add(
         "audio.set_voice",
-        spec("audio", "Change a playing voice's volume / pan / pitch (smoothed)").example(json!({"voice": 3, "pitch": 1.5})),
+        spec("audio", "Change a playing voice's volume / pan / pitch (smoothed)")
+            .returns::<VoiceInfo>()
+            .example(json!({"voice": 3, "pitch": 1.5})),
         |app, p: SetVoiceParams| {
             if p.volume.is_none() && p.pan.is_none() && p.pitch.is_none() {
                 return Err(ApiError::invalid("nothing to change").hint("pass at least one of volume, pan, pitch"));
@@ -1528,7 +1709,10 @@ fn register_api(app: &mut App) {
     );
     app.api.add(
         "audio.voices",
-        spec("audio", "Live voices: id, sound, state, bus, volume/pan/pitch, loop, elapsed").host(),
+        spec("audio", "Live voices: id, sound, state, bus, volume/pan/pitch, loop, elapsed")
+            .host()
+            .returns::<VoicesResult>()
+            .example(json!({})),
         |app, p: VoicesParams| {
             let rt = runtime(app)?;
             let voices: Vec<VoiceInfo> = rt
@@ -1537,23 +1721,26 @@ fn register_api(app: &mut App) {
                 .filter(|v| p.bus.is_none_or(|b| v.bus == b))
                 .map(|v| VoiceInfo { elapsed_s: rt.elapsed_of(v), ..v.clone() })
                 .collect();
-            Ok(json!({"count": voices.len(), "max": MAX_VOICES, "voices": voices}))
+            Ok(VoicesResult { count: voices.len(), max: MAX_VOICES, voices })
         },
     );
     app.api.add(
         "audio.set_bus",
-        spec("audio", "Set a bus gain (master | sfx | music | ui)").example(json!({"bus": "music", "volume": 0.5})),
+        spec("audio", "Set a bus gain (master | sfx | music | ui)").returns::<BusResult>().example(json!({"bus": "music", "volume": 0.5})),
         |app, p: SetBusParams| {
             check_range("volume", p.volume, 0.0, 4.0)?;
             let mut rt = runtime(app)?;
             rt.send(Cmd::BusGain { bus: p.bus, gain: p.volume })?;
             let previous = std::mem::replace(&mut rt.bus_gain[p.bus.index()], p.volume);
-            Ok(json!({"bus": p.bus, "volume": p.volume, "previous": previous}))
+            Ok(BusResult { bus: p.bus, volume: p.volume, previous })
         },
     );
     app.api.add(
         "audio.status",
-        spec("audio", "Output device, bus gains, voice/sound counts, mixer load and counters").host(),
+        spec("audio", "Output device, bus gains, voice/sound counts, mixer load and counters")
+            .host()
+            .returns::<StatusResult>()
+            .example(json!({})),
         |app, _: NoParams| {
             let rt = runtime(app)?;
             let sh = &rt.ctl.shared;
@@ -1571,47 +1758,53 @@ fn register_api(app: &mut App) {
                     Slot::Failed(_) => failed += 1,
                 }
             }
-            let buses: BTreeMap<&str, f32> = Bus::ALL.iter().map(|b| (b.name(), rt.bus_gain[b.index()])).collect();
-            Ok(json!({
-                "output": rt.output,
-                "mixer_rate": rt.rate(),
-                "buses": buses,
-                "voices": rt.voices.len(),
-                "pending": rt.pending.len(),
-                "max_voices": MAX_VOICES,
-                "sounds": {"ready": ready, "loading": loading, "failed": failed, "bytes": bytes, "synth_bytes": rt.synth_bytes},
-                "mixer": {
-                    "frames_rendered": frames,
-                    "seconds_rendered": audio_s,
-                    "active_voices": sh.active.load(Relaxed),
-                    "peak": f32::from_bits(sh.peak_bits.load(Relaxed)),
-                    "clipped": sh.clipped.load(Relaxed),
-                    "events_dropped": sh.events_dropped.load(Relaxed),
-                    "callbacks": sh.renders.load(Relaxed),
-                    "cpu_load": if audio_s > 0.0 { render_s / audio_s } else { 0.0 },
+            let buses: BTreeMap<String, f32> = Bus::ALL.iter().map(|b| (b.name().to_string(), rt.bus_gain[b.index()])).collect();
+            Ok(StatusResult {
+                output: rt.output.clone(),
+                mixer_rate: rt.rate(),
+                buses,
+                voices: rt.voices.len(),
+                pending: rt.pending.len(),
+                max_voices: MAX_VOICES,
+                sounds: BankStatus { ready, loading, failed, bytes, synth_bytes: rt.synth_bytes },
+                mixer: MixerStatus {
+                    frames_rendered: frames,
+                    seconds_rendered: audio_s,
+                    active_voices: sh.active.load(Relaxed),
+                    peak: f32::from_bits(sh.peak_bits.load(Relaxed)),
+                    clipped: sh.clipped.load(Relaxed),
+                    events_dropped: sh.events_dropped.load(Relaxed),
+                    callbacks: sh.renders.load(Relaxed),
+                    cpu_load: if audio_s > 0.0 { render_s / audio_s } else { 0.0 },
                 },
-                "stats": rt.stats,
-                "warnings": rt.warnings,
-            }))
+                stats: rt.stats.clone(),
+                warnings: rt.warnings.iter().cloned().collect(),
+            })
         },
     );
     app.api.add(
         "audio.sounds",
-        spec("audio", "Sounds in the bank: ready / loading / failed, format, duration, bytes").host(),
+        spec("audio", "Sounds in the bank: ready / loading / failed, format, duration, bytes")
+            .host()
+            .returns::<Vec<SoundEntry>>()
+            .example(json!({})),
         |app, _: NoParams| {
             let rt = runtime(app)?;
-            Ok(Value::Array(rt.bank.iter().map(|(k, e)| sound_entry(k, &e.slot)).collect()))
+            Ok(rt.bank.iter().map(|(k, e)| sound_entry(k, &e.slot)).collect::<Vec<SoundEntry>>())
         },
     );
     app.api.add(
         "audio.synths",
-        spec("audio", "Procedural sound kinds and their parameters (for synth:<kind>?k=v)"),
+        spec("audio", "Procedural sound kinds and their parameters (for synth:<kind>?k=v)")
+            .returns::<Vec<synth::KindInfo>>()
+            .example(json!({})),
         |_app, _: NoParams| Ok(synth::describe()),
     );
     app.api.add(
         "audio.load",
         spec("audio", "Preload / synthesize sounds so the first play is instant")
             .host()
+            .returns::<Vec<SoundEntry>>()
             .example(json!({"sounds": ["synth:click", "core:/sfx/hit.ogg"]})),
         |app, p: LoadParams| {
             if p.sounds.len() > 256 {
@@ -1619,21 +1812,22 @@ fn register_api(app: &mut App) {
             }
             let mut rt = runtime(app)?;
             let mut assets = app.world.runtime_mut::<Assets>();
-            let out: Vec<Value> = p
+            let out: Vec<SoundEntry> = p
                 .sounds
                 .iter()
                 .map(|s| match rt.load(s, assets.as_deref_mut()) {
                     Ok((k, slot)) => sound_entry(&k, &slot),
-                    Err(e) => json!({"sound": s, "state": "failed", "error": e.message, "hint": hint_of(&e)}),
+                    Err(e) => SoundEntry::failed(s, e.message.clone(), hint_of(&e)),
                 })
                 .collect();
-            Ok(Value::Array(out))
+            Ok(out)
         },
     );
     app.api.add(
         "audio.render_offline",
         spec("audio", "Render N seconds from the unattached mixer (no device): stats, hash, optional WAV")
             .control_only()
+            .returns::<RenderResult>()
             .example(json!({"seconds": 1.0})),
         render_offline,
     );

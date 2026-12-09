@@ -8,7 +8,8 @@ use serde_json::Value;
 use std::{
     any::TypeId,
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
+    hash::{BuildHasherDefault, Hasher},
     sync::{Arc, OnceLock},
 };
 
@@ -695,13 +696,38 @@ fn canon_plain(v: &Value, out: &mut Vec<u8>) {
     }
 }
 
+/// A map keyed by `TypeId`. Never iterated (the order of `TypeId`s is not the same in two
+/// builds), only looked up: every `store`, `runtime` and `events` call is one lookup, several
+/// in every system of every tick.
+pub(crate) type TypeMap<V> = HashMap<TypeId, V, BuildHasherDefault<TypeIdHasher>>;
+
+/// The hasher of a [`TypeMap`]: a `TypeId` is a hash already (it writes one `u64`), so it is
+/// taken as it is; hashing it again cost more than the rest of the lookup.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TypeIdHasher(u64);
+
+impl Hasher for TypeIdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        // Not what `TypeId` writes today; kept right for any key: every byte counts.
+        for b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*b);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = v;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// Registry of component and resource types. Owned by the [`crate::World`]; types can be
 /// registered at any time (plugins at build, Lua mods at load).
 #[derive(Clone, Default)]
 pub struct Registry {
     pub(crate) components: Vec<ComponentInfo>,
     pub(crate) by_name: BTreeMap<Arc<str>, usize>,
-    pub(crate) by_type: BTreeMap<TypeId, usize>,
+    pub(crate) by_type: TypeMap<usize>,
     pub(crate) resources: Vec<ResourceInfo>,
     pub(crate) res_by_name: BTreeMap<&'static str, usize>,
 }
@@ -847,20 +873,31 @@ impl Registry {
 /// matches when it is a typo away (optimal-string-alignment distance, so a swapped letter counts
 /// once, of at most a third of the shorter name and at least 1), when one name contains the other
 /// (for names of 3+ characters), or, weakest, when both end in the same `.verb` (`phys.step` →
-/// `sim.step`). Unrelated names are not suggested.
+/// `sim.step`). Unrelated names are not suggested. A needle of any length costs its length per
+/// candidate and no more: the distance is worked out only for a candidate that can be near.
 pub fn similar<'a>(needle: &str, candidates: impl Iterator<Item = &'a str>) -> Vec<String> {
     let n = needle.to_ascii_lowercase();
+    let chars = n.chars().count();
     let verb = n.rsplit_once('.').map(|(_, v)| v).filter(|v| !v.is_empty());
     let mut scored: Vec<(u8, usize, usize, &str)> = candidates
         .filter_map(|c| {
             let cl = c.to_ascii_lowercase();
-            let shorter = n.chars().count().min(cl.chars().count());
+            let other = cl.chars().count();
+            let shorter = chars.min(other);
+            let allowed = (shorter / 3).max(1);
+            // The distance is at least the difference of the lengths.
+            let near = chars.abs_diff(other) <= allowed;
+            let contains = shorter >= 3 && (cl.contains(&n) || n.contains(&cl));
+            let same_verb = verb.is_some() && cl.rsplit_once('.').map(|(_, v)| v) == verb;
+            if !(near || contains || same_verb) {
+                return None;
+            }
             let d = osa_distance(&n, &cl);
-            let class = if d <= (shorter / 3).max(1) {
+            let class = if d <= allowed {
                 0
-            } else if shorter >= 3 && (cl.contains(&n) || n.contains(&cl)) {
+            } else if contains {
                 1
-            } else if verb.is_some() && cl.rsplit_once('.').map(|(_, v)| v) == verb {
+            } else if same_verb {
                 2
             } else {
                 return None;
@@ -873,33 +910,36 @@ pub fn similar<'a>(needle: &str, candidates: impl Iterator<Item = &'a str>) -> V
     scored.into_iter().take(5).map(|s| s.3.to_string()).collect()
 }
 
-/// Optimal string alignment distance: Levenshtein plus adjacent transpositions.
+/// Optimal string alignment distance: Levenshtein plus adjacent transpositions. Three rows of
+/// the shorter string's length are kept, whatever the length of the longer one.
 fn osa_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for (i, row) in d.iter_mut().enumerate() {
-        row[0] = i;
+    let mut a: Vec<char> = a.chars().collect();
+    let mut b: Vec<char> = b.chars().collect();
+    // The distance is the same either way round: the rows are as long as the shorter one.
+    if b.len() > a.len() {
+        std::mem::swap(&mut a, &mut b);
     }
-    for (j, cell) in d[0].iter_mut().enumerate() {
-        *cell = j;
-    }
+    // The rows of i - 2, i - 1 and i.
+    let (mut before, mut last, mut row) = (vec![0usize; b.len() + 1], (0..=b.len()).collect::<Vec<usize>>(), vec![0usize; b.len() + 1]);
     for i in 1..=a.len() {
+        row[0] = i;
         for j in 1..=b.len() {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut v = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            let mut v = (last[j] + 1).min(row[j - 1] + 1).min(last[j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                v = v.min(d[i - 2][j - 2] + 1);
+                v = v.min(before[j - 2] + 1);
             }
-            d[i][j] = v;
+            row[j] = v;
         }
+        std::mem::swap(&mut before, &mut last);
+        std::mem::swap(&mut last, &mut row);
     }
-    d[a.len()][b.len()]
+    last[b.len()]
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{similar, type_fingerprint};
+    use super::{osa_distance, similar, type_fingerprint};
     use schemars::JsonSchema;
     use serde::Deserialize;
 
@@ -1647,5 +1687,58 @@ mod tests {
         assert_eq!(s("entity.spwn", &["entity.spawn", "entity.get", "sim.step"])[0], "entity.spawn");
         assert_eq!(s("phys.step", &["sim.step", "physics.stats"]), vec!["sim.step"]);
         assert!(s("ab", &["xy", "cd"]).is_empty());
+    }
+
+    /// The distance kept in three rows is the one of the whole table, either way round, and a
+    /// needle of a megabyte is answered from its length alone (the whole table of it against
+    /// eleven names took a second and half a gigabyte).
+    #[test]
+    fn similar_takes_a_needle_of_any_length() {
+        fn whole_table(a: &str, b: &str) -> usize {
+            let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+            let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+            for (i, row) in d.iter_mut().enumerate() {
+                row[0] = i;
+            }
+            for (j, cell) in d[0].iter_mut().enumerate() {
+                *cell = j;
+            }
+            for i in 1..=a.len() {
+                for j in 1..=b.len() {
+                    let cost = usize::from(a[i - 1] != b[j - 1]);
+                    let mut v = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+                    if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                        v = v.min(d[i - 2][j - 2] + 1);
+                    }
+                    d[i][j] = v;
+                }
+            }
+            d[a.len()][b.len()]
+        }
+        let words = [
+            "",
+            "a",
+            "ab",
+            "ba",
+            "spcae",
+            "space",
+            "entity.spwn",
+            "entity.spawn",
+            "impact_metal",
+            "impact_metal_bright",
+            "xyxyxy",
+            "yxyxyx",
+        ];
+        for a in words {
+            for b in words {
+                assert_eq!((osa_distance(a, b), osa_distance(b, a)), (whole_table(a, b), whole_table(a, b)), "{a:?} {b:?}");
+            }
+        }
+        let big = "x".repeat(1 << 20);
+        let names = ["impact_metal", "impact_glass", "destroy_wood", "sim.step"];
+        assert!(similar(&big, names.iter().copied()).is_empty());
+        // One that it contains is still found, with three short rows.
+        assert_eq!(similar(&big, ["xxx", "impact_metal"].iter().copied()), vec!["xxx"]);
+        assert_eq!(osa_distance(&big, "xxx"), (1 << 20) - 3);
     }
 }

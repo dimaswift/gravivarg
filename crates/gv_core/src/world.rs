@@ -6,14 +6,14 @@
 //! twice panics with a clear message — keep borrows short and scoped.
 use crate::{
     Allocator, Entity,
-    registry::{Component, Registry, Resource},
+    registry::{Component, Registry, Resource, TypeMap},
     store::{ErasedStore, SetError, Store},
 };
 use serde_json::Value;
 use std::{
     any::{Any, TypeId},
     cell::{Cell, Ref, RefCell, RefMut},
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt,
 };
 
@@ -230,7 +230,7 @@ pub struct World {
     pub(crate) notes: Vec<String>,
     /// Non-serialized runtime state (VMs, caches, GPU handles, IO queues). Never hashed or saved.
     /// Keyed by TypeId; never iterated, so HashMap order is irrelevant.
-    runtime: HashMap<TypeId, RefCell<Box<dyn Any>>>,
+    runtime: TypeMap<RefCell<Box<dyn Any>>>,
     /// Write versions of the columns ([`World::store_version`]). Not state.
     store_versions: Versions,
     /// Write versions of the resources ([`World::resource_version`]). Not state.
@@ -255,7 +255,7 @@ impl World {
             orphans: BTreeMap::new(),
             orphan_resources: BTreeMap::new(),
             notes: Vec::new(),
-            runtime: HashMap::new(),
+            runtime: TypeMap::default(),
             store_versions: Versions::new(),
             resource_versions: Versions::new(),
             tick: 0,

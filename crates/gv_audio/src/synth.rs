@@ -5,7 +5,8 @@
 //! valid ones) and normalized into a canonical key (all params, sorted), so equal sounds are
 //! synthesized once. Synthesis uses [`crate::dmath`] only → bit-identical natively and in wasm.
 use crate::{dmath, sound::SoundData};
-use serde_json::{Value, json};
+use gv_core::JsonSchema;
+use serde::Serialize;
 
 /// Sample rate of synthesized sounds (the mixer resamples to the device rate).
 pub const SYNTH_RATE: u32 = 48_000;
@@ -288,20 +289,48 @@ impl SynthSpec {
 }
 
 /// Every synth kind with its parameters (for `audio.synths`).
-pub fn describe() -> Value {
-    Value::Array(
-        KINDS
-            .iter()
-            .map(|k| {
-                json!({
-                    "kind": k.name,
-                    "doc": k.doc,
-                    "example": format!("synth:{}", k.name),
-                    "params": k.params.iter().map(|p| json!({"name": p.name, "default": p.default, "min": p.min, "max": p.max, "doc": p.doc})).collect::<Vec<_>>(),
-                })
-            })
-            .collect(),
-    )
+pub fn describe() -> Vec<KindInfo> {
+    KINDS
+        .iter()
+        .map(|k| KindInfo {
+            kind: k.name.to_string(),
+            doc: k.doc.to_string(),
+            example: format!("synth:{}", k.name),
+            params: k
+                .params
+                .iter()
+                .map(|p| ParamInfo { name: p.name.to_string(), default: p.default, min: p.min, max: p.max, doc: p.doc.to_string() })
+                .collect(),
+        })
+        .collect()
+}
+
+/// A parameter of a synth kind (`audio.synths`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ParamInfo {
+    /// Its name (`synth:<kind>?<name>=<value>`).
+    pub name: String,
+    /// Its value when it is left out.
+    pub default: f32,
+    /// The least it takes.
+    pub min: f32,
+    /// The most it takes.
+    pub max: f32,
+    /// What it does.
+    pub doc: String,
+}
+
+/// A procedural sound kind (`audio.synths`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct KindInfo {
+    /// Its name (`synth:<kind>`).
+    pub kind: String,
+    /// What it sounds like.
+    pub doc: String,
+    /// The shortest reference that plays it.
+    pub example: String,
+    /// Its parameters, each with its range.
+    pub params: Vec<ParamInfo>,
 }
 
 const R: f32 = SYNTH_RATE as f32;
@@ -757,8 +786,8 @@ mod tests {
     #[test]
     fn describe_lists_all_kinds() {
         let d = describe();
-        assert_eq!(d.as_array().unwrap().len(), KINDS.len());
-        assert!(d[0]["params"].as_array().unwrap().iter().any(|p| p["name"] == "freq"));
+        assert_eq!(d.len(), KINDS.len());
+        assert!(d[0].params.iter().any(|p| p.name == "freq"));
         // every parameter of every kind states a range that holds its default, and says what it is
         for k in KINDS {
             assert!(!k.doc.is_empty(), "{}", k.name);

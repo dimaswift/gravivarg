@@ -8,11 +8,13 @@
 //! - [`emit`] makes a **burst**: an effect at a place, with a strength. Inside a tick it is a
 //!   tick-local [`Burst`] event; between ticks it goes straight to the presentation pool.
 //! - The **pool** ([`Pool`], a runtime resource) holds the bursts of the last ticks until a
-//!   frame starts their sounds (merged, capped, the loudest first) and remembers the last 256
-//!   for `effect.recent`. A restore empties it.
+//!   frame starts their sounds (merged, capped, the loudest first, within a level budget) and
+//!   remembers the last 256 for `effect.recent`. A restore empties it, and so does a scene
+//!   that replaced the world.
 //! - Two systems make the workshop audible: `effect.impacts` turns the tick's
-//!   `physics.Impact`s into the `impact` effects of the two materials, and `effect.destroyed`
-//!   plays the effect a destroyed body is announced with.
+//!   `physics.Impact`s into the `impact` effects of the two materials (the whole hit is
+//!   weighed: `effect.motion` remembers how the bodies moved when the tick began), and
+//!   `effect.destroyed` plays the effect a destroyed body is announced with.
 //!
 //! Nothing here writes simulation state: the systems read components, resources and tick-local
 //! events and write the pool, counters and the mixer.
@@ -20,10 +22,11 @@ use crate::body::{self, Body, Materials};
 use crate::catalog::Skipped;
 use crate::hand::Hand;
 use crate::results::{self, BurstOutcome, BurstRecord, EffectCounters, ImpactCounters};
+use gv_assets::scene::SceneLoads;
 use gv_assets::{AssetId, AssetPath, Assets};
 use gv_audio::{AudioRuntime, Bus, PointPlay};
 use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, Plugin, Serialize, Stage, Transform2D, World, json, spec};
-use gv_physics::{BodyKind, DepthLayer, Impact, MassMode, MassProps, RigidBody};
+use gv_physics::{BodyKind, Collider, DepthLayer, Impact, MassMode, MassProps, PhysicsState, RigidBody};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -47,17 +50,24 @@ pub const MAX_BURSTS_PER_TICK: usize = 64;
 pub const MAX_SOUNDS_PER_FRAME: usize = 12;
 /// Bursts `effect.recent` remembers.
 pub const RECENT: usize = 256;
-/// A frame starts the sounds of the bursts of this many ticks back; older ones are not heard.
-pub const HEARD_TICKS: u64 = 2;
+/// A frame starts the sounds of the bursts of as many ticks back as a frame may run
+/// (`sim.set {max_ticks_per_update}`, 8 by default), and of no more than this many; older ones
+/// are not heard.
+pub const MAX_HEARD_TICKS: u32 = 64;
 /// A burst's position is within this of the origin on each axis (what a positioned play takes).
 pub const MAX_POS: f32 = gv_audio::MAX_PLAY_POS;
+/// Tick: how the bodies move is remembered after `physics.sync` (490) wrote what was changed
+/// between ticks and `build.top_speed` (495) slowed what was too fast, before `physics.step`
+/// (500).
+pub const ORDER_MOTION: i32 = 496;
 /// PostTick: the tick's impacts become bursts, before `body.announce`.
 pub const ORDER_IMPACTS: i32 = 880;
 /// PostTick: the bodies announced this tick, after `body.announce` (890), before the scripts (900).
 pub const ORDER_DESTROYED: i32 = 895;
-/// PostTick: the tick's bursts go to the pool, after everything that emits, before the events
-/// are cleared.
-pub const ORDER_COLLECT: i32 = i32::MAX - 200;
+/// PostTick: the tick's bursts go to the pool, after everything that emits (the last system
+/// of the stage: `audio.emitters` runs at `i32::MAX - 100`), before the events are cleared
+/// (`i32::MAX`).
+pub const ORDER_COLLECT: i32 = i32::MAX - 50;
 /// Frame: sounds are started after the assets were polled (-1000), before `audio.update` (-900).
 pub const ORDER_SOUNDS: i32 = -950;
 
@@ -66,8 +76,14 @@ pub const ORDER_SOUNDS: i32 = -950;
 const QUEUE_COMPACT: usize = 256;
 /// Pairs the chatter rule remembers at most.
 const MAX_PAIRS: usize = 1024;
-/// Effects that are counted by name at most.
-const MAX_COUNTED: usize = 2 * MAX_EFFECTS;
+/// Most ticks a scene's parts may be given to settle in (`impact.settle_ticks`).
+pub const MAX_SETTLE_TICKS: u32 = 600;
+/// It looks for the ones past their time when it holds more than this (and more than twice
+/// what was left the last time).
+const PAIRS_ROOM: usize = 32;
+/// Effects that are counted by name at most: the table's (the rows of names it no longer has
+/// go when it is built again).
+const MAX_COUNTED: usize = MAX_EFFECTS;
 /// The first index of the bursts emitted between ticks (the ones of a tick are ranked from 0).
 const DIRECT_INDEX: u32 = 1 << 16;
 /// The file of a recipe that `effect.define` made.
@@ -135,6 +151,10 @@ mod check {
     pub fn de_refractory<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
         let n = u32::deserialize(d)?;
         if n <= 600 { Ok(n) } else { Err(D::Error::custom(format!("refractory_ticks must be 0..=600, got {n}"))) }
+    }
+    pub fn de_settle<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+        let n = u32::deserialize(d)?;
+        if n <= MAX_SETTLE_TICKS { Ok(n) } else { Err(D::Error::custom(format!("settle_ticks must be 0..={MAX_SETTLE_TICKS}, got {n}"))) }
     }
     pub fn de_size<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; 2], D::Error> {
         let v = <[f32; 2]>::deserialize(d)?;
@@ -402,20 +422,36 @@ pub struct ImpactSettings {
     /// The mass that sounds at pitch 1, kg (1e-6..1e6).
     #[serde(deserialize_with = "check::de_pitch_mass")]
     pub pitch_mass: f32,
-    /// pitch = (pitch_mass / mass) ^ this, kept within 0.5..2 (0..2; 0: mass does not matter).
+    /// pitch = (pitch_mass / mass) ^ this, kept within 0.88..1.14 (0..2; 0: mass does not
+    /// matter).
     #[serde(deserialize_with = "check::de_pitch_power")]
     pub pitch_power: f32,
     /// A pair that made a burst fewer ticks ago than this makes another only when it hits at
     /// least twice as strong (0..600).
     #[serde(deserialize_with = "check::de_refractory")]
     pub refractory_ticks: u32,
+    /// The hits of this many ticks after a scene was loaded are its parts settling: counted
+    /// (`settling`), not played (0..600; 0: every hit is played).
+    #[serde(deserialize_with = "check::de_settle")]
+    pub settle_ticks: u32,
 }
 
 impl Default for ImpactSettings {
     fn default() -> Self {
-        ImpactSettings { min_speed: 0.1, full_energy: 0.006, pitch_mass: 0.01, pitch_power: 0.3, refractory_ticks: 6 }
+        ImpactSettings { min_speed: 0.1, full_energy: 0.006, pitch_mass: 0.01, pitch_power: 0.08, refractory_ticks: 6, settle_ticks: 30 }
     }
 }
+
+/// The pitch the mass of a body gives its sound stays within this band, a factor 1.295 from
+/// end to end: less than the materials are apart, so that a light part of one material is not
+/// taken for a heavy part of another (docs/systems/effect.md, "Content").
+pub const MASS_PITCH: (f32, f32) = (0.88, 1.14);
+
+/// What the sounds one frame starts may add up to (volume × gain): a frame whose sounds would
+/// go over it starts them all quieter by the same factor. Sounds that peak at 0.8 of their
+/// volume or less, as every shipped one does (0.76 at most), then begin under the knee of the
+/// mixer's limiter (0.75) together, however many parts land or break in one frame.
+pub const LEVEL_BUDGET: f32 = 0.9;
 
 /// A recipe of the table and where it is from.
 #[derive(Clone, Debug, PartialEq)]
@@ -498,11 +534,21 @@ pub(crate) struct Registry {
     sources: Vec<(AssetId, u64)>,
     /// Table files that were left out, with why.
     skipped: Vec<Skipped>,
+    /// What `effect.define` added: laid over the files' effects whenever the table is built,
+    /// until a table file is read again.
+    defined: BTreeMap<String, Arc<Recipe>>,
 }
 
 impl Default for Registry {
     fn default() -> Self {
-        Registry { table: Arc::new(Table::default()), built: false, mounted: None, sources: Vec::new(), skipped: Vec::new() }
+        Registry {
+            table: Arc::new(Table::default()),
+            built: false,
+            mounted: None,
+            sources: Vec::new(),
+            skipped: Vec::new(),
+            defined: BTreeMap::new(),
+        }
     }
 }
 
@@ -530,8 +576,7 @@ pub(crate) fn stale(app: &App) -> bool {
 }
 
 /// Why a table file of a bundle is not read (`effect.list` lists the file with it).
-pub const BUNDLE_TABLE_REASON: &str =
-    "a bundle adds no effects (docs/systems/bundles.md): what things sound like is a package's to say; use effect.define";
+pub const BUNDLE_TABLE_REASON: &str = "a bundle adds no effects (docs/systems/bundles.md): what things sound like is a package's to say; use effect.define (what it adds stays while the bundle is written)";
 
 /// The table files of the mounted packages as (package, file), in package order, and those of
 /// imported bundles, which add none, like materials and kinds.
@@ -567,10 +612,15 @@ fn merged(table: &Table, package: &str, file: &str, bytes: &[u8], assets: Option
 
 /// Bring the table up to date with the mounted packages. True when it is the one they give;
 /// false while packages are mounting or a table file is loading. Never reads inside a tick:
-/// there the table is the one the tick started with. What `effect.define` added is gone when
-/// the table is read again.
+/// there the table is the one the tick started with.
+///
+/// What `effect.define` added lies over the files' effects and stays when the packages are
+/// only mounted again (`bundle.new`, `bundle.write`, a package enabled). It goes, with a
+/// warning that names it, when a table file is read again (a hot reload or `assets.reload` of
+/// it): then the table is what the files say. The per-effect counters of names the table no
+/// longer has go with them (the totals keep what they counted).
 pub(crate) fn refresh(app: &App) -> bool {
-    let (mounted, (files, mut skipped), warned) = {
+    let (mounted, (files, mut skipped), warned, reread) = {
         let Some(mut reg) = app.world.runtime_mut::<Registry>() else { return true };
         if body::in_tick(app) {
             return reg.built;
@@ -586,7 +636,8 @@ pub(crate) fn refresh(app: &App) -> bool {
         if !assets.is_mounted() {
             return false;
         }
-        (assets.mount_generation(), table_files(&assets), reg.skipped.clone())
+        let reread = reg.built && reg.sources.iter().any(|(id, generation)| assets.generation(*id) != *generation);
+        (assets.mount_generation(), table_files(&assets), reg.skipped.clone(), reread)
     };
     let (mut table, mut used) = (Table::default(), 0);
     for (package, path) in &files {
@@ -621,8 +672,42 @@ pub(crate) fn refresh(app: &App) -> bool {
     for s in skipped.iter().filter(|s| !warned.contains(s)) {
         log::warn!(target: "effect", "effects table {} left out: {}", s.file, s.reason);
     }
-    log::info!(target: "effect", "effects table: {} effect(s) from {used} file(s)", table.effects.len());
+    let from_files = table.effects.len();
     let Some(mut reg) = app.world.runtime_mut::<Registry>() else { return true };
+    // What effect.define added: over the files' effects, or gone with a table file read again
+    // (and whatever no longer fits under the cap).
+    let mut gone: Vec<String> = Vec::new();
+    if reread {
+        gone.extend(std::mem::take(&mut reg.defined).into_keys());
+    }
+    for (name, recipe) in &reg.defined {
+        if table.effects.len() < MAX_EFFECTS || table.effects.contains_key(name) {
+            table.effects.insert(name.clone(), recipe.clone());
+        } else {
+            gone.push(name.clone());
+        }
+    }
+    reg.defined.retain(|name, _| !gone.contains(name));
+    if !gone.is_empty() {
+        let shown: Vec<&str> = gone.iter().take(8).map(String::as_str).collect();
+        log::warn!(
+            target: "effect",
+            "{} effect(s) that effect.define added are gone ({}{}): {}; define them again",
+            gone.len(),
+            shown.join(", "),
+            if gone.len() > shown.len() { ", ..." } else { "" },
+            if reread { "a table file was read again" } else { "the table is full" }
+        );
+    }
+    log::info!(
+        target: "effect",
+        "effects table: {from_files} effect(s) from {used} file(s), {} from effect.define",
+        reg.defined.len()
+    );
+    // Only the effects of the table are counted by name.
+    if let Some(mut pool) = app.world.runtime_mut::<Pool>() {
+        pool.by_effect.retain(|name, _| table.effects.contains_key(name));
+    }
     reg.table = Arc::new(table);
     reg.sources = generations;
     reg.skipped = skipped;
@@ -686,6 +771,8 @@ pub struct Burst {
     pub dir: [f32; 2],
     pub pitch: f32,
     pub source: Source,
+    /// The effects table had the effect when this was emitted.
+    pub known: bool,
 }
 
 /// A burst that waits for a frame.
@@ -718,6 +805,91 @@ pub(crate) struct Pool {
     impacts: ImpactCounters,
     /// Pairs that made a burst, with its tick and strength.
     pairs: BTreeMap<(Entity, Entity), (u64, f32)>,
+    /// How many of them there may be before the ones past their time are looked for.
+    pairs_room: usize,
+    /// How the bodies moved when the last two ticks began.
+    motion: Motion,
+    /// The scene loads of the control plane last seen ([`notice`]).
+    loads: SceneLoads,
+    /// The first tick after the last of them (None: none since the pool was made, or a
+    /// restore since): the ticks from here on are the ones its parts settle in.
+    loaded_at: Option<u64>,
+}
+
+/// How a body moved when a tick began: its linear velocity (of the centre of mass) and its
+/// angular velocity.
+type Moving = [f32; 3];
+
+/// What `effect.motion` remembers of a body: how it moved when a tick began.
+#[derive(Clone, Copy, Default)]
+struct Moved {
+    /// The tick + 1 (0: nothing).
+    stamp: u64,
+    /// The generation of the physics handle this is about (its index is the place in the list).
+    generation: u32,
+    moving: Moving,
+}
+
+/// How the bodies moved when the last two ticks began, by the index of their physics handle:
+/// what a slow hit is weighed with ([`impacts`]). Runtime memory of the presentation, never
+/// state: a restore forgets it, and the hits of the two ticks after one are weighed without.
+#[derive(Default)]
+struct Motion {
+    /// The tick `effect.motion` last ran in, and the one before: a body that was asleep keeps
+    /// an older stamp.
+    now: Vec<Moved>,
+    was: Vec<Moved>,
+    /// How many bodies physics had when they were last all looked at (None: never, or
+    /// forgotten since).
+    counted: Option<usize>,
+    /// The tick it was last written in, + 1 (0: never, or forgotten since).
+    last: u64,
+}
+
+impl Motion {
+    /// A tick begins: what was written in the last one becomes the one before.
+    fn begin(&mut self, tick: u64) {
+        if tick + 1 < self.last {
+            self.forget();
+        }
+        if self.last != tick + 1 {
+            std::mem::swap(&mut self.now, &mut self.was);
+            self.last = tick + 1;
+        }
+    }
+
+    /// One store for a body ([`motion`] does the same in place for the awake bodies of every
+    /// tick).
+    fn keep(&mut self, index: u32, generation: u32, moving: Moving) {
+        let moved = Moved { stamp: self.last, generation, moving };
+        match self.now.get_mut(index as usize) {
+            Some(m) => *m = moved,
+            None => {
+                self.now.resize(index as usize + 1, Moved::default());
+                self.now[index as usize] = moved;
+            }
+        }
+    }
+
+    /// How the body moved when `tick` began; None: it was asleep then, or not looked at.
+    fn at(&self, handle: (u32, u32), tick: u64) -> Option<Moving> {
+        for list in [&self.now, &self.was] {
+            if let Some(m) = list.get(handle.0 as usize)
+                && m.stamp == tick + 1
+                && m.generation == handle.1
+            {
+                return Some(m.moving);
+            }
+        }
+        None
+    }
+
+    fn forget(&mut self) {
+        self.now.clear();
+        self.was.clear();
+        self.counted = None;
+        self.last = 0;
+    }
 }
 
 /// What a frame decided about a burst.
@@ -746,11 +918,21 @@ impl Pool {
     }
 
     /// An emitted burst is counted; an effect of the table is counted by name from here on.
-    fn count_emitted(&mut self, effect: &str, known: bool) {
-        if known && self.by_effect.len() < MAX_COUNTED && !self.by_effect.contains_key(effect) {
-            self.by_effect.insert(effect.to_string(), EffectCounters::default());
+    /// Returns whether the table has the effect. Only its effects have a row here (the rows
+    /// of the others go when the table is built again, [`refresh`]), so one that has a row
+    /// is not looked up in the table: one lookup for a burst, not two.
+    fn count_emitted(&mut self, effect: &str, table: &Table) -> bool {
+        self.total.emitted += 1;
+        let room = self.by_effect.len() < MAX_COUNTED;
+        if let Some(c) = self.by_effect.get_mut(effect) {
+            c.emitted += 1;
+            return true;
         }
-        self.count(effect, |c| c.emitted += 1);
+        let known = table.effects.contains_key(effect);
+        if known && room {
+            self.by_effect.insert(effect.to_string(), EffectCounters { emitted: 1, ..EffectCounters::default() });
+        }
+        known
     }
 
     fn record_mut(&mut self, seq: u64) -> Option<&mut BurstRecord> {
@@ -759,7 +941,8 @@ impl Pool {
     }
 
     /// Keep a burst: it gets its number, a record and a place in the queue for the next frame.
-    fn keep(&mut self, tick: u64, index: u32, direct: bool, burst: Burst, known: bool) {
+    fn keep(&mut self, tick: u64, index: u32, direct: bool, burst: Burst) {
+        let known = burst.known;
         self.seq += 1;
         let seq = self.seq;
         let (source, entity, other) = burst.source.parts();
@@ -806,6 +989,7 @@ impl Pool {
                 BurstOutcome::Unknown => c.unknown += 1,
                 BurstOutcome::Failed => c.failed += 1,
                 BurstOutcome::Dropped => c.dropped += 1,
+                BurstOutcome::Settling => c.settling += 1,
             }
         });
         if let Some(r) = self.record_mut(seq) {
@@ -820,7 +1004,7 @@ impl Pool {
 
     /// A burst emitted between ticks: it waits with at most [`MAX_BURSTS_PER_TICK`] of its
     /// kind, and the weakest of them gives way to a stronger one.
-    fn keep_direct(&mut self, tick: u64, burst: Burst, known: bool) {
+    fn keep_direct(&mut self, tick: u64, burst: Burst) {
         let weakest = self
             .waiting
             .iter()
@@ -843,7 +1027,7 @@ impl Pool {
         }
         let index = DIRECT_INDEX.wrapping_add(self.direct);
         self.direct = self.direct.wrapping_add(1);
-        self.keep(tick, index, true, burst, known);
+        self.keep(tick, index, true, burst);
     }
 
     /// The world is at `tick`: one that went back without a restore starts over.
@@ -854,38 +1038,93 @@ impl Pool {
         self.last_tick = tick;
     }
 
-    /// Is a burst of `tick` too old for a frame that finds the world at `frame`?
-    fn too_old(tick: u64, frame: u64) -> bool {
-        tick.saturating_add(HEARD_TICKS) < frame
+    /// Is a burst of `tick` too old for a frame that finds the world at `frame` and hears
+    /// `heard` ticks back ([`heard_ticks`])?
+    fn too_old(tick: u64, frame: u64, heard: u64) -> bool {
+        tick.saturating_add(heard) < frame
     }
 
     /// What no frame can hear any more is decided: the next frame finds the world at `frame`
     /// or later. This is what keeps the queue short through a fast-forward without frames.
-    fn expire(&mut self, frame: u64) {
-        if !self.waiting.iter().any(|w| Self::too_old(w.tick, frame)) {
-            return;
+    fn expire(&mut self, frame: u64, heard: u64) {
+        // They wait in the order of their ticks: the old ones are the first ones (this runs
+        // in every tick, and in a fast-forward every tick has some).
+        let mut waiting = std::mem::take(&mut self.waiting);
+        let mut old = 0;
+        while waiting.get(old).is_some_and(|w| Self::too_old(w.tick, frame, heard)) {
+            self.settle(waiting[old].seq, &waiting[old].burst.effect, Decision::of(BurstOutcome::TooOld));
+            old += 1;
         }
-        let (old, young): (Vec<Waiting>, Vec<Waiting>) =
-            std::mem::take(&mut self.waiting).into_iter().partition(|w| Self::too_old(w.tick, frame));
-        self.waiting = young;
-        for w in old {
-            self.settle(w.seq, &w.burst.effect, Decision::of(BurstOutcome::TooOld));
+        if old > 0 {
+            waiting.drain(..old);
         }
+        // Whatever order they are in, none that is too old stays.
+        if waiting.iter().any(|w| Self::too_old(w.tick, frame, heard)) {
+            let (old, young): (Vec<Waiting>, Vec<Waiting>) = waiting.into_iter().partition(|w| Self::too_old(w.tick, frame, heard));
+            waiting = young;
+            for w in old {
+                self.settle(w.seq, &w.burst.effect, Decision::of(BurstOutcome::TooOld));
+            }
+        }
+        self.waiting = waiting;
     }
 
     /// The world was restored or replaced: nothing of the one before is heard or remembered.
-    /// The counters and the numbering go on.
+    /// The counters and the numbering go on, and every burst that still waited is counted as
+    /// dropped, so that the counters add up. A restore also ends the ticks a scene settles in:
+    /// it puts back a world as it was, in which nothing settles that was not already falling.
     fn forget(&mut self) {
-        self.waiting.clear();
+        for w in std::mem::take(&mut self.waiting) {
+            self.settle(w.seq, &w.burst.effect, Decision::of(BurstOutcome::Dropped));
+        }
         self.recent.clear();
         self.pairs.clear();
+        self.motion.forget();
         self.direct = 0;
         self.last_tick = 0;
+        self.loaded_at = None;
+    }
+
+    /// Could `tick` be one a scene settles in, whatever the table says (it need not be read
+    /// to know that none does)?
+    fn may_settle(&self, tick: u64) -> bool {
+        self.settling(tick, MAX_SETTLE_TICKS)
+    }
+
+    /// Do the parts of a scene loaded a moment ago still settle at `tick`?
+    fn settling(&self, tick: u64, settle_ticks: u32) -> bool {
+        self.loaded_at.is_some_and(|at| tick >= at && tick - at < u64::from(settle_ticks))
     }
 }
 
-/// Empty the pool (a world restored or replaced: `Stage::PostRestore`, `project.new`).
-pub(crate) fn forget(app: &App) {
+/// The pool, after a look at the scenes the control plane loaded since it was last asked for
+/// (`gv_assets::scene::SceneLoads`): one that replaced the world empties it like a restore
+/// does (nothing of the old world is heard in the new one), and the ticks from here on are
+/// the ones the parts of the scene settle in (`impact.settle_ticks`). Between ticks and in a
+/// frame; the systems of a tick start from [`motion`], which asks here.
+fn pool_now(world: &World) -> Option<std::cell::RefMut<'_, Pool>> {
+    let mut pool = world.runtime_mut::<Pool>()?;
+    if let Some(loads) = world.runtime::<SceneLoads>().map(|l| *l)
+        && loads != pool.loads
+    {
+        if loads.cleared != pool.loads.cleared {
+            pool.forget();
+        }
+        pool.loads = loads;
+        pool.loaded_at = Some(world.tick);
+    }
+    Some(pool)
+}
+
+/// How many ticks back a frame hears: as many as a frame of the running engine may run, so
+/// that every burst of a frame's ticks is heard whatever the frame rate and the speed
+/// (`max_ticks_per_update`: 8 by default), [`MAX_HEARD_TICKS`] at most.
+fn heard_ticks(app: &App) -> u64 {
+    u64::from(app.control.max_ticks_per_update.clamp(1, MAX_HEARD_TICKS))
+}
+
+/// Empty the pool (a world restored: `Stage::PostRestore`).
+fn forget(app: &App) {
     if let Some(mut pool) = app.world.runtime_mut::<Pool>() {
         pool.forget();
     }
@@ -907,6 +1146,41 @@ fn strongest(queue: &mut Vec<Burst>) -> Vec<Burst> {
     if queue.len() > MAX_BURSTS_PER_TICK { queue.split_off(MAX_BURSTS_PER_TICK) } else { Vec::new() }
 }
 
+/// What [`emit`] makes of what it is asked for: the burst, counted as emitted, or None:
+/// refused, and counted as that.
+fn admit(pool: &mut Pool, table: &Table, e: Emit) -> Option<Burst> {
+    let fine = !e.effect.is_empty()
+        && e.effect.len() <= MAX_NAME
+        && e.pos.iter().all(|x| x.is_finite() && x.abs() <= MAX_POS)
+        && e.strength.is_finite()
+        && e.pitch.is_finite();
+    if !fine {
+        pool.refused += 1;
+        return None;
+    }
+    let known = pool.count_emitted(e.effect, table);
+    Some(Burst {
+        effect: e.effect.to_string(),
+        pos: e.pos,
+        layer: e.layer,
+        strength: e.strength.clamp(0.0, 1.0),
+        dir: unit(e.dir),
+        pitch: e.pitch.clamp(0.05, 8.0),
+        source: e.source,
+        known,
+    })
+}
+
+/// A burst joins the queue of its tick; a queue that got long is cut back to the strongest.
+fn enqueue(pool: &mut Pool, queue: &mut Vec<Burst>, burst: Burst) {
+    queue.push(burst);
+    if queue.len() >= QUEUE_COMPACT {
+        for b in strongest(queue) {
+            pool.count(&b.effect, |c| c.dropped += 1);
+        }
+    }
+}
+
 /// Emit an effect. Inside a tick it becomes a tick-local [`Burst`] (the strongest
 /// [`MAX_BURSTS_PER_TICK`] of a tick are kept); between ticks it goes straight to the pool,
 /// so nothing is queued that a snapshot would miss. It writes no simulation state, and what it
@@ -915,49 +1189,26 @@ fn strongest(queue: &mut Vec<Burst>) -> Vec<Burst> {
 /// that is no number, a position beyond [`MAX_POS`], a name that is empty or longer than
 /// [`MAX_NAME`]); nothing that is not finite is ever stored.
 pub fn emit(app: &App, e: Emit) -> bool {
-    let known = table(&app.world).effects.contains_key(e.effect);
-    let Some(mut pool) = app.world.runtime_mut::<Pool>() else { return false };
-    let fine = !e.effect.is_empty()
-        && e.effect.len() <= MAX_NAME
-        && e.pos.iter().all(|x| x.is_finite() && x.abs() <= MAX_POS)
-        && e.strength.is_finite()
-        && e.pitch.is_finite();
-    if !fine {
-        pool.refused += 1;
-        return false;
-    }
-    let burst = Burst {
-        effect: e.effect.to_string(),
-        pos: e.pos,
-        layer: e.layer,
-        strength: e.strength.clamp(0.0, 1.0),
-        dir: unit(e.dir),
-        pitch: e.pitch.clamp(0.05, 8.0),
-        source: e.source,
-    };
-    pool.count_emitted(&burst.effect, known);
-    if body::in_tick(app) {
-        let cut = {
-            let mut queue = app.events_mut::<Burst>();
-            queue.0.push(burst);
-            if queue.0.len() >= QUEUE_COMPACT { strongest(&mut queue.0) } else { Vec::new() }
-        };
-        for b in cut {
-            pool.count(&b.effect, |c| c.dropped += 1);
-        }
+    let table = table(&app.world);
+    let in_tick = body::in_tick(app);
+    let Some(mut pool) = (if in_tick { app.world.runtime_mut::<Pool>() } else { pool_now(&app.world) }) else { return false };
+    let Some(burst) = admit(&mut pool, &table, e) else { return false };
+    if in_tick {
+        enqueue(&mut pool, &mut app.events_mut::<Burst>().0, burst);
     } else {
         // Between ticks the world is at the tick that runs next: a frame now finds it there.
         let tick = app.world.tick;
         pool.at(tick);
-        pool.expire(tick);
-        pool.keep_direct(tick, burst, known);
+        pool.expire(tick, heard_ticks(app));
+        pool.keep_direct(tick, burst);
     }
     true
 }
 
-/// PostTick, last: the tick's bursts go to the pool, the strongest first.
+/// PostTick, last: the tick's bursts go to the pool, the strongest first; those of a loaded
+/// scene's first ticks as `settling`.
 fn collect(app: &mut App) {
-    let tick = app.world.tick;
+    let (tick, heard) = (app.world.tick, heard_ticks(app));
     let mut bursts: Vec<Burst> = {
         let mut queue = app.events_mut::<Burst>();
         if queue.0.is_empty() { Vec::new() } else { queue.0.drain(..).collect() }
@@ -965,17 +1216,25 @@ fn collect(app: &mut App) {
     let Some(mut pool) = app.world.runtime_mut::<Pool>() else { return };
     // The frame after this tick finds the world one tick on.
     pool.at(tick);
-    pool.expire(tick + 1);
+    pool.expire(tick + 1, heard);
     if bursts.is_empty() {
         return;
     }
     for b in strongest(&mut bursts) {
         pool.count(&b.effect, |c| c.dropped += 1);
     }
-    let table = table(&app.world);
+    // The parts of a scene loaded a moment ago settle: their hits are listed and counted,
+    // and no frame plays them. What a script or an agent emits and what is destroyed is heard.
+    let settling = pool.may_settle(tick) && pool.settling(tick, table(&app.world).impact.settle_ticks);
     for (i, b) in bursts.into_iter().enumerate() {
-        let known = table.effects.contains_key(&b.effect);
-        pool.keep(tick, i as u32, false, b, known);
+        let settles = settling && matches!(b.source, Source::Impact { .. });
+        let effect = if settles { Some(b.effect.clone()) } else { None };
+        pool.keep(tick, i as u32, false, b);
+        if let Some(effect) = effect
+            && let Some(w) = pool.waiting.pop()
+        {
+            pool.settle(w.seq, &effect, Decision::of(BurstOutcome::Settling));
+        }
     }
 }
 
@@ -1011,21 +1270,22 @@ struct Candidate {
 }
 
 /// Frame: the sounds of the waiting bursts are started. Only bursts of the last
-/// [`HEARD_TICKS`] ticks are heard; the bursts of one effect, and bursts that chose the same
-/// sound on the same bus, are one sound, the loudest of them; the loudest
-/// [`MAX_SOUNDS_PER_FRAME`] are started. Each is a
-/// point play of gv_audio at volume = recipe volume × strength and pitch = recipe pitch ×
-/// burst pitch × jitter. Without audio, or with its output suspended, everything is counted
-/// and nothing is started.
+/// [`heard_ticks`] ticks are heard (every tick a frame of the running engine ran); the bursts
+/// of one effect, and bursts that chose the same sound on the same bus, are one sound, the
+/// loudest of them; the loudest [`MAX_SOUNDS_PER_FRAME`] are started, all of them quieter by
+/// one factor when they add up to more than [`LEVEL_BUDGET`]. Each is a point play of gv_audio
+/// at volume = recipe volume × strength and pitch = recipe pitch × burst pitch × jitter.
+/// Without audio, or with its output suspended, everything is counted and nothing is started.
+/// The hits of a scene that settles are counted and not started.
 fn sounds(app: &mut App) {
     let waiting = {
-        let Some(mut pool) = app.world.runtime_mut::<Pool>() else { return };
+        let Some(mut pool) = pool_now(&app.world) else { return };
         if pool.waiting.is_empty() {
             return;
         }
         std::mem::take(&mut pool.waiting)
     };
-    let now = app.world.tick;
+    let (now, heard) = (app.world.tick, heard_ticks(app));
     let table = table(&app.world);
     let audible = audio_state(&app.world) == "on";
     let ears = gv_audio::ears(&app.world);
@@ -1035,7 +1295,7 @@ fn sounds(app: &mut App) {
         let b = &w.burst;
         // None: its sound may be started (it is a candidate).
         let outcome: Option<Decision> = 'decide: {
-            if Pool::too_old(w.tick, now) {
+            if Pool::too_old(w.tick, now, heard) {
                 break 'decide Some(Decision::of(BurstOutcome::TooOld));
             }
             let Some(recipe) = table.effects.get(&b.effect) else { break 'decide Some(Decision::of(BurstOutcome::Unknown)) };
@@ -1068,13 +1328,16 @@ fn sounds(app: &mut App) {
         };
         decided.push(outcome);
     }
-    // The same sound is started once in a frame, for the loudest burst (the earliest among
-    // equals): the bursts of one effect are one sound, and so are bursts of different effects
-    // that chose the same sound on the same bus.
+    // The same sound is started once in a frame, for the loudest burst: the bursts of one
+    // effect are one sound, and so are bursts of different effects that chose the same sound
+    // on the same bus. Among equally loud ones it is the highest: two parts of one material
+    // that hit each other are one sound, the lighter part's, whichever was made first (then
+    // the earliest).
     let loud = |c: &Candidate| c.volume * c.gain;
     let effect_of = |c: &Candidate| waiting[c.at].burst.effect.as_str();
+    let higher = |a: &Candidate, b: &Candidate| waiting[b.at].burst.pitch.total_cmp(&waiting[a.at].burst.pitch);
     let mut merge = |mut list: Vec<Candidate>, same: &dyn Fn(&Candidate, &Candidate) -> std::cmp::Ordering| {
-        list.sort_by(|a, b| same(a, b).then(loud(b).total_cmp(&loud(a))).then(a.at.cmp(&b.at)));
+        list.sort_by(|a, b| same(a, b).then(loud(b).total_cmp(&loud(a))).then(higher(a, b)).then(a.at.cmp(&b.at)));
         let mut winners: Vec<Candidate> = Vec::new();
         for c in list {
             if winners.last().is_some_and(|w| same(w, &c).is_eq()) {
@@ -1095,10 +1358,15 @@ fn sounds(app: &mut App) {
     let per_effect = merge(candidates, &|a, b| effect_of(a).cmp(effect_of(b)));
     let mut winners = merge(per_effect, &|a, b| (&a.key, a.bus).cmp(&(&b.key, b.bus)));
     winners.sort_by(|a, b| loud(b).total_cmp(&loud(a)).then(a.at.cmp(&b.at)));
-    for (rank, c) in winners.into_iter().enumerate() {
+    // The level budget: what this frame starts adds up to LEVEL_BUDGET at most; a frame that
+    // would go over starts all its sounds quieter by the same factor.
+    let asked: f32 = winners.iter().take(MAX_SOUNDS_PER_FRAME).map(loud).sum();
+    let quieter = if asked > LEVEL_BUDGET { LEVEL_BUDGET / asked } else { 1.0 };
+    for (rank, mut c) in winners.into_iter().enumerate() {
         let (outcome, voice) = if rank >= MAX_SOUNDS_PER_FRAME {
             (BurstOutcome::Capped, None)
         } else {
+            c.volume *= quieter;
             match gv_audio::play_at(app, &c.key, waiting[c.at].burst.pos, c.volume, c.pitch, c.bus) {
                 PointPlay::Playing(id) => (BurstOutcome::Played, Some(id)),
                 PointPlay::Pending(id) => (BurstOutcome::Loading, Some(id)),
@@ -1134,24 +1402,106 @@ fn mass_of(rigid: Option<&RigidBody>, mass: Option<&MassProps>) -> Option<f32> {
     mass.filter(|m| dynamic && m.mode == MassMode::Replace).map(|m| m.mass).filter(|m| m.is_finite() && *m > 0.0)
 }
 
-/// The pitch of a body of `mass`: (pitch_mass / mass) ^ pitch_power within 0.5..2, a light
-/// part higher than a heavy one. What has no known mass is as low as it gets. `libm::powf`:
-/// the same bits natively and in wasm.
+/// The pitch of a body of `mass`: (pitch_mass / mass) ^ pitch_power within [`MASS_PITCH`], a
+/// light part higher than a heavy one. What has no known mass is as low as it gets.
+/// `libm::powf`: the same bits natively and in wasm.
 fn mass_pitch(s: &ImpactSettings, mass: Option<f32>) -> f32 {
-    let Some(mass) = mass else { return 0.5 };
+    let Some(mass) = mass else { return MASS_PITCH.0 };
     let p = libm::powf(s.pitch_mass / mass, s.pitch_power);
-    if p.is_finite() { p.clamp(0.5, 2.0) } else { 1.0 }
+    if p.is_finite() { p.clamp(MASS_PITCH.0, MASS_PITCH.1) } else { 1.0 }
 }
 
-/// A burst to emit once the borrows of the world are back.
-struct Planned {
-    effect: String,
-    pos: [f32; 2],
-    layer: i32,
-    strength: f32,
-    dir: [f32; 2],
-    pitch: f32,
-    source: Source,
+/// Tick 496: how every body that is awake moves as the tick begins is remembered for the
+/// tick's hits ([`unreported`]). The awake bodies are walked, not all of them; in a tick that
+/// finds another number of bodies all are (a new body joins the awake ones in its first step).
+/// Reads physics, writes the pool: no state.
+fn motion(app: &mut App) {
+    let tick = app.world.tick;
+    let Some(mut pool) = pool_now(&app.world) else { return };
+    let Some(st) = app.world.try_resource::<PhysicsState>() else { return };
+    let motion = &mut pool.motion;
+    motion.begin(tick);
+    let bodies = &st.world.bodies;
+    let count = bodies.len();
+    if motion.counted == Some(count) {
+        // The loop of every tick: one pass inside the iterator, one store a body.
+        let (stamp, now) = (motion.last, &mut motion.now);
+        st.world.islands.active_bodies().for_each(|h| {
+            let Some(b) = bodies.get(h) else { return };
+            let (v, (index, generation)) = (b.vels(), h.into_raw_parts());
+            let moved = Moved { stamp, generation, moving: [v.linvel.x, v.linvel.y, v.angvel] };
+            match now.get_mut(index as usize) {
+                Some(m) => *m = moved,
+                None => {
+                    now.resize(index as usize + 1, Moved::default());
+                    now[index as usize] = moved;
+                }
+            }
+        });
+    } else {
+        motion.counted = Some(count);
+        for (h, b) in bodies.iter().filter(|(_, b)| !b.is_fixed() && !b.is_sleeping()) {
+            let (v, (index, generation)) = (b.linvel(), h.into_raw_parts());
+            motion.keep(index, generation, [v.x, v.y, b.angvel()]);
+        }
+    }
+}
+
+/// The part of a hit's impulse that physics did not report with it, N·s (0 or more).
+///
+/// A slow hit takes two physics steps: the contact brakes the part in one and stops it in the
+/// next. `physics.Impact` carries the impulse from the step whose force passed the threshold
+/// to the end of the tick (physics.md), so two parts of a hit can be missing:
+///
+/// - **what the next tick takes**: the tick ended between the two steps, and the bodies still
+///   close on each other at the contact. Added in full: the speed they close at there, along
+///   the normal, times the mass the contact feels;
+/// - **what the step before took**: it braked with a force under the threshold, so with less
+///   than threshold × the length of a step. Added when the two closed faster as this tick or
+///   the one before began ([`Motion`]) than the impulse so far accounts for, and never more
+///   than that bound.
+///
+/// The mass the contact feels is that of two free bodies at the contact point along the
+/// normal (1 / (1/m + arm² / inertia) of each; a fixed or kinematic body is infinitely
+/// heavy): for a hit through the centre it is the reduced mass of the rule.
+fn unreported(st: &PhysicsState, motion: &Motion, hit: &Impact, tick: u64, bound: f32) -> f32 {
+    let (n, p) = (hit.normal, hit.point);
+    if !(n.iter().chain(p.iter()).all(|x| x.is_finite()) && hit.impulse.is_finite() && hit.impulse > 0.0) {
+        return 0.0;
+    }
+    // Along the normal from a to b: how fast they close now, how fast they did as this tick
+    // and the one before began, and the inverse of the mass the contact feels.
+    let (mut now, mut before, mut felt) = (0.0f32, [0.0f32; 2], 0.0f32);
+    for (e, sign) in [(hit.a, 1.0f32), (hit.b, -1.0)] {
+        let Some(h) = st.body_handle(e) else { continue };
+        let Some(b) = st.world.bodies.get(h) else { continue };
+        if b.is_fixed() || !b.is_enabled() {
+            continue;
+        }
+        let (c, v, w) = (b.center_of_mass(), b.linvel(), b.angvel());
+        let arm = [p[0] - c.x, p[1] - c.y];
+        // The velocity of the body's point at the contact, along the normal.
+        let along = |m: Moving| (m[0] - m[2] * arm[1]) * n[0] + (m[1] + m[2] * arm[0]) * n[1];
+        now += sign * along([v.x, v.y, w]);
+        for (back, sum) in before.iter_mut().enumerate() {
+            if let Some(then) = tick.checked_sub(back as u64).and_then(|t| motion.at(h.into_raw_parts(), t)) {
+                *sum += sign * along(then);
+            }
+        }
+        let mass = b.mass_properties();
+        let turn = arm[0] * n[1] - arm[1] * n[0];
+        felt += mass.effective_inv_mass.x * n[0] * n[0]
+            + mass.effective_inv_mass.y * n[1] * n[1]
+            + mass.effective_world_inv_inertia * turn * turn;
+    }
+    if !(felt.is_finite() && felt > 0.0) {
+        return 0.0;
+    }
+    let next = (now / felt).max(0.0);
+    let closing = before[0].max(before[1]) / felt;
+    let earlier = (closing - (hit.impulse + next)).clamp(0.0, bound.max(0.0));
+    let more = next + earlier;
+    if more.is_finite() { more } else { 0.0 }
 }
 
 /// PostTick 880: every `physics.Impact` of the tick is weighed and, when it is a hit, heard as
@@ -1166,28 +1516,30 @@ struct Planned {
 /// An entity without a `body.Body` is made of the default material; a hand makes no sound of
 /// its own.
 fn impacts(app: &mut App) {
-    let hits: Vec<Impact> = {
-        let hits = app.events::<Impact>();
-        if hits.is_empty() {
-            return;
-        }
-        hits.to_vec()
-    };
-    let settings = table(&app.world).impact;
+    let hits = app.events::<Impact>();
+    if hits.is_empty() {
+        return;
+    }
+    let table = table(&app.world);
+    let settings = table.impact;
     let tick = app.world.tick;
-    let mut planned: Vec<Planned> = Vec::new();
     {
         let world = &app.world;
         let Some(materials) = world.try_resource::<Materials>() else { return };
         let Some(mut pool) = world.runtime_mut::<Pool>() else { return };
-        let (rigids, masses, bodies, layers, hands) = (
-            world.store::<RigidBody>(),
-            world.store::<MassProps>(),
-            world.store::<Body>(),
-            world.store::<DepthLayer>(),
-            world.store::<Hand>(),
-        );
-        for hit in hits {
+        let Some(st) = world.try_resource::<PhysicsState>() else { return };
+        let (rigids, masses, colliders) = (world.store::<RigidBody>(), world.store::<MassProps>(), world.store::<Collider>());
+        // What only a hit that is heard asks for: looked up for the first one (most ticks
+        // with impacts have none).
+        let mut of_the_heard = None;
+        let mut bursts: Vec<Burst> = Vec::new();
+        // The length of a physics step, s.
+        let step_seconds = {
+            let dt = world.try_resource::<gv_core::Time>().map_or(0.0, |t| t.dt);
+            let substeps = world.try_resource::<gv_physics::Settings>().map_or(1, |s| s.substeps.max(1));
+            if dt.is_finite() && dt > 0.0 { dt / substeps as f32 } else { 0.0 }
+        };
+        for hit in hits.iter() {
             pool.impacts.seen += 1;
             let (ma, mb) = (mass_of(rigids.get(hit.a), masses.get(hit.a)), mass_of(rigids.get(hit.b), masses.get(hit.b)));
             let reduced = match (ma, mb) {
@@ -1198,13 +1550,17 @@ fn impacts(app: &mut App) {
                     continue;
                 }
             };
-            let speed = hit.impulse / reduced;
+            // The whole hit: what physics reported for this tick and what it left out. The
+            // force of the step before the reported one was under the pair's threshold.
+            let threshold = [hit.a, hit.b].iter().filter_map(|e| colliders.get(*e).and_then(|c| c.impact_threshold)).reduce(f32::min);
+            let impulse = hit.impulse + unreported(&st, &pool.motion, hit, tick, threshold.unwrap_or(0.0) * step_seconds);
+            let speed = impulse / reduced;
             // NaN is not a speed: the comparison is not negated.
             if !(speed.is_finite() && speed >= settings.min_speed && hit.point.iter().all(|x| x.is_finite())) {
                 pool.impacts.soft += 1;
                 continue;
             }
-            let energy = hit.impulse * hit.impulse / (2.0 * reduced);
+            let energy = impulse * impulse / (2.0 * reduced);
             let strength = (energy / settings.full_energy).sqrt().clamp(0.0, 1.0);
             if strength.is_nan() || strength <= 0.0 {
                 pool.impacts.soft += 1;
@@ -1218,44 +1574,51 @@ fn impacts(app: &mut App) {
                 pool.impacts.chatter += 1;
                 continue;
             }
-            let before = planned.len();
+            let (bodies, layers, hands) =
+                of_the_heard.get_or_insert_with(|| (world.store::<Body>(), world.store::<DepthLayer>(), world.store::<Hand>()));
+            let mut sounds = false;
             for (me, other, mass, sign) in [(hit.a, hit.b, ma, 1.0f32), (hit.b, hit.a, mb, -1.0)] {
                 if hands.contains(me) {
                     continue;
                 }
                 let Some(effect) = body::material_effect(&materials, bodies.get(me), body::IMPACT_EFFECT) else { continue };
-                planned.push(Planned {
-                    effect: effect.to_string(),
+                sounds = true;
+                let emit = Emit {
+                    effect,
                     pos: hit.point,
                     layer: layers.get(me).map_or(0, |l| l.index),
                     strength,
                     dir: [hit.normal[0] * sign, hit.normal[1] * sign],
                     pitch: mass_pitch(&settings, mass),
                     source: Source::Impact { entity: me, other },
-                });
+                };
+                bursts.extend(admit(&mut pool, &table, emit));
             }
-            if planned.len() == before {
+            if !sounds {
                 pool.impacts.mute += 1;
                 continue;
             }
             pool.impacts.heard += 1;
             pool.pairs.insert(pair, (tick, strength));
         }
-        // The memory of the chatter rule stays small: what is past its time goes, and a tick
+        // The memory of the chatter rule stays small (it is looked up for every hit): what is
+        // past its time goes when the pairs are twice what was left the last time, and a tick
         // that still holds too much starts over.
-        if pool.pairs.len() > MAX_PAIRS / 2 {
+        if pool.pairs.len() > pool.pairs_room {
             let keep = u64::from(settings.refractory_ticks);
             pool.pairs.retain(|_, (then, _)| tick.saturating_sub(*then) < keep);
             if pool.pairs.len() > MAX_PAIRS {
                 pool.pairs.clear();
             }
+            pool.pairs_room = (2 * pool.pairs.len()).clamp(PAIRS_ROOM, MAX_PAIRS / 2);
         }
-    }
-    for p in planned {
-        emit(
-            app,
-            Emit { effect: &p.effect, pos: p.pos, layer: p.layer, strength: p.strength, dir: p.dir, pitch: p.pitch, source: p.source },
-        );
+        // What [`emit`] does inside a tick, for all of them at once.
+        if !bursts.is_empty() {
+            let mut queue = app.events_mut::<Burst>();
+            for b in bursts {
+                enqueue(&mut pool, &mut queue.0, b);
+            }
+        }
     }
 }
 
@@ -1395,7 +1758,7 @@ fn info_of(app: &App, name: &str, recipe: &Recipe) -> results::EffectInfo {
                 .collect()
         })
         .unwrap_or_default();
-    let stats = app.world.runtime::<Pool>().and_then(|p| p.by_effect.get(name).copied()).unwrap_or_default();
+    let stats = pool_now(&app.world).and_then(|p| p.by_effect.get(name).copied()).unwrap_or_default();
     results::EffectInfo {
         name: name.to_string(),
         doc: recipe.def.doc.clone(),
@@ -1438,9 +1801,15 @@ fn info(app: &mut App, p: InfoParams) -> Result<results::EffectInfo, ApiError> {
     const M: &str = "effect.info";
     let table = current(app, M)?;
     let Some(recipe) = table.effects.get(&p.name) else {
+        // No name of an effect is longer than MAX_NAME: nothing is like a longer one.
+        let similar = if p.name.len() <= MAX_NAME {
+            gv_core::registry::similar(&p.name, table.effects.keys().map(String::as_str))
+        } else {
+            Vec::new()
+        };
         return Err(ApiError::new(gv_core::codes::NOT_FOUND, format!("{M}: no effect '{}'", check::clip(&p.name)))
             .hint("effect.list lists the effects; effect.define adds one")
-            .with("similar", json!(gv_core::registry::similar(&p.name, table.effects.keys().map(String::as_str)))));
+            .with("similar", json!(similar)));
     };
     Ok(info_of(app, &p.name, recipe))
 }
@@ -1453,7 +1822,7 @@ fn recent(app: &mut App, p: RecentParams) -> Result<results::EffectRecent, ApiEr
     }
     let limit = limit as usize;
     let tick = app.world.tick;
-    let Some(pool) = app.world.runtime::<Pool>() else { return Err(ApiError::internal(format!("{M}: no effect pool"))) };
+    let Some(pool) = pool_now(&app.world) else { return Err(ApiError::internal(format!("{M}: no effect pool"))) };
     let (bursts, missed): (Vec<BurstRecord>, u64) = match p.after {
         Some(after) => {
             // Bursts are numbered from 1: the numbers above `after` and below the first one
@@ -1470,7 +1839,7 @@ fn recent(app: &mut App, p: RecentParams) -> Result<results::EffectRecent, ApiEr
 
 fn stats(app: &mut App, _: NoParams) -> Result<results::EffectStats, ApiError> {
     let audio = audio_state(&app.world).to_string();
-    let Some(pool) = app.world.runtime::<Pool>() else { return Err(ApiError::internal("effect.stats: no effect pool")) };
+    let Some(pool) = pool_now(&app.world) else { return Err(ApiError::internal("effect.stats: no effect pool")) };
     Ok(results::EffectStats {
         total: pool.total,
         refused: pool.refused,
@@ -1501,6 +1870,7 @@ fn define(app: &mut App, p: DefineParams) -> Result<results::EffectDefined, ApiE
     next.effects.insert(p.name.clone(), recipe.clone());
     if let Some(mut reg) = app.world.runtime_mut::<Registry>() {
         reg.table = Arc::new(next);
+        reg.defined.insert(p.name.clone(), recipe.clone());
     }
     Ok(results::EffectDefined { replaced, effect: info_of(app, &p.name, &recipe) })
 }
@@ -1551,7 +1921,7 @@ fn register_api(app: &mut App) {
     );
     api.add(
         "effect.define",
-        spec("effect", "Add or replace an effect until the table is read again (it is not state: no snapshot or save holds it)")
+        spec("effect", "Add or replace an effect until a table file is read again (it is not state: no snapshot or save holds it)")
             .control_only()
             .no_rollback()
             .returns::<results::EffectDefined>()
@@ -1575,6 +1945,7 @@ impl Plugin for EffectPlugin {
         // ask for a queue that is not there.
         app.add_event::<Impact>();
         app.add_event::<body::Announced>();
+        app.add_system(Stage::Tick, "effect.motion", ORDER_MOTION, motion);
         app.add_system(Stage::PostTick, "effect.impacts", ORDER_IMPACTS, impacts);
         app.add_system(Stage::PostTick, "effect.destroyed", ORDER_DESTROYED, destroyed);
         app.add_system(Stage::PostTick, "effect.collect", ORDER_COLLECT, collect);
