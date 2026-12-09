@@ -4,7 +4,9 @@
 //! restored world continues byte-exactly, including pending external edits.
 //!
 //! Serialization: binary (postcard) = `(format, rapier version, gravity, payload bytes)`; JSON
-//! (`snapshot.export {full:true}`) = the same payload as base64. A snapshot written by another
+//! (`snapshot.export {full:true}`) = the same payload as base64. A world saved between a sync
+//! and the next step also writes the island edits rapier keeps for that step and leaves out of
+//! its own bytes ([`STATE_FORMAT_EDITS`]). A snapshot written by another
 //! rapier version / format is not decoded: the world is rebuilt from the components instead.
 //! Bodies are recreated at their current `core.Transform2D`; only bodies with a
 //! `physics.Velocity` component keep their velocity (the others restart at rest); contacts,
@@ -12,6 +14,7 @@
 use crate::components::{Collider, Joint, MassProps, RigidBody, Velocity};
 use base64::Engine as _;
 use gv_core::{Entity, JsonSchema, Resource, Transform2D};
+use rapier2d::dynamics::PendingIslandEdits;
 use rapier2d::prelude::{ColliderHandle, ImpulseJointHandle, PhysicsWorld, RigidBodyHandle, Vector};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use std::collections::BTreeMap;
@@ -26,6 +29,24 @@ use std::collections::BTreeMap;
 /// its snapshot has a `physics.Collider` column, whose fingerprint (it changed with the fields)
 /// refuses the snapshot by name before this payload is read.
 pub const STATE_FORMAT: u32 = 5;
+
+/// Envelope format of a world that was serialized while rapier held island edits for its next
+/// step: the payload of [`STATE_FORMAT`], then those edits (`PendingIslandEdits` of the
+/// vendored rapier, third_party/rapier2d/VENDORED.md patch 4).
+///
+/// rapier tells its island manager of a joint that was inserted, removed or rewired only at
+/// the start of the next step, from a queue it does not serialize. A sync that is not followed
+/// by a step leaves that queue filled: `build.delete` between two ticks, or the removal of a
+/// destroyed body after the tick's step. Without the queue a restored world kept the island
+/// link of a joint that was gone (and never linked a joint made between two old bodies): its
+/// `physics.World` differed from the run that went on at the next tick, and rapier's island
+/// check panicked hundreds of ticks later. The queue is state, so it is written, and hashed.
+///
+/// A world with nothing pending (every world after a tick whose PostTick removed nothing, and
+/// every world before this format) is written as [`STATE_FORMAT`], byte for byte as before: no
+/// state hash of such a world changed. A format 6 payload without edits is refused, so a state
+/// has one encoding.
+pub const STATE_FORMAT_EDITS: u32 = 6;
 
 /// Largest gravity component (m/s²) `physics.set_gravity` accepts, and a snapshot whose world is
 /// rebuilt from components may carry in its envelope.
@@ -320,7 +341,8 @@ impl PhysicsState {
         })
     }
     fn from_payload(format: u32, rapier: &str, gravity: [f32; 2], payload: &[u8]) -> Result<Self, String> {
-        if format != STATE_FORMAT || rapier != rapier2d::VERSION {
+        let with_edits = format == STATE_FORMAT_EDITS;
+        if !(format == STATE_FORMAT || with_edits) || rapier != rapier2d::VERSION {
             // The envelope's gravity is all that is taken from such a snapshot, and it is taken
             // as it is: it has to be one `physics.set_gravity` would accept.
             if !gravity.iter().all(|g| g.is_finite() && g.abs() <= MAX_GRAVITY) {
@@ -341,7 +363,19 @@ impl PhysicsState {
             s.set_gravity(gravity);
             return Ok(s);
         }
-        let (p, rest): (Payload, _) = postcard::take_from_bytes(payload).map_err(|e| format!("corrupt physics.World payload: {e}"))?;
+        let (mut p, mut rest): (Payload, _) =
+            postcard::take_from_bytes(payload).map_err(|e| format!("corrupt physics.World payload: {e}"))?;
+        if with_edits {
+            let (edits, after): (PendingIslandEdits, _) =
+                postcard::take_from_bytes(rest).map_err(|e| format!("corrupt physics.World payload (pending island edits): {e}"))?;
+            if edits.is_empty() {
+                return Err(format!(
+                    "corrupt physics.World payload: format {STATE_FORMAT_EDITS} without pending island edits (such a world is format {STATE_FORMAT})"
+                ));
+            }
+            p.world.impulse_joints.set_pending_island_edits(edits);
+            rest = after;
+        }
         if !rest.is_empty() {
             return Err(format!("corrupt physics.World payload: {} bytes left after it", rest.len()));
         }
@@ -357,12 +391,27 @@ impl PhysicsState {
         })
     }
     /// Envelope versions and payload to write: a world still waiting for its rebuild keeps the
-    /// versions it was written with (and no payload), so it decodes as a rebuild again.
+    /// versions it was written with (and no payload), so it decodes as a rebuild again. The
+    /// island edits rapier keeps for its next step follow the payload when there are some
+    /// ([`STATE_FORMAT_EDITS`]).
     fn envelope(&self) -> Result<(u32, String, Vec<u8>), postcard::Error> {
         match (&self.rebuilt, self.rebuild_pending) {
             (Some(o), true) => Ok((o.format, o.rapier.clone(), Vec::new())),
-            _ => Ok((STATE_FORMAT, rapier2d::VERSION.into(), self.payload_bytes()?)),
+            _ => {
+                let mut payload = self.payload_bytes()?;
+                let joints = &self.world.impulse_joints;
+                if !joints.has_pending_island_edits() {
+                    return Ok((STATE_FORMAT, rapier2d::VERSION.into(), payload));
+                }
+                payload.extend_from_slice(&postcard::to_stdvec(&joints.pending_island_edits())?);
+                Ok((STATE_FORMAT_EDITS, rapier2d::VERSION.into(), payload))
+            }
         }
+    }
+    /// rapier holds island edits for its next step (joints inserted, removed or changed by a
+    /// sync since the last one): the world is then written as [`STATE_FORMAT_EDITS`].
+    pub fn has_pending_island_edits(&self) -> bool {
+        self.world.impulse_joints.has_pending_island_edits()
     }
 }
 
@@ -444,6 +493,21 @@ mod tests {
             pin,
             (5, "1205879a99f51a3f".to_string()),
             "physics.World payload layout changed: bump STATE_FORMAT and update this pin\n{}",
+            t.text
+        );
+    }
+
+    /// The layout of what follows the payload in a format 6 world: the vendored rapier's own
+    /// type, which neither rapier's version nor the payload pin sees.
+    #[test]
+    fn pending_island_edits_layout_is_pinned_to_its_format() {
+        let t = gv_core::registry::layout_trace::<PendingIslandEdits>();
+        assert!(t.complete, "{}", t.text);
+        let pin = (STATE_FORMAT_EDITS, format!("{:016x}", gv_core::snapshot::fnv1a(t.text.as_bytes())));
+        assert_eq!(
+            pin,
+            (6, "2e7c436a2f4dbf91".to_string()),
+            "the pending island edits changed their layout: give STATE_FORMAT_EDITS another number and update this pin\n{}",
             t.text
         );
     }

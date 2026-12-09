@@ -1986,6 +1986,40 @@ fn image_row<'a>(image: &'a mut Value, column: &str, e: Entity) -> &'a mut Value
     &mut row[1]
 }
 
+/// A machine that runs without changing layers writes no visual: `build.follow` (Tick 520)
+/// keeps every part and rope (and pin and fastener) drawn where it belongs and borrows a
+/// `render.Visual` for writing only when its depth or its drawing changes. That is what lets
+/// `body.apply` return at once also when every part states a look (docs/systems/body.md,
+/// "Cost": while every part's visual was written every tick, the part limit made of copper
+/// cost 1.65 % of the tick). A part that changes its layer is drawn at the new depth.
+#[test]
+fn a_tick_at_rest_writes_no_visual() {
+    let mut e = floor_over(&[]);
+    let app = &mut e.app;
+    let rod = spawn(app, "rod_7", [0.0, 0.006], 0);
+    let gear = spawn(app, "gear_20", [0.1, 0.03], 1);
+    call(app, "build.spawn", json!({"kind": "rope", "pos": [-0.2, 0.01], "layer": 0}));
+    for part in [rod, gear] {
+        call(app, "body.set", json!({"entity": part, "material": "copper"}));
+    }
+    // Everything comes to rest (the rope's drawing follows its segments while they move).
+    step(app, 240);
+    let depth = |app: &mut App, e: Entity| component(app, e, "render.Visual")["z"].as_f64().unwrap();
+    let (version, rod_z, gear_z) = (app.world.store_version::<gv_render::Visual>(), depth(app, rod), depth(app, gear));
+    assert_ne!(rod_z, gear_z, "two layers, two depths");
+    step(app, 30);
+    assert_eq!(app.world.store_version::<gv_render::Visual>(), version, "30 ticks at rest wrote no visual");
+    assert_eq!((look(app, rod), look(app, gear)), ("pm/copper".to_string(), "pm/copper".to_string()));
+    // A raw write of a look is still put right by the next tick.
+    call(app, "entity.patch", json!({"entity": rod, "component": "render.Visual", "pointer": "/material", "value": "pm/glass"}));
+    step(app, 1);
+    assert_eq!(look(app, rod), "pm/copper");
+    // The gear moves to the rod's layer: it is drawn at that depth by the next tick.
+    call(app, "entity.set", json!({"entity": gear, "components": {"physics.DepthLayer": {"index": 0}}}));
+    step(app, 1);
+    assert_eq!(depth(app, gear), rod_z, "the gear is drawn on its new layer");
+}
+
 /// The tick asks every body only when something a body's application reads or writes may have
 /// been written since it last asked (the write versions of gv_core). Whatever the way of
 /// writing, the next tick puts it right; and what no body speaks for is left as written.

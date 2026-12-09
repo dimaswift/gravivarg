@@ -35,7 +35,7 @@ call body.destroy {entity: <rod>}                       # marked; the next tick 
 | Name | What | Fields |
 |---|---|---|
 | `body.Body` (component) | what the entity is made of | `material` (a name of the table; one the table lacks, or none, stands for the default material), `volume?` (m³, > 0, ≤ 1e6), `friction?` (0..=10), `restitution?` (0..=1), `look?` (a `render.Visual.material` key, ≤ 256 bytes) |
-| `body.Destroy` (component) | the mark of `body.destroy` | `effect?` (instead of the material's `destroy` effect), `announced` (the `destroyed` signal was sent) |
+| `body.Destroy` (component) | the mark of `body.destroy` | `effect?` (instead of the material's `destroy` effect), `announced` (the `destroyed` signal was sent: the tick's note for whoever reads the mark while the signal is delivered; a mark cannot claim it) |
 | `body.Materials` (resource) | the materials of this world | `default` (the material of a body that names none the table has; empty = no table yet), `materials: {name: Material}` (256 at most) |
 
 `Material { density (kg/m³, 1e-3..=1e6), friction (0..=10), restitution (0..=1, default 0),
@@ -49,7 +49,11 @@ A **body** is an entity with a `physics.Collider`. The optional fields of `body.
 the material for that one body:
 
 - `volume`: with one, the body's mass is density × volume, and its inertia keeps its ratio to
-  the mass. Without one, its `physics.MassProps` stand as written.
+  the mass. Without one, its `physics.MassProps` stand as written. That mass is the whole
+  body's: `physics.MassProps` of `mode: "add"` (a mass added to the colliders' own) become
+  `mode: "replace"` with density × volume, and the centre and inertia they stated for the
+  added mass are dropped (physics takes the colliders' centroid and their shape inertia at
+  that mass, as for a body without `physics.MassProps`).
 - `friction`, `restitution`: its own, instead of the material's.
 - `look`: what its visual shows. None (or empty) leaves `render.Visual.material` alone: a
   cooked part keeps the materials baked into its mesh.
@@ -87,14 +91,16 @@ Core's nine: steel (7850), iron (7870), aluminium (2700), brass (8500), copper (
 (1410), rubber (1100), wood (700), glass (2500). Every restitution is 0 for now: bounce comes
 as its own change (ADR 0009 §2).
 
-- A file that cannot be used (not JSON, an unknown field, a number out of range, a `default`
-  that no file up to it defines) is **left out** with one warning (log target `body`), and
+- A file that cannot be used (not JSON, an unknown field, a number out of range, a material
+  stated twice in the file, a `default` that no file up to it defines) is **left out** with one warning (log target `body`), and
   the table is what the other files give; `body.materials` lists it in `skipped`
   (`{file, reason}`). It never panics and never holds up loading.
 - No package has a table file: one material, `plain` (1000 kg/m³, friction 0.5), so that
   everything has a material. No file names a default: the first material by name (a warning).
 - Imported bundles add no materials, like kinds: what things are made of is not theirs to
-  change.
+  change. A bundle's `tables/materials.json` is not read, and it is not dropped in silence
+  either: `body.materials` lists it in `skipped` with that reason (and what to use instead:
+  `body.define_material`, or a scene's `body.Materials` resource), with one warning.
 - The built-in table is a runtime registry like the part catalog (derived from the mounted
   packages, not state); it is read again when packages are mounted again or a table file is
   read again (hot reload). **The table of a world is not**: once a world has one, the files no
@@ -116,6 +122,12 @@ What a world's table already says when the built-in one arrives stays: the built
 go under it (a scene may add a material before the packages' table is there), and the default
 is the built-in one.
 
+**A read never gives the world its table.** The prefetch does, and the methods that change
+the world (`body.set`, `body.define_material`, `body.destroy`, the spawns). `body.materials`
+and `body.info` asked in between (right after `world.set_resource` wrote an empty table, say)
+answer from the table the world is about to get and store nothing: they are declared reads
+(`mutates: false`), and the state hash after one is the hash before it.
+
 **How to add a material.** For every world: write it into `tables/materials.json` of a
 package (core, or a mod). For this world: `body.define_material` (or a scene's `resources:
 {"body.Materials": {"materials": {...}}}`). Then `body.materials` shows it, a kind file or a
@@ -130,6 +142,7 @@ and the table say. It is the **one writer**, for such an entity, of:
 |---|---|---|
 | `physics.Collider.friction`, `.restitution` | the body's own value, else the material's | the entity has a collider |
 | `physics.MassProps.mass`, `.inertia` | mass = density × volume; inertia × (new mass / old mass) | the body states a `volume` and the mass differs from density × volume by more than 1e-6 of it (`MASS_TOLERANCE`). The centre is never touched. An entity without `physics.MassProps` gets `{mass}` |
+| `physics.MassProps` of `mode: "add"` | `{mass: density × volume, mode: "replace"}` (no centre, no inertia) | the body states a `volume`: an added mass is not what the body weighs |
 | `render.Visual.material` | the body's `look` | the body states a non-empty `look` and the entity has a visual |
 
 - It **writes only what differs**, so applying again changes nothing (the state hash stays).
@@ -163,9 +176,16 @@ versions of `body.Body`, `body.Materials`, `physics.Collider`, `physics.MassProp
 `render.Visual`:
 
 - all the same: nothing it reads was written, so a pass would write nothing; it returns;
-- only the visuals' differs (the parts' are written every tick: `build.follow` sets their
-  depth): it asks the bodies that state a look, the only ones a visual matters to;
+- only the visuals' differs: it asks the bodies that state a look, the only ones a visual
+  matters to;
 - anything else: one pass over the columns (each borrowed once).
+
+`build.follow` (Tick 520) keeps every part, pin and fastener drawn at its layer's depth and
+every rope's drawing on its ties. It borrows a visual for writing only when the depth or the
+drawing changes, so a machine that runs without changing layers leaves the visuals' version
+alone and the system returns at once. (It used to write every part's visual every tick; the
+bodies that state a look were then asked every tick, which at the part limit, every part made
+of a material with a look, was 1.65 % of the tick.)
 
 Skipping is the same as passing and finding nothing to write, so it cannot change behaviour
 (`a_tick_that_asks_no_body_is_the_tick_that_asks_them_all` runs a machine both ways, tick by
@@ -176,9 +196,10 @@ per-system clock; test profile: dependencies optimized, the game crate not), med
 
 | Scene | Bodies | `body.apply` per tick | Tick | Share |
 |---|---|---|---|---|
-| the rover on the marble pile, 600 ticks | 121 | 0.0021 ms | 0.76 ms | 0.28 % |
-| the same with a look on every part | 121 | 0.0053 ms | 0.76 ms | 0.71 % |
-| 85 ropes on a floor (the part limit), 300 ticks | 1020 | 0.0028 ms | 1.79 ms | 0.16 % |
+| the rover on the marble pile, 600 ticks | 121 | 0.0017 ms | 0.76 ms | 0.21 % |
+| the same with a look on every part | 121 | 0.0017 ms | 0.75 ms | 0.21 % |
+| 85 ropes on a floor (the part limit), 300 ticks | 1020 | 0.0023 ms | 1.81 ms | 0.13 % |
+| the same, every part made of copper (`body.set {material}`: a look on every part) | 1020 | 0.0027 ms | 1.85 ms | 0.13 % |
 
 The test fails at 1 %. For comparison, a pass every tick cost 0.0107 ms on the rover (1.4 % of
 its tick), and the first version, which fetched each body's components one by one
@@ -226,14 +247,18 @@ as the run that went on.
 
 | Tick stage | What |
 |---|---|
-| PostTick 890 `body.announce` | every marked body not announced yet gets the signal **`destroyed`** `{entity, material, pos, layer, effect}` (`material`: the resolved one; `effect`: the one stated, else the material's `effects.destroy`, else null), once, in entity order, and is flagged `announced` |
+| PostTick 890 `body.announce` | every marked body gets the signal **`destroyed`** `{entity, material, pos, layer, effect}` (`material`: the resolved one; `effect`: the one stated, else the material's `effects.destroy`, else null), once, in entity order, and is flagged `announced` |
 | PostTick 900 `script.signals` | the scripts run: `on_destroyed(self, data)` of the body's own script, while the body is still there to read (`gv.get`, `body.info`) |
-| PostTick 910 `body.remove` | every announced body is removed through `build::delete`: with its pins, fasteners, ropes and what hung on it, as `build.delete` does; a hand that held it lets go |
+| PostTick 910 `body.remove` | every body this tick announced is removed through `build::delete`: with its pins, fasteners, ropes and what hung on it, as `build.delete` does; a hand that held it lets go |
 
 - A body marked **between ticks** or **inside a tick before PostTick 890** (a script's
   `on_tick`, an agent call from a hook) is announced and removed by that (next) tick.
 - A body marked **while the signals are delivered** (a script destroys another body in its
   `on_destroyed`) was not announced this tick: it stays, and the next tick announces it.
+- **Nothing is removed unannounced.** `body.remove` goes by what `body.announce` sent in this
+  very tick (a tick-local event), not by the mark's `announced`. No mark outlives the tick
+  that announced it, so every mark `body.announce` finds gets its signal, also one that was
+  written raw saying `announced: true` (`entity.set`, a scene, a script, an edited image).
 - `build.delete` stays the **silent** removal for editing: no signal, no effect.
 - Hands cannot be destroyed (BAD_STATE; `hand.leave`). Marking a marked body again changes
   nothing (`already: true`).
@@ -268,7 +293,7 @@ default material, and its components stand as written.
   digested before and after the change, in three parts: the motion columns
   (`core.Transform2D`, `physics.Velocity`), the physics world, and everything else except
   `body.*`. All were bit-equal. tests/kinds.rs keeps the per-kind proof: what every kind
-  spawns (components, sockets, after 30 ticks, dropped on the bench) and the whole room,
+  spawns (components, sockets, 3 ticks later, dropped on the bench) and the whole room,
   without the bodies, equal the recording of before (tests/data/kinds_v0.json), and each body
   gives exactly the recorded mass and friction.
 
@@ -291,7 +316,18 @@ default material, and its components stand as written.
   tick; destroyed by a script in its tick: gone after that tick; what held it lets go.
 - **Principle 5** (ADR 0009): for every mutating method, called between ticks and from a
   Luau script inside a tick: snapshot, step, hash; restore, step, the same hash.
-- `tests/kinds.rs`: the behaviour gate above. `tests/perf.rs`: the cost.
+- `tests/body_state.rs` (natively and in wasm): the plugin as state. A snapshot right after
+  every way of changing a body, in five scenes, steps like the run that went on, and so does
+  one taken after the tick that removed a destroyed body (held, pinned, a pin's host, roped;
+  a rod that carried two wheels steps on for 1500 ticks, also through a saved project and
+  after `build.delete` between ticks); awkward things are destroyed once, a mark written raw
+  never breaks a tick and nothing is removed unannounced; a thousand material round trips do
+  not drift, applying what is applied writes nothing, a body with a volume weighs density ×
+  volume whatever its `physics.MassProps` said; a snapshot keeps its table where the packages
+  differ; hostile tables, hostile values by every door and edited images are refused or
+  leave a valid world; the rover's golden run moves bit for bit as before the stage.
+- `tests/agent_view.rs`: what an agent is told (bundles add no materials; reads store
+  nothing). `tests/kinds.rs`: the behaviour gate above. `tests/perf.rs`: the cost.
 - `crates/gv_core/tests/core.rs`: the write versions (every way of writing gives a new one;
   reads and other columns do not; they are not state).
 

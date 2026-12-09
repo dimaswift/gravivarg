@@ -538,8 +538,13 @@ pub fn spawn(
         },
     };
     // What each body is made of (`body.Body`) is in its collider and its mass from the start.
+    // A body whose volume of its material is no mass physics takes keeps the mass it has: not
+    // without a word (`catalog::warn_part`, and `problem` of its `body.info`).
     for e in &made {
         crate::body::apply(app, *e);
+        if let Some(why) = crate::body::problem(&app.world, *e) {
+            crate::catalog::warn_part(&app.world, &k.name, &why);
+        }
     }
     Ok(made)
 }
@@ -1732,6 +1737,19 @@ fn top_speed(app: &mut App) {
     }
 }
 
+/// Draw `e` at depth `z`. The visual is written only when its depth changes: a part stays on
+/// its layer for most of its life, and a `render.Visual` column that nothing wrote keeps its
+/// write version, which is what lets `body.apply` skip the bodies that state a look
+/// (docs/systems/body.md, "Cost").
+fn set_depth(world: &World, e: Entity, z: f32) {
+    if world.get::<Visual>(e).is_none_or(|v| v.z.to_bits() == z.to_bits()) {
+        return;
+    }
+    if let Some(mut v) = world.get_mut::<Visual>(e) {
+        v.z = z;
+    }
+}
+
 /// Tick 520 (after the physics write-back): pins and fastener marks follow their bodies, and
 /// everything is drawn at its layer's depth.
 pub(crate) fn follow(app: &mut App) {
@@ -1740,9 +1758,7 @@ pub(crate) fn follow(app: &mut App) {
         if let Some(mut t) = app.world.get_mut::<Transform2D>(pe) {
             t.pos = pp;
         }
-        if let Some(mut v) = app.world.get_mut::<Visual>(pe) {
-            v.z = layer_z(a.layer) - 0.002;
-        }
+        set_depth(&app.world, pe, layer_z(a.layer) - 0.002);
     }
     for (j, kind, a, b) in fasteners(&app.world) {
         let Some(JointKind::Fixed { anchor_a, .. }) = app.world.get::<Joint>(j).map(|j| j.kind.clone()) else { continue };
@@ -1753,16 +1769,12 @@ pub(crate) fn follow(app: &mut App) {
         }
         // A screw's head sits on the body nearest the camera; a weld bead on its layer's face.
         let top = [a, b].iter().filter_map(|e| layer_of(&app.world, *e)).max().unwrap_or(0);
-        if let Some(mut v) = app.world.get_mut::<Visual>(j) {
-            v.z = layer_z(top) + if kind == FastenerKind::Screw { 0.004 } else { 0.003 };
-        }
+        set_depth(&app.world, j, layer_z(top) + if kind == FastenerKind::Screw { 0.004 } else { 0.003 });
     }
     let parts: Vec<Entity> = app.world.store::<Part>().iter().map(|(e, _)| e).collect();
     for e in parts {
         let Some(l) = layer_of(&app.world, e) else { continue };
-        if let Some(mut v) = app.world.get_mut::<Visual>(e) {
-            v.z = layer_z(l);
-        }
+        set_depth(&app.world, e, layer_z(l));
     }
     crate::connect::draw_cables(app);
 }

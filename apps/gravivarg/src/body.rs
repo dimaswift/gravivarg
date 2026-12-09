@@ -87,6 +87,33 @@ mod check {
     pub(super) fn clip(s: &str) -> String {
         if s.len() <= 80 { s.to_string() } else { format!("{}… ({} bytes)", s.chars().take(40).collect::<String>(), s.len()) }
     }
+    /// The materials of a table file, each stated once. JSON lets a key be written twice and
+    /// a map takes the last one without a word: in a long table that is a slip, so the file
+    /// is refused and names the material.
+    pub(super) fn stated_once<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Material>, D::Error> {
+        struct Once;
+        impl<'de> serde::de::Visitor<'de> for Once {
+            type Value = BTreeMap<String, Material>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("the materials by name")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    if out.contains_key(&name) {
+                        return Err(A::Error::custom(format!(
+                            "material '{}' is stated twice in this file: state it once (a map keeps only the last one)",
+                            clip(&name)
+                        )));
+                    }
+                    let material: Material = map.next_value()?;
+                    out.insert(name, material);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(Once)
+    }
     pub(super) fn density(v: f32) -> Result<f32, String> {
         if v.is_finite() && (MIN_DENSITY..=MAX_DENSITY).contains(&v) {
             Ok(v)
@@ -272,13 +299,20 @@ pub struct Destroy {
     /// The effect to play, instead of the `destroy` effect of its material.
     #[serde(default, deserialize_with = "check::de_opt_effect")]
     pub effect: Option<String>,
-    /// The `destroyed` signal was sent: it is removed at the end of that tick.
+    /// The `destroyed` signal was sent: it is removed at the end of that tick. A note the
+    /// tick writes for whoever reads the mark while the signal is delivered, not something a
+    /// mark can claim: one that arrives saying `true` is announced like any other.
     #[serde(default)]
     pub announced: bool,
 }
 impl Component for Destroy {
     const NAME: &'static str = "body.Destroy";
 }
+
+/// A body whose `destroyed` signal this tick sent (`body.announce`): what `body.remove` goes
+/// by. An event, so it is born and gone inside the tick and no input can stand in for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Announced(pub Entity);
 
 /// One material of `body.Materials`.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -380,8 +414,8 @@ struct TableFile {
     /// The default material from this package on.
     #[serde(default)]
     default: Option<String>,
-    /// Materials this package adds or replaces.
-    #[serde(default)]
+    /// Materials this package adds or replaces, each stated once.
+    #[serde(default, deserialize_with = "check::stated_once")]
     materials: BTreeMap<String, Material>,
 }
 
@@ -437,16 +471,23 @@ fn up_to_date(reg: &Registry, assets: &Assets) -> bool {
         && reg.sources.iter().all(|(id, generation)| assets.generation(*id) == *generation)
 }
 
-/// The table files of the mounted packages, in package order. Imported bundles add none, like
-/// kinds: what things are made of is not theirs to change.
-fn table_files(assets: &Assets) -> Vec<String> {
-    assets
-        .vfs()
-        .mounts
-        .iter()
-        .filter(|m| !m.is_bundle() && m.files.contains_key(TABLE_FILE))
-        .map(|m| format!("{}:{TABLE_FILE}", m.id))
-        .collect()
+/// Why a table file of a bundle is not read (`body.materials` lists the file with it).
+pub const BUNDLE_TABLE_REASON: &str = "a bundle adds no materials (docs/systems/bundles.md): what things are made of is a package's to say; use body.define_material, or a scene's body.Materials resource";
+
+/// The table files of the mounted packages, in package order, and those of imported bundles,
+/// which add none, like kinds: what things are made of is not theirs to change. A bundle's
+/// table file is listed as left out with that reason, so the rule is not something to guess.
+fn table_files(assets: &Assets) -> (Vec<String>, Vec<Skipped>) {
+    let (mut files, mut left_out) = (Vec::new(), Vec::new());
+    for m in assets.vfs().mounts.iter().filter(|m| m.files.contains_key(TABLE_FILE)) {
+        let file = format!("{}:{TABLE_FILE}", m.id);
+        if m.is_bundle() {
+            left_out.push(Skipped { file, reason: BUNDLE_TABLE_REASON.into() });
+        } else {
+            files.push(file);
+        }
+    }
+    (files, left_out)
 }
 
 /// The bytes of a table file: read now where files can be read at once (native, node), else
@@ -488,7 +529,7 @@ fn merged(table: &Materials, bytes: &[u8]) -> Result<Materials, String> {
 /// give; false while packages are mounting or a table file is loading. Never reads inside a
 /// tick: there the table is the one the tick started with.
 pub(crate) fn refresh(app: &App) -> bool {
-    let (mounted, files, warned) = {
+    let (mounted, (files, mut skipped), warned) = {
         let Some(mut reg) = app.world.runtime_mut::<Registry>() else { return true };
         if in_tick(app) {
             return reg.built;
@@ -506,7 +547,7 @@ pub(crate) fn refresh(app: &App) -> bool {
         }
         (assets.mount_generation(), table_files(&assets), reg.skipped.clone())
     };
-    let (mut table, mut skipped) = (Materials::default(), Vec::new());
+    let (mut table, mut used) = (Materials::default(), 0);
     for path in &files {
         let next = match read(app, path) {
             Ok(Some(bytes)) => merged(&table, &bytes),
@@ -514,7 +555,10 @@ pub(crate) fn refresh(app: &App) -> bool {
             Err(why) => Err(why),
         };
         match next {
-            Ok(next) => table = next,
+            Ok(next) => {
+                table = next;
+                used += 1;
+            }
             Err(reason) => skipped.push(Skipped { file: path.clone(), reason }),
         }
     }
@@ -543,7 +587,7 @@ pub(crate) fn refresh(app: &App) -> bool {
     for s in skipped.iter().filter(|s| !warned.contains(s)) {
         log::warn!(target: "body", "materials table {} left out: {}", s.file, s.reason);
     }
-    log::info!(target: "body", "materials table: {} material(s) from {} file(s), default '{}'", table.materials.len(), files.len() - skipped.len(), table.default);
+    log::info!(target: "body", "materials table: {} material(s) from {used} file(s), default '{}'", table.materials.len(), table.default);
     let Some(mut reg) = app.world.runtime_mut::<Registry>() else { return true };
     reg.table = Arc::new(table);
     reg.sources = generations;
@@ -558,21 +602,15 @@ pub fn has_table(world: &World) -> bool {
     world.try_resource::<Materials>().is_some_and(|t| t.filled())
 }
 
-/// Give this world the built-in table if it has none. True when it has a table afterwards.
-/// What the world's table already says stays (a scene may have added materials before the
-/// packages' table arrived): the built-in materials go under it, and the default is the
-/// built-in one. Never inside a tick.
-pub(crate) fn fill(app: &App) -> bool {
-    if has_table(&app.world) {
-        return true;
-    }
+/// The table a world without one is given: what its table already says stays (a scene may have
+/// added materials before the packages' table arrived), the built-in materials go under it,
+/// and the default is the built-in one. None while the packages' table is not known (they
+/// are mounting, a table file is loading) and inside a tick. Stores nothing.
+fn filled(app: &App) -> Option<Materials> {
     if in_tick(app) || !refresh(app) {
-        return false;
+        return None;
     }
-    if app.world.try_resource::<Materials>().is_none() {
-        return false;
-    }
-    let mut table = app.world.resource_mut::<Materials>();
+    let mut table = app.world.try_resource::<Materials>()?.clone();
     let built = builtin(&app.world);
     // The default first: it must be there whatever the limit leaves out.
     let first = built.materials.get_key_value(&built.default);
@@ -588,7 +626,18 @@ pub(crate) fn fill(app: &App) -> bool {
         // A full table of other materials: one of them is the default.
         table.default = name;
     }
-    table.filled()
+    table.filled().then_some(table)
+}
+
+/// Give this world the built-in table if it has none ([`filled`]). True when it has a table
+/// afterwards. Never inside a tick.
+pub(crate) fn fill(app: &App) -> bool {
+    if has_table(&app.world) {
+        return true;
+    }
+    let Some(next) = filled(app) else { return false };
+    *app.world.resource_mut::<Materials>() = next;
+    true
 }
 
 /// A new world: its table is the built-in one again (`project.new`). Returns the table it had,
@@ -607,15 +656,26 @@ pub(crate) fn put_back(app: &App, table: Materials) {
     *app.world.resource_mut::<Materials>() = table;
 }
 
-/// Ok when this world has its table, else the error that it is still loading.
+fn still_loading(method: &str) -> ApiError {
+    ApiError::bad_state(format!("{method}: the materials table is still loading ({TABLE_FILE} of the packages)"))
+        .hint("call engine.wait_ready, then try again")
+        .with("loading", json!({"body": 1}))
+}
+
+/// Ok when this world has its table (given now, when it had none), else the error that it is
+/// still loading. For what changes the world; a read goes through [`reading`].
 pub fn ready(app: &App, method: &str) -> Result<(), ApiError> {
-    if fill(app) {
-        Ok(())
-    } else {
-        Err(ApiError::bad_state(format!("{method}: the materials table is still loading ({TABLE_FILE} of the packages)"))
-            .hint("call engine.wait_ready, then try again")
-            .with("loading", json!({"body": 1})))
+    if fill(app) { Ok(()) } else { Err(still_loading(method)) }
+}
+
+/// Answer a read from this world's table. A world that has none yet (the frame before the
+/// prefetch gave it one, or right after `world.set_resource` emptied it) is answered from the
+/// table it is about to get, which is **not stored**: a read leaves the state as it is.
+fn reading<R>(app: &App, method: &str, f: impl FnOnce(&Materials) -> R) -> Result<R, ApiError> {
+    if has_table(&app.world) {
+        return Ok(f(&app.world.resource::<Materials>()));
     }
+    filled(app).map(|table| f(&table)).ok_or_else(|| still_loading(method))
 }
 
 // ------------------------------------------------------------------------------------ apply
@@ -654,7 +714,7 @@ fn differs(body: &Body, m: &Material, collider: Option<&Collider>, mass: Option<
         return true;
     }
     if let Some(volume) = body.volume
-        && !mass.is_some_and(|mp| mass_stands(m.density * volume, mp.mass))
+        && !mass.is_some_and(|mp| mp.mode == MassMode::Replace && mass_stands(m.density * volume, mp.mass))
     {
         return true;
     }
@@ -668,17 +728,22 @@ fn differs(body: &Body, m: &Material, collider: Option<&Collider>, mass: Option<
 /// it has: its mass becomes density × volume and its inertia is scaled with it; the centre is
 /// never touched. `Ok(None)`: the mass it has is within [`MASS_TOLERANCE`] of that. `Err`: the
 /// result is not something physics takes, so nothing is written.
+///
+/// The mass is the body's whole mass (`mode: replace`). Mass properties stated as an addition
+/// to the colliders' own (`mode: add`) say what is added, not what the body weighs, so they
+/// are replaced like missing ones: the mass, with centre and inertia left to physics (the
+/// colliders' centroid and their shape inertia at that mass).
 fn mass_for(world: &World, density: f32, volume: f32, now: Option<&MassProps>) -> Result<Option<MassProps>, String> {
     let target = density * volume;
     let next = match now {
-        Some(mp) => {
+        Some(mp) if mp.mode == MassMode::Replace => {
             if mass_stands(target, mp.mass) {
                 return Ok(None);
             }
             let (t, m) = (f64::from(target), f64::from(mp.mass));
             MassProps { mass: target, inertia: mp.inertia.map(|i| (f64::from(i) * (t / m)) as f32), ..mp.clone() }
         }
-        None => MassProps { mass: target, center: None, inertia: None, mode: MassMode::Replace },
+        _ => MassProps { mass: target, center: None, inertia: None, mode: MassMode::Replace },
     };
     // What physics.MassProps itself refuses (a mass or an inertia outside its range, no number)
     // is never stored.
@@ -687,6 +752,13 @@ fn mass_for(world: &World, density: f32, volume: f32, now: Option<&MassProps>) -
         Ok(()) => Ok(Some(next)),
         Err(e) => Err(format!("density {density} kg/m³ × volume {volume:e} m³ = {target:e} kg is not a mass a body can have: {e}")),
     }
+}
+
+/// Why the body `e` is not all its `body.Body` says (what `body.info` reports as `problem`).
+pub(crate) fn problem(world: &World, e: Entity) -> Option<String> {
+    let table = world.try_resource::<Materials>()?;
+    let body = world.get::<Body>(e)?;
+    plan(world, &table, e, &body).problem
 }
 
 fn plan(world: &World, table: &Materials, e: Entity, body: &Body) -> Plan {
@@ -892,12 +964,13 @@ fn effect_of(table: &Materials, stated: Option<&str>, material: &str) -> Option<
     stated.map(str::to_string).or_else(|| table.resolve(material).and_then(|r| r.material.effects.get(DESTROY_EFFECT).cloned()))
 }
 
-/// PostTick 890: every marked body that was not announced yet is announced, once: the
-/// `destroyed` signal {entity, material, pos, layer, effect} goes to it, and the scripts of
-/// this tick (PostTick 900) see it while it is still there.
+/// PostTick 890: every marked body is announced, once: the `destroyed` signal {entity,
+/// material, pos, layer, effect} goes to it, and the scripts of this tick (PostTick 900) see
+/// it while it is still there. No mark outlives the tick that announced it (`remove` takes
+/// the body with it), so a mark found here has not been announced, whatever its `announced`
+/// says: one written raw with `announced: true` gets its signal like any other.
 fn announce(app: &mut App) {
-    let mut marked: Vec<(Entity, Option<String>)> =
-        app.world.store::<Destroy>().iter().filter(|(_, d)| !d.announced).map(|(e, d)| (e, d.effect.clone())).collect();
+    let mut marked: Vec<(Entity, Option<String>)> = app.world.store::<Destroy>().iter().map(|(e, d)| (e, d.effect.clone())).collect();
     if marked.is_empty() {
         return;
     }
@@ -916,17 +989,22 @@ fn announce(app: &mut App) {
             })
         };
         app.send_event(Signal { entity: e, name: "destroyed".into(), data });
+        app.send_event(Announced(e));
         if let Some(mut d) = app.world.get_mut::<Destroy>(e) {
             d.announced = true;
         }
     }
 }
 
-/// PostTick 910: every announced body is removed, with what hung on it (`build::delete`);
-/// hands that held one let go. A body marked while the scripts ran (by one of them) was not
-/// announced: it stays for the next tick.
+/// PostTick 910: every body this tick announced is removed, with what hung on it
+/// (`build::delete`); hands that held one let go. A body marked while the scripts ran (by one
+/// of them) was not announced: it stays for the next tick. So does one whose mark a script
+/// took off or wrote anew while it heard the signal.
 fn remove(app: &mut App) {
-    let mut announced: Vec<Entity> = app.world.store::<Destroy>().iter().filter(|(_, d)| d.announced).map(|(e, _)| e).collect();
+    let mut announced: Vec<Entity> = {
+        let marks = app.world.store::<Destroy>();
+        app.events::<Announced>().iter().map(|a| a.0).filter(|e| marks.get(*e).is_some_and(|d| d.announced)).collect()
+    };
     if announced.is_empty() {
         return;
     }
@@ -1047,21 +1125,29 @@ fn is_body(app: &App, method: &str, e: Entity) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// `body.info`: a read. It answers from the world's table and stores nothing ([`reading`]).
 fn info(app: &mut App, method: &str, e: Entity) -> Result<results::BodyInfo, ApiError> {
     is_body(app, method, e)?;
-    ready(app, method)?;
     // What the physics world has, when the body is in it; else what its components state.
     let live = app.call_read_only("physics.body", json!({"entity": e})).ok();
-    let world = &app.world;
-    let table = world.resource::<Materials>();
+    reading(app, method, |table| info_from(&app.world, table, live.as_ref(), method, e))?
+}
+
+fn info_from(
+    world: &World,
+    table: &Materials,
+    live: Option<&gv_core::Value>,
+    method: &str,
+    e: Entity,
+) -> Result<results::BodyInfo, ApiError> {
     let body = world.get_cloned::<Body>(e);
     let stated = body.as_ref().map(|b| b.material.clone());
     let r =
         table.resolve(stated.as_deref().unwrap_or_default()).ok_or_else(|| ApiError::internal(format!("{method}: no default material")))?;
     let (friction, restitution) = world.get::<Collider>(e).map(|c| (c.friction, c.restitution)).unwrap_or_default();
     let stored = world.get_cloned::<MassProps>(e);
-    let number = |key: &str| live.as_ref().and_then(|l| l[key].as_f64()).map(|x| x as f32);
-    let centre = live.as_ref().and_then(|l| serde_json::from_value::<[f32; 2]>(l["local_center_of_mass"].clone()).ok());
+    let number = |key: &str| live.and_then(|l| l[key].as_f64()).map(|x| x as f32);
+    let centre = live.and_then(|l| serde_json::from_value::<[f32; 2]>(l["local_center_of_mass"].clone()).ok());
     let mut overrides = Vec::new();
     if let Some(b) = &body {
         for (name, stated) in [
@@ -1092,7 +1178,7 @@ fn info(app: &mut App, method: &str, e: Entity) -> Result<results::BodyInfo, Api
         tags: r.material.tags.iter().cloned().collect(),
         overrides,
         destroying: world.has::<Destroy>(e),
-        problem: body.as_ref().and_then(|b| plan(world, &table, e, b).problem),
+        problem: body.as_ref().and_then(|b| plan(world, table, e, b).problem),
     })
 }
 
@@ -1221,8 +1307,12 @@ fn register_api(app: &mut App) {
             .returns::<results::MaterialTable>()
             .example(json!({})),
         |app, _: NoParams| {
-            ready(app, "body.materials")?;
-            let table = app.world.resource::<Materials>().clone();
+            // The files left out are those of the packages as they are mounted now (a registry
+            // outside the state); the table is the world's, which this read does not write.
+            if !in_tick(app) {
+                refresh(app);
+            }
+            let table = reading(app, "body.materials", Materials::clone)?;
             let skipped: Vec<results::CatalogSkipped> = app
                 .world
                 .runtime::<Registry>()
@@ -1293,11 +1383,17 @@ impl Plugin for BodyPlugin {
         );
         app.world.insert_runtime(Registry::default());
         app.add_system(Stage::Tick, "body.apply", ORDER_APPLY, apply_system);
+        app.add_event::<Announced>();
         app.add_system(Stage::PostTick, "body.announce", ORDER_ANNOUNCE, announce);
         app.add_system(Stage::PostTick, "body.remove", ORDER_REMOVE, remove);
         // The table files are critical content: requested here, every frame and before every API
         // tick, and the "body" gate holds ticks until this world has its table.
+        // The built-in table follows the mounted packages whether this world has its table
+        // or not (`body.materials` lists the files left out as they are now).
         app.add_prefetch("body", |app| {
+            if !in_tick(app) {
+                refresh(app);
+            }
             fill(app);
         });
         app.add_loading_gate("body", |app| usize::from(!has_table(&app.world)));

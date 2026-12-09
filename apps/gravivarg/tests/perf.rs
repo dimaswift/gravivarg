@@ -382,16 +382,17 @@ fn perf_joint_sampling_in_a_workshop_full_of_ropes() {
 /// What keeping every body applied costs: the `body.apply` system (Tick 185) as a share of the
 /// whole tick, timed by the engine's own per-system clock (`App::perf`) over real ticks. The
 /// system asks every body only when a column or the table it reads may have been written
-/// (`World::store_version`); in a running machine the parts' visuals are, every tick, so then
-/// it asks the bodies that state a look. Three scenes: the rover, the rover with a look on
-/// every part (the most it does in a tick without a raw write), and the part limit in ropes.
-/// It must stay under 1 % of the tick (docs/systems/body.md, "Cost"). `GV_PERF_SYSTEMS=1`
-/// also prints the costliest systems of each scene.
+/// (`World::store_version`), and the bodies that state a look when only a visual was
+/// (`build.follow` writes a part's visual when its depth changes, not every tick). Four
+/// scenes: the rover, the rover with a look on every part, the part limit in ropes, and the
+/// part limit with a look on every part (`body.set {material}` gives a body its material's
+/// look: the most bodies that can state one). It must stay under 1 % of the tick
+/// (docs/systems/body.md, "Cost"). `GV_PERF_SYSTEMS=1` also prints the costliest systems of
+/// each scene.
 #[test]
 #[ignore]
 fn perf_body_apply_share_of_the_tick() {
-    // Every part with a look of its own: the visuals are written every tick (`build.follow`),
-    // so these are asked every tick.
+    // Every part with a look of its own.
     let looked = || {
         let mut e = rover_scene();
         let parts: Vec<Entity> = e.app.world.store::<gravivarg::build::Part>().iter().map(|(p, _)| p).collect();
@@ -400,10 +401,22 @@ fn perf_body_apply_share_of_the_tick() {
         }
         e
     };
-    let scenes: [(&str, &dyn Fn() -> Engine, u64); 3] = [
+    // The part limit made of copper: 1020 bodies that state a look. While `build.follow` wrote
+    // every part's visual every tick, each of them was asked every tick: 1.65 % of the tick.
+    let copper = || {
+        let mut e = rope_scene();
+        let parts: Vec<Entity> = e.app.world.store::<gravivarg::build::Part>().iter().map(|(p, _)| p).collect();
+        for p in parts {
+            let r = call(&mut e.app, "body.set", json!({"entity": p, "material": "copper"}));
+            assert_eq!(r["look"], json!("pm/copper"), "{r}");
+        }
+        e
+    };
+    let scenes: [(&str, &dyn Fn() -> Engine, u64); 4] = [
         ("rover on the marble pile", &rover_scene, 600),
         ("rover on the marble pile, every part with a look", &looked, 600),
         ("85 ropes on a floor (the part limit)", &rope_scene, 300),
+        ("85 ropes on a floor, every part made of copper (a look on every part)", &copper, 300),
     ];
     for (name, scene, ticks) in scenes {
         let mut shares = Vec::new();

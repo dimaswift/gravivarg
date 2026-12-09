@@ -175,14 +175,33 @@ pub fn circle_hits(st: &PhysicsState, center: [f32; 2], radius: f32, q: &CircleQ
     out
 }
 
+/// How much further than `depth` a collider must reach into a box for [`box_hits`] to count it
+/// by reach: a micron, so that a box exactly `depth` deep in a body (which the overlap depth
+/// lets through) is not refused by rounding.
+const REACH_SLACK: f32 = 1.0e-6;
+
 /// Colliders a box would be inside by more than `depth` metres: half extents `half`, centred on
 /// `center` and turned by `rot` (world). For the room a new box-shaped body needs: unlike a
 /// circle around it, the box may rest on what it touches. Same filters as [`circle_hits`];
 /// entity order.
+///
+/// "Inside by more than `depth`" is either of two measures. The first is the overlap depth
+/// ([`penetration`]: how far the two would have to move apart). It is not always what it says:
+/// the contact query gives a fraction of a millimetre for a box whose corner is millimetres
+/// inside the finely faceted round end of a rod, and for a compound it is taken part by part
+/// (each part alone may be easy to leave). So a collider also counts when it **reaches** more
+/// than `depth` into the box: when the box without a rim of `depth` (and [`REACH_SLACK`]) still
+/// overlaps it ([`part_overlaps`]). That is a statement about the body as a whole, and it
+/// never says more than the true depth would: a point that far from every side of the box
+/// cannot leave it by less.
 pub fn box_hits(st: &PhysicsState, center: [f32; 2], half: [f32; 2], rot: f32, depth: f32, q: &CircleQuery) -> Vec<Entity> {
-    let cuboid = rp::SharedShape::cuboid(half[0].abs(), half[1].abs());
+    let half = [half[0].abs(), half[1].abs()];
+    let cuboid = rp::SharedShape::cuboid(half[0], half[1]);
     let pose = Pose::new(v2(center), rot);
     let aabb = cuboid.compute_aabb(&pose);
+    // The box without its rim: nothing is left of a box thinner than two rims.
+    let rim = depth.max(0.0) + REACH_SLACK;
+    let core = (half[0] > rim && half[1] > rim).then(|| rp::SharedShape::cuboid(half[0] - rim, half[1] - rim));
     let mut out = Vec::new();
     for (e, entry) in st.bodies.iter() {
         let Some((co, cpose)) = collider_of(st, entry) else { continue };
@@ -196,11 +215,29 @@ pub fn box_hits(st: &PhysicsState, center: [f32; 2], half: [f32; 2], rot: f32, d
         {
             continue;
         }
-        if penetration(&pose, &*cuboid, &cpose, co.shape()) > depth {
+        let reached = || core.as_ref().is_some_and(|core| part_overlaps(&pose, &**core, &cpose, co.shape()));
+        if penetration(&pose, &*cuboid, &cpose, co.shape()) > depth || reached() {
             out.push(*e);
         }
     }
     out
+}
+
+/// Does the convex `s1` overlap the collider shape `s2`? A compound is asked part by part,
+/// which for this question is the same as the whole.
+fn part_overlaps(p1: &Pose, s1: &dyn rp::Shape, p2: &Pose, s2: &dyn rp::Shape) -> bool {
+    if let Some(c) = s2.as_compound() {
+        return c.shapes().iter().any(|(lp, s)| part_overlaps(p1, s1, &(*p2 * *lp), &**s));
+    }
+    if penetration(p1, s1, p2, s2) > 0.0 {
+        return true;
+    }
+    // An overlap the contact query finds no depth for. Between flat-sided shapes the
+    // intersection test is exact and finds it; of a round one it says "meets" from a few
+    // hundredths of a millimetre away (measured: up to 42 µm for a capsule of the workshop's
+    // sizes), so a round shape is left to its depth.
+    let flat = s2.as_convex_polygon().is_some() || s2.as_cuboid().is_some() || s2.as_triangle().is_some();
+    flat && matches!(parry::query::intersection_test(p1, s1, p2, s2), Ok(r) if r.intersecting)
 }
 
 /// How deep two shapes overlap (0 = apart or just touching). Compounds are tested part by part.

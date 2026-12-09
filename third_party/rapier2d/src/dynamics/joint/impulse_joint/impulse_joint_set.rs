@@ -13,6 +13,29 @@ use crate::dynamics::{
 pub(crate) type JointIndex = usize;
 pub(crate) type JointGraphEdge = crate::data::graph::Edge<ImpulseJoint>;
 
+/// [gravivarg patch] The island edits an [`ImpulseJointSet`] keeps for the next step and does
+/// not serialize: the connectivity events of the joints inserted, removed or rewired since the
+/// last step (`island_events`, in order), and the joints accessed mutably since then
+/// (`modified_joints`, `all_joints_modified`), whose links the step refreshes first. A joint
+/// set written while it holds some and read back has lost them: the island manager then keeps
+/// the link of a joint that is gone, or never links a new one. Whoever serializes a world
+/// between two steps writes this value beside it ([`ImpulseJointSet::pending_island_edits`])
+/// and gives it back after reading ([`ImpulseJointSet::set_pending_island_edits`]).
+#[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
+#[derive(Clone, Default, Debug)]
+pub struct PendingIslandEdits {
+    events: Vec<crate::dynamics::ImpulseJointIslandEvent>,
+    modified: Vec<ImpulseJointHandle>,
+    all_modified: bool,
+}
+
+impl PendingIslandEdits {
+    /// Nothing is kept for the next step.
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.modified.is_empty() && !self.all_modified
+    }
+}
+
 #[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
 #[derive(Clone, Default, Debug)]
 /// The collection that stores all joints connecting rigid bodies in your physics world.
@@ -89,6 +112,31 @@ impl ImpulseJointSet {
             assembly_epoch: 0,
             selection_epochs: None,
         }
+    }
+
+    /// [gravivarg patch] Whether this set keeps island edits for the next step
+    /// ([`PendingIslandEdits`]); false right after a step.
+    pub fn has_pending_island_edits(&self) -> bool {
+        !self.island_events.is_empty() || !self.modified_joints.is_empty() || self.all_joints_modified
+    }
+
+    /// [gravivarg patch] A copy of the island edits kept for the next step, which the
+    /// serialized set leaves out.
+    pub fn pending_island_edits(&self) -> PendingIslandEdits {
+        PendingIslandEdits {
+            events: self.island_events.clone(),
+            modified: self.modified_joints.clone(),
+            all_modified: self.all_joints_modified,
+        }
+    }
+
+    /// [gravivarg patch] Puts back the island edits a serialized set left out, in place of
+    /// the ones it holds (a set that was just read holds none). The next step applies them as
+    /// it would have: an event naming a joint or a body that does not exist links nothing.
+    pub fn set_pending_island_edits(&mut self, edits: PendingIslandEdits) {
+        self.island_events = edits.events;
+        self.modified_joints = edits.modified;
+        self.all_joints_modified = edits.all_modified;
     }
 
     /// Drops the memo of the last [`Self::select_active_interactions`], forcing the next

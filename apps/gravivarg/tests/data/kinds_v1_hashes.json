@@ -13,11 +13,11 @@
   "rod_11": {"dropped":"e4265665c1a0f534","named":"ff64aaae999be385","negzero":"76ff8502bda2b903","spawn":"294745c295a618e4","stepped":"0bdc0a0c80436765"},
   "rod_5": {"dropped":"b7efa69aec7aa8c3","named":"5388fdb8a191fbdd","negzero":"c611f6a0a8287326","spawn":"4ec68190a97116db","stepped":"2ea36213b330fbad"},
   "rod_7": {"dropped":"0127725d4b56b2e3","named":"5d0fb3fa2b67b160","negzero":"491ab0dca5de3f2a","spawn":"419c99bc0db30a2d","stepped":"eff1743824e7f722"},
-  "rope": {"dropped":"963069fd11b28c10","named":"ea83a16252da3006","negzero":"380cdc525ed74a91","spawn":"fa4bc147bc9c5742","stepped":"6a4d9cfb71577372"},
+  "rope": {"dropped":"963069fd11b28c10","named":"48e98158b608a560","negzero":"98589c6b5e8aa0a8","spawn":"7eeb320fd0418fa8","stepped":"6a4d9cfb71577372"},
   "screw": {"dropped":"0ec6d30854467ea8","named":"f3074322f9f49284","negzero":"4249e93515aa5850","spawn":"b44cdf38bf715a56","stepped":"abdf3b4856c2e522"},
   "weight": {"dropped":"dfe7288e55eb7beb","named":"110afdda83418fd2","negzero":"29e0449ab4c89e1a","spawn":"5e2a1820f1d500a4","stepped":"5a367a29eb7d2fbe"},
   "welder": {"dropped":"1ed59866305d3695","named":"2912e729110d4c59","negzero":"9e00b50bbe2115f5","spawn":"7da2e2f45f98c1ae","stepped":"e9553813ba26109c"},
   "wheel": {"dropped":"a596f486fa8664df","named":"2dc7fe8aae72e094","negzero":"8f0dbc4c5df09aee","spawn":"f571e07dd3dd0143","stepped":"6cc369cae91a775d"}
  },
- "room": "e7bca1c218470df0"
+ "room": "a2b8ad95e1fd03a0"
 }

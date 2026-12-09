@@ -690,6 +690,230 @@ fn edits_between_ticks_are_in_the_snapshot() {
     }
 }
 
+// ------------------------------------------------------------------------------------ a sync without a step
+
+/// The full JSON image of the world (`physics.World` with its payload).
+fn full_image(app: &mut App) -> Value {
+    call(app, "snapshot.export", json!({"format": "json", "full": true}))
+}
+
+/// `physics.World` of the full JSON export: its envelope format.
+fn world_format(app: &mut App) -> Value {
+    full_image(app)["resources"]["physics.World"]["format"].clone()
+}
+
+/// A sync that no step follows (a game system that syncs after the tick's step, a mutating
+/// call between ticks) removes, inserts and rewires rapier joints, and rapier tells its island
+/// manager of that only in its next step, from a queue its own bytes leave out. The snapshot
+/// taken then holds the queue (format 6): stepping on equals restoring and stepping, into the
+/// same app and into a fresh one, tick by tick. Before, the restored world kept the island
+/// link of a joint that was gone and missed the link of a new one: its hash differed at the
+/// first tick, and rapier's island check panicked hundreds of ticks later.
+#[test]
+fn a_sync_that_no_step_follows_leaves_nothing_outside_the_snapshot() {
+    type Edit = (&'static str, fn(&mut App, f32));
+    let edits: Vec<Edit> = vec![
+        ("joint despawned", |app, _| {
+            let e = named(app, "tip_weld");
+            call(app, "entity.despawn", json!({"entity": e}));
+        }),
+        ("jointed body despawned", |app, _| {
+            let e = named(app, "arm");
+            call(app, "entity.despawn", json!({"entity": e}));
+        }),
+        ("body between two joints despawned", |app, _| {
+            let e = named(app, "platform");
+            call(app, "entity.despawn", json!({"entity": e}));
+        }),
+        ("joint component removed", |app, _| {
+            let e = named(app, "pair_spring");
+            call(app, "entity.remove", json!({"entity": e, "components": ["physics.Joint"]}));
+        }),
+        ("a joint between two old bodies", |app, s| {
+            let (a, b) = (named(app, "stack_0"), named(app, "stack_1"));
+            let kind = json!({"fixed": {"anchor_a": [0.0, 0.5 * s], "anchor_b": [0.0, -0.55 * s]}});
+            spawn(app, "glue", json!({"physics.Joint": {"a": a, "b": b, "kind": kind}}));
+        }),
+        ("a joint from a sleeping body to an awake one", |app, s| {
+            let (a, b) = (named(app, "beam"), named(app, "tip"));
+            spawn(app, "tie", json!({"physics.Joint": {"a": a, "b": b, "kind": {"rope": {"length": 6.0 * s}}}}));
+        }),
+        ("joint turned round", |app, s| {
+            let (e, a, b) = (named(app, "tip_weld"), named(app, "arm"), named(app, "tip"));
+            let kind = json!({"fixed": {"anchor_a": [-s, 0.0], "anchor_b": [s, 0.0]}});
+            call(app, "entity.set", json!({"entity": e, "components": {"physics.Joint": {"a": b, "b": a, "kind": kind}}}));
+        }),
+        ("joint moved to another body", |app, s| {
+            let (e, a, b) = (named(app, "tip_weld"), named(app, "arm"), named(app, "stack_2"));
+            let kind = json!({"rope": {"anchor_a": [s, 0.0], "length": 40.0 * s}});
+            call(app, "entity.set", json!({"entity": e, "components": {"physics.Joint": {"a": a, "b": b, "kind": kind}}}));
+        }),
+        ("joint edited in place", |app, _| {
+            let e = named(app, "arm_weld");
+            call(app, "entity.patch", json!({"entity": e, "component": "physics.Joint", "pointer": "/kind/fixed/angle", "value": -0.2}));
+        }),
+        ("a joint made and removed", |app, s| {
+            let (a, b) = (named(app, "stack_0"), named(app, "stack_1"));
+            let kind = json!({"fixed": {"anchor_a": [0.0, 0.5 * s], "anchor_b": [0.0, -0.55 * s]}});
+            let glue = spawn(app, "glue", json!({"physics.Joint": {"a": a, "b": b, "kind": kind}}));
+            gv_physics::sync_world(&mut app.world);
+            call(app, "entity.despawn", json!({"entity": glue}));
+        }),
+    ];
+    const AHEAD: usize = 40;
+    for rig in rigs() {
+        for at in [2, 31, 76, 140, 215] {
+            for (what, edit) in &edits {
+                let mut app = rig_app(&rig);
+                scene(&mut app, &rig);
+                run(&mut app, at);
+                let here = format!("{}: {what} at tick {at}", rig.name);
+                assert_eq!(world_format(&mut app), json!(gv_physics::STATE_FORMAT), "{here}: nothing is pending after a tick");
+                assert!(!app.world.resource::<PhysicsState>().has_pending_island_edits(), "{here}");
+                edit(&mut app, rig.s);
+                gv_physics::sync_world(&mut app.world);
+                assert!(app.world.resource::<PhysicsState>().has_pending_island_edits(), "{here}: the sync changed a joint");
+                assert_eq!(world_format(&mut app), json!(gv_physics::STATE_FORMAT_EDITS), "{here}");
+                let snap = app.snapshot().expect("snapshot");
+                let at_snap = app.state_hash();
+                let mut straight = Vec::new();
+                for i in 0..AHEAD {
+                    run(&mut app, 1);
+                    straight.push(app.state_hash());
+                    if i == 0 {
+                        assert_eq!(world_format(&mut app), json!(gv_physics::STATE_FORMAT), "{here}: the step took the edits");
+                    }
+                }
+                let bytes = app.snapshot().expect("snapshot");
+                app.restore(&snap).expect("restore");
+                assert_eq!(app.state_hash(), at_snap, "{here}: restore");
+                assert!(app.world.resource::<PhysicsState>().has_pending_island_edits(), "{here}: the restored world holds the edits");
+                for (i, h) in straight.iter().enumerate() {
+                    run(&mut app, 1);
+                    assert_eq!(app.state_hash(), *h, "{here}: diverged {} ticks after the restore", i + 1);
+                }
+                assert_eq!(app.snapshot().expect("snapshot"), bytes, "{here}: not byte-exact");
+                // Into another app, and through the JSON image.
+                let mut fresh = rig_app(&rig);
+                fresh.restore(&snap).expect("restore into a fresh app");
+                let image = full_image(&mut fresh);
+                let mut third = rig_app(&rig);
+                call(&mut third, "snapshot.import", json!({"format": "json", "data": image}));
+                assert_eq!(third.state_hash(), at_snap, "{here}: the JSON image");
+                for (i, h) in straight.iter().enumerate() {
+                    run(&mut fresh, 1);
+                    assert_eq!(fresh.state_hash(), *h, "{here}: a fresh app diverged {} ticks after the restore", i + 1);
+                    run(&mut third, 1);
+                    assert_eq!(third.state_hash(), *h, "{here}: the imported image diverged {} ticks after the import", i + 1);
+                }
+            }
+        }
+    }
+}
+
+/// A body that carried two others on joints is despawned, the world is synced and saved with
+/// no step in between, and the restored world steps on for as long as the one that went on.
+/// (rapier checks its islands in every step of a debug build: the restored world used to fail
+/// that check a few hundred ticks later, when the bodies the dead joints had linked fell
+/// asleep apart.)
+#[test]
+fn a_world_restored_after_a_sync_that_removed_joints_steps_on() {
+    for rig in rigs() {
+        let s = rig.s;
+        let mut app = rig_app(&rig);
+        let at = |x: f32, y: f32| json!({"pos": [x * s, y * s]});
+        spawn(
+            &mut app,
+            "floor",
+            json!({"core.Transform2D": at(0.0, -0.5), "physics.Collider": {"shape": {"cuboid": {"half_extents": [40.0 * s, 0.5 * s]}}}}),
+        );
+        let body = |app: &mut App, name: &str, x: f32, y: f32, shape: Value| {
+            let col = json!({"shape": shape, "density": DENSITY});
+            spawn(
+                app,
+                name,
+                json!({"core.Transform2D": at(x, y), "physics.RigidBody": {}, "physics.Velocity": {}, "physics.Collider": col}),
+            )
+        };
+        let chassis = body(&mut app, "chassis", 0.0, 0.5, json!({"cuboid": {"half_extents": [2.0 * s, 0.1 * s]}}));
+        let mut wheels = Vec::new();
+        for (i, x) in [-2.0f32, 2.0].into_iter().enumerate() {
+            let wheel = body(&mut app, &format!("wheel_{i}"), x, 0.5, json!({"circle": {"radius": 0.5 * s}}));
+            let kind = json!({"revolute": {"anchor_a": [x * s, 0.0]}});
+            spawn(&mut app, &format!("axle_{i}"), json!({"physics.Joint": {"a": chassis, "b": wheel, "kind": kind}}));
+            wheels.push(wheel);
+        }
+        run(&mut app, 120);
+        call(&mut app, "entity.despawn", json!({"entity": chassis}));
+        gv_physics::sync_world(&mut app.world);
+        let snap = app.snapshot().expect("snapshot");
+        run(&mut app, 1500);
+        let went_on = app.state_hash();
+        app.restore(&snap).expect("restore");
+        let done = app.step(1500);
+        assert!(
+            app.last_panic.is_none() && done == 1500,
+            "{}: the restored world stopped after {done} ticks: {:?}",
+            rig.name,
+            app.last_panic
+        );
+        assert_eq!(app.state_hash(), went_on, "{}: 1500 ticks after the restore", rig.name);
+        assert!(wheels.iter().all(|w| app.world.is_alive(*w)));
+    }
+}
+
+/// A world is written as format 5 while rapier keeps nothing for its next step and as format 6
+/// (the same payload, then the island edits) while it does: one state, one encoding. A payload
+/// under the other label is refused as corrupt and nothing is touched.
+#[test]
+fn the_pending_island_edits_have_one_encoding() {
+    assert_eq!((gv_physics::STATE_FORMAT, gv_physics::STATE_FORMAT_EDITS), (5, 6));
+    let rig = defaults();
+    let mut app = scripted_app(&rig);
+    scene(&mut app, &rig);
+    run(&mut app, 31);
+    let at_rest = full_image(&mut app);
+    let e = named(&app, "tip_weld");
+    call(&mut app, "entity.despawn", json!({"entity": e}));
+    gv_physics::sync_world(&mut app.world);
+    let pending = full_image(&mut app);
+    let world = |image: &Value| image["resources"]["physics.World"].clone();
+    assert_eq!((&world(&at_rest)["format"], &world(&pending)["format"]), (&json!(5), &json!(6)));
+    let payload = |image: &Value| unbase64(world(image)["postcard_base64"].as_str().expect("payload"));
+    let with = |image: &Value, label: u32, bytes: &[u8]| {
+        use base64::Engine as _;
+        let mut forged = image.clone();
+        forged["resources"]["physics.World"]["format"] = json!(label);
+        forged["resources"]["physics.World"]["postcard_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+        forged["resources"]["physics.World"]["bytes"] = json!(bytes.len());
+        forged
+    };
+    let (rest, held) = (payload(&at_rest), payload(&pending));
+    // No edits written (three empty postcard fields): that world is format 5.
+    let no_edits = [rest.clone(), vec![0, 0, 0]].concat();
+    for (what, forged, why) in [
+        ("a world at rest labelled 6", with(&at_rest, 6, &rest), "pending island edits"),
+        ("format 6 with no edits", with(&at_rest, 6, &no_edits), "without pending island edits"),
+        ("a world with edits labelled 5", with(&pending, 5, &held), "bytes left after it"),
+        ("edits cut short", with(&pending, 6, &held[..held.len() - 1]), "pending island edits"),
+        ("bytes after the edits", with(&pending, 6, &[held.clone(), vec![0]].concat()), "bytes left after it"),
+    ] {
+        let mut other = app_b();
+        let before = other.state_hash();
+        let e = other.call("snapshot.import", json!({"format": "json", "data": forged})).expect_err(what);
+        assert_eq!(e.code, codes::INVALID_PARAMS, "{what}: {e}");
+        assert!(e.message.contains("physics.World") && e.message.contains("corrupt") && e.message.contains(why), "{what}: {e}");
+        assert!(e.data.get("hint").and_then(Value::as_str).is_some_and(|h| !h.is_empty()), "{what}: {e}");
+        assert_eq!(other.state_hash(), before, "{what}: a refused image changes nothing");
+    }
+    // The images as they were written are taken, and are the states they were taken from.
+    for image in [&at_rest, &pending] {
+        let mut other = scripted_app(&rig);
+        call(&mut other, "snapshot.import", json!({"format": "json", "data": image}));
+        assert_eq!(&full_image(&mut other), image);
+    }
+}
+
 // ------------------------------------------------------------------------------------ joint load lifecycle
 
 fn load(app: &App, joint: Entity) -> Option<JointLoad> {

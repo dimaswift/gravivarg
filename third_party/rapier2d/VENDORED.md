@@ -25,7 +25,7 @@ builders; without the rows' jacobians they are not a force or a torque.
 1. Packaging. `Cargo.toml` is the published (normalized) manifest without its 44 `[[test]]`
    entries and its 4 `[dev-dependencies.*]` tables; `tests/`, `Cargo.lock`, `Cargo.toml.orig`,
    `.cargo_vcs_info.json` and `.cargo-ok` are not vendored. The package has no examples or
-   benches. `src/` and `README.md` are the published files, `src/` with patch 3.
+   benches. `src/` and `README.md` are the published files, `src/` with patches 3 and 4.
 2. `LICENSE` added. The published package ships no licence file. This is the Apache License 2.0
    text as dimforge's `nalgebra` 0.35.0 package ships it (same author and licence, sha256
    `ceacfa4d7fa67df64ab09a56fe248c50a3bfc9bc00374d69bd74ad763b14b89c`).
@@ -79,15 +79,55 @@ builders; without the rows' jacobians they are not a force or a torque.
    joint per tick with 8 physics steps a tick, about 5 ns with one; nothing for a joint that
    is not solved.
 
-Tests: `crates/gv_physics/tests/joint_load.rs` (analytic loads on scalar and wide rows, natively
-and as wasm) and `crates/gv_physics/tests/mechanics.rs` (loads in scenes where nothing is
-centred, so a wrong arm shows; golden hashes of the measured bits).
+   Tests: `crates/gv_physics/tests/joint_load.rs` (analytic loads on scalar and wide rows,
+   natively and as wasm) and `crates/gv_physics/tests/mechanics.rs` (loads in scenes where
+   nothing is centred, so a wrong arm shows; golden hashes of the measured bits).
+
+4. The island edits a joint set keeps for the next step (every changed place is marked
+   `[gravivarg patch]`; 2 files, 50 lines added, 5 of them blank, none removed):
+   - `src/dynamics/joint/impulse_joint/impulse_joint_set.rs`: new `PendingIslandEdits`
+     (serializable, opaque) and `ImpulseJointSet::has_pending_island_edits`,
+     `pending_island_edits` (a copy) and `set_pending_island_edits`. They read and write
+     `island_events` (the `Link`/`Unlink` of every joint inserted, removed or rewired since the
+     last step, in order), `modified_joints` and `all_joints_modified` (joints accessed mutably,
+     whose links the step refreshes first): three fields that are `serde(skip)`, and that the
+     step's user-change phase drains (`pipeline/physics_pipeline/substep.rs`:
+     `flush_modified_joints`, then the loop over `island_events`).
+   - `src/dynamics/joint/impulse_joint/mod.rs`: exports `PendingIslandEdits`.
+
+   Why: a joint set serialized between an edit and the next step loses those fields, and the
+   restored island manager then keeps the link of a joint that is gone (rapier's
+   `assert_consistent` fails some hundred steps later in a debug build; without it the islands
+   are silently wrong) or never links a joint made between two bodies it already knew.
+   gv_physics writes the value after its payload when it is not empty and gives it back after
+   reading (`STATE_FORMAT_EDITS` = 6 in `crates/gv_physics/src/state.rs`;
+   docs/systems/physics.md, "A sync that no step follows").
+
+   Why the events are saved and not applied when the edit is made: `Link` needs both bodies to
+   be island members, and a body inserted since the last step becomes one only in the step's
+   body pass, which runs before the events. Applied earlier, the link of a new body would be
+   dropped (`link_joint` records nothing between two non-members), and the order of wake-ups
+   and island merges would change for every world that is edited between two steps. Saving
+   the queue changes nothing in a step.
+
+   The patch changes no simulation result and no byte of a serialized joint set: every golden
+   hash stayed. Not covered: `MultibodyJointSet::island_chain_events` and
+   `SoftBodySet::island_events` (with the soft-body adjacency), which are skipped the same
+   way; gv_physics creates no multibody joint and no soft body.
+
+   Tests: `crates/gv_physics/tests/state.rs`
+   (`a_sync_that_no_step_follows_leaves_nothing_outside_the_snapshot`,
+   `a_world_restored_after_a_sync_that_removed_joints_steps_on`,
+   `the_pending_island_edits_have_one_encoding`) and the layout pin in `state.rs`.
 
 ## Updating
 
 1. Unpack the new `rapier2d` package from crates.io next to this folder, replace `src/`,
    `README.md` and `Cargo.toml`, and redo patch 1 (drop `[[test]]` and `[dev-dependencies.*]`).
-2. Re-apply patch 3: `grep -rn "gravivarg patch" src/` on the old copy lists every place. Check
+2. Re-apply patches 3 and 4: `grep -rn "gravivarg patch" src/` on the old copy lists every place.
+   For patch 4, check which fields of `ImpulseJointSet` are `serde(skip)` and drained by the
+   step: all of them belong in `PendingIslandEdits` (a new one changes its layout: give
+   `STATE_FORMAT_EDITS` another number; the pin in `state.rs` says when). For patch 3, check
    against the new solver that the write-back is still the only place row impulses leave the
    solver, that `solve_generic` still applies `-lin_jac * impulse` and `-ii_ang_jac2 * impulse` to
    body 2, and how a fixed body's frame is given to the solver

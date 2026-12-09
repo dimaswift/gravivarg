@@ -283,10 +283,16 @@ files in `packages/core/prefabs/kinds/`. Adding a kind is adding a file: no Rust
   collider's half extents, turned with the part; when the collider is off-centre so is the box
   (`box_center` in `build.catalog`). Its `radius` is then the distance of the box's far corners
   from the origin. A file that states neither `meta` nor `build.Part` is a complete kind.
+  The box is the room, not the body: a kind that is not a box is refused wherever its box
+  would be in something, also where only a corner of the box is and the body itself would
+  touch nothing (a disc fills π/4 = 78.5 % of its box, an L of two 20 × 5 mm arms 44 % of
+  its 20 × 20 mm box). A round kind should state `radius`, a long one `bar`.
 - **A later package replaces a kind of the same name** (load order: a mod after what it
   depends on). When the later file cannot be used, it is skipped and the kind below it stays.
   Kinds made in code (`rope`) cannot be replaced by a file. Imported bundles (bundles.md) add
-  no kinds: like UI panels, the toolbox is not theirs to change.
+  no kinds: like UI panels, the toolbox is not theirs to change. A bundle's
+  `prefabs/kinds/*.prefab.json` is listed in `skipped` with that reason (it is still a prefab
+  for `scene.spawn`), so a kind written with `bundle.write` does not vanish without a word.
 - **A file that is not a kind is skipped**, with one warning (target `build`) that names the
   file and says why: not JSON, no body, several entities, a nested prefab or collider file that
   does not exist, a component the engine does not take (or `build.Kit`: a kind is not a
@@ -294,6 +300,13 @@ files in `packages/core/prefabs/kinds/`. Adding a kind is adding a file: no Rust
   It never panics, never holds up loading and never takes another kind with it.
   `build.catalog` lists them in `skipped` (`{file, reason}`), and `build.spawn` of such a name
   says `unknown kind` with `data.skipped`.
+- **A kind whose volume gives no mass says so when it is spawned.** `body.Body.volume` of its
+  material must be a mass physics takes (1e-9..=1e9 kg). Whether it is depends on the world's
+  table (a material can be redefined), so the file is a kind all the same; a part of it keeps
+  the mass of its `physics.MassProps` (or of its collider), and the spawn logs one warning per
+  kind and reason (target `build`: "kind 'x': a part of it does not weigh what its file says
+  in this world: density … × volume … is not a mass a body can have"); `body.info` of the
+  part says the same in `problem`.
 
 **How to add a kind.** Write `prefabs/kinds/<name>.prefab.json` into a package (core, or a mod
 with `[dependencies] core`), start the game (or `assets.reload {}` in a running one: a new file
@@ -737,7 +750,21 @@ while the catalog is stale (The catalog is data).
   friction the recorded one), and the state hashes, which the bodies and the table changed,
   are compared with `tests/data/kinds_v1_hashes.json` (ignored test `record_kinds_v1_hashes`);
   `kinds_v0.json` itself is untouched.
-- `apps/gravivarg/tests/body.rs` (native and wasm): bodies and materials (body.md, "Tests").
+- `apps/gravivarg/tests/kinds_data.rs` (native and wasm): the same against the old code
+  itself (`mod old`: the Rust catalog, its builders and its room check written out again),
+  kind by kind, over a grid of places of the room check and over runs of the workshop scene;
+  a mod's kinds and material without Rust; hostile kind files and hostile tables skipped one
+  by one; a table that states a material twice; 500 kind files; rooms derived from
+  colliders of six shapes (never let into a body; the box, not the body); a kind whose volume
+  gives no mass; a block and a roomless bracket against a rod's round end; the registry as
+  text (`tests/data/registry_v1.txt`), the same natively, in wasm and after a remount.
+- `apps/gravivarg/tests/agent_view.rs` (native and wasm): what an agent meets: `rpc.discover`
+  of `body` and `build`, the catalog and a spawn of every kind with its `body.info`, a script
+  that defines a material and a part that hears its end, the kit, the panel, the editor and
+  the hand on the catalog, a project round trip, a bundle's kind file and table file listed
+  as skipped with the rule, reads that leave the state hash alone.
+- `apps/gravivarg/tests/body.rs`, `tests/body_state.rs` (native and wasm): bodies and
+  materials (body.md, "Tests").
 - `apps/gravivarg/tests/catalog.rs` (native and wasm), with packages written into a temporary
   folder: a kind file with no `meta` and no `build.Part` is in `build.catalog` (last, with the
   box of its off-centre collider, the numbers as literals), spawns as a part on its layer,

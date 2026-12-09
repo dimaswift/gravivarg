@@ -431,6 +431,94 @@ fn box_hits_let_a_box_rest_on_what_it_touches() {
     assert_eq!(app.state_hash_hex(), before, "queries change nothing");
 }
 
+/// A box is never let millimetres into a body. The overlap depth the contact query gives is
+/// not always the depth: for a box whose corner comes down inside the faceted round end of a
+/// strip it can be under the tolerance while the corner is 2 mm inside (the room check let a
+/// block into a rod at 314 of 114 549 such places). `box_hits` also counts a collider that
+/// reaches deeper than the tolerance into the box, so every such place is taken, and a box
+/// that only rests on the strip (0.1 mm in it) is still let be.
+#[test]
+fn box_hits_never_let_a_box_millimetres_into_a_faceted_round_end() {
+    use gv_physics::{PhysicsState, layers};
+    let mut app = app();
+    // A strip 60 mm between its end centres, 5 mm to its rim, its ends half circles of 16 facets,
+    // at [0, -0.06] turned 0.4 on layer 1.
+    let (reach, rim, facets) = (0.03f32, 0.005f32, 16);
+    let mut outline: Vec<[f32; 2]> = Vec::new();
+    for (cx, from) in [(reach, -std::f32::consts::FRAC_PI_2), (-reach, std::f32::consts::FRAC_PI_2)] {
+        for i in 0..=facets {
+            let a = from + std::f32::consts::PI * i as f32 / facets as f32;
+            outline.push([cx + rim * a.cos(), rim * a.sin()]);
+        }
+    }
+    let (at, turn) = ([0.0f32, -0.06], 0.4f32);
+    let strip = spawn(
+        &mut app,
+        "strip",
+        json!({"core.Transform2D": {"pos": at, "rot": turn}, "physics.DepthLayer": {"index": 1},
+               "physics.Collider": {"shape": {"polygon": {"points": outline}}}}),
+    );
+    run(&mut app, 1);
+    let st = app.world.resource::<PhysicsState>();
+    let q = layers::CircleQuery { layer: Some(1), ..Default::default() };
+    let (half, tol) = ([0.012f32, 0.012], 0.0002f32);
+    let turned = |p: [f32; 2], a: f32| [p[0] * a.cos() - p[1] * a.sin(), p[0] * a.sin() + p[1] * a.cos()];
+    // The strip's centre line, every millimetre.
+    let line: Vec<[f32; 2]> = (0..=60)
+        .map(|i| {
+            let p = turned([-reach + 0.001 * i as f32, 0.0], turn);
+            [at[0] + p[0], at[1] + p[1]]
+        })
+        .collect();
+    // How far the centre line is from the box shrunk by `inset`, the box at `pos` turned `rot`.
+    let from_box = |pos: [f32; 2], rot: f32, inset: f32| {
+        line.iter()
+            .map(|a| {
+                let l = turned([a[0] - pos[0], a[1] - pos[1]], -rot);
+                let (dx, dy) = ((l[0].abs() - (half[0] - inset)).max(0.0), (l[1].abs() - (half[1] - inset)).max(0.0));
+                (dx * dx + dy * dy).sqrt()
+            })
+            .fold(f32::MAX, f32::min)
+    };
+    // Every half millimetre around the strip at twelve turns, and every hundredth of a millimetre
+    // where the box's corner comes down by the strip's end, turned 0.5.
+    let coarse = (0..12).flat_map(|r| {
+        (0..140).flat_map(move |iy| (0..160).map(move |ix| ([-0.02 + 0.0005 * ix as f32, -0.09 + 0.0005 * iy as f32], 0.13 * r as f32)))
+    });
+    let fine = (0..121).flat_map(|iy| (0..121).map(move |ix| ([0.0228 + 0.00001 * ix as f32, -0.0667 + 0.00001 * iy as f32], 0.5f32)));
+    let (mut deep, mut clear, mut let_in, mut refused) = (0usize, 0usize, Vec::new(), Vec::new());
+    for (pos, rot) in coarse.chain(fine) {
+        let hits = layers::box_hits(&st, pos, half, rot, tol, &q);
+        if from_box(pos, rot, 0.001) <= rim - 0.002 {
+            // A point 1 mm inside the box is 2 mm inside the strip.
+            deep += 1;
+            if hits != [strip] {
+                let_in.push((pos, rot));
+            }
+        } else if from_box(pos, rot, 0.0) >= rim - 0.0001 {
+            // The box comes no nearer the centre line than 0.1 mm inside the rim (the facets'
+            // corners are on the rim, their sides up to 0.024 mm inside it).
+            clear += 1;
+            if !hits.is_empty() {
+                refused.push((pos, rot));
+            }
+        }
+    }
+    assert!(deep > 100_000 && clear > 100_000, "{deep} deep places, {clear} clear ones");
+    assert!(
+        let_in.is_empty(),
+        "a box was let 2 mm into the strip at {} of {deep} places, e.g. {:?}",
+        let_in.len(),
+        &let_in[..let_in.len().min(5)]
+    );
+    assert!(
+        refused.is_empty(),
+        "a box that at most rests on the strip was refused at {} of {clear} places, e.g. {:?}",
+        refused.len(),
+        &refused[..refused.len().min(5)]
+    );
+}
+
 #[test]
 fn box_blockers_use_bounding_outlines_that_turn_with_their_bodies() {
     use gv_physics::{PhysicsState, layers};

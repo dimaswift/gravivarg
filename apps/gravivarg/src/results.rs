@@ -72,7 +72,8 @@ pub struct Catalog {
     /// Parts stay within ±bounds m.
     pub bounds: f32,
     /// Kind files that were skipped (malformed, no body, a missing nested prefab, numbers out
-    /// of range), each with why; left out when there are none.
+    /// of range; a kind file of a bundle: bundles add no kinds), each with why; left out when
+    /// there are none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<Vec<CatalogSkipped>>,
 }
@@ -284,8 +285,8 @@ pub struct MaterialTable {
     pub materials: BTreeMap<String, crate::body::Material>,
     /// Most materials of a table.
     pub max_materials: usize,
-    /// Table files of the packages that were left out (malformed, numbers out of range), each
-    /// with why; left out when there are none.
+    /// Table files that were left out (malformed, numbers out of range; the table file of a
+    /// bundle: bundles add no materials), each with why; left out when there are none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<Vec<CatalogSkipped>>,
 }

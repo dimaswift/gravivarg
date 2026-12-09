@@ -289,11 +289,37 @@ pub(crate) struct Registry {
     sources: Vec<(AssetId, u64)>,
     /// Skipped files already warned about (one warning per file and reason).
     warned: Vec<Skipped>,
+    /// Kinds already warned about in [`warn_part`], with the reason.
+    told: BTreeSet<(String, String)>,
 }
 
 impl Default for Registry {
     fn default() -> Self {
-        Registry { current: Arc::new(Catalog::builtin()), built: false, mounted: None, sources: Vec::new(), warned: Vec::new() }
+        Registry {
+            current: Arc::new(Catalog::builtin()),
+            built: false,
+            mounted: None,
+            sources: Vec::new(),
+            warned: Vec::new(),
+            told: BTreeSet::new(),
+        }
+    }
+}
+
+/// A part of `kind` was spawned and does not weigh what its file says (`why`: its volume of
+/// its material, with this world's table, is no mass a body can have, so its mass is the one
+/// of its `physics.MassProps` or of its collider). One warning per kind and reason (target
+/// `build`); `body.info` of the part says the same in `problem`. Whether a volume gives a mass
+/// depends on the world's table (a material may be redefined), so this is the spawn's to say
+/// and not something a kind file is skipped for.
+pub(crate) fn warn_part(world: &World, kind: &str, why: &str) {
+    const MOST: usize = 256;
+    let Some(mut reg) = world.runtime_mut::<Registry>() else { return };
+    if reg.told.len() >= MOST {
+        reg.told.clear();
+    }
+    if reg.told.insert((kind.to_string(), why.to_string())) {
+        log::warn!(target: "build", "kind '{kind}': a part of it does not weigh what its file says in this world: {why}");
     }
 }
 
@@ -444,14 +470,23 @@ struct KindFiles {
     bad: Vec<Skipped>,
 }
 
+/// Why a kind file of a bundle is no kind (`build.catalog` lists the file with it).
+pub const BUNDLE_KIND_REASON: &str =
+    "a bundle adds no kinds (docs/systems/bundles.md): the toolbox is a package's to fill; the file is still a prefab (scene.spawn)";
+
 /// The kind files of the mounted packages. Imported bundles (untrusted content, namespaced)
-/// add none: like UI panels, the toolbox is not theirs to change.
+/// add none: like UI panels, the toolbox is not theirs to change. Their kind files are
+/// listed as skipped with that reason, so the rule is not something to guess.
 fn kind_files(assets: &Assets) -> KindFiles {
     let mut out = KindFiles::default();
-    for m in assets.vfs().mounts.iter().filter(|m| !m.is_bundle()) {
+    for m in assets.vfs().mounts.iter() {
         for rel in m.files.range(KINDS_DIR.to_string()..).map(|(p, _)| p).take_while(|p| p.starts_with(KINDS_DIR)) {
             let Some(stem) = rel[KINDS_DIR.len()..].strip_suffix(KIND_SUFFIX) else { continue };
             let path = format!("{}:{rel}", m.id);
+            if m.is_bundle() {
+                out.bad.push(Skipped { file: path, reason: BUNDLE_KIND_REASON.into() });
+                continue;
+            }
             let ok =
                 !stem.is_empty() && stem.len() <= 64 && stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
             if ok {

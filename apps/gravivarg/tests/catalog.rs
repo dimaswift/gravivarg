@@ -16,8 +16,10 @@ const DT: f64 = 1.0 / 60.0;
 /// State hash of the workshop's start scene with its `build.Kit` placeholders made into parts,
 /// in stasis at tick 0: `room` of tests/data/kinds_v1_hashes.json (tests/kinds.rs checks that
 /// the room is the one recorded before the catalog was data, plus a `body.Body` on every part
-/// and fixture and the materials table).
-const WORKSHOP_HASH: &str = "e7bca1c218470df0";
+/// and fixture and the materials table). It was e7bca1c218470df0 until `physics.World` began
+/// to carry what a sync leaves for rapier's next step (format 6, physics.md): at tick 0 no
+/// step has run, so the scene's joints are still pending island edits, and those are state now.
+const WORKSHOP_HASH: &str = "a2b8ad95e1fd03a0";
 
 fn packages() -> PathBuf {
     PathBuf::from(format!("{}/../../packages", env!("CARGO_MANIFEST_DIR")))

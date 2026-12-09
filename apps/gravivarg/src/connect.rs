@@ -299,9 +299,10 @@ pub(crate) fn draw_cables(app: &mut App) {
             if app.world.get::<Transform2D>(*seg).is_none_or(|old| *old != t) {
                 app.world.insert(*seg, t);
             }
-            if let Some(mut v) = app.world.get_mut::<Visual>(*seg)
-                && (v.scale[0] != len.max(1e-5) || v.z != z)
-            {
+            // Borrowed for writing only when it changes: a rope at rest leaves the visuals'
+            // write version alone (build::set_depth says what that is for).
+            let drawn = app.world.get::<Visual>(*seg).is_some_and(|v| v.scale[0] == len.max(1e-5) && v.z == z);
+            if !drawn && let Some(mut v) = app.world.get_mut::<Visual>(*seg) {
                 v.scale[0] = len.max(1e-5);
                 v.z = z;
             }
