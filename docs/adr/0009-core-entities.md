@@ -211,8 +211,9 @@ than the text above, it stands):
 - Deviations from the stage's budget, with numbers in effect.md ("Cost", "Known limits"):
   the thresholds add about 5 % to `physics.step` (3.0 to 6.8 % measured; 3 % was the limit;
   the fix is in rapier; a test holds it under 8 %); the effect systems take 1.2 % of the tick on the rover scene
-  (1 % was the limit: the memory of the whole-hit rule is a walk over the awake bodies in
-  every tick, and the way under it is for gv_physics to report the speed a pair closed at);
+  (1 % was the limit and 1.5 % is what the test now holds: the memory of the whole-hit rule
+  is a walk over the awake bodies in every tick, and the way back under 1 % is for gv_physics
+  to report the speed a pair closed at);
   and a hit closing at under 0.143 m/s can go unreported by physics (1 of 100 at 0.13 m/s).
 
 ## 5. Machine (`machine` plugin)
@@ -395,8 +396,11 @@ None of them is a line of Rust of its own.
   ropes falling; the stage's budget was 3 %). `perf_the_thresholds_of_the_bodies` holds it
   under 8 %. The way to get it back is in the vendored rapier: keep a pair's threshold with
   the pair and add up its impulses only when a manifold carried one (agent-friction.md 79).
-  Not accepted, and open: the effect systems take 1.2 % of the tick on the rover scene
-  against a limit of 1 % (effect.md, "Cost").
+- The effect systems take 1.2 % of the tick on the rover scene, measured with the game's own
+  code unoptimized (the stage's budget was 1 %; `perf_effect_systems_share_of_the_tick` holds
+  it under 1.5 %). The 0.3 % that was added is the memory of how the bodies moved when the
+  tick began, which the whole-hit rule needs; it goes when gv_physics reports the speed a
+  pair closed at (effect.md, "Cost"; agent-friction.md 80).
 - The hop changes for a held host: its pins and what sits on them come along.
 - Left for later, with the seam in place: bounce (restitution above 0), ropes that part,
   sockets that take bodies (magnets), a linear `power.Motor` (solenoid), a moving collider

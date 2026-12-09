@@ -403,3 +403,12 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     visible until then, so "reload, then look" can see what was there before.
     `assets.reload {path}` waits for its file (not on the web backend). Proposal: the reply
     names what is still being read, or `engine.wait_ready` waits for it.
+88. **A script that keeps the voice id of `audio.play` keeps a number that depends on the
+    frames** (gv_audio, effect): voice ids come from one counter, and since stage 2 the frames
+    start voices of their own (the effect sounds). Same world, same script: voice 11 with a
+    frame per tick, voice 1 without frames, and two state hashes when the script stores it
+    (tests/effect_state.rs, `a_script_that_plays_a_sound_sees_no_frames_unless_it_keeps_the_voice_id`).
+    audio.md already says the replies are host state and must not be kept or branched on, but
+    nothing enforces it, and for lockstep play it has to hold. Proposal (with the networking
+    work): a hook gets a constant reply from `audio.play`, as it does from `effect.emit`, and
+    stops its sounds by a name it chose instead of the id.
