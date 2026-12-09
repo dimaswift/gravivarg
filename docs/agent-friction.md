@@ -270,13 +270,13 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     rewrote and deleted them; `gate.rs` failed 3 tests ("No such file", a corrupt fixture read
     as ready) and passed alone. Proposal: `tmp_dir` adds the process id and removes the
     directory when the test ends (a guard), so runs never share files and nothing accumulates.
-70. **`ui_load_reads_edited_and_new_panel_files` (gv_engine e2e) fails under CPU load**: it
-    failed 2 of 5 runs of the whole e2e binary while a wasm build ran, and passes alone.
-    `ui.load` re-reads a panel with `Assets::reload`, which for a `Priority::Normal` entry
-    reads on an IO thread; the test then runs 5 frames without waiting, so a slow thread leaves
-    the old text. Proposal: on sync backends `ui.load` re-reads synchronously (as `load_now`
-    does for the first read), so the reply already reflects the edit; or the test steps frames
-    until the text changes, with a deadline.
+70. ~~**`ui_load_reads_edited_and_new_panel_files` (gv_engine e2e) fails under CPU load**~~ —
+    fixed in the test: it failed 2 of 5 runs of the whole e2e binary while a wasm build ran, and
+    passed alone. `ui.load` re-reads a panel with `Assets::reload`, which for a
+    `Priority::Normal` entry reads on an IO thread; the test then ran 5 frames without waiting,
+    so a slow thread left the old text. It now steps frames until the text is the one it waits
+    for, a minute at most. `ui.load` itself is as it was: its reply still comes before the
+    re-read lands (an agent that edits a panel reads `ui.tree` a frame or more later).
 71. ~~**A refused physics call changed the state hash**~~ — fixed for `physics.apply_impulse`
     and `physics.set_velocity`: rapier marks a body as modified (a list that is serialized with
     the world) the moment it is borrowed mutably (`bodies[h]` on a `&mut` set, `get_mut`), so a

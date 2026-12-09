@@ -490,11 +490,21 @@ fn ui_load_reads_edited_and_new_panel_files() {
                 .map(|c| c["text"].clone())
         })
     };
-    for _ in 0..5 {
-        e.frame(1.0 / 60.0);
-        call(&mut e.app, "ui.tree", json!({}));
-    }
-    assert_eq!(text(&mut e, "hello.text"), Some(Some(json!("one"))));
+    // A panel is read on an IO thread when it is read again (`ui.load` reloads it at normal
+    // priority), and a busy machine takes its time: frames are stepped until the text is the
+    // one waited for, a minute at most, instead of a fixed number of them (friction #70).
+    let wait_for = |e: &mut Engine, id: &str, want: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            e.frame(1.0 / 60.0);
+            let got = text(e, id);
+            if got == Some(Some(json!(want))) || std::time::Instant::now() > deadline {
+                return got;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    assert_eq!(wait_for(&mut e, "hello.text", "one"), Some(Some(json!("one"))));
     std::fs::write(dir.join("testpkg/ui/hello.ui.json"), panel("two")).unwrap();
     std::fs::write(
         dir.join("testpkg/ui/more.ui.json"),
@@ -502,12 +512,8 @@ fn ui_load_reads_edited_and_new_panel_files() {
     )
     .unwrap();
     call(&mut e.app, "ui.load", json!({}));
-    for _ in 0..5 {
-        e.frame(1.0 / 60.0);
-        call(&mut e.app, "ui.tree", json!({}));
-    }
-    assert_eq!(text(&mut e, "hello.text"), Some(Some(json!("two"))), "the edited file was read again");
-    assert_eq!(text(&mut e, "more.text"), Some(Some(json!("new"))), "the new file was found");
+    assert_eq!(wait_for(&mut e, "hello.text", "two"), Some(Some(json!("two"))), "the edited file was read again");
+    assert_eq!(wait_for(&mut e, "more.text", "new"), Some(Some(json!("new"))), "the new file was found");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
