@@ -1740,9 +1740,10 @@ struct Survey {
 /// Each roomless kind over a grid of places and five turns among bodies of its layer and of
 /// every layer: what `build::spawn_blockers` says against what the body itself would overlap
 /// there (`gv_physics::layers::blockers_at` of a spawned one of the kind, deeper than the
-/// 0.2 mm a part may rest in what it touches).
-fn survey_derived_rooms() -> Vec<Survey> {
-    let root = tmp("rooms");
+/// 0.2 mm a part may rest in what it touches). `dir`: the temp folder of the package, one per
+/// caller: tests run in parallel, and `tmp` empties its folder first.
+fn survey_derived_rooms(dir: &str) -> Vec<Survey> {
+    let root = tmp(dir);
     package(&root, "rooms", &roomless_kinds());
     let mut e = space(&[&root]);
     let app = &mut e.app;
@@ -1821,7 +1822,7 @@ fn survey_derived_rooms() -> Vec<Survey> {
 /// A kind without a stated room is never let into another body of its layer, at any turn.
 #[test]
 fn a_derived_room_never_lets_a_part_into_another() {
-    let wrong: Vec<String> = survey_derived_rooms()
+    let wrong: Vec<String> = survey_derived_rooms("rooms_let_in")
         .iter()
         .filter(|s| s.let_into > 0)
         .map(|s| format!("{}: {} of {} spots, e.g. {}", s.kind, s.let_into, s.spots, s.example))
@@ -1839,7 +1840,7 @@ fn a_derived_room_never_lets_a_part_into_another() {
 /// r_cap 184 (5023), r_line 734 (4373).
 #[test]
 fn a_derived_room_is_the_box_of_the_collider() {
-    let survey = survey_derived_rooms();
+    let survey = survey_derived_rooms("rooms_box");
     for s in &survey {
         println!(
             "{}: {} spots, {} taken, {} refused though free, {} let into a body",
