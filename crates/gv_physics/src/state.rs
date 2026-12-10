@@ -477,6 +477,58 @@ pub struct PhysicsRuntime {
     /// Reporting only (physics.body / physics.stats staleness after a hot reload); not simulation
     /// state, so it is empty after a restore (unknown until the collider is rebuilt).
     pub(crate) asset_builds: BTreeMap<gv_core::Entity, (u64, u64)>,
+    /// The bodies whose solid box may have changed, in the order they did.
+    pub moves: Moves,
+    /// The versions of the columns [`crate::sync_world`] reads when the physics world last
+    /// agreed with them ([`crate::agreement`]); None: not known to agree.
+    pub(crate) agreed: Option<[u64; 7]>,
+}
+
+/// How many entries [`Moves`] keeps before it starts over (a reader that is further behind
+/// rebuilds what it keeps).
+pub const MOVES_KEPT: usize = 1 << 16;
+
+/// The bodies whose solid collider box (where physics has it) may have changed, in the order
+/// they did: moved by a step (the write-back sees it), teleported, made, removed, given another
+/// collider, quarantined or re-enabled by a sync. A spatial index of the bodies is brought up to
+/// date with the entries logged since it last read them (gravivarg's bends: docs/systems/
+/// joint.md, "What the system costs") instead of being rebuilt over the world. Runtime only:
+/// not state, never saved; a restore (and a log that grew past [`MOVES_KEPT`]) starts a new one
+/// whose reader rebuilds. A body that stays where it is logs nothing.
+#[derive(Debug, Clone)]
+pub struct Moves {
+    id: u64,
+    start: u64,
+    log: Vec<Entity>,
+}
+
+impl Default for Moves {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Moves { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), start: 0, log: Vec::new() }
+    }
+}
+
+impl Moves {
+    /// Which log this is: a reader that read another one rebuilds. Only equality means anything.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    /// The number of the next entry: what a reader that is up to date has read.
+    pub fn end(&self) -> u64 {
+        self.start + self.log.len() as u64
+    }
+    /// The bodies logged from entry `seq` on; None when they are not all kept any more.
+    pub fn since(&self, seq: u64) -> Option<&[Entity]> {
+        (seq >= self.start && seq <= self.end()).then(|| &self.log[(seq - self.start) as usize..])
+    }
+    pub(crate) fn push(&mut self, e: Entity) {
+        if self.log.len() >= MOVES_KEPT {
+            self.start += self.log.len() as u64;
+            self.log.clear();
+        }
+        self.log.push(e);
+    }
 }
 
 impl PhysicsRuntime {

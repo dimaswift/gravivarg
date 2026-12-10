@@ -651,6 +651,56 @@ one read 313 times, and a weld between two moving rods snapped early
   after 12 100 ticks, as the rule gives (12 066), bending in every tick looked at
   (`a_slow_bend_does_not_fall_asleep_before_its_end`).
 
+**Bends in series: each body moved once** (`Bender::plan`, `Bender::series`, bend.rs; tests
+in `apps/gravivarg/tests/joint_series.rs`). When the side one bend turns holds other bends
+that turn in the same tick (a chain hanging on welds that all yield: the top weld's side is the
+whole chain, the next one's all but the top block, and so on), turning each side in turn moves
+the bottom block once for every weld above it: a chain of n blocks makes n(n+1)/2 moves a tick
+(stage 4: 0.75 ms a tick at 32 blocks, 10.4 ms at 128, 39 ms at 256, of a 42 ms tick). So the
+bends a tick asks for are planned first:
+
+- **Alone.** Each bend's side is looked for as before (b's side if nothing in it is held,
+  else a's, else it is held), and the search stops where it meets another bend asked for in
+  this tick. A bend whose side meets none is made alone with the side found, exactly as
+  before: every scene of the stage-4 tests has none in series, and none of their goldens
+  changed (GOLDEN_SAGS, GOLDEN_BREAKS, the session digests, `weld_bent_workshop.png`, natively
+  and in wasm).
+- **The others.** Every body joined to an asked bend by joints that are not asked to bend is
+  in one piece with it (a piece that holds a body that does not move, or more than `MAX_SET`
+  bodies, is the ground); the asked bends join the pieces. Where the pieces of a structure
+  and its bends make a tree, a bend's two sides are the two parts of the tree it joins, found
+  for every bend in one walk of the tree, and its side is chosen by the same rule. A bend
+  whose side holds bends that turn the part beyond them is in series with them; the
+  outermost and every bend inside it are **made together**: from the outermost in, each step
+  is worked out as the bend alone would work it out (to the bottom, in the gravity turned by
+  what the bends above it turn in this tick; the pivot on the edge it presses on; the tear;
+  the halving), then every body of the side is moved once, by the turns of all the bends
+  above it composed (in f64), the joints inside keeping their gaps as they do alone; then
+  each moved body is checked once at its new pose against the bodies near it (the boxes): not
+  against the bodies of its own rigid part, the partner of the bend it hangs on (that bend's
+  step checked it) or a body of the series it was checked against already.
+- **When the moves together would push something into something** (deeper than `CLEAR` and
+  deeper than it was), nothing of them is made: the bends of that series are **made one by
+  one**, each alone, in the order they were asked, as before there were series, so what one
+  of them would push in is not made. `perf.stats` shows it (gauge `joint.series_one_by_one`;
+  `a_series_that_would_push_into_something_is_made_one_by_one`: a wall 2 mm beside a chain of
+  12; the chain bends towards it and stays clear, the same after a restore).
+- **What stays alone**: a structure whose bends close a loop (not a tree), and one in which
+  two bends would turn the same piece (their sides overlap and neither holds the other):
+  every bend of it is made alone, at the cost of before (the sum of the sides). The plans are
+  made in the order of their first want.
+- **The statics are those of one by one.** A chain of 16 on welds that yield at 1e-9 N·m,
+  the gravity turned by π/4, comes to hang along it: the line from the post to the last
+  block at 0.7847 rad from straight down (π/4 = 0.7854), its bends adding up to 0.798 rad,
+  means over 2 s from the 4th second (its end sways about that: 16 welds the solver holds a
+  little soft); made one by one, 0.7847 and 0.798
+  (`a_chain_on_welds_that_yield_comes_to_hang_along_the_gravity`).
+- `perf.stats` gauges of the last tick that bent: `joint.bends_in_series`,
+  `joint.series_one_by_one` (series made one by one), `joint.bends_alone`,
+  `joint.bend_boxes_refreshed` (bodies whose boxes were brought up to date),
+  `joint.bend_sync_all` (1: the physics world was synced whole after the bends, see "What
+  the system costs").
+
 **Bending adds no energy.** Height and motion of the bodies through a sag and the break
 that ends it, tick by tick: the sum never rises in a tick (0 of it, both rigs), and what the
 height loses is gone, the work of bending the weld. The part of it that is ever motion
@@ -845,10 +895,14 @@ blocks hanging on 500 welds, the median of 60 frames, the best of three
 | | `joint.stress`, native | in wasm (node) | the bound the test holds |
 |---|---|---|---|
 | no Stress in the world | 0.0005 ms | 0.0011 ms | 0.02 ms |
-| 500 stressed welds awake | 0.088 ms of a tick of 6.6 ms (1.3 %) | 0.097 ms of 7.9 ms (1.2 %) | 1.0 ms and 15 % of the tick |
-| 500 stressed welds asleep | 0.048 ms of a tick of 4.3 ms | 0.048 ms of 3.7 ms | 0.6 ms |
+| 500 stressed welds awake | 0.088 ms of a tick of 6.6 ms (1.3 %); with bends in series 0.123 ms of 6.4 ms | 0.097 ms of 7.9 ms (1.2 %); 0.136 ms of 7.6 ms | 1.0 ms and 15 % of the tick |
+| 500 stressed welds asleep | 0.048 ms of a tick of 4.3 ms; 0.050 ms of 4.3 ms | 0.048 ms of 3.7 ms; 0.053 ms of 3.6 ms | 0.6 ms |
 
 Awake it is 0.18 µs a connector: a lookup of its fastener and of its joint's load, a compare.
+(The second numbers of each cell were measured with bends in series, at machine load averages
+of 20 to 60. A tick does no more than before for them: the groups of welds that hold the same
+two bodies are kept between ticks instead of found from every fastener, and the joints by body
+are built only when a joint was written.)
 At rest it writes nothing (0 writes of the store in 180 ticks, awake and asleep: an
 unchanged load is not written). Asleep it still walks the store to find that each joint was
 not solved; skipping the clone of a Stress that will not change took it from 0.068 to
@@ -863,15 +917,73 @@ same way (`bending_costs_a_small_part_of_the_tick`):
 
 | | `joint.stress`, native | in wasm (node) | the whole tick, native; wasm | the bound the test holds |
 |---|---|---|---|---|
-| 500 welds held under their yield torque | 0.227, 0.230 ms | 0.268 ms | 6.28, 7.02 ms; 10.20 ms | 1.0 ms |
-| 500 welds bending in every tick | 2.33, 2.27 ms | 2.64 ms | 8.74, 8.77 ms; 10.22 ms | 3.0 ms and 30 % of the tick; the tick under three times the held one plus 5 ms |
+| 500 welds held under their yield torque | 0.12 ms (stage 4: 0.227, 0.230) | 0.13 ms (0.268) | 6.7 ms; 7.5 ms | 1.0 ms |
+| 500 welds bending in every tick | 2.42 ms (stage 4: 2.33, 2.27) | 2.79 ms (2.64) | 9.0 ms; 10.3 ms | 3.0 ms and 30 % of the tick; the tick under three times the held one plus 5 ms |
 
+(The first numbers of each pair were measured with bends in series, on a machine at load
+averages of 20 to 60, those in brackets at stage 4: held is cheaper now, the joints by body and
+the boxes no longer being built every tick; bending costs what it did within what the load
+makes of it. A version of bends in series that found the groups of welds from every Stress in
+every tick took bending to 2.99 ms in wasm, at the bound; they are kept now.)
 Part C's step cost 0.33 ms for the 500 (a write of the rest angle); a step now also finds
 the side that turns, keeps it out of the part it is welded to and out of everything else
 (`layers::Boxes`, a grid of the colliders' boxes built once a tick, so each step looks at a
 few cells), and writes the poses: 4.2 µs a bending weld, 26 to 27 % of that tick natively
 and in wasm, inside the bound but near it. A first version that asked every collider of the world for each step took 7.2 ms.
 No budget was set.
+
+**Bends in series cost what they move, once** (tests/joint_series.rs; "Bends in series"
+above). A chain of n blocks on welds that yield at 1e-9 N·m, the gravity turned by π/4, every
+weld bending in every tick; `joint.stress` by the per-system clock in the test profile, the
+least of three medians of 60 running frames (machine load averages of 20 to 60 while measured):
+
+| Blocks | stage 4 (each side turned in turn) | `joint.stress`, native | a block | in wasm (node) | the tick, native |
+|---|---|---|---|---|---|
+| 32 | 0.75 ms | 0.17 ms | 5.2 µs | 0.37 ms | 0.80 ms |
+| 64 | | 0.34 ms | 5.2 µs | 0.59 ms (0.47 in the test) | 1.5 ms |
+| 128 | 10.4 ms | 0.74 ms | 5.8 µs | 1.11 ms | 2.7 ms |
+| 256 | 39 ms (of a tick of 42 ms) | 1.50 ms | 5.9 µs | 2.06 ms (1.83 in the test) | 4.9 ms |
+| 512 | | 3.02 ms | 5.9 µs | 3.97 ms | 9.8 ms |
+
+Every weld but the last is made in series in every tick (the last turns its block alone; at
+512, 510 at least: in tick 121 one weld did not ask to bend, 510 in series and 1 alone of
+512 welds, all awake), none one by one. It grows
+with the chain: each body is moved once and checked once against the boxes near it. 512 is the
+longest power of two the workshop holds as such a chain turns: it hangs along the gravity, at
+45°, within two ticks (n welds turning at 1 rad/s each turn its end at n rad/s, as n links of
+any chain would), and a part further than 10 m to the side leaves the workshop (`build.prepare`
+removes it): 577 blocks at most; a chain of 800 loses its last 208 blocks in its fourth tick
+(207 when its bends are made one by one), and more as it comes to 45°. `bends_in_series_cost_what_they_move` (native and wasm)
+holds the 256 chain under **8 times** the 64 chain (linear is 4 times, the square 16; measured
+4.4 to 4.6 natively, 3.5 to 3.9 in wasm) and under **10 ms**: the least of three medians of 60 frames is what
+a quiet frame costs, so a busy machine raises both chains alike, and 8 needs the work a body
+costs to double.
+
+**One sagging weld costs its side, not the world.** One rod that sags (0.02 rad/s) over 2 000
+bodies at rest (half of them blocks welded in pairs, half loose boxes, asleep), measured the
+same way (`one_sagging_weld_reads_its_side_not_the_world`, native and wasm):
+
+| | `joint.stress`, native | in wasm (node) | the bound the test holds |
+|---|---|---|---|
+| in an empty world | 0.016 ms | 0.040 ms | |
+| among 2 000 bodies at rest | 0.035 ms of a tick of 6.7 ms | 0.038 to 0.052 ms | 0.25 ms |
+| among 2 000 bodies, with the whole sync and the groups from every fastener of before (today's machine) | 0.51 ms | | |
+
+Before, it was the world's: after the bends the whole physics world was synced (0.26 ms
+here) and the groups of welds that hold the same two bodies were found from every fastener
+(0.24 ms), in every tick (and at stage 4 the joints by body and the boxes of the whole world
+were built again in every tick that bent, on top). Now the bends keep beside the state (`Bender`, a runtime resource,
+never saved, built again after a restore): the joints by body and those groups, built again
+only when a joint, a fastener or a body's kind was written by anything but a bend (the
+store versions; a bend writes the joints it bends, not which bodies they join); the boxes of
+the colliders, brought up to date with the bodies that moved since (gv_physics `Moves`: 2 a
+tick here, the rod the bend turned and the step then moved); and the physics world takes in
+only what the bends wrote (`sync_written`, physics.md "A sync of what was written"), which a
+whole sync after the tick confirms (`the_bends_bring_in_what_they_wrote_and_the_physics_world_agrees`).
+The test checks the 2 boxes, that the sync is never the whole world's, and the bound. A world
+at rest still costs what it did: the groups are not walked in a tick (with 500 stressed welds,
+0.123 ms awake and 0.050 ms asleep natively, 0.136 and 0.053 ms in wasm;
+`the_stress_system_costs_a_small_part_of_the_tick`), and nothing is written.
 
 ## Hostile input
 
@@ -1062,6 +1174,14 @@ connected`), a chain of welded blocks:
   a break says why, and a bending weld breaks all the same; a blow dents a weld (workshop
   settings); principle 5 for the methods; what they refuse; the ends of the ranges; a
   script on a body hears its weld bend and break; the cost.
+- `apps/gravivarg/tests/joint_series.rs` (8, native and wasm; and two `--ignored` that print the
+  numbers of "What the system costs"): bends in series cost what they move (64 against 256
+  blocks); one sagging weld among 2 000 bodies at rest reads its side; a chain on welds that
+  yield comes to hang along the gravity (the statics, the same as one by one); bends asked for
+  from the bottom up are made in series too; a series that would push into a wall is made one
+  by one and stays clear of it, the same after a restore; bends in series are the same after a
+  restore; after the bends the physics world agrees with the components (a whole sync changes
+  no hash), and after another write the bends' sync is the whole world's.
 - `apps/gravivarg/tests/joint_look.rs` (1, headless Metal, macOS only):
   `golden_a_weld_bent_under_its_load`, the picture of a weld bent under its load at rest
   ("What was looked at").
@@ -1157,6 +1277,17 @@ connected`), a chain of welded blocks:
 - **`hold: 2` lets a blow of up to twice the limit pass** ("What `hold: 2` does to blows").
 - **A break is told to the two bodies, not to the connector** (a fastener is gone by then),
   and a body that was deleted in the same tick is not told.
+- **Bends that close a loop, or two that would turn the same piece, are made alone**, at the
+  cost of stage 4 (the sum of their sides): a ring of yielding welds costs the square of its
+  size in the ticks it bends ("Bends in series").
+- **The bends' sync trusts the order of the tick**: `sync_written` brings in the poses the
+  bends wrote and checks that nothing else a sync reads was written since the write-back, but
+  for `core.Transform2D`, which `build.follow` writes for the marks of the connectors in
+  between. A system put between the write-back and `joint.stress` that moved a body would see
+  it reach the physics world at the next `physics.sync`, as in a tick without bends.
+- **A long chain of yielding welds swings fast**: each weld turns at its `bend_rate`, so the
+  end of a chain of n turns n times as fast (a chain of 600 at 1 rad/s hangs along a gravity
+  turned by 45° within two ticks), and a part that goes past the workshop's 10 m is removed.
 - **`joint.break` on a hinge without limits leaves a gauge on its pin**: the Stress it wrote
   to count the break stays (no limits, `quiet` 0), so `joint.info` goes on showing the load
   of whatever is seated there next. `joint.set {stress: null}` takes it away.

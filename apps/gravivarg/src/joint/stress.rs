@@ -605,6 +605,9 @@ pub(super) fn stress(app: &mut App) {
     // The connectors whose bend goes on or pauses: what their `joint.Bending` becomes (None: it
     // goes).
     let mut pauses: Vec<(Entity, Option<Bending>)> = Vec::new();
+    // The joints by body (and the boxes the bends look things up in): kept between ticks
+    // (bend.rs). Nothing but the bends writes a joint before it is put back.
+    let mut bender = bend::Bender::take(&mut app.world);
     {
         let w = &app.world;
         let st = w.resource::<PhysicsState>();
@@ -612,7 +615,7 @@ pub(super) fn stress(app: &mut App) {
         let (stresses, bendings) = (w.store::<Stress>(), w.store::<Bending>());
         // Fixed connectors that hold the same two bodies are judged by their shares of the
         // group's load, and do not bend (bend.rs).
-        let (shared, grouped) = bend::shares(w, &st);
+        let (shared, grouped) = bend::shares(w, &st, bender.groups());
         // Nothing that sleeps is bending, and nothing without a Stress: such a `joint.Bending`
         // goes (once: a world at rest has none and writes nothing).
         for (e, _) in bendings.iter() {
@@ -722,15 +725,63 @@ pub(super) fn stress(app: &mut App) {
         }
     }
     if !wants.is_empty() {
-        let mut bender = bend::Bender::of(&app.world);
-        for want in wants {
-            if let Some(d) = bent_now(app, &mut bender, want) {
-                due.push(d);
-            }
+        bender.boxes_now(&app.world);
+        // The physics world agrees with the components (nothing but build.follow ran since the
+        // write-back, and it moves no body): what the bends write is all it needs after them.
+        let agreed = gv_physics::agreement(&app.world);
+        let mut written = bend::Written::default();
+        // Bends in series are worked out together and made at once (bend.rs); the others one
+        // by one, as their wants come.
+        let asks: Vec<(Entity, f32)> = wants.iter().map(|w| (w.e, asks_for(w))).collect();
+        let plans = bender.plan(&app.world, &asks);
+        let mut wants: Vec<Option<Want>> = wants.into_iter().map(Some).collect();
+        // What perf.stats shows of the last tick that bent: bends made in series, series made
+        // one by one (they would have pushed something into something), bends made alone.
+        let (mut in_series, mut unmade, mut alone) = (0usize, 0usize, 0usize);
+        for plan in plans {
+            let settled = match plan {
+                bend::Plan::One(k, side) => {
+                    alone += 1;
+                    wants[k].take().map(|w| bent_now(app, &mut bender, &mut written, w, side)).into_iter().collect()
+                }
+                bend::Plan::Held(k) => wants[k].take().map(|w| settle(app, w, Some(Err(bend::Stop::Held)))).into_iter().collect(),
+                bend::Plan::Series(series) => {
+                    let made = {
+                        let st = app.world.resource::<PhysicsState>();
+                        bender.series(&app.world, &st, &series, &asks)
+                    };
+                    match made {
+                        Some(made) => {
+                            in_series += series.wants.len();
+                            let mut results = bend::make_series(&mut app.world, made, &mut written);
+                            results.sort_by_key(|(k, _)| *k);
+                            results.into_iter().filter_map(|(k, r)| wants[k].take().map(|w| settle(app, w, Some(r)))).collect()
+                        }
+                        // It would push something into something: one by one.
+                        None => {
+                            unmade += 1;
+                            series
+                                .wants
+                                .iter()
+                                .filter_map(|k| wants[*k].take())
+                                .map(|w| bent_now(app, &mut bender, &mut written, w, None))
+                                .collect::<Vec<_>>()
+                        }
+                    }
+                }
+            };
+            due.extend(settled.into_iter().flatten());
         }
+        let bender_refreshed = bender.refreshed;
+        app.perf.gauge("joint.bends_in_series", in_series as f64);
+        app.perf.gauge("joint.series_one_by_one", unmade as f64);
+        app.perf.gauge("joint.bends_alone", alone as f64);
+        app.perf.gauge("joint.bend_boxes_refreshed", bender_refreshed as f64);
         // What turned is where it is for the physics queries between the ticks too.
-        sync_world(&mut app.world);
+        let whole = gv_physics::sync_written(&mut app.world, agreed, &written.bodies, &written.joints);
+        app.perf.gauge("joint.bend_sync_all", if whole { 1.0 } else { 0.0 });
     }
+    bender.keep(&mut app.world);
     if due.is_empty() {
         return;
     }
@@ -750,49 +801,58 @@ pub(super) fn stress(app: &mut App) {
 /// point at once), or it cannot (both sides are held, or the turn would push something into
 /// something) and the step is not made. Its Stress, its `joint.Bending`, what is said and heard
 /// follow what was made. Returns it when it breaks in this tick (bent past its `max_bend`).
-fn bent_now(app: &mut App, bender: &mut bend::Bender, want: Want) -> Option<Due> {
+fn bent_now(app: &mut App, bender: &mut bend::Bender, written: &mut bend::Written, want: Want, side: Option<bend::Side>) -> Option<Due> {
+    let bend = asks_for(&want);
+    let made = (bend != 0.0).then(|| {
+        let turn = {
+            let st = app.world.resource::<PhysicsState>();
+            let t = bender.turn(&app.world, &st, want.e, bend, side);
+            if let Ok(t) = &t {
+                bender.made(&st, t);
+            }
+            t
+        };
+        turn.map(|t| {
+            let done = t.bent;
+            bend::make(&mut app.world, want.e, t, written);
+            done
+        })
+    });
+    settle(app, want, made)
+}
+
+/// The bend a want asks for in this tick, rad (of b against a): its step, as much of it as
+/// `bent` can hold (it stays within a turn). 0: none.
+fn asks_for(want: &Want) -> f32 {
+    let was = want.n.bent;
+    let now = (was + want.step).clamp(-MAX_BENT, MAX_BENT);
+    if now != was { now - was } else { 0.0 }
+}
+
+/// What follows a want's bend: `made` is the bend it made (of b against a, rad), or why it made
+/// none (None: it asked for none). Its Stress, its `joint.Bending`, what is said and heard.
+/// Returns it when it breaks in this tick (bent past its `max_bend`, or torn).
+fn settle(app: &mut App, want: Want, made: Option<Result<f32, bend::Stop>>) -> Option<Due> {
     let Want { e, kind, step, speed, mut n, ratio, mut why, bending } = want;
-    // What the two numbers can hold of the step is the step: `bent` stays within a turn.
     let was = n.bent;
     let now = (was + step).clamp(-MAX_BENT, MAX_BENT);
     let mut stepped = false;
-    if now != was {
+    if let Some(turn) = made {
         if n.max_bend.is_some_and(|max| now.abs() >= max) {
             // Bent as far as it goes: it makes the step and breaks, in this tick (the side
             // lets go where `bent` says it is).
-            let turn = {
-                let st = app.world.resource::<PhysicsState>();
-                let t = bender.turn(&app.world, &st, e, now - was);
-                if let Ok(t) = &t {
-                    bender.made(&st, t);
-                }
-                t
-            };
-            if let Ok(t) = turn {
-                bend::make(&mut app.world, e, t);
-            }
             n.bent = now;
             n.over = n.hold;
             why = "bent";
             stepped = true;
         } else {
-            let turn = {
-                let st = app.world.resource::<PhysicsState>();
-                let t = bender.turn(&app.world, &st, e, now - was);
-                if let Ok(t) = &t {
-                    bender.made(&st, t);
-                }
-                t
-            };
-            if turn.as_ref().err() == Some(&bend::Stop::Tears) {
+            if turn == Err(bend::Stop::Tears) {
                 // It presses on the part it holds and would turn on that edge further than a
                 // connector tears open (bend.rs, TEAR): it breaks, bent, in this tick.
                 n.over = n.hold;
                 why = "bent";
             }
-            if let Ok(t) = turn {
-                let done = t.bent;
-                bend::make(&mut app.world, e, t);
+            if let Ok(done) = turn {
                 let now = (was + done).clamp(-MAX_BENT, MAX_BENT);
                 n.bent = now;
                 stepped = true;
@@ -1109,7 +1169,7 @@ pub(super) fn set(app: &mut App, p: SetParams) -> Result<Value, ApiError> {
         // The free side turns there at once (bend.rs); a bend that was going on is over, and
         // one that follows starts anew.
         if let Some(t) = turn {
-            bend::make(&mut app.world, s.connector, t);
+            bend::make(&mut app.world, s.connector, t, &mut bend::Written::default());
         }
         app.world.remove::<Bending>(s.connector);
     }

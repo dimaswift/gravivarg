@@ -437,9 +437,23 @@ what it pushes); a gear dropped from 30 cm still rolls a few centimetres.
   `physics.stats.format` stays the payload's (5). Before this, such a snapshot was not exact:
   of 100 saves after a joint edit and a sync (10 edits, 5 ticks, 2 sets of settings) 61 differed
   from the run that went on at the first tick and 17 panicked in rapier's island check.
-- `PhysicsRuntime` (runtime, not serialized): step/sync/write-back timings, signal counters,
-  decoded collider-asset cache (latest generation per asset), the asset generation each asset
-  collider was built from (staleness reporting only).
+- `PhysicsRuntime` (runtime, not serialized; reset by a restore): step/sync/write-back
+  timings, signal counters, decoded collider-asset cache (latest generation per asset), the
+  asset generation each asset collider was built from (staleness reporting only), and two
+  things a caller keeps an index up to date with:
+  - **`moves: Moves`**, the log of the bodies whose solid box may have changed, in the order
+    they did: made, teleported, given another collider or re-enabled by a sync, moved by the
+    write-back, quarantined by the step, gone. A reader keeps `(moves.id(), moves.end())`
+    and asks `moves.since(seq)` next time: the entities since (some more than once), or None
+    when it cannot tell (another log: a restore made a new one; or more than `MOVES_KEPT` =
+    65 536 entries since, the oldest dropped): then it builds its index again. The game's bends
+    keep their `layers::Boxes` this way (joint.md, "What the system costs").
+  - **The agreement**: the versions of the columns a sync reads (`core.Transform2D`,
+    `physics.Velocity`, `RigidBody`, `Collider`, `MassProps`, `DepthLayer`, `Joint`;
+    `World::store_version`) when the physics world last agreed with them: at the end of every
+    `sync_world` (none while a collider waits for its asset, which a sync tries again), and
+    kept by the write-back when they were unchanged since. See "A sync of what was written"
+    under Systems.
 
 ## Systems
 
@@ -460,6 +474,26 @@ disabled and slower bodies are left alone), and catches a velocity written that 
 
 Write-back keeps `core.Transform2D.rot` continuous: a wheel that turned 3 times reports ≈ 18.85,
 not a value wrapped to ±π (`physics.body.angle` is the wrapped rapier angle).
+
+**A sync of what was written.** `sync_world` looks at every body and every joint (0.26 ms for
+2 000 bodies in the test profile), and a system that moves a few bodies after the step and
+wants the physics world to have them before the next tick (the game's bends, joint.md) would
+pay that for each of its ticks. `gv_physics::agreement(&world) -> Option<Agreement>` says that
+the physics world agrees with the components (nothing a sync reads was written since a sync or
+the write-back after it); `sync_written(&mut world, agreed, bodies, joints) -> bool` then does
+what `sync_world` would do after writes, since `agreed`, of the `core.Transform2D` of `bodies`
+and the `physics.Joint` of `joints` and of nothing else: the same steps (`update_body`, the
+joint's), for those alone, in entity order, so a whole sync after it changes nothing. It is
+`sync_world` (and returns true) when `agreed` is None, when any of the other columns was written
+since it was taken, or when a rebuild is pending. The `core.Transform2D` column is not compared:
+the caller vouches that it wrote the only body transforms since (between the write-back and
+`joint.stress` only `build.follow` runs, and it moves the marks of fasteners and pins, which
+are not bodies; a body moved there would reach the physics world at the next `physics.sync`, as
+in any tick without bends). Tested in the game (`apps/gravivarg/tests/joint_series.rs`): after
+every tick of a chain bending in series, a beam sagging alone, a rod swinging on a pin and a
+block on a spring, a whole sync leaves the state hash as it is; with a system that pushes a
+block between the write-back and the bends, the bends' sync is the whole world's and the same
+holds.
 
 ## Non-finite state (rapier quarantine)
 
@@ -670,7 +704,9 @@ the same depth only where the two would collide (their layers meet and no joint 
 disables contacts), else 0; `point_distance_at(e, at, p)` how far a point is from a body's
 collider at a pose (0 inside). `layers::Boxes` is a grid (5 cm cells) of the solid colliders'
 world boxes, built once (`Boxes::new`), kept up with `put` for a body moved since, and asked
-`near(e, at, margin)` for the bodies whose boxes meet a body's box at a pose: a few cells
+`near(e, at, margin)` for the bodies whose boxes meet a body's box at a pose (`refresh(st, e)`
+brings one body's box up to date from the physics state, for the bodies `PhysicsRuntime.moves`
+logged since; an empty cell is dropped): a few cells
 instead of every collider, for many such questions in one tick (entity order, a body over
 256 cells, like a floor, is near everything). `PhysicsState::weight_of(e)` is what gravity
 pulls on: a dynamic body's mass times its gravity scale and its local centre of mass. None of

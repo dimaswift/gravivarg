@@ -49,6 +49,92 @@ fn body_candidates(world: &World) -> Vec<Entity> {
     v
 }
 
+/// The versions of the columns [`sync_world`] reads ([`World::store_version`]), core.Transform2D
+/// first.
+fn columns(world: &World) -> [u64; 7] {
+    [
+        world.store_version::<Transform2D>(),
+        world.store_version::<Velocity>(),
+        world.store_version::<RigidBody>(),
+        world.store_version::<Collider>(),
+        world.store_version::<MassProps>(),
+        world.store_version::<DepthLayer>(),
+        world.store_version::<Joint>(),
+    ]
+}
+
+/// A moment at which the physics world agreed with the components it is built from: a
+/// [`sync_world`] then would have done nothing. Taken by [`agreement`], for [`sync_written`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Agreement([u64; 7]);
+
+/// Some when the physics world agrees with the components: nothing [`sync_world`] reads was
+/// written since it last ran, or since the [`writeback`] after it (which leaves them agreeing),
+/// and no collider waits for its asset (a sync would try it again). None after a restore. The
+/// core.Transform2D column is not compared: the caller vouches that no body's transform was
+/// written since (build.follow, between the write-back and joint.stress, writes the transforms
+/// of the marks of fasteners and pins, which are not bodies).
+pub fn agreement(world: &World) -> Option<Agreement> {
+    let agreed = world.runtime::<PhysicsRuntime>()?.agreed?;
+    let now = columns(world);
+    (agreed[1..] == now[1..]).then_some(Agreement(now))
+}
+
+/// What [`sync_world`] does after writes that, since `agreed` ([`agreement`]), were of the
+/// core.Transform2D of `bodies` and the physics.Joint of `joints` and nothing else (joint.Stress's
+/// bends: they turn bodies and set the rest angles of their joints): the same for those alone,
+/// in the same order (by entity), so that what it costs grows with them, not with the world.
+/// When `agreed` is None, or anything else it reads was written since (another column), it is
+/// [`sync_world`]. Returns whether it was (false: only `bodies` and `joints` were brought in).
+pub fn sync_written(world: &mut World, agreed: Option<Agreement>, bodies: &[Entity], joints: &[Entity]) -> bool {
+    let now = columns(world);
+    let only = agreed.is_some_and(|a| a.0[1..6] == now[1..6]) && !world.resource::<PhysicsState>().rebuild_pending;
+    if !only {
+        sync_world(world);
+        return true;
+    }
+    let mut bodies = bodies.to_vec();
+    bodies.sort_unstable();
+    bodies.dedup();
+    let mut joints = joints.to_vec();
+    joints.sort_unstable();
+    joints.dedup();
+    let world: &World = world;
+    let mut st_ref = world.resource_mut::<PhysicsState>();
+    let st = &mut *st_ref;
+    apply_settings(st, world);
+    let moved;
+    {
+        let PhysicsState { world: pw, bodies: entries, removed, .. } = &mut *st;
+        let mut cx = Ctx { pw, removed, moved: Vec::new() };
+        let rbs = world.store::<RigidBody>();
+        let cols = world.store::<Collider>();
+        let masses = world.store::<MassProps>();
+        let layers = world.store::<DepthLayer>();
+        let mut vels = world.store_mut::<Velocity>();
+        let mut tfs = world.store_mut::<Transform2D>();
+        for &e in &bodies {
+            let (Some(entry), Some(tf)) = (entries.get_mut(&e), tfs.get_mut(e)) else { continue };
+            let layer = layers.get(e).map(|l| l.index);
+            update_body(&mut cx, world, e, entry, rbs.get(e), cols.get(e), masses.get(e), layer, tf, vels.get_mut(e));
+        }
+        moved = cx.moved;
+    }
+    {
+        let joints_store = world.store::<Joint>();
+        for je in joints {
+            sync_joint(st, &joints_store, je);
+        }
+    }
+    if let Some(mut rt) = world.runtime_mut::<PhysicsRuntime>() {
+        for e in moved {
+            rt.moves.push(e);
+        }
+        rt.agreed = Some(columns(world));
+    }
+    false
+}
+
 /// ECS → rapier. Creates, updates and removes bodies/colliders/joints so rapier matches the
 /// components; detects external writes of core.Transform2D (teleport) and physics.Velocity.
 /// Idempotent: running it twice without component changes does nothing.
@@ -69,9 +155,10 @@ pub fn sync_world(world: &mut World) {
     apply_settings(st, world);
     let rebuilding = std::mem::take(&mut st.rebuild_pending);
     let mut gone = Vec::new();
+    let moved;
     {
         let PhysicsState { world: pw, bodies, removed, .. } = &mut *st;
-        let mut cx = Ctx { pw, removed };
+        let mut cx = Ctx { pw, removed, moved: Vec::new() };
 
         // Bodies whose entity died or lost all physics components (merge of two sorted lists).
         let mut i = 0;
@@ -112,10 +199,12 @@ pub fn sync_world(world: &mut World) {
                     let entry = new_body(&mut cx, e, rb, *tf, vel, layer);
                     let entry = bodies.entry(e).or_insert(entry);
                     build_new_body(&mut cx, world, e, entry, col, mass);
+                    cx.moved.push(e);
                 }
             }
         }
         remove_orphan_bodies(&mut cx, bodies);
+        moved = std::mem::take(&mut cx.moved);
         if rebuilding {
             let still: usize = bodies.values().filter(|b| b.vel.is_none() && rb_or_fixed(b.rb.as_ref()).kind != BodyKind::Fixed).count();
             log::warn!(
@@ -125,14 +214,23 @@ pub fn sync_world(world: &mut World) {
             );
         }
     }
-    if !gone.is_empty()
+    if !(gone.is_empty() && moved.is_empty())
         && let Some(mut rt) = world.runtime_mut::<PhysicsRuntime>()
     {
         for e in gone {
             rt.asset_builds.remove(&e);
+            rt.moves.push(e);
+        }
+        for e in moved {
+            rt.moves.push(e);
         }
     }
     sync_joints(st, world);
+    // They agree now ([`agreement`]), unless a collider waits for its asset.
+    let waiting = st.bodies.values().any(|b| matches!(b.col_state, ColState::Pending(_) | ColState::Error(_)));
+    if let Some(mut rt) = world.runtime_mut::<PhysicsRuntime>() {
+        rt.agreed = (!waiting).then(|| columns(world));
+    }
 }
 
 /// Remove rapier bodies that no [`BodyEntry`] owns. None exist in a consistent world; older
@@ -175,6 +273,9 @@ fn apply_settings(st: &mut PhysicsState, world: &World) {
 struct Ctx<'a> {
     pw: &'a mut rp::PhysicsWorld,
     removed: &'a mut BTreeMap<(u32, u32), RemovedCollider>,
+    /// Bodies whose solid box may have changed ([`crate::Moves`]): made, teleported, given
+    /// another collider, re-enabled.
+    moved: Vec<Entity>,
 }
 
 /// Does a collider built from this component value send contact/sensor signals
@@ -274,6 +375,9 @@ fn update_body(
     let col_edited = entry.col.as_ref() != col;
     edited |= col_edited;
     let shape_changed = if col_edited || retry { sync_collider(cx, world, e, entry, col, mass) } else { false };
+    if col_edited || shape_changed {
+        cx.moved.push(e);
+    }
     if shape_changed || entry.mass.as_ref() != mass {
         edited |= entry.mass.as_ref() != mass;
         let h = entry.body;
@@ -305,6 +409,7 @@ fn update_body(
             entry.pose = *tf;
             entry.angle = pose.rotation.angle();
             edited = true;
+            cx.moved.push(e);
         }
     }
     // External write of physics.Velocity.
@@ -373,6 +478,7 @@ fn recover_quarantined(cx: &mut Ctx, e: Entity, entry: &BodyEntry) {
     if let Some(co) = entry.collider.and_then(|ch| cx.pw.colliders.get_mut(ch)) {
         co.set_enabled(true);
     }
+    cx.moved.push(e);
     log::info!(target: "physics", "entity {e}: re-enabled after rapier quarantined it (non-finite state); it is disabled again if the state is still invalid");
 }
 
@@ -631,7 +737,14 @@ fn sync_joints(st: &mut PhysicsState, world: &World) {
     let mut ents: Vec<Entity> = joints.entities().to_vec();
     ents.sort_unstable();
     for je in ents {
-        let Some(spec) = joints.get(je) else { continue };
+        sync_joint(st, &joints, je);
+    }
+}
+
+/// The rapier joint of joint entity `je` made to match its physics.Joint (nothing when it does).
+fn sync_joint(st: &mut PhysicsState, joints: &gv_core::Store<Joint>, je: Entity) {
+    {
+        let Some(spec) = joints.get(je) else { return };
         let ba = st.bodies.get(&spec.a).map(|b| b.body);
         let bb = st.bodies.get(&spec.b).map(|b| b.body);
         let bodies = match (ba, bb) {
@@ -644,7 +757,7 @@ fn sync_joints(st: &mut PhysicsState, world: &World) {
             && p.spec == *spec
             && ((p.bodies == bodies && bodies.is_some() && live(p.handle)) || (bodies.is_none() && p.handle.is_none()))
         {
-            continue;
+            return;
         }
         let prev_handle = prev.and_then(|p| p.handle).filter(|h| st.world.impulse_joints.contains(*h));
         let prev_bodies = prev.and_then(|p| p.bodies);
@@ -1205,6 +1318,10 @@ pub fn step(app: &mut App) {
         rt.record_step(ms);
         rt.last_signals = n;
         rt.total_signals += n as u64;
+        // A quarantined collider is not solid any more ([`crate::Moves`]).
+        for e in &quarantined {
+            rt.moves.push(*e);
+        }
     }
     app.perf.record_span("physics.step", ms / 1000.0);
     app.perf.gauge("physics.bodies", counts.0 as f64);
@@ -1216,10 +1333,15 @@ pub fn step(app: &mut App) {
 /// rapier → ECS: write core.Transform2D (continuous `rot`: turns accumulate past ±π) and
 /// physics.Velocity of every non-fixed body.
 pub fn writeback(world: &World) {
+    // What the columns were before it wrote them: when the physics world agreed with them, it
+    // still does after ([`agreement`]).
+    let before = columns(world);
     let mut st_ref = world.resource_mut::<PhysicsState>();
     let PhysicsState { world: pw, bodies, .. } = &mut *st_ref;
     let mut tfs = world.store_mut::<Transform2D>();
     let mut vels = world.store_mut::<Velocity>();
+    // What moved ([`crate::Moves`]); a world stepped without the plugin keeps no log.
+    let mut rt = world.runtime_mut::<PhysicsRuntime>();
     for (e, entry) in bodies.iter_mut() {
         let Some(b) = pw.bodies.get(entry.body) else { continue };
         // A body rapier quarantined may hold a non-finite pose: keep the last finite one.
@@ -1235,6 +1357,11 @@ pub fn writeback(world: &World) {
             d += TAU;
         }
         let pose = Transform2D { pos: [t.x, t.y], rot: entry.pose.rot + d };
+        if pose != entry.pose
+            && let Some(rt) = rt.as_deref_mut()
+        {
+            rt.moves.push(*e);
+        }
         entry.pose = pose;
         entry.angle = a;
         if let Some(tf) = tfs.get_mut(*e) {
@@ -1246,6 +1373,9 @@ pub fn writeback(world: &World) {
             *v = nv;
             entry.vel = Some(nv);
         }
+    }
+    if let Some(rt) = rt.as_deref_mut() {
+        rt.agreed = (rt.agreed == Some(before)).then(|| columns(world));
     }
 }
 

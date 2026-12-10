@@ -562,6 +562,16 @@ impl Boxes {
         b
     }
 
+    /// Body `e` is where physics has it now (or has no solid collider any more): what
+    /// [`Boxes::new`] would hold of it. A [`crate::Moves`] reader brings the boxes up to date
+    /// with this for every body logged since it last read.
+    pub fn refresh(&mut self, st: &PhysicsState, e: Entity) {
+        self.remove(e);
+        if let Some(bb) = st.bodies.get(&e).and_then(|entry| solid_box(st, entry, None)) {
+            self.insert(e, bb);
+        }
+    }
+
     /// Body `e` is at pose `at` now.
     pub fn put(&mut self, st: &PhysicsState, e: Entity, at: &Transform2D) {
         self.remove(e);
@@ -618,6 +628,10 @@ impl Boxes {
                     for y in c[1]..=c[3] {
                         if let Some(v) = self.grid.get_mut(&(x, y)) {
                             v.retain(|y| *y != e);
+                            // Kept between ticks: cells that bodies left do not pile up.
+                            if v.is_empty() {
+                                self.grid.remove(&(x, y));
+                            }
                         }
                     }
                 }

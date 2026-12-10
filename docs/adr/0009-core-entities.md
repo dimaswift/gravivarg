@@ -699,6 +699,21 @@ None of them is a line of Rust of its own.
   (2 to 3 %) in the test profile (0.39 to 0.52 against 0.13 to 0.16 ms in wasm under node,
   0.4 to 0.8 ms of a tick of 8 to 10 ms); a test holds several times that. No budget was
   set.
+- Bends in series (before stage 5): the bends of a tick whose sides hold one another (a chain
+  hanging on welds that all yield) are planned together and each body is moved once, by the
+  turns above it composed, and checked once; what would push something into something is made
+  one by one as before. A chain of n blocks bending in every tick costs `joint.stress` 5 to 6 µs
+  a block in the test profile: 0.17, 0.34, 0.74, 1.50 and 3.02 ms at 32, 64, 128, 256 and 512
+  (0.47 to 0.59 and 1.83 to 2.06 ms at 64 and 256 in wasm under node), where stage 4 took 0.75 ms at 32,
+  10.4 at 128 and 39 at 256 (a tick of 42 ms). One sagging weld among 2 000 bodies at rest costs
+  0.035 ms (0.04 to 0.05 in wasm), 0.016 in an empty world, where it cost 0.51 ms (the whole
+  physics world synced after the bend and the groups of welds found from every fastener, every
+  tick). A test holds the 256 chain under 8 times the 64 chain and under 10 ms, and the sagging
+  weld under 0.25 ms. What the bends keep for this (the joints by body, the groups, the boxes,
+  the agreement of the physics world) is runtime only, built again after a restore. Bends that
+  close a loop, or two that would turn the same piece, are made alone at the cost of before
+  (joint.md, "Known limits"). The 512-block chain is the longest power of two the workshop holds
+  as it swings to the gravity (577 blocks at most at 45°; a part past 10 m is removed).
 - A weld made with `strength` gives at half its break torque (it held up to all of it in
   part B): between half and 0.57 of it, it sags and holds; from there it sags for about a
   second and snaps. A weld that is to hold to its limit states `stress {break_force,
