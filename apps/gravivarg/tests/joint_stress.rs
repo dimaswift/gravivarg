@@ -359,29 +359,7 @@ fn the_arm_of_each_kind() {
 /// every link for a second), and the damping is taken off again.
 fn chain_at_rest(app: &mut App, rig: Rig) -> Chain {
     let c = chain(app, 64, Some(32), 3.0);
-    let damp = |app: &mut App, d: f32| {
-        for b in &c.bodies {
-            call(app, "entity.patch", json!({"entity": b, "component": "physics.RigidBody", "pointer": "/linear_damping", "value": d}));
-        }
-    };
-    damp(app, 5.0);
-    for b in &c.bodies {
-        keep_awake(app, *b);
-    }
-    let off =
-        |app: &App| c.welds.iter().enumerate().map(|(i, w)| (load(app, *w).0 / (c.below[i] * rig.g()) - 1.0).abs()).fold(0.0f32, f32::max);
-    let mut calm = 0;
-    for _ in 0..2000 {
-        step(app, 1);
-        calm = if off(app) < 0.005 { calm + 1 } else { 0 };
-        if calm == 60 {
-            break;
-        }
-    }
-    assert_eq!(calm, 60, "{rig:?}: the chain settles ({} off)", off(app));
-    damp(app, 0.0);
-    step(app, 30);
-    assert!(off(app) < 0.005, "{rig:?}: at rest without damping: {}", off(app));
+    settle(app, rig, &c);
     c
 }
 

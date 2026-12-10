@@ -262,6 +262,15 @@ Limits of the number:
   60; with the workshop's settings it is right to 6 digits from the first tick. Code that
   breaks a joint on overload should look at more than one tick, and not at the ticks right
   after it changed the joint.
+- **At rest the load is in the poses.** A joint at rest holds its bodies a little apart (a
+  weld under load is stretched by it), and that is what its rows answer: a world that starts
+  in those poses reads the static load from its first tick, with no impulse carried over. A
+  copy of a structure at rest (captured with `gv_assets::scene::capture_entities` and spawned
+  beside it) reads within 0.07 % of its static load from its first tick, chains of 64 welds
+  included, with the workshop's settings and with the defaults; the same copy with its bodies
+  put back in the poses its joints were made in reads up to twice the load and breaks
+  (joint.md, "A copy carries its load"). `warmstart_joints` does not change this: on against
+  off, a chain of 16 welds made in one go moves the same to 2.4e-7 m over 120 ticks.
 - **Several solver iterations.** With `num_solver_iterations` n > 1 rapier solves a step in n
   passes that each start their rows from zero, and keeps the impulses of the last pass only. The
   load is that of the last pass, 1/n of the step. A steady load reads exactly; a blow that an

@@ -493,6 +493,40 @@ Stage 4's review tried the mean of the load since the connector was made, and of
 ticks, against the static load: they reach 1.2 to 1.27 and up to 1.86 of it in these chains,
 which is what a real overload of a tenth or more reads too.
 
+### A copy carries its load
+
+A copy of a structure **at rest** is not made in one go. What a joint carries at rest is in
+the poses its bodies hang in (each weld stretched by what hangs on it, see physics.md, "Limits
+of the number"), and a capture (`gv_assets::scene::capture_entities`, assets.md) carries the
+poses, the connectors with their `joint.Stress` (limits, `quiet`, `over`) and every other
+component. Spawned beside the original (`spawn_resolved`), the copy starts where the original
+is: in its first tick every link reads what hangs on it. Nothing else has to travel; no
+impulse is carried, and `physics.Settings.warmstart_joints` changes nothing here (a chain of
+16 made in one go, 120 ticks, on against off: the same poses to 2.4e-7 m, the top weld's load
+to 1e-5 of it).
+
+Measured (`tests/joint_copy.rs`, natively and in wasm the same to the digit): chains of n
+blocks welded one under the other, settled (`settle` in tests/stress/mod.rs), given limits a
+tenth over what hangs on each link (`joint.set` once they hang still, so their quiet ticks
+are over and the copy counts from its first tick), captured with their post and spawned
+0.1 m beside themselves; read in each of the next 600 ticks. "Off" is the largest difference
+of a link from its static load over those ticks. The contrast is the same value with only
+its blocks put back where `joint.make` made them (unstretched, on a layer of their own): a
+chain made in one go.
+
+| Links | Workshop settings: the copy (first solved tick, off, breaks); in the made poses | Defaults: the copy; in the made poses |
+|---|---|---|
+| 16 | tick 1, 0.029 %, none; **all 16 break** in tick 3 | tick 1, 0.002 %, none; **all 16** in tick 6 |
+| 32 | tick 1, 0.065 %, none; **all 32** in tick 4 | tick 1, 0.026 %, none; **all 32** in tick 10 |
+| 64 | tick 1, 0.033 %, none; **all 64** in tick 6 | tick 1, 0.037 %, none; **all 64**, from tick 18 |
+
+So the bound the test asserts (2 % from the first solved tick, nothing broken in 600 ticks)
+holds with a margin of thirty and more. What it does not cover: a copy of something that
+**moves** (a swinging chain, a machine under way) starts at rest in the poses of the moment
+(the capture carries `physics.Velocity` only where a body has one), so it starts out of its
+balance like anything made in one go; and a copy turned against the gravity is a structure in
+new balance, not a copy of the old one.
+
 ### It does break: real overloads
 
 Each with the workshop's settings and with the defaults (`tests/joint_stress.rs` is the
@@ -1213,8 +1247,12 @@ connected`), a chain of welded blocks:
   a rope takes no limits and shows its tension; principle 5 for every method; a Stress out
   of its ranges; what the methods refuse; a script on a body counts `joint_broke`; a script
   breaks a connector from inside a tick; the cost.
-- `apps/gravivarg/tests/stress/mod.rs`: what the two share (the two rigs, the beam, the
-  chain, the ear for `joint_broke`).
+- `apps/gravivarg/tests/joint_copy.rs` (1, native and wasm; stage 5): chains of 16, 32 and
+  64 welds at rest, captured and spawned beside themselves, read within 2 % of their static
+  load from the first tick and break nothing in 600 ticks, both rigs; the same value in the
+  made poses breaks ("A copy carries its load").
+- `apps/gravivarg/tests/stress/mod.rs`: what the stress tests share (the two rigs, the beam,
+  the chain and how it is settled, the ear for `joint_broke`).
 - `apps/gravivarg/tests/effect_sound.rs`: the break sounds against the hits, the creaks
   against the breaks and the hits (effect.md).
 - `apps/gravivarg/tests/joint_sets.rs` (7, native and wasm): the four rules on one machine
@@ -1256,7 +1294,9 @@ connected`), a chain of welded blocks:
 - The cap counts bodies and connectors separately (2 048 each); `editor::rigid_set` counted
   bodies, pins and hands together.
 - **A long chain made in one go carries up to twice its load while it settles, and breaks
-  if its limits are within that** ("No false breaks", the second table): more than sixteen
+  if its limits are within that** ("No false breaks", the second table; a copy of a chain at
+  rest is not made in one go and carries its load from its first tick, "A copy carries its
+  load"): more than sixteen
   connectors in series with the workshop's settings, more than four with the defaults. The
   quiet ticks do not cover it and nothing else does. Stage 4's review looked for a rule in
   the load itself and found none: the mean of a link's load since it was made (from its

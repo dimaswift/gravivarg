@@ -359,3 +359,36 @@ pub fn chain(app: &mut App, n: usize, heavy: Option<usize>, top: f32) -> Chain {
     }
     Chain { welds, bodies, below }
 }
+
+/// The largest difference of a weld of `c` from its static load (what hangs on it), as a
+/// fraction of it.
+pub fn chain_off(app: &App, rig: Rig, c: &Chain) -> f32 {
+    c.welds.iter().enumerate().map(|(i, w)| (load(app, *w).0 / (c.below[i] * rig.g()) - 1.0).abs()).fold(0.0f32, f32::max)
+}
+
+/// Bring a [`chain`] made in one go to rest: kept awake and damped until every link is within
+/// half a percent of its static load for a second, then the damping is taken off again and it
+/// hangs 30 ticks more.
+pub fn settle(app: &mut App, rig: Rig, c: &Chain) {
+    let damp = |app: &mut App, d: f32| {
+        for b in &c.bodies {
+            call(app, "entity.patch", json!({"entity": b, "component": "physics.RigidBody", "pointer": "/linear_damping", "value": d}));
+        }
+    };
+    damp(app, 5.0);
+    for b in &c.bodies {
+        keep_awake(app, *b);
+    }
+    let mut calm = 0;
+    for _ in 0..2000 {
+        step(app, 1);
+        calm = if chain_off(app, rig, c) < 0.005 { calm + 1 } else { 0 };
+        if calm == 60 {
+            break;
+        }
+    }
+    assert_eq!(calm, 60, "{rig:?}: the chain settles ({} off)", chain_off(app, rig, c));
+    damp(app, 0.0);
+    step(app, 30);
+    assert!(chain_off(app, rig, c) < 0.005, "{rig:?}: at rest without damping: {}", chain_off(app, rig, c));
+}
