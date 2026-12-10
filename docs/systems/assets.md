@@ -365,6 +365,38 @@ hostile header cannot size a multi-GiB read (or panic on wasm32).
   a caller that keeps the answer and asks again when one of them is read again
   (`Assets::generation`). `World::check_json(name, value)` (gv_core) tells whether a component
   of that name would take a value, without an entity.
+- **Capturing living entities** (Rust). `scene::capture_entities(app, &list, &options)` makes a
+  `ResolvedPrefab` of entities that exist, the first one the root, and a `CaptureReport`;
+  `spawn_resolved(app, &value, Some(at), name)` makes a copy of them anywhere, as often as
+  wanted. It is what a game copies a machine with; nothing in it knows what a machine is.
+  - Every component is captured by NAME through its own serialization, as `scene.save` writes
+    it, except `core.Name` (the entity's `name`, so the copy has the same names, shared ones
+    included) and the NAMEs in `options.exclude`.
+  - A reference between listed entities (an id string anywhere in a component value, such as
+    `physics.Joint.a`) becomes a prefab-local reference (`"@#<position in the list>"`); a spawn
+    binds it to the new entity. Strings that start with `@` are escaped as `@@`.
+  - A reference to an entity outside the list, or to a dead one, never stays a raw id. It is
+    taken out: a field becomes `null`, an element of an array goes. A component that then no
+    longer takes its value (`World::check_json`; a joint to a body outside the list) is left
+    out whole. `report.dropped` lists each one as `{index, entity, component, pointer, id,
+    alive, dropped: field | element | component}`.
+  - **Poses** are relative to `options.origin`: an entity at pose `p` is captured at
+    `origin⁻¹ · p` (in f64 with `libm`), and spawning at placement `at` puts it at
+    `at · origin⁻¹ · p`. Spawned at `origin` itself every entity is where it was. Spawned
+    elsewhere and captured again at the new placement, the value is the same: exactly when the
+    placement moves poses without rounding them (no turn, steps the poses' f32 bits can take),
+    within f32 rounding otherwise (tests hold it to 1e-6). A root without a `core.Transform2D` gets none in the copy.
+  - Only `core.Transform2D` is placed. **Layers travel as they are**: `physics.DepthLayer` is a
+    component like any other, so a copy is on the layers of the original. gv_assets knows no
+    layers; a caller that puts the copy on other layers edits the value's components before it
+    spawns it (`entities[i].components` are public), and so does one that turns a copy with a
+    world-frame vector in it (`physics.Velocity.linvel`), or leaves it out.
+  - Refused, with nothing captured: an empty list (INVALID), a dead entity (NOT_FOUND with
+    `index`), an entity listed twice (INVALID with both `indices`), an unknown `exclude` NAME
+    (`similar`), an origin that is not finite, and a component without a JSON form, such as a
+    map whose keys are not strings (UNSUPPORTED naming `component` and `index`; the hint says
+    to exclude it). Capturing reads only: the state hash does not move.
+  - There is no API method for it: a game's own method calls it (`body.copy`, body.md).
 - **Scene resources.** The optional top-level `"resources": {"<plugin>.<Type>": <json>}` sets
   resources by NAME when the scene is instantiated. Each value is a JSON **merge patch** (RFC
   7386) onto the resource's current JSON: given fields are set, `null` deletes (the field's
@@ -492,6 +524,7 @@ uses NODERAWFS. Native numbers come first, wasm numbers (node) second.
 | `scene.load` 1000 entities (500 via prefab) | 5.0 ms | 8.8 ms |
 | `scene.spawn` (via the API, with placement) | 10 µs each | 27 µs each |
 | `scene.save` dry run, 2000 entities | 12 ms | 23 ms |
+| `capture_entities` / `spawn_resolved` of it, 10 000 entities (debug test build) | 72 / 48 ms | 101 / 62 ms |
 
 Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --nocapture`.
 
@@ -538,6 +571,15 @@ Reproduce with `cargo test -p gv_assets --release --test perf -- --ignored --noc
     and undoes the whole instance on a bad component; `resolve_prefab_reading` names the files
     it went through also when a nested one is broken or missing; `mount_generation` moves with
     a mount and with nothing else.
+  - **`tests/capture.rs`:** `capture_entities` of two bodies of the same name, a joint and a
+    pin without a pose: no raw id in the value, `@` strings escaped, poses relative to the
+    origin; spawned elsewhere, the copy is moved exactly, its references bind to the copy, and
+    captured at its placement it is the same value (`==`); a turned copy is the same within
+    1e-6 and spawned at the origin it is where it was; references outside the list (alive and
+    dead) are taken out as a field, an element or a whole component and reported; an empty
+    list, a dead entity, an entity listed twice, an unknown `exclude`, a non-finite origin and
+    a component without a JSON form are structured errors and leave the state hash as it was;
+    10 000 entities in a chain of references capture and spawn whole.
   - **`tests/bundles.rs`** and **`tests/download.rs`** (native): asset bundles, see
     docs/systems/bundles.md "Tests".
   - **`tests/web.rs`** (wasm only): the fetch backend through `gv_io.js`, covering async

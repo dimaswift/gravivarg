@@ -176,7 +176,7 @@ struct Spec {
     label: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Scope {
     names: BTreeMap<String, Vec<usize>>,
     parent: Option<usize>,
@@ -450,12 +450,13 @@ pub struct SpawnedEntity {
 }
 
 /// `exclude` (sorted): existing entities invisible to `"@name"` world lookups (they are about
-/// to be cleared).
+/// to be cleared). `at`: the placement, the root's index, and whether a root without a
+/// `core.Transform2D` gets one there (a prefab file's root does; a capture's keeps having none).
 fn spawn_specs(
     app: &mut App,
     specs: Vec<Spec>,
     scopes: &[Scope],
-    at: Option<(Placement, usize)>,
+    at: Option<(Placement, usize, bool)>,
     exclude: &[Entity],
 ) -> Result<Spawned, ApiError> {
     // 1. validate component names before touching the world
@@ -532,7 +533,7 @@ fn spawn_specs(
         }
     }
     // 4. placement of a prefab instance (root index given)
-    if let Some((pl, root)) = at {
+    if let Some((pl, root, pose_root)) = at {
         let (s, c) = (libm::sinf(pl.rot), libm::cosf(pl.rot));
         let mut tr = app.world.store_mut::<Transform2D>();
         for (i, &e) in ents.iter().enumerate().skip(root) {
@@ -540,7 +541,7 @@ fn spawn_specs(
                 let [x, y] = t.pos;
                 t.pos = [c * x - s * y + pl.pos[0], s * x + c * y + pl.pos[1]];
                 t.rot += pl.rot;
-            } else if i == root {
+            } else if i == root && pose_root {
                 tr.insert(e, Transform2D { pos: pl.pos, rot: pl.rot });
             }
         }
@@ -715,11 +716,11 @@ pub fn spawn_prefab(
         return Err(ApiError::invalid(format!("prefab {path} has no entities")));
     };
     let (specs, scopes) = (b.specs, b.scopes);
-    spawn_specs(app, specs, &scopes, Some((at.unwrap_or_default(), root)), &[]).map(Some)
+    spawn_specs(app, specs, &scopes, Some((at.unwrap_or_default(), root, true)), &[]).map(Some)
 }
 
 /// An entity of a [`ResolvedPrefab`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedEntity {
     /// Its `core.Name` (after `{{vars}}`), if the file gives it one.
     pub name: Option<String>,
@@ -731,7 +732,8 @@ pub struct ResolvedEntity {
 /// A prefab expanded into the entities an instantiation makes, without making them
 /// ([`resolve_prefab`]): for code that needs to know what a prefab is before (or instead of)
 /// spawning it, e.g. a game's catalog of spawnable things. [`spawn_resolved`] instantiates it.
-#[derive(Clone, Debug)]
+/// [`capture_entities`] makes one of living entities.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedPrefab {
     /// The prefab file, as it was asked for.
     pub path: String,
@@ -750,6 +752,9 @@ pub struct ResolvedPrefab {
     scope_of: Vec<usize>,
     labels: Vec<String>,
     scopes: Vec<Scope>,
+    /// Made by [`capture_entities`]: its references are prefab-local keys, and a root without
+    /// a pose keeps having none when it is spawned.
+    captured: bool,
 }
 
 /// Expand a prefab (nested prefabs and `{{vars}}` included) into its entities without spawning
@@ -789,13 +794,25 @@ pub fn resolve_prefab_reading(
         scope_of.push(s.scope);
         labels.push(s.label);
     }
-    Ok(Some(ResolvedPrefab { path: path.to_string(), doc, meta, anchors, entities, files: b.files, scope_of, labels, scopes: b.scopes }))
+    Ok(Some(ResolvedPrefab {
+        path: path.to_string(),
+        doc,
+        meta,
+        anchors,
+        entities,
+        files: b.files,
+        scope_of,
+        labels,
+        scopes: b.scopes,
+        captured: false,
+    }))
 }
 
 /// Instantiate a [`ResolvedPrefab`] as [`spawn_prefab`] would the file it came from, with the
 /// components its entities have now (the caller may have changed them): the same entities in the
 /// same order, placed by `at`. `name` names the root (`core.Name`); `"@name"` references inside
-/// the prefab keep resolving by the names in its files. All-or-nothing, like every instantiation.
+/// the prefab keep resolving by the names in its files (a capture's by its prefab-local keys).
+/// All-or-nothing, like every instantiation.
 pub fn spawn_resolved(app: &mut App, prefab: &ResolvedPrefab, at: Option<Placement>, name: Option<String>) -> Result<Spawned, ApiError> {
     let mut specs: Vec<Spec> = prefab
         .entities
@@ -814,7 +831,7 @@ pub fn spawn_resolved(app: &mut App, prefab: &ResolvedPrefab, at: Option<Placeme
     if name.is_some() {
         root.name = name;
     }
-    spawn_specs(app, specs, &prefab.scopes, Some((at.unwrap_or_default(), 0)), &[])
+    spawn_specs(app, specs, &prefab.scopes, Some((at.unwrap_or_default(), 0, !prefab.captured)), &[])
 }
 
 /// The scenes the control plane loaded (between ticks: the start scene, `scene.load` of an
@@ -1139,6 +1156,239 @@ pub fn capture_scene_checked(
         out.entities.push(SceneEntity { name: names[i].clone(), prefab: None, vars: Map::new(), components: m });
     }
     Ok((out, dangling))
+}
+
+// ------------------------------------------------------------------------------------------ capture
+
+/// How [`capture_entities`] captures.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CaptureOptions {
+    /// The frame the captured poses are relative to. An entity at pose `p` is captured at
+    /// `origin⁻¹ · p`, and [`spawn_resolved`] at placement `at` puts it at `at · origin⁻¹ · p`:
+    /// spawned at `origin`, every entity is where it was captured.
+    pub origin: Placement,
+    /// Components (NAMEs) left out of every entity.
+    pub exclude: Vec<String>,
+}
+
+/// What [`capture_entities`] took out of the value.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, JsonSchema)]
+pub struct CaptureReport {
+    /// Every reference to an entity outside the list (or to a dead one): in list order, then
+    /// component NAME order, then the order of the fields.
+    pub dropped: Vec<DroppedRef>,
+}
+
+/// How a reference to an entity outside the list left a captured value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Dropped {
+    /// The field is `null` in the value (an optional reference is none).
+    Field,
+    /// The element is taken out of its array.
+    Element,
+    /// The whole component is left out: it does not take the value without the reference
+    /// (a joint between a listed body and one outside the list).
+    Component,
+}
+
+/// A reference [`capture_entities`] took out.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct DroppedRef {
+    /// Position in the list of the entity that holds it.
+    pub index: usize,
+    /// That entity (its id in the live world).
+    pub entity: Entity,
+    /// The component NAME.
+    pub component: String,
+    /// JSON pointer of the field inside the component, as the component was read.
+    pub pointer: String,
+    /// The id it held.
+    pub id: String,
+    /// Whether that entity is alive (false: the reference was already dead).
+    pub alive: bool,
+    /// What was taken out.
+    pub dropped: Dropped,
+}
+
+/// The prefab-local key of the `i`th captured entity (what its references become: `"@#i"`).
+fn capture_key(i: usize) -> String {
+    format!("#{i}")
+}
+
+/// Take the references to entities that are not `local` out of `v` (see [`Dropped`]); each
+/// one taken out is pushed as (pointer, id, how).
+fn drop_outside(v: &mut Value, ptr: &str, local: &BTreeMap<String, usize>, out: &mut Vec<(String, String, Dropped)>) {
+    let outside = |s: &str| looks_like_entity(s) && !local.contains_key(s);
+    if let Value::String(s) = v
+        && outside(s)
+    {
+        out.push((ptr.to_string(), s.clone(), Dropped::Field));
+        *v = Value::Null;
+        return;
+    }
+    match v {
+        Value::Array(a) => {
+            let mut k = 0;
+            a.retain_mut(|x| {
+                let p = format!("{ptr}/{k}");
+                k += 1;
+                if let Value::String(s) = x
+                    && outside(s)
+                {
+                    out.push((p, s.clone(), Dropped::Element));
+                    return false;
+                }
+                drop_outside(x, &p, local, out);
+                true
+            });
+        }
+        Value::Object(o) => {
+            for (key, x) in o.iter_mut() {
+                drop_outside(x, &format!("{ptr}/{}", key.replace('~', "~0").replace('/', "~1")), local, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Turn the ids of `local` entities into their prefab-local references and escape every other
+/// string that starts with `@` (`"@@"`), as `scene.save` does.
+fn localize(v: &mut Value, local: &BTreeMap<String, usize>) {
+    match v {
+        Value::String(s) => {
+            if s.starts_with('@') {
+                s.insert(0, '@');
+            } else if let Some(&i) = local.get(s.as_str()) {
+                *s = format!("@{}", capture_key(i));
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| localize(x, local)),
+        Value::Object(o) => o.values_mut().for_each(|x| localize(x, local)),
+        _ => {}
+    }
+}
+
+/// Capture living entities as a prefab value: what [`spawn_resolved`] makes a copy of, anywhere.
+///
+/// - The first entity is the root. Every component of every entity is captured by NAME, as
+///   [`capture_scene`] writes it (the component's own serialization), except `core.Name` (it
+///   is the entity's `name`) and `options.exclude`.
+/// - A reference between listed entities (an id string in a component, `physics.Joint.a`)
+///   becomes a prefab-local reference that a spawn binds to the new entity. One to an entity
+///   outside the list (or a dead one) is taken out and reported ([`DroppedRef`]): a field
+///   becomes `null`, an array element goes; a component that then no longer takes its value
+///   ([`gv_core::World::check_json`]) is left out whole. No raw id stays in the value.
+/// - `core.Transform2D` is captured relative to `options.origin`; spawn the value with a
+///   placement to put it anywhere. Nothing else is moved: a world-frame vector in another
+///   component (`physics.Velocity.linvel`) is captured as it is, and so is a depth layer
+///   (`physics.DepthLayer`): the copy is on the layers of the original unless the caller
+///   edits the value (its entities' `components` are public).
+/// - Errors (nothing is captured): an empty list, a dead entity (NOT_FOUND, with its `index`),
+///   an entity listed twice (both positions), an unknown name in `exclude`, an origin that is
+///   not finite, and a component that cannot be written as JSON (UNSUPPORTED, naming it: leave
+///   it out with `exclude`).
+///
+/// Read only; any number of entities (10 000 take a few tens of ms, docs/systems/assets.md).
+pub fn capture_entities(app: &App, list: &[Entity], options: &CaptureOptions) -> Result<(ResolvedPrefab, CaptureReport), ApiError> {
+    if list.is_empty() {
+        return Err(ApiError::invalid("capture: the list is empty")
+            .hint("list the entities to capture, the root first (a body and what is fastened to it)"));
+    }
+    for n in &options.exclude {
+        if app.world.registry().info(n).is_none() {
+            return Err(
+                gv_core::ReflectError::UnknownComponent { name: n.clone(), similar: app.world.registry().similar_components(n) }.into()
+            );
+        }
+    }
+    let o = options.origin;
+    if !(o.pos.iter().all(|x| x.is_finite()) && o.rot.is_finite()) {
+        return Err(ApiError::invalid(format!("capture: the origin {o:?} is not finite"))
+            .hint("origin is a pose: pos [x, y] in metres, rot in radians"));
+    }
+    // Position of each listed entity, by id.
+    let mut local: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, &e) in list.iter().enumerate() {
+        if !app.world.is_alive(e) {
+            return Err(ApiError::not_found("entity", e).with("entity", json!(e)).with("index", json!(i)).hint(
+                "capture lists living entities: it was despawned (or the id is from before a restore); world.query finds them again",
+            ));
+        }
+        if let Some(&first) = local.get(&e.to_string()) {
+            return Err(ApiError::invalid(format!("capture: {e} is listed twice (at {first} and at {i})"))
+                .with("entity", json!(e))
+                .with("indices", json!([first, i]))
+                .hint("list each entity once"));
+        }
+        local.insert(e.to_string(), i);
+    }
+    // The origin's inverse, in f64 (libm: the same on every platform).
+    let (os, oc) = (libm::sin(f64::from(o.rot)), libm::cos(f64::from(o.rot)));
+    let relative = |t: Transform2D| {
+        let (dx, dy) = (f64::from(t.pos[0]) - f64::from(o.pos[0]), f64::from(t.pos[1]) - f64::from(o.pos[1]));
+        Transform2D { pos: [(oc * dx + os * dy) as f32, (-os * dx + oc * dy) as f32], rot: (f64::from(t.rot) - f64::from(o.rot)) as f32 }
+    };
+    let name_key = <Name as gv_core::Component>::NAME;
+    let pose_key = <Transform2D as gv_core::Component>::NAME;
+    let mut scope = Scope::default();
+    let (mut entities, mut labels) = (Vec::with_capacity(list.len()), Vec::with_capacity(list.len()));
+    let mut report = CaptureReport::default();
+    let mut found = Vec::new();
+    for (i, &e) in list.iter().enumerate() {
+        let name = app.world.get::<Name>(e).map(|n| n.0.clone());
+        let mut components = Map::new();
+        for c in app.world.components_of(e) {
+            if c == name_key || options.exclude.iter().any(|x| x == c) {
+                continue;
+            }
+            let mut v = if c == pose_key {
+                let t = app.world.get::<Transform2D>(e).map(|t| *t).unwrap_or_default();
+                serde_json::to_value(relative(t)).map_err(|err| ApiError::internal(format!("capture: {pose_key}: {err}")))?
+            } else {
+                app.world.get_json(e, c).map_err(|err| {
+                    ApiError::unsupported(format!("capture: component '{c}' of {e} (entities[{i}]) cannot be written as JSON: {err}"))
+                        .with("entity", json!(e))
+                        .with("index", json!(i))
+                        .with("component", json!(c))
+                        .hint(format!("leave it out (CaptureOptions.exclude: [\"{c}\"]); a component that serializes to JSON is captured"))
+                })?
+            };
+            found.clear();
+            drop_outside(&mut v, "", &local, &mut found);
+            let mut keep = true;
+            if !found.is_empty() {
+                // With its references inside the list still raw ids, so it is checked as the
+                // copy's component will be.
+                keep = app.world.check_json(c, v.clone()).is_ok();
+                for (pointer, id, how) in found.drain(..) {
+                    let alive = id.parse::<Entity>().is_ok_and(|t| app.world.is_alive(t));
+                    let dropped = if keep { how } else { Dropped::Component };
+                    report.dropped.push(DroppedRef { index: i, entity: e, component: c.to_string(), pointer, id, alive, dropped });
+                }
+            }
+            if keep {
+                localize(&mut v, &local);
+                components.insert(c.to_string(), v);
+            }
+        }
+        scope.names.insert(capture_key(i), vec![i]);
+        labels.push(format!("capture entities[{i}]{}", name.as_ref().map(|n| format!(" '{n}'")).unwrap_or_default()));
+        entities.push(ResolvedEntity { name, components });
+    }
+    let prefab = ResolvedPrefab {
+        path: "capture".into(),
+        doc: None,
+        meta: Map::new(),
+        anchors: BTreeMap::new(),
+        scope_of: vec![0; entities.len()],
+        entities,
+        files: Vec::new(),
+        labels,
+        scopes: vec![scope],
+        captured: true,
+    };
+    Ok((prefab, report))
 }
 
 // ------------------------------------------------------------------------------------------ API
