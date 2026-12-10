@@ -567,6 +567,47 @@ and no system was added, so no golden hash changed; the game build has one metho
   refused), made at once because the call only writes state; at rest, joined to nothing,
   not marked; its script starts afresh with the same `vars` (body.md, "Copying").
 
+**As built in stage 5, part B** (the `machine` plugin; docs/systems/machine.md is the
+reference). Two components, two systems, eight methods (the game build: 208), two example
+scripts.
+
+- **A machine is the `bound` set, not through the ground.** `bound` no longer goes through a
+  body that cannot move: two machines welded to the bench stay two, and the bench is no
+  member. The other three rules are unchanged; no system asked `bound`, so no motion changed;
+  the golden digest of `connected_set` changed on purpose (`CONNECTED_DIGEST`, joint.md).
+- **`machine.Machine {kind?, name?, pivot {body, local}, listen}`** on a root entity of its
+  own whose `core.Transform2D` follows the pivot (`machine.follow`, Tick 540, writing only what
+  differs); **`machine.Member {machine, turned_on}`** on its bodies and script entities.
+  Invalid values (a pivot not finite or past 20 m, long or control-character text, an unknown
+  or repeated signal) are refused where they are written; data that is not what it says is
+  repaired by the next pass with one warning per kind.
+- **`machine::track`** at Tick 532 and from `build::tidy` inside a tick (so what
+  `joint.stress` breaks is tracked in the tick it breaks, what is made between ticks at the
+  next tick's 180), as §5 says: the nearest member decides (a search from all members at once,
+  a level at a time, ties to the lower root), the half without the pivot leaves, two rooted
+  machines bound together keep both, the pivot moves to the lowest body left keeping its
+  world point, a root without bodies goes with its scripts. `member_removed` says why:
+  `unbound`, `fixed` (a member that cannot move any more), `full` (past 2 048 bodies). A
+  destroyed member is not "removed": the scripts hear `destroyed`. A pass runs only when
+  `machine.Machine`, `machine.Member`, the connectors, `physics.RigidBody` or
+  `physics.Collider` were written or a fastener's bodies changed: not at rest, not while
+  things move, bend, are gripped or driven. It is the whole world's (an adjacency list of the
+  bound rule built once, one search), about 3 µs a member in the test profile.
+- **`listen`** turns the members' `impact_signal` / contact `signals` on, records what it
+  turned on in `turned_on`, and turns that off when the body leaves or the machine stops
+  naming it.
+- **Scripts**: `machine.script` spawns a script entity of the root (`core.Name` its role).
+  The relay answers the script entities of the target's machine (a member, a connector of it,
+  the root); gv_script's relay now keeps a `member` the data names itself, so
+  `member_added {member}` reaches the scripts naming the body. `machine_impacts.lua` and
+  `machine_toggle.lua` show the patterns (parts by role through `machine.members`).
+- **API**: `machine.info`, `list`, `members`, `bounds` (reads: any bound set, rooted or not),
+  `machine.root`, `pivot`, `name`, `script` (writes; the last three root a machine that has
+  none). A body bound since the last tick to a rooted machine is refused as "joins it at the
+  next tick".
+- Not in part B (part C): `move`, `shift`, `copy`, `delete`, `save`, the editor's machine
+  selection and the hop.
+
 ## 6. Tool (`tool` plugin)
 
 A **tool** is a body a hand holds that does work at its tip while the player holds `work`.
@@ -691,7 +732,10 @@ None of them is a line of Rust of its own.
    scripts, move / shift / copy / delete / save; the editor's machine selection and the hop.
    Part A (the capture, the relay, the measurement that made a preload unnecessary, and
    `body.copy`; §5, "As built in stage 5, part A") added no component and no system and
-   changed no golden.
+   changed no golden. Part B (tracking, roots, scripts, the eight methods of `machine`; §5,
+   "As built in stage 5, part B") added two components and two systems; it changed the
+   `bound` rule (not through the ground) and so, on purpose, the digest of `connected_set`
+   against the old functions (`CONNECTED_DIGEST`); no other golden changed and no motion did.
 6. `dock`, `sense`, `power`: sockets and plugs, watches, the solver, one motor; battery,
    electric motor, button, lamp, wire.
 7. `tool`: the kit, verbs, torch + rods, screwdriver + screws, bolts, nuts; the hand's
@@ -734,6 +778,14 @@ None of them is a line of Rust of its own.
 - `joint.stress` (stage 4): with 500 stressed welds awake 0.09 ms of a 6.6 ms tick (1.3 %)
   in the test profile, 0.05 ms asleep, 0.0005 ms in a world without a Stress (0.10, 0.05 and
   0.001 ms in wasm under node); a test holds ten times that. No budget was set.
+- Machines (stage 5, part B): a world without a root costs the track a look at eight store
+  versions (0.002 ms, 0.003 in wasm); at rest the follow looks at each root (0.009 ms for 100
+  roots, 0.011 in wasm) and nothing is written. A pass is the whole world's, about 3 µs a
+  member in the test profile: 100 machines of ten blocks whose middle welds break and are made
+  again by turns in every tick (500 bodies leave or join a tick) add 3.4 ms a tick (3.5 in
+  wasm), a machine of 1 024 blocks cut in two and made whole by turns 2.8 ms (2.8); a test
+  holds ten times that. No budget was set; an incremental pass (only the sets whose
+  connectors changed) is the way down if many large machines change often.
 - A new connector that is overloaded breaks four ticks later than it could (the quiet ticks
   of the rule against false breaks), and a blow of up to twice a limit passes (`hold: 2`).
 - Bending (stage 4): 500 welds that all bend in every tick take 0.33 ms in `joint.stress`

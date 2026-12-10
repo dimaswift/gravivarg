@@ -68,8 +68,10 @@ gv_script::clear_relay(app); // true when there was one
   target itself, dead entities and entities without `script.Script` are left out.
 - Each hears it as the target would (`on_<name>(self, data)`, else `on_signal(self, name, data)`;
   `on_spawn` first if it has not run), with the data plus **`member`**, the id of the entity the
-  signal was sent to: an object gets the field (replacing one of that name), `nil` becomes
-  `{member}`, any other value `{member, value}`. The target hears the data as it was sent.
+  signal was sent to: an object gets the field unless it names a `member` of its own (not
+  null), which it keeps (a machine's `member_added {member}`, sent to the root, reaches its
+  scripts naming the body that joined, not the root); `nil` becomes `{member}`, any other value
+  `{member, value}`. The target hears the data as it was sent.
 - Budget and errors are the target's: one hook call under `hook_budget`; a failing receiver is
   disabled with its error and recorded with its entity, and the others still hear; a fault skips
   the rest of the tick's Lua. The per-tick caps count signals, not receivers: a relayed signal is
@@ -83,7 +85,11 @@ The signals the engine and the game send, each documented where it is born: `con
 ([body.md](body.md)); `joint_broke {joint, kind, pos, a, b, force, torque, why, bent}` to both
 bodies of a connector that broke ([joint.md](joint.md#the-system-jointstress-tick-530)) and
 `joint_bent {joint, kind, pos, a, b, torque, bent}` to both bodies of a weld, a screw or a bolt
-in the tick it starts to bend ([joint.md](joint.md#bending-a-weld-sags-before-it-snaps)).
+in the tick it starts to bend ([joint.md](joint.md#bending-a-weld-sags-before-it-snaps));
+`member_added {member}` and `member_removed {member, why}` to a machine's root, which its
+script entities hear through the relay ([machine.md](machine.md#signals)). The machine plugin
+sets the relay: a signal sent to a member of a machine, a connector of it or its root is heard
+by every script entity of that machine.
 An entity spawned during the tick starts next tick. Hook failures disable only that entity's
 script (`enabled = false`, `error`), record a `script.errors` entry and log it (target `script`);
 the vars of the failing call are not written back. The engine keeps running. A source that

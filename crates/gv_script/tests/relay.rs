@@ -94,6 +94,23 @@ fn members_hear_after_the_target_in_entity_order_with_member() {
     assert_eq!(vars(&app, w.c)["pings"], 3);
 }
 
+/// Data that names its own `member` keeps it: a signal about a member sent to the machine's
+/// root (`member_added {member}`) tells the receivers which member, not the root.
+#[test]
+fn data_with_its_own_member_keeps_it() {
+    let mut app = app();
+    let w = world(&mut app);
+    relay_members(&mut app, &w);
+    signal(&mut app, w.target, "ping", json!({"n": 2, "member": w.plain.to_string()}));
+    for m in [w.b, w.c] {
+        assert_eq!(vars(&app, m)["member"], json!(w.plain.to_string()), "{m}");
+        assert_eq!(vars(&app, m)["n"], 2);
+    }
+    // A `member` that is null is no member: the target goes in.
+    signal(&mut app, w.target, "ping", json!({"n": 3, "member": null}));
+    assert_eq!(vars(&app, w.c)["member"], json!(w.target.to_string()));
+}
+
 /// The members hear in the same cascade round as the target: with one round a tick, a relay
 /// that sent signals of its own would lose them; inside a tick it is the same.
 #[test]

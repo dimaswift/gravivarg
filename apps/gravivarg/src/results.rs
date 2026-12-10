@@ -1024,3 +1024,174 @@ pub struct ConnectedSet {
     /// The most bodies, and the most connectors, a set lists.
     pub max: usize,
 }
+
+// ------------------------------------------------------------------------------------ machine
+
+/// A machine's pivot.
+#[derive(Serialize, JsonSchema)]
+pub struct MachinePivot {
+    /// The body it is on.
+    pub body: Entity,
+    /// The point in that body's frame, [x, y] m.
+    pub local: [f32; 2],
+    /// Where it is in the world, [x, y] m (null when the body has no pose).
+    pub at: Option<[f32; 2]>,
+}
+
+/// The machine an entity belongs to (`machine.info`).
+#[derive(Serialize, JsonSchema)]
+pub struct MachineInfo {
+    /// Its root: the entity with machine.Machine (null: it has none yet; machine.root,
+    /// machine.name, machine.pivot or machine.script give it one).
+    pub root: Option<Entity>,
+    /// Its name (null: none).
+    pub name: Option<String>,
+    /// Its kind (null: none).
+    pub kind: Option<String>,
+    /// Its pivot (null without a root).
+    pub pivot: Option<MachinePivot>,
+    /// The pivot body's angle, radians CCW: the root's rotation (null without a root).
+    pub rot: Option<f32>,
+    /// The costly signals its members send.
+    pub listen: Vec<crate::machine::Listen>,
+    /// Its bodies, sorted: the members of its root, or (no root) the bodies bound to the entity.
+    pub bodies: Vec<Entity>,
+    /// Its script entities, sorted.
+    pub scripts: Vec<Entity>,
+    /// The connectors that belong to it, sorted (a pin: its host's machine, else its part's; a
+    /// fastener: the lower root of its two bodies).
+    pub connectors: Vec<Entity>,
+    /// How many bodies are bound to it, with those of the machines joined to it.
+    pub bound: usize,
+    /// The roots of the machines among those bodies (two machines welded together: both).
+    pub roots: Vec<Entity>,
+    /// The bound set was cut at 2 048 bodies.
+    pub cut: bool,
+}
+
+/// One machine of `machine.list`.
+#[derive(Serialize, JsonSchema)]
+pub struct MachineEntry {
+    /// Its root (null: bodies bound together that have none).
+    pub root: Option<Entity>,
+    /// Its name (null: none).
+    pub name: Option<String>,
+    /// Its kind (null: none).
+    pub kind: Option<String>,
+    /// Its lowest body: any machine.* method takes it.
+    pub body: Entity,
+    /// How many bodies it has.
+    pub bodies: usize,
+    /// How many script entities it has.
+    pub scripts: usize,
+}
+
+/// The machines of the world (`machine.list`).
+#[derive(Serialize, JsonSchema)]
+pub struct MachineList {
+    /// Those with a root by root, then those without by their lowest body.
+    pub machines: Vec<MachineEntry>,
+    /// How many there are (more than listed when `truncated`).
+    pub count: usize,
+    /// The list stopped at `limit`.
+    pub truncated: bool,
+}
+
+/// A member of a machine (`machine.members`).
+#[derive(Serialize, JsonSchema)]
+pub struct MachineMember {
+    /// The entity.
+    pub entity: Entity,
+    /// Its name (`core.Name`): its role in the machine.
+    pub name: Option<String>,
+    /// Its catalog kind (`build.Part.kind`), when it is a part.
+    pub kind: Option<String>,
+    /// A body (false: a script entity).
+    pub body: bool,
+    /// The script it runs (`script.Script.src`), when it has one.
+    pub script: Option<String>,
+}
+
+/// The members of a machine (`machine.members`).
+#[derive(Serialize, JsonSchema)]
+pub struct MachineMembers {
+    /// Its root (null: none; the members are the bodies bound to the entity).
+    pub root: Option<Entity>,
+    /// The members that fit the filters, sorted.
+    pub members: Vec<MachineMember>,
+    /// How many.
+    pub count: usize,
+}
+
+/// The world box around a machine (`machine.bounds`).
+#[derive(Serialize, JsonSchema)]
+pub struct MachineBounds {
+    /// Its root (null: none).
+    pub root: Option<Entity>,
+    /// Lower-left corner, [x, y] m.
+    pub min: [f32; 2],
+    /// Upper-right corner, [x, y] m.
+    pub max: [f32; 2],
+    /// How many bodies the box holds.
+    pub bodies: usize,
+    /// Bodies without a box (no collider, or its shape is still loading).
+    pub without: Vec<Entity>,
+    /// The lowest and the highest depth layer of its bodies (null: none has one).
+    pub layers: Option<[i32; 2]>,
+}
+
+/// `machine.root`.
+#[derive(Serialize, JsonSchema)]
+pub struct MachineRooted {
+    /// The new root.
+    pub root: Entity,
+    /// Its name.
+    pub name: Option<String>,
+    /// Its kind.
+    pub kind: Option<String>,
+    /// Its pivot.
+    pub pivot: MachinePivot,
+    /// How many bodies became members.
+    pub bodies: usize,
+}
+
+/// `machine.pivot`.
+#[derive(Serialize, JsonSchema)]
+pub struct MachinePivotSet {
+    /// The machine's root.
+    pub root: Entity,
+    /// The machine had no root and got one.
+    pub rooted: bool,
+    /// The pivot now.
+    pub pivot: MachinePivot,
+}
+
+/// `machine.name`.
+#[derive(Serialize, JsonSchema)]
+pub struct MachineNamed {
+    /// The machine's root.
+    pub root: Entity,
+    /// The machine had no root and got one.
+    pub rooted: bool,
+    /// Its name now.
+    pub name: Option<String>,
+    /// Its kind now.
+    pub kind: Option<String>,
+}
+
+/// `machine.script`.
+#[derive(Serialize, JsonSchema)]
+pub struct MachineScript {
+    /// The machine's root.
+    pub root: Entity,
+    /// The machine had no root and got one.
+    pub rooted: bool,
+    /// The new script entity (a member of the machine, no body): its `on_spawn` runs next tick.
+    pub script: Entity,
+    /// Its script.
+    pub src: String,
+    /// Its name (`core.Name`).
+    pub name: String,
+    /// The machine's listen now.
+    pub listen: Vec<crate::machine::Listen>,
+}

@@ -433,8 +433,9 @@ pub enum Rule {
     /// is more than the root alone: a chassis takes the wheels it turns on, a wheel comes off
     /// its axle. What changes layer together.
     Carried,
-    /// Welds, screws, bolts, rope links, slides, springs, and hinges both ways; not ropes and
-    /// not docks. A machine.
+    /// Welds, screws, bolts, rope links, slides, springs, and hinges both ways; not ropes, not
+    /// docks and not through the ground (a body that cannot move: the bench, a board point):
+    /// the connector that holds a member to it is listed, the fixed body is not. A machine.
     Bound,
     /// `bound`, plus ropes (between the bodies they tie that can move), docks and the hands
     /// that grip a member. What moves together in stasis.
@@ -453,10 +454,10 @@ impl Rule {
     fn follow(self) -> Follow {
         let all = |_: FastenerKind| true;
         match self {
-            Rule::Fastened => Follow { fastener: all, pins: Pins::No, ropes: false, hands: false },
-            Rule::Carried => Follow { fastener: all, pins: Pins::Hosted, ropes: false, hands: false },
-            Rule::Bound => Follow { fastener: |k| k != FastenerKind::Dock, pins: Pins::Both, ropes: false, hands: false },
-            Rule::Tied => Follow { fastener: all, pins: Pins::Both, ropes: true, hands: true },
+            Rule::Fastened => Follow { fastener: all, pins: Pins::No, ropes: false, hands: false, ground: true },
+            Rule::Carried => Follow { fastener: all, pins: Pins::Hosted, ropes: false, hands: false, ground: true },
+            Rule::Bound => Follow { fastener: |k| k != FastenerKind::Dock, pins: Pins::Both, ropes: false, hands: false, ground: false },
+            Rule::Tied => Follow { fastener: all, pins: Pins::Both, ropes: true, hands: true, ground: true },
         }
     }
 }
@@ -478,6 +479,9 @@ struct Follow {
     pins: Pins,
     ropes: bool,
     hands: bool,
+    /// Through a body that cannot move (the bench, a board point, any fixed body). Not by
+    /// `bound`: welding two parts to the bench makes no machine of them.
+    ground: bool,
 }
 
 /// What [`connected_set`] found.
@@ -579,7 +583,7 @@ fn carry_lone_hosts(world: &World, root: Entity, set: &mut Connected) {
 /// The segments of the rope `segment` is part of: its links only (a rope screwed to a gear
 /// leaves the gear, a rope welded to a rope leaves that rope). Sorted.
 pub(crate) fn rope_chain(world: &World, segment: Entity) -> Vec<Entity> {
-    walk(world, segment, Follow { fastener: |k| k == FastenerKind::Link, pins: Pins::No, ropes: false, hands: false }).bodies
+    walk(world, segment, Follow { fastener: |k| k == FastenerKind::Link, pins: Pins::No, ropes: false, hands: false, ground: true }).bodies
 }
 
 /// The connectors a walk may follow, and which of them touch each entity.
@@ -665,11 +669,20 @@ fn walk(world: &World, root: Entity, follow: Follow) -> Connected {
                 connectors.insert(e);
             }
         } else {
+            // The ground ends a `bound` walk: it is no member (the connector that reached it
+            // is), and the set asked of it is that body alone.
+            let ground = !follow.ground && !is_dynamic(world, e);
+            if ground && e != root {
+                continue;
+            }
             if bodies.len() >= MAX_SET {
                 out.cut = true;
                 continue;
             }
             bodies.insert(e);
+            if ground {
+                continue;
+            }
         }
         for (c, edge) in edges.of(e) {
             // Where the walk goes from `e` through this connector (nowhere: not followed).
@@ -1418,8 +1431,8 @@ pub(crate) fn broken_fastener(world: &World, j: Entity) -> Option<String> {
 /// Keep connectors consistent with the world: drop fasteners, pins and locks whose bodies are
 /// gone, fasteners that are not what their kind says ([`broken_fastener`]: with one warning
 /// each, they were made by hand), and board points nothing is joined to; keep hosted pins one
-/// layer in front of their host, free locks whose part left the pin's layer. Returns the pins
-/// that lost their part.
+/// layer in front of their host, free locks whose part left the pin's layer; inside a tick,
+/// machines follow ([`crate::machine::track`]). Returns the pins that lost their part.
 pub fn tidy(app: &mut App) -> Vec<Entity> {
     crate::connect::tidy_cables(app);
     // One pass: the fasteners that are not what they say (with why), and those a body of
@@ -1489,6 +1502,12 @@ pub fn tidy(app: &mut App) -> Vec<Entity> {
                 released.push(pe);
             }
         }
+    }
+    // Machines follow what is bound now (nothing to do unless a connector or a member changed).
+    // Inside a tick only: what it tells the roots are signals of a tick; between ticks (a
+    // build.delete) and after the scripts (body.remove, PostTick 910) the next tick does it.
+    if app.running_stage() == Some(Stage::Tick) {
+        crate::machine::track(app);
     }
     released
 }

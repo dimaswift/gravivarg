@@ -200,6 +200,14 @@ fn reference(world: &gv_core::World, root: Entity, rule: Rule) -> (Vec<Entity>, 
                 conns.insert(e);
             }
         } else {
+            // `bound` does not go through the ground (a body that cannot move): it is no
+            // member, and the set asked of it is that body alone.
+            if rule == Rule::Bound && !is_dynamic(world, e) {
+                if e == root {
+                    bodies.insert(e);
+                }
+                continue;
+            }
             bodies.insert(e);
         }
         let mut next: Vec<Entity> = Vec::new();
@@ -399,7 +407,7 @@ fn clear(app: &mut App, a: &Assembly) {
 fn golden_connected_set_against_the_old_functions_on_200_random_assemblies() {
     let mut e = engine(Rig::Workshop);
     let app = &mut e.app;
-    let mut answers = Vec::new();
+    let (mut answers, mut others) = (Vec::new(), Vec::new());
     let mut compared = [0usize; 4];
     for seed in 0..200u64 {
         let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ (seed + 1));
@@ -422,7 +430,11 @@ fn golden_connected_set_against_the_old_functions_on_200_random_assemblies() {
                     reference(w, root, rule),
                     "seed {seed} hostile {hostile}: {root} by {rule:?}"
                 );
-                answers.push(format!("{seed} {root} {rule:?} {:?} {:?}", got.bodies, got.connectors));
+                let answer = format!("{seed} {root} {rule:?} {:?} {:?}", got.bodies, got.connectors);
+                if rule != Rule::Bound {
+                    others.push(answer.clone());
+                }
+                answers.push(answer);
                 compared[0] += 1;
             }
             let connector = w.has::<Fastener>(root) || w.has::<Cable>(root) || w.has::<Anchor>(root);
@@ -442,16 +454,65 @@ fn golden_connected_set_against_the_old_functions_on_200_random_assemblies() {
         clear(app, &a);
     }
     let d = digest(&answers);
+    let o = digest(&others);
+    eprintln!("STATE connected_set: the answers of fastened, carried and tied: digest {o}");
     eprintln!(
         "STATE connected_set: {} answers checked against the rules, {} roots against group_of and rigid_set, {} roots of hostile assemblies, {} connectors; digest {d}",
         compared[0], compared[1], compared[2], compared[3]
     );
+    assert_eq!(o, OTHER_RULES_DIGEST, "fastened, carried and tied answer as before stage 5");
     assert_eq!(d, CONNECTED_DIGEST, "the answers natively and in wasm");
 }
 
 /// Changed on purpose in the stage 4 review fixes (was b8241f92111be541): the carried set takes
 /// the host of a part's pin when that host hangs on nothing else (build::Rule::Carried).
-const CONNECTED_DIGEST: &str = "a15dfa38d9439e9f";
+/// Changed on purpose in stage 5, part B (was a15dfa38d9439e9f): the bound set does not go
+/// through a body that cannot move (the ground). [`OTHER_RULES_DIGEST`] shows the other three
+/// rules answer as before.
+const CONNECTED_DIGEST: &str = "c5eef22607903357";
+/// The answers of `fastened`, `carried` and `tied` alone: computed on 4b7640a, before `bound`
+/// changed, and the same after.
+const OTHER_RULES_DIGEST: &str = "23e91773ba3d22e4";
+
+/// The ground is no part of a machine: two bodies welded to one fixed body (the bench) and one
+/// on a pin the bench hosts are three machines by `bound`. Each lists the connector that holds
+/// it to the ground, never the fixed body; asked of the fixed body, the set is the body alone.
+/// The other rules still go through it (a move in stasis is refused for what is tied to the
+/// bench).
+#[test]
+fn the_ground_joins_no_machines() {
+    let mut e = engine(Rig::Workshop);
+    let app = &mut e.app;
+    let bench = raw_body(app, false);
+    let (x, y, z) = (raw_body(app, true), raw_body(app, true), raw_body(app, true));
+    let wx = raw_fastener(app, FastenerKind::Weld, x, bench);
+    let wy = raw_fastener(app, FastenerKind::Screw, bench, y);
+    let pin = app.world.spawn();
+    let lock = app.world.spawn();
+    app.world.insert(
+        pin,
+        Anchor { host: Some(bench), local: [0.0, 0.0], layer: 1, motor: None, lock: Some(Lock { part: z, joint: lock, socket: [0.0; 2] }) },
+    );
+    let w = &app.world;
+    let bound = |e: Entity| {
+        let s = build::connected_set(w, e, Rule::Bound);
+        (s.bodies, s.connectors)
+    };
+    assert_eq!(bound(x), (vec![x], vec![wx]));
+    assert_eq!(bound(y), (vec![y], vec![wy]));
+    assert_eq!(bound(z), (vec![z], vec![pin]));
+    assert_eq!(bound(bench), (vec![bench], vec![]), "the ground alone");
+    assert_eq!(bound(wx), (vec![x], vec![wx]), "from the weld: the body that can move");
+    assert_eq!(bound(pin), (vec![z], vec![pin]));
+    for e in [x, y, z, bench] {
+        assert_eq!(bound(e), reference(w, e, Rule::Bound), "{e}");
+    }
+    let tied = build::connected_set(w, x, Rule::Tied);
+    assert_eq!(tied.bodies, vec![bench, x, y, z], "tied goes through the bench");
+    // The API says the same.
+    let r = call(app, "joint.connected", json!({"entity": x, "rule": "bound"}));
+    assert_eq!((r["bodies"].clone(), r["connectors"].clone()), (json!([x]), json!([wx])));
+}
 
 /// The cap: a chain of 2 100 welded bodies and a star of 2 100 around one hub answer cut,
 /// never panic, and the same twice; `joint.connected` says so; a move refuses it whole.

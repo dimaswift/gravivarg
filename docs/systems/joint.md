@@ -198,7 +198,7 @@ changes) and `editor::rigid_set` (moves in stasis), which are kept as oracles in
 |---|---|---|
 | `fastened` | welds, screws, bolts, links, slides, springs, docks | which pins may take a part (`lock_fits`); inside the others |
 | `carried` | fastened, and **one way** through pins: from a host (or from the pin) to the part that turns on it, never from a part to the host of its pin | layer changes: `build.snap`, `hand.hop`, `hand.snap`, `editor.layer` |
-| `bound` | fastened but docks, and hinges **both ways**; not ropes | machines (stage 5) |
+| `bound` | fastened but docks, and hinges **both ways**; not ropes; **not through the ground** (a body that cannot move: the bench, a board point, a fixed body) | machines (stage 5, [machine.md](machine.md)) |
 | `tied` | bound, and ropes (between bodies that can move), docks, and the hands that grip a member (the hand goes with what it holds, not the other way round) | moves in stasis: `editor.move` and the drag, the selection's outline, `editor.state`'s `set` |
 
 A picture in words (`machine()` in `tests/joint_sets.rs` builds it, and
@@ -233,6 +233,18 @@ A picture in words (`machine()` in `tests/joint_sets.rs` builds it, and
   at all; `editor::moving_set`.)
 - **What is gone is not followed**: a fastener one of whose bodies was despawned joins nothing
   (it goes at the next tick).
+- **Bound and the ground** (stage 5, part B). `bound` does not go through a body that cannot
+  move: two machines welded to the bench stay two machines, and the bench is no member of
+  either. Asked about the ground itself, `bound` answers the ground alone. The other three
+  rules are unchanged (a body that cannot move is still in their sets, and they go through it
+  as before). No system asks `bound` (the machine plugin keeps its own graph of the same
+  rule, `machine::Graph`), so no motion changed; the golden digest of `connected_set` against
+  the old functions changed on purpose (`CONNECTED_DIGEST` in tests/joint_state.rs, from
+  `a15dfa38d9439e9f` to `c5eef22607903357`, the same natively and in wasm), and a second
+  digest of the answers of `fastened`, `carried` and `tied` alone (`OTHER_RULES_DIGEST`,
+  `23e91773ba3d22e4`, computed on the commit before) shows that only `bound` changed
+  (`the_ground_joins_no_machines`: a bench welded to one block, screwed to another and hosting
+  the pin of a third binds none of them to another).
 - **The cap.** A set holds at most 2 048 bodies and 2 048 connectors (`MAX_SET`). Past it the
   walk stops and the answer says `cut: true`; nothing is cut silently: `build.snap`, the hop
   and `editor.move` refuse a cut set whole ("more than 2048 bodies or connectors are joined to
@@ -1271,7 +1283,8 @@ connected`), a chain of welded blocks:
 
 - **Tools give their strength** (stage 7): no shipped kind file states a `joint.Stress`, so
   what the welder and the screw items make never breaks unless `joint.set` says so.
-- **Machines** (stage 5) are the `bound` sets.
+- **Machines** (stage 5) are the `bound` sets: part B built them ([machine.md](machine.md));
+  part C moves, copies, deletes and saves them as a whole.
 - **Docks** (stage 6): sockets and plugs make `dock` connectors; `joint.make` will go on
   refusing them.
 - **The editor has no mode for bolts, slides and springs yet** (stage 7 brings the tools):

@@ -44,7 +44,10 @@ apps/gravivarg          the game binary (native + web): `body` (what things are 
                         `joint` plugin (one vocabulary of connectors: weld, screw, bolt,
                         hinge, slide, spring, rope, made by `joint.make`; and the one
                         rule for what is joined to what, `build::connected_set`),
-                        `editor` + `project` (stasis mode, moving parts, projects) and `sandbox`
+                        `machine` (a bound set with a root: its kind, name and pivot,
+                        members that follow what is bound, its scripts hearing every
+                        member), `editor` + `project` (stasis mode, moving parts,
+                        projects) and `sandbox`
                         (showcase extras)
 apps/gv-mcp             MCP server for agents (stdio) + engine launcher/bridge
 tools/xtask             `cargo xtask …`: bootstrap check fmt test web serve cook golden mcp ci
@@ -141,8 +144,8 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 `JsonSchema` with `deny_unknown_fields`; `rpc.discover` is generated from the code.
 - Names: `<group>.<verb>` (engine, app, sim, world, entity, snapshot, log, perf, physics,
   script, assets, scene, bundle, save, settings, render, audio, input, control) plus the built-ins
-  `rpc.discover` and `rpc.batch`: 200 methods in the game build, which adds the groups body,
-  effect, build, joint, hand, editor and project (the engine logs the number at start;
+  `rpc.discover` and `rpc.batch`: 208 methods in the game build, which adds the groups body,
+  effect, build, joint, machine, hand, editor and project (the engine logs the number at start;
   `rpc.discover` is authoritative).
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `host` (reads or writes
   host state: wall clock and timings, files, saves, settings, platform, runtime diagnostics;

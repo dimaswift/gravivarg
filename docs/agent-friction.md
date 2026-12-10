@@ -707,3 +707,17 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
 135. **`joint.connected` has no default `rule`** (joint): `{entity}` alone is refused with
     "missing field `rule`"; every first call needs a second. Proposal: `fastened` by
     default, as the editor's selection uses.
+136. **A store's version says "written", not "what changed"** (core): any mutable borrow of a
+    column bumps it, so `physics.Joint`'s version moves in every tick a weld bends (bend.rs
+    writes the joint's anchors), a hand grips or a motor parks, though nothing was joined or
+    parted. `machine::track` first keyed its pass on it and ran a whole-world pass in every
+    tick a weld sagged (`a_bending_weld_runs_no_pass` failed with 58 passes in 60 ticks); it
+    now keeps the fasteners' bodies and compares them when the joints were written. Proposal:
+    a second counter per column for inserts and removes only (`structure_version`), so a cache
+    of who-has-what does not have to look at the values.
+137. **The log is the process's, so tests that count warnings race** (core, tests): `log.tail`
+    reads one ring for every app of the process, and `cargo test` runs tests in parallel:
+    `hostile_data_is_repaired_by_the_next_tick_with_one_warning` saw the warnings of the
+    2 049-body test and of the random assemblies until the three took turns on a mutex.
+    Proposal: records carry the app they came from (an id `log.tail` filters on by default),
+    or a per-app capture for tests.

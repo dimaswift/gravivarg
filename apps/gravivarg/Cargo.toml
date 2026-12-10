@@ -14,6 +14,7 @@ gv_audio.workspace = true
 gv_assets.workspace = true
 gv_physics.workspace = true
 gv_render.workspace = true
+gv_script.workspace = true
 gv_platform.workspace = true
 log.workspace = true
 serde.workspace = true

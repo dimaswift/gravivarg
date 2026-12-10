@@ -509,6 +509,7 @@ dependencies = [
  "gv_physics",
  "gv_platform",
  "gv_render",
+ "gv_script",
  "libm",
  "log",
  "memchr",
