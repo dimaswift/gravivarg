@@ -14,7 +14,8 @@
 //! - Scripts: `machine.script` spawns a script entity of the root; the relay
 //!   ([`gv_script::set_relay`]) makes every script entity of a machine hear what is sent to
 //!   any member, with `member` in the data.
-//! - API: `machine.info / list / members / bounds / root / pivot / name / script` ([`api`]).
+//! - API: `machine.info / list / members / bounds / root / pivot / name / script` ([`api`]);
+//!   the machine as a whole: `machine.move / shift / copy / delete / save` ([`whole`]).
 //!
 //! Everything a machine is lives in these two components; the member index ([`Index`]) and
 //! the tracker's cache are runtime, rebuilt from the components after a restore.
@@ -26,6 +27,7 @@ use std::collections::BTreeMap;
 
 pub mod api;
 mod track;
+pub mod whole;
 pub use track::{Graph, Pass, forget, passes, track};
 
 /// The most bodies one machine holds: as many as a set lists ([`MAX_SET`]). A machine bound to
@@ -174,6 +176,12 @@ fn is_root(world: &World, e: Entity) -> bool {
 pub fn root_of_member(world: &World, e: Entity) -> Option<Entity> {
     let r = world.get::<Member>(e)?.machine;
     (r != e && is_root(world, r)).then_some(r)
+}
+
+/// Is `e` the pivot body of its machine (a member whose root's pivot is on it)? A hand that
+/// holds it takes the whole machine when it hops a layer.
+pub fn is_pivot_body(world: &World, e: Entity) -> bool {
+    root_of_member(world, e).and_then(|r| world.get::<Machine>(r).map(|m| m.pivot.body)) == Some(e)
 }
 
 /// The machine `e` belongs to: itself when it is a root, its root when it is a member; a pin
@@ -352,6 +360,7 @@ impl Plugin for MachinePlugin {
         app.add_system(Stage::Tick, "machine.follow", FOLLOW_ORDER, follow);
         gv_script::set_relay(app, relay);
         api::register(app);
+        whole::register(app);
     }
 }
 

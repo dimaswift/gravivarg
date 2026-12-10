@@ -605,8 +605,54 @@ scripts.
   `machine.root`, `pivot`, `name`, `script` (writes; the last three root a machine that has
   none). A body bound since the last tick to a rooted machine is refused as "joins it at the
   next tick".
-- Not in part B (part C): `move`, `shift`, `copy`, `delete`, `save`, the editor's machine
-  selection and the hop.
+
+**As built in stage 5, part C** (a machine as a whole; docs/systems/machine.md, "A machine as a
+whole", is the reference). No component and no system: five methods (the game build: 213),
+machine kinds in the catalog, the editor's machine selection, the hop's rule and a third
+example script. No golden changed.
+
+- **`machine.move {to | by, rot | turn, slide?}`** is rigid about the pivot; the pins its
+  bodies host follow them, and the pins of the board and points of the board that hold its
+  parts come along (their board positions are written, so they hold it where it went). Room
+  is checked for every body with the real shapes first and a refusal names what is in the
+  way; `slide` goes along the way as an editor drag does. In a running simulation the
+  velocities turn with it. Refused while a hand holds a member (hint: let go) and while a
+  fastener holds it to a body that cannot move (the bench, a post: `held_by`).
+- **`machine.shift {delta}`** is `build::shift_by` on the bound set with the pins of the
+  board: all layers or nothing.
+- **`machine.copy {at | by, turn?, layer?}`** and `body.copy` share one capture
+  (`body::capture_for_copy`): the bound set, its connectors, the joints that hold parts on
+  pins, the roots and their script entities, references made local, the joints preloaded as
+  part A measured. **Scripts' `vars` are copied as they are**, not remapped (the choice part
+  A left open, agent-friction #132): a copy's script starts afresh with the same `vars`, so a
+  script keeps names, not ids. **What holds it to the ground is made again on the board**: a
+  pin of the board becomes a new pin of the board at the copied place, and a fastener to a
+  body that cannot move (the bench, a post) holds the copy to a new point of the board
+  (`build.BoardPoint`, `board` in the answer): the ground body is not copied. Refused whole
+  without room (the original counts), past layer 7 or the limits. **The gate holds**: a chain
+  of 64 blocks welded to a post, settled, its limits a tenth over each link's static load,
+  copied whole reads within 0.037 % of static from its first tick and breaks nothing in 600
+  ticks, in both rigs.
+- **`machine.delete`** marks every body (`body.Destroy`): the next tick gives each the
+  `destroyed` signal `body.destroy` gives it and removes it with its connectors; pins of the
+  board, roots and scripts go at the end of that tick.
+- **`machine.save {name, package?, doc?, dry_run?}`** (host, no rollback) writes
+  `prefabs/kinds/<name>.prefab.json`: the pivot body first, the root of kind `name`, its
+  scripts. A machine held to the ground is refused (a kind holds to nothing). **Machine
+  kinds**: a kind file of several bodies is checked at mount (every body dynamic and bound to
+  the others, references inside the file, nothing on the board, room per relative layer);
+  `build.catalog` lists it with `machine {bodies, connectors, scripts, root, layers, rooms}`;
+  `build.spawn` makes it whole or refuses before spawning; every body is a `build.Part`; the
+  parts panel lists machines apart.
+- **The editor**: a second click on a selected part (the inspector's "Whole machine",
+  `editor.select {machine: true}`) selects its machine; drag, turn, layer, duplicate and delete
+  act on it through the same functions; Escape goes back to the part. **The hop** takes what
+  the held part carries, and the whole machine only when the held part is its pivot body (the
+  pivot is the machine's handle).
+- **Costs**: the methods run between ticks; at rest nothing runs or is written. In the test
+  profile a cart's move, copy and delete take 0.2, 1.0 and 0.04 ms natively (0.25, 1.3 and
+  0.1 ms in wasm); a machine of 500 blocks 19, 69 and 3 ms (29, 96 and 6 ms); the tick after a
+  copy of 500 runs the pass that roots it (2.5 ms; 5.4 ms).
 
 ## 6. Tool (`tool` plugin)
 
@@ -736,6 +782,9 @@ None of them is a line of Rust of its own.
    "As built in stage 5, part B") added two components and two systems; it changed the
    `bound` rule (not through the ground) and so, on purpose, the digest of `connected_set`
    against the old functions (`CONNECTED_DIGEST`); no other golden changed and no motion did.
+   Part C (move, shift, copy, delete, save, machine kinds, the editor's machine selection and
+   the hop; §5, "As built in stage 5, part C") added five methods and no component or system,
+   and changed no golden. **Done, in six commits** (part A four, part B one, part C one).
 6. `dock`, `sense`, `power`: sockets and plugs, watches, the solver, one motor; battery,
    electric motor, button, lamp, wire.
 7. `tool`: the kit, verbs, torch + rods, screwdriver + screws, bolts, nuts; the hand's

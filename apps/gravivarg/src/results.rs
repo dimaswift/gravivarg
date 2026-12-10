@@ -46,6 +46,40 @@ pub struct CatalogKind {
     pub source: String,
     /// The package of that file (null for a built-in kind).
     pub package: Option<String>,
+    /// A machine kind (several bodies and their connectors, `machine.save` writes one): what it
+    /// is made of and the room each body needs. Left out for a part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<CatalogMachine>,
+}
+
+/// A machine kind of the catalog.
+#[derive(JsonSchema)]
+pub struct CatalogMachine {
+    /// Its bodies, each a part (`build.spawn` answers with the first).
+    pub bodies: usize,
+    /// Its connectors as `max_connectors` counts them (pins and fasteners).
+    pub connectors: usize,
+    /// Its script entities.
+    pub scripts: usize,
+    /// It has a root (`machine.Machine`, its kind this kind's name).
+    pub root: bool,
+    /// How many layers it spans, from the one it is spawned on up.
+    pub layers: i32,
+    /// The room each body needs: its layer above the one the kind is spawned on, and a box
+    /// (half extents, about `center` in the kind's frame) that turns with the kind.
+    pub rooms: Vec<CatalogRoom>,
+}
+
+/// The room one body of a machine kind needs.
+#[derive(JsonSchema)]
+pub struct CatalogRoom {
+    /// Its layer above the one the kind is spawned on.
+    pub layer: i32,
+    /// The box's centre in the kind's frame, [x, y] m.
+    pub center: [f32; 2],
+    /// The box's half extents, m.
+    #[serde(rename = "box")]
+    pub boxed: [f32; 2],
 }
 
 /// A file of a package that was left out, with why: a kind file that is not a kind
@@ -72,6 +106,10 @@ pub struct Catalog {
     pub max_forced_overlap: usize,
     /// Parts stay within ±bounds m.
     pub bounds: f32,
+    /// How many of the kinds are machine kinds (`machine` set: several bodies); left out when
+    /// there are none (the reply is what it was before machine kinds).
+    #[serde(default, skip_serializing_if = "none_yet")]
+    pub machines: usize,
     /// Kind files that were skipped (malformed, no body, a missing nested prefab, numbers out
     /// of range; a kind file of a bundle: bundles add no kinds), each with why; left out when
     /// there are none.
@@ -79,17 +117,25 @@ pub struct Catalog {
     pub skipped: Option<Vec<CatalogSkipped>>,
 }
 
+fn none_yet(n: &usize) -> bool {
+    *n == 0
+}
+
 /// `build.spawn`.
 #[derive(JsonSchema)]
 pub struct Spawned {
     /// The part (or tool item).
     pub entity: Entity,
-    /// Every entity it is made of (a rope: its segments), `entity` first.
+    /// Every entity it is made of (a rope: its segments; a machine: its bodies, then its
+    /// connectors, root and scripts), `entity` first.
     pub entities: Vec<Entity>,
     /// Its kind.
     pub kind: String,
-    /// Its depth layer.
+    /// Its depth layer (a machine's lowest).
     pub layer: i32,
+    /// A machine kind's root (left out for a part, and for a machine kind without one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<Entity>,
 }
 
 /// A pin (`build.Anchor`): `build.motor`, `build.state`.
@@ -1194,4 +1240,103 @@ pub struct MachineScript {
     pub name: String,
     /// The machine's listen now.
     pub listen: Vec<crate::machine::Listen>,
+}
+
+/// `machine.move`.
+#[derive(Serialize, JsonSchema)]
+pub struct MachineMoved {
+    /// The machine's root (null: it has none).
+    pub root: Option<Entity>,
+    /// What was put somewhere else: its bodies, its pins of the board and the points of the board
+    /// its slides and springs hold, sorted (empty when a sliding move could not start).
+    pub moved: Vec<Entity>,
+    /// How much of the way it went: 1 all of it, less when a sliding move stopped at something.
+    pub fraction: f32,
+    /// Where its pivot is now, world [x, y] m.
+    pub pos: [f32; 2],
+    /// The pivot body's angle now, radians CCW.
+    pub rot: f32,
+    /// What stopped a sliding move (empty: nothing).
+    pub blocked_by: Vec<Entity>,
+    /// Bodies whose velocity turned with it (a machine moving in a running simulation).
+    pub turned: usize,
+}
+
+/// `machine.shift`.
+#[derive(Serialize, JsonSchema)]
+pub struct MachineShifted {
+    /// The machine's root (null: it has none).
+    pub root: Option<Entity>,
+    /// Its bodies, each one `delta` layers further, sorted.
+    pub moved: Vec<Entity>,
+    /// Its pins of the board, which changed layer with it.
+    pub pins: Vec<Entity>,
+    /// The layers it spans now, [lowest, highest].
+    pub layers: [i32; 2],
+    /// Pins its parts locked onto on the new layers.
+    pub locked: Vec<Entity>,
+    /// Pins that let a part of it go (it left their layer).
+    pub released: Vec<Entity>,
+}
+
+/// `machine.copy`.
+#[derive(Serialize, JsonSchema)]
+pub struct MachineCopied {
+    /// The copy's root (null: the original has none, and neither has the copy).
+    pub root: Option<Entity>,
+    /// The original's root.
+    pub of: Option<Entity>,
+    /// The copy's bodies, in the order of the original's (`map` pairs them).
+    pub bodies: Vec<Entity>,
+    /// Every entity copied, [original, copy]: bodies, connectors, the joints that hold parts on
+    /// pins, roots and script entities.
+    pub map: Vec<[Entity; 2]>,
+    /// Points of the board made for what held the original to the ground (a weld to the bench
+    /// holds the copy to a point of the board at the copied place).
+    pub board: Vec<Entity>,
+    /// Where the copy's pivot is, world [x, y] m.
+    pub pos: [f32; 2],
+    /// The copy's pivot body's angle, radians CCW.
+    pub rot: f32,
+    /// The copy's lowest layer.
+    pub layer: i32,
+    /// References the copy does not hold (to what is not copied: a rope, a hand); its scripts'
+    /// `vars` are copied as they are and not listed.
+    pub dropped: Vec<CopyDropped>,
+}
+
+/// `machine.delete`.
+#[derive(Serialize, JsonSchema)]
+pub struct MachineDeleting {
+    /// The machine's root (null: it has none).
+    pub root: Option<Entity>,
+    /// Its bodies, marked (`body.Destroy`): the next tick sends each its `destroyed` signal and
+    /// removes it with what hangs on it (fasteners, the pins in it, ropes tied to it).
+    pub bodies: Vec<Entity>,
+    /// What goes with them at the end of that tick, without a signal: its pins of the board
+    /// (and the pins in the ground that hold it), its roots and their script entities.
+    pub with: Vec<Entity>,
+    /// Its fasteners, which go with their bodies.
+    pub connectors: Vec<Entity>,
+    /// Bodies that were marked already.
+    pub already: Vec<Entity>,
+}
+
+/// `machine.save`.
+#[derive(Serialize, JsonSchema)]
+pub struct MachineSaved {
+    /// The kind it is saved as (`build.spawn {kind}` makes it).
+    pub kind: String,
+    /// The kind file, e.g. "mygame:/prefabs/kinds/cart.prefab.json".
+    pub path: String,
+    /// The file was written (false: dry_run).
+    pub written: bool,
+    /// Its bodies (each a `build.Part`).
+    pub bodies: usize,
+    /// Its connectors (fasteners and pins; the joints that hold parts on pins come with them).
+    pub connectors: usize,
+    /// Its script entities.
+    pub scripts: usize,
+    /// The file's content.
+    pub file: serde_json::Value,
 }

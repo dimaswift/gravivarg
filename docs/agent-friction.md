@@ -689,7 +689,9 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     one, so a script's `vars` holding `"12v0"` came out remapped (a listed entity) or null
     (one outside the list). ADR 0009 says a copy keeps its `vars` as they are; `body.copy`
     had to leave `script.Script` out of the capture and write it onto the copy afterwards
-    (`set_json`), and `machine.copy` will meet the same. Proposal: `CaptureOptions.verbatim:
+    (`set_json`), and `machine.copy` met the same: both share `body::capture_for_copy`, which
+    leaves the scripts out and writes them afterwards (`Capture::put_scripts`); `machine.save`
+    escapes `@` strings itself. Proposal: `CaptureOptions.verbatim:
     [component names]` (copied as they are, `@` strings escaped), or entity references in
     `vars` that say they are references.
 133. **"A world at rest writes nothing" cannot be checked on `core.Transform2D`** (physics):
@@ -698,7 +700,9 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     compare with a world of plain parts instead of asserting no write
     (`copies_at_rest_write_what_parts_write`), which hides the column's true cost. Proposal:
     the write-back takes the column only when a body is awake (or touches only the rows it
-    changes), so the version means "a pose changed".
+    changes), so the version means "a pose changed". Met again in stage 5, part C
+    (`what_whole_machine_edits_cost`): the column's version moves every frame in an empty
+    world, so the test compares every pose instead.
 134. **A tied rope's segments are no bodies, a loose rope's are** (build, connect): the
     segments of `build.rope` have no collider, those of `build.spawn {kind: "rope"}` are
     parts with one. A method that refuses ropes has to answer both "is not a body" and "is a
@@ -721,3 +725,8 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     2 049-body test and of the random assemblies until the three took turns on a mutex.
     Proposal: records carry the app they came from (an id `log.tail` filters on by default),
     or a per-app capture for tests.
+138. **A machine saved in the browser reaches no catalog** (catalog, assets): `machine.save`
+    writes into a folder package natively; a draft bundle takes the file, but the catalog
+    reads kinds from mounted packages only, so the browser's `build.spawn {kind}` does not see
+    it (`dry_run` returns the file to keep). Proposal: the catalog reads `prefabs/kinds/` of
+    draft bundles too, marked as drafts.

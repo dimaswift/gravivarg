@@ -327,7 +327,13 @@ fn hop(app: &mut App, e: Entity, h: &mut Hand, delta: i32) {
     // `build::shift` reads the hands' grips from the world: this hand's may be a tick old there.
     app.world.insert(e, h.clone());
     let moved = match h.grip {
-        Some(g) => build::shift(app, g.target, delta, Some(e)).map(|s| s.moved.len()),
+        // What the held part carries; the whole machine when the hand holds its pivot body (the
+        // part a machine is placed and turned by: docs/systems/machine.md, "In the editor and the
+        // hand").
+        Some(g) => {
+            let rule = if crate::machine::is_pivot_body(&app.world, g.target) { build::Rule::Bound } else { build::Rule::Carried };
+            build::shift_by(app, g.target, delta, Some(e), rule).map(|s| s.moved.len())
+        }
         None => {
             let blocked = build::near(app, pos_of(&app.world, e), HAND_RADIUS, to, true, &[e]);
             if blocked.is_empty() {

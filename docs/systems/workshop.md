@@ -278,9 +278,10 @@ files in `packages/core/prefabs/kinds/`. Adding a kind is adding a file: no Rust
   `build.spawn`'s `pos` is the part's origin; an off-centre shape uses the collider's `offset`).
   It may nest another prefab and patch it, as the cooked kinds do. Every component is checked
   when the catalog is built, so a spawn of a kind that is in the catalog does not fail on its
-  content. A file with several entities is skipped with a warning: machine kinds (several
-  bodies and their joints) arrive with the machine plugin (ADR 0009); the catalog already
-  keeps the room per body, each on a layer relative to the spawn's.
+  content. A file with several bodies is a **machine kind** (bodies, their fasteners and pins,
+  a root and its scripts: [machine.md](machine.md#machine-kinds)); `machine.save` writes one.
+  The catalog keeps the room per body, each on a layer relative to the spawn's, and
+  `build.spawn` makes all of it or nothing.
 - **`build.Part.sockets`** on the body are the kind's sockets (part-local points, at most 64).
 - **`body.Body`** says what the part is made of: `material` (a name of the materials table),
   `volume` (m³: the mass is the material's density × volume, so state mass / density; without
@@ -583,7 +584,8 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   radius), it goes as near to the pin as it fits on the straight way from where it is, and
   holds the pin from there, like a handle (1.5 mm off for that rod).
 - **Actions** (one tick each): `hop ±1` (the hand goes one layer with everything it holds, if it
-  all fits), `scroll ±n` (wheel movement: see below), `snap ±1` (what it holds goes to the
+  all fits: what the held part carries, and the whole machine when the held part is its
+  machine's pivot body, [machine.md](machine.md#in-the-editor-and-the-hand)), `scroll ±n` (wheel movement: see below), `snap ±1` (what it holds goes to the
   adjacent layer alone and the hand lets go),
   `turn n` (the grip angle turns n × 15°, a quarter turn at most per action), `use` (apply the
   held tool item, else switch the motor pin under the hand), `spawn` (a catalog kind at a ghost
@@ -973,8 +975,10 @@ while the catalog is stale (The catalog is data).
 - **`joint.make {kind: "screw"}` joins adjacent layers; `build.fix` screws through several**
   (the layers between): the one difference between the short form and the maker, kept so that
   nothing built by pointing changed.
-- **A kind is one body** (the rope, made in code, is the exception). A kind file with several
-  entities is skipped; machine kinds come with the machine plugin (ADR 0009).
+- **A part kind is one body** (the rope, made in code, is the exception). A kind file with
+  several bodies is a machine kind ([machine.md](machine.md#machine-kinds)): it spawns whole,
+  each body a part, but it holds to nothing (no pins or points of the board, no bench) and its
+  bodies must be bound together.
 - **What a kind does is still code, by name**: a new kind file gives a new part (or a tool item
   a hand can carry), not a new tool, a new gear tooth count that meshes, or a new drum (The
   catalog is data, "What stays in code").

@@ -10,11 +10,22 @@
       "text": "{ed.mode == 'stasis' ? 'Nothing selected: click a part, or spawn one from Parts. Connect parts with the tools on the toolbar: Axle, Motor, Fix, Rope.' : 'Nothing selected. Pause (Space) to pick and move parts; the Motors panel drives motors while it runs.'}" },
     { "type": "group", "if": "{ed.selected != null}", "children": [
       { "type": "heading", "label": "{default(ed.selected.kind, ed.selected.what)} {ed.selected.entity}" },
-      { "type": "text", "id": "inspector.set", "if": "{ed.selected.set > 1}", "style": "dim",
+      { "type": "group", "id": "inspector.machine", "if": "{ed.selected.what == 'machine'}", "children": [
+        { "type": "text", "id": "inspector.machine.what", "style": "wrap",
+          "text": "Machine{ed.selected.machine.name == null ? '' : ' ' + ed.selected.machine.name}: {ed.selected.machine.members} members ({ed.selected.machine.bodies} parts, {ed.selected.machine.scripts} scripts){ed.selected.machine.root == null ? ', no root' : ', root ' + ed.selected.machine.root}" },
+        { "type": "text", "id": "inspector.machine.how", "style": "dim",
+          "text": "Moves, turns, layers, Duplicate and Delete act on the whole machine; Escape goes back to the {ed.selected.part}." },
+        { "type": "button", "id": "inspector.machine.part", "label": "Just this part", "small": true, "tooltip": "Escape",
+          "on_click": { "call": "editor.select", "params": { "entity": "{ed.selected.entity}" } } }
+      ] },
+      { "type": "button", "id": "inspector.machine.select", "label": "Whole machine", "small": true,
+        "if": "{ed.selected.what != 'machine' && ed.selected.machine_root != null}", "tooltip": "Click the part again",
+        "on_click": { "call": "editor.select", "params": { "entity": "{ed.selected.entity}", "machine": true }, "else": { "set": "state.error", "value": "{error.message}" } } },
+      { "type": "text", "id": "inspector.set", "if": "{ed.selected.set > 1 && ed.selected.what != 'machine'}", "style": "dim",
         "text": "moves with {ed.selected.set - 1} joined {ed.selected.set == 2 ? 'thing' : 'things'}" },
       { "type": "text", "id": "inspector.pin", "if": "{ed.selected.what == 'pin'}", "style": "dim",
         "text": "{ed.selected.host == null ? 'fixed to the board' : 'on ' + ed.selected.host}{ed.selected.locked == null ? '' : ', holds ' + ed.selected.locked}{ed.selected.motor ? ', motor' : ''}" },
-      { "type": "group", "if": "{contains(['part', 'tool', 'pin'], ed.selected.what)}", "enabled": "{ed.mode == 'stasis'}", "children": [
+      { "type": "group", "if": "{contains(['part', 'tool', 'pin', 'machine'], ed.selected.what)}", "enabled": "{ed.mode == 'stasis'}", "children": [
         { "type": "number", "id": "inspector.x", "label": "x", "value": "{ed.selected.pos[0] * 1000}", "format": "%.1f mm", "width": -40,
           "on_commit": { "call": "editor.move", "params": { "to": ["{value / 1000}", "{ed.selected.pos[1]}"] },
             "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } },
@@ -97,7 +108,7 @@
 
       { "type": "separator" },
       { "type": "row", "children": [
-        { "type": "button", "id": "inspector.duplicate", "label": "Duplicate", "enabled": "{ed.selected.what == 'part' || ed.selected.what == 'tool'}", "tooltip": "D",
+        { "type": "button", "id": "inspector.duplicate", "label": "Duplicate", "enabled": "{contains(['part', 'tool', 'machine'], ed.selected.what)}", "tooltip": "D",
           "on_click": { "call": "editor.duplicate", "else": { "set": "state.error", "value": "{error.message}" } } },
         { "type": "button", "id": "inspector.delete", "label": "Delete", "style": "danger", "tooltip": "Delete or Backspace",
           "on_click": { "call": "editor.delete", "else": { "set": "state.error", "value": "{error.message}" } } },

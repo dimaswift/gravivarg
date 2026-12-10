@@ -92,6 +92,27 @@ pub struct KindDef {
     pub bodies: usize,
     /// Place in the toolbox (`meta.kind.order`); kinds without one come last, by name.
     pub order: Option<i64>,
+    /// A machine kind: several bodies and the connectors between them, its root and scripts
+    /// (`machine.save` writes one). None: a part of one body (or the rope).
+    pub machine: Option<MachineSpec>,
+}
+
+/// What a machine kind's file is made of, by position in its entities.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MachineSpec {
+    /// Its bodies, the part `build.spawn` answers with first.
+    pub bodies: Vec<usize>,
+    /// Its pins (`build.Anchor`): their layers are relative too.
+    pub pins: Vec<usize>,
+    /// Its root (`machine.Machine`), when the file has one.
+    pub root: Option<usize>,
+    /// Its connectors as [`crate::build::MAX_CONNECTORS`] counts them: pins and fasteners but a
+    /// rope's links.
+    pub connectors: usize,
+    /// Its script entities.
+    pub scripts: usize,
+    /// Its highest layer above the one it is spawned on.
+    pub top: i32,
 }
 
 impl KindDef {
@@ -270,6 +291,7 @@ fn builtin_kinds() -> Vec<KindDef> {
         bodies: ROPE_SEGMENTS,
         // Between the weight (120) and the screw (140) of the core package.
         order: Some(130),
+        machine: None,
     }]
 }
 
@@ -406,7 +428,7 @@ pub(crate) fn refresh(app: &App) -> bool {
             sources.extend(read);
             match loaded {
                 Ok(Some(loaded)) => {
-                    colliders.extend(loaded.collider);
+                    colliders.extend(loaded.colliders);
                     kinds.push(loaded.kind);
                     break;
                 }
@@ -537,8 +559,8 @@ struct PartSpec {
 
 struct Loaded {
     kind: KindDef,
-    /// Its collider file, if it has one.
-    collider: Option<String>,
+    /// Its collider files.
+    colliders: Vec<String>,
 }
 
 fn length(what: &str, v: f32) -> Result<f32, String> {
@@ -568,19 +590,15 @@ fn load_kind(app: &App, name: &str, path: &str, package: &str, read: &mut Vec<St
         Ok(None) => return Ok(None),
         Err(e) => return Err(e.message),
     };
-    match prefab.entities.len() {
-        1 => {}
-        0 => return Err("it has no entity: a kind is one body".into()),
-        n => {
-            return Err(format!(
-                "it makes {n} entities and a kind is one body for now: machine kinds (several bodies and their joints) arrive with the machine plugin"
-            ));
-        }
-    }
     let meta: KindMeta = match prefab.meta.get("kind") {
         Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("meta.kind: {e}"))?,
         None => KindMeta::default(),
     };
+    match prefab.entities.len() {
+        1 => {}
+        0 => return Err("it has no entity: a kind is one body (or a machine: several bodies and their connectors)".into()),
+        _ => return load_machine(app, name, path, package, prefab, meta, read),
+    }
     let body = &mut prefab.entities[0];
     // What the file states of build.Part; the spawn writes the component.
     let part: PartSpec = match body.components.remove("build.Part") {
@@ -695,9 +713,322 @@ fn load_kind(app: &App, name: &str, path: &str, package: &str, read: &mut Vec<St
         item: meta.item,
         bodies: 1,
         order: meta.order,
+        machine: None,
         source: Source::Prefab { path: path.to_string(), package: package.to_string(), prefab: Arc::new(prefab) },
     };
-    Ok(Some(Loaded { kind, collider: collider_file }))
+    Ok(Some(Loaded { kind, colliders: collider_file.into_iter().collect() }))
+}
+
+/// Most entities of a machine kind's file (its bodies are at most [`crate::build::MAX_PARTS`]).
+pub const MAX_MACHINE_ENTITIES: usize = 4096;
+
+/// A position in a file's entities, for a message: `entities[3] 'boom'`.
+fn label(prefab: &ResolvedPrefab, i: usize) -> String {
+    match &prefab.entities[i].name {
+        Some(n) => format!("entities[{i}] '{n}'"),
+        None => format!("entities[{i}]"),
+    }
+}
+
+/// The entity a reference `"@name"` names in the file (one entity of that name), or why not.
+fn named(by_name: &BTreeMap<String, Vec<usize>>, r: &str) -> Result<usize, String> {
+    match by_name.get(r).map(Vec::as_slice) {
+        Some([one]) => Ok(*one),
+        Some(many) => Err(format!("'@{r}' names {} entities of the file: give each a name of its own", many.len())),
+        None => Err(format!("'@{r}' names no entity of the file: a kind refers only to what it is made of")),
+    }
+}
+
+/// `v` with its references (`"@name"`) as placeholder ids of the entities they name, so the
+/// engine can check it as it will be (`"@@"` is a literal `@`); the positions named are pushed.
+fn placeholders(v: &mut Value, by_name: &BTreeMap<String, Vec<usize>>, out: &mut Vec<usize>) -> Result<(), String> {
+    match v {
+        Value::String(s) => {
+            if let Some(lit) = s.strip_prefix("@@") {
+                *s = format!("@{lit}");
+            } else if let Some(r) = s.strip_prefix('@') {
+                let i = named(by_name, r)?;
+                out.push(i);
+                *s = format!("{}v1", i + 1);
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                placeholders(x, by_name, out)?;
+            }
+        }
+        Value::Object(o) => {
+            for x in o.values_mut() {
+                placeholders(x, by_name, out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The entity a reference field names: `"@name"` → its position.
+fn refers(v: Option<&Value>, by_name: &BTreeMap<String, Vec<usize>>) -> Result<Option<usize>, String> {
+    match v.and_then(Value::as_str).and_then(|s| s.strip_prefix('@')).filter(|s| !s.starts_with('@')) {
+        Some(r) => named(by_name, r).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// A machine kind (docs/systems/workshop.md, "Machine kinds"): a file of several entities, each
+/// a body (a dynamic body with a collider: a part of the machine), a fastener between two of
+/// them, a pin one of them hosts, the joint that holds a part on a pin, the machine's root or a
+/// script entity of it. Its bodies are all bound together; nothing refers outside the file;
+/// nothing holds it to the board. Each body needs the room of its collider's box on its layer
+/// (relative to the one the kind is spawned on).
+fn load_machine(
+    app: &App,
+    name: &str,
+    path: &str,
+    package: &str,
+    prefab: ResolvedPrefab,
+    meta: KindMeta,
+    read: &mut Vec<String>,
+) -> Result<Option<Loaded>, String> {
+    if meta.item || meta.bar.is_some() || meta.boxed.is_some() {
+        return Err("meta.kind of a machine states order and radius only: each body needs the room of its own box".into());
+    }
+    let n = prefab.entities.len();
+    if n > MAX_MACHINE_ENTITIES {
+        return Err(format!("it makes {n} entities, and a machine kind {MAX_MACHINE_ENTITIES} at most"));
+    }
+    let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, e) in prefab.entities.iter().enumerate() {
+        if let Some(nm) = &e.name {
+            by_name.entry(nm.clone()).or_default().push(i);
+        }
+    }
+    // What each entity is.
+    let (mut bodies, mut fasteners, mut pins, mut joints, mut scripts, mut root) = (vec![], vec![], vec![], vec![], vec![], None);
+    for (i, e) in prefab.entities.iter().enumerate() {
+        let has = |c: &str| e.components.contains_key(c);
+        if has("build.Kit") {
+            return Err(format!("{} has build.Kit: a kind is made of parts, not placeholders for them", label(&prefab, i)));
+        }
+        if has("build.BoardPoint") || (has("build.Anchor") && (has("physics.RigidBody") || has("physics.Collider"))) {
+            return Err(format!("{} is a point or pin of the board: a kind is carried and holds to nothing", label(&prefab, i)));
+        }
+        if has("machine.Machine") {
+            if let Some(r) = root {
+                return Err(format!("{} and {} are both roots: a machine has one", label(&prefab, r), label(&prefab, i)));
+            }
+            if has("physics.RigidBody") || has("physics.Collider") {
+                return Err(format!("{} is a body and a root: a root is an entity of its own", label(&prefab, i)));
+            }
+            root = Some(i);
+        } else if has("physics.RigidBody") || has("physics.Collider") {
+            bodies.push(i);
+        } else if has("build.Anchor") {
+            pins.push(i);
+        } else if has("build.Fastener") {
+            fasteners.push(i);
+        } else if has("physics.Joint") {
+            joints.push(i);
+        } else if has("machine.Member") {
+            scripts.push(i);
+        } else {
+            return Err(format!("{} is no body, connector, root or script entity of a machine", label(&prefab, i)));
+        }
+    }
+    if bodies.len() > crate::build::MAX_PARTS {
+        return Err(format!("it has {} bodies, and the workshop holds {} parts", bodies.len(), crate::build::MAX_PARTS));
+    }
+    // Every component is one the engine takes, with its references naming entities of the file.
+    for (i, e) in prefab.entities.iter().enumerate() {
+        for (c, v) in &e.components {
+            let mut v = v.clone();
+            placeholders(&mut v, &by_name, &mut Vec::new()).map_err(|why| format!("{} {c}: {why}", label(&prefab, i)))?;
+            app.world.check_json(c, v).map_err(|err| format!("{} {c}: {err}", label(&prefab, i)))?;
+        }
+    }
+    let comp = |i: usize, c: &str| prefab.entities[i].components.get(c);
+    let is_body = |i: usize| bodies.binary_search(&i).is_ok();
+    // Bound together: fasteners and pins join its bodies into one.
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    fn join(p: &mut [usize], a: usize, b: usize) {
+        let (ra, rb) = (find(p, a), find(p, b));
+        p[ra.max(rb)] = ra.min(rb);
+    }
+    for &f in &fasteners {
+        let j = comp(f, "physics.Joint").ok_or_else(|| format!("{} is a fastener without its physics.Joint", label(&prefab, f)))?;
+        let (a, b) = (refers(j.get("a"), &by_name)?, refers(j.get("b"), &by_name)?);
+        match (a, b) {
+            (Some(a), Some(b)) if is_body(a) && is_body(b) => join(&mut parent, a, b),
+            _ => return Err(format!("{} does not join two bodies of the file (physics.Joint a and b: \"@name\")", label(&prefab, f))),
+        }
+    }
+    let mut locks = Vec::new();
+    for &pi in &pins {
+        let a = comp(pi, "build.Anchor").cloned().unwrap_or_default();
+        let host = refers(a.get("host"), &by_name)?.filter(|h| is_body(*h)).ok_or_else(|| {
+            format!("{} is a pin of the board (no host body of the file): a kind is carried and holds to nothing", label(&prefab, pi))
+        })?;
+        if let Some(l) = a.get("lock").filter(|l| !l.is_null()) {
+            let part = refers(l.get("part"), &by_name)?.filter(|x| is_body(*x));
+            let joint = refers(l.get("joint"), &by_name)?.filter(|x| joints.binary_search(x).is_ok());
+            match (part, joint) {
+                (Some(part), Some(joint)) => {
+                    join(&mut parent, host, part);
+                    locks.push(joint);
+                }
+                _ => return Err(format!("{}'s lock does not name a body and a joint of the file", label(&prefab, pi))),
+            }
+        }
+    }
+    if let Some(j) = joints.iter().find(|j| !locks.contains(j)) {
+        return Err(format!(
+            "{} is a joint that is no fastener and holds no part on a pin: join bodies with a fastener (build.Fastener)",
+            label(&prefab, *j)
+        ));
+    }
+    if bodies.is_empty() {
+        return Err("it has no body: a machine kind is bodies and the connectors between them".into());
+    }
+    if let Some(b) = bodies.iter().find(|b| find(&mut parent, **b) != find(&mut parent, bodies[0])) {
+        return Err(format!(
+            "{} is not bound to {}: a machine kind is one machine, its bodies joined by fasteners and pins",
+            label(&prefab, *b),
+            label(&prefab, bodies[0])
+        ));
+    }
+    // Its root and scripts.
+    if let Some(r) = root {
+        let m = comp(r, "machine.Machine").cloned().unwrap_or_default();
+        let pivot = refers(m.get("pivot").and_then(|p| p.get("body")), &by_name)?;
+        if !pivot.is_some_and(is_body) {
+            return Err(format!("{}: its pivot is on no body of the file", label(&prefab, r)));
+        }
+    }
+    for &i in bodies.iter().chain(&scripts) {
+        if let Some(m) = comp(i, "machine.Member") {
+            let of = refers(m.get("machine"), &by_name)?;
+            if of.is_none() || of != root {
+                return Err(format!("{}: machine.Member names no root of the file", label(&prefab, i)));
+            }
+        }
+    }
+    // Each body: dynamic, its pose and layer in the kind's frame, its room.
+    let (mut rooms, mut colliders, mut reach, mut top, mut sockets) = (Vec::new(), Vec::new(), 0.0f32, 0, Vec::new());
+    for (k, &i) in bodies.iter().enumerate() {
+        let rb: RigidBody = comp(i, "physics.RigidBody")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| format!("{} physics.RigidBody: {e}", label(&prefab, i)))?
+            .unwrap_or_default();
+        let col = comp(i, "physics.Collider")
+            .ok_or_else(|| format!("{} has no physics.Collider: a body of a kind is a part", label(&prefab, i)))?;
+        if comp(i, "physics.RigidBody").is_none() || rb.kind != BodyKind::Dynamic {
+            return Err(format!("{} must be a dynamic body (physics.RigidBody.kind): a part is something hands carry", label(&prefab, i)));
+        }
+        let mut collider: Collider =
+            serde_json::from_value(col.clone()).map_err(|e| format!("{} physics.Collider: {e}", label(&prefab, i)))?;
+        let pose: Transform2D = comp(i, "core.Transform2D")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| format!("{} core.Transform2D: {e}", label(&prefab, i)))?
+            .unwrap_or_default();
+        let layer = comp(i, "physics.DepthLayer").and_then(|d| d.get("index")).and_then(Value::as_i64).unwrap_or(0);
+        if !(0..=i64::from(crate::build::MAX_LAYER)).contains(&layer) {
+            return Err(format!(
+                "{} is on layer {layer}: a kind's layers count from 0 (the one it is spawned on) to {}",
+                label(&prefab, i),
+                crate::build::MAX_LAYER
+            ));
+        }
+        top = top.max(layer as i32);
+        if let Some(p) = comp(i, "build.Part") {
+            let part: PartSpec = serde_json::from_value(p.clone()).map_err(|e| format!("{} build.Part: {e}", label(&prefab, i)))?;
+            if part.sockets.len() > MAX_SOCKETS {
+                return Err(format!("{} build.Part.sockets: {} sockets, {MAX_SOCKETS} at most", label(&prefab, i), part.sockets.len()));
+            }
+            for s in &part.sockets {
+                within("a socket's x", s[0])?;
+                within("a socket's y", s[1])?;
+            }
+            if k == 0 {
+                sockets = part.sockets;
+            }
+        }
+        if let Shape::Asset { path: file, solid } = &mut collider.shape {
+            *solid = true;
+            colliders.push(file.clone());
+            read.push(file.clone());
+            if let Some(mut assets) = app.world.runtime_mut::<Assets>() {
+                if assets.has_sync_io() && assets.is_mounted() {
+                    let _ = assets.load_now(file);
+                }
+                let _ = assets.request(file, Priority::Critical);
+            }
+        }
+        let [lo, hi] = match collider_box(&app.world, &collider, &pose) {
+            Ok(b) => b,
+            Err(NoBox::Loading(_)) => return Ok(None),
+            Err(NoBox::Invalid(why)) => return Err(format!("{}: its collider cannot be built: {why}", label(&prefab, i))),
+        };
+        let far = [lo[0].abs().max(hi[0].abs()), lo[1].abs().max(hi[1].abs())];
+        reach = reach.max((far[0] * far[0] + far[1] * far[1]).sqrt());
+        let center = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+        let half = [((hi[0] - lo[0]) * 0.5).max(MIN_ROOM_HALF), ((hi[1] - lo[1]) * 0.5).max(MIN_ROOM_HALF)];
+        rooms.push(Room { layer: layer as i32, shape: RoomShape::Box { center, half } });
+    }
+    if too_far(reach) {
+        return Err(format!("its bodies reach {reach} m from its origin, and a kind reaches {MAX_KIND_REACH} m at most"));
+    }
+    for &pi in &pins {
+        let l = comp(pi, "build.Anchor").and_then(|a| a.get("layer")).and_then(Value::as_i64).unwrap_or(0);
+        if !(0..=i64::from(crate::build::MAX_LAYER) + 1).contains(&l) {
+            return Err(format!("{} is on layer {l}: a kind's layers count from 0 (the one it is spawned on)", label(&prefab, pi)));
+        }
+    }
+    let radius = match meta.radius {
+        Some(r) => length("meta.kind.radius", r)?,
+        None => reach.max(MIN_ROOM_HALF),
+    };
+    let link = |f: &usize| comp(*f, "build.Fastener").and_then(|v| v.get("kind")).and_then(Value::as_str) != Some("link");
+    let spec = MachineSpec {
+        connectors: pins.len() + fasteners.iter().filter(|f| link(f)).count(),
+        scripts: scripts.len(),
+        bodies: bodies.clone(),
+        pins,
+        root,
+        top,
+    };
+    colliders.sort();
+    colliders.dedup();
+    let kind = KindDef {
+        name: name.to_string(),
+        doc: prefab.doc.clone().unwrap_or_default(),
+        sockets,
+        radius,
+        rooms,
+        item: false,
+        bodies: bodies.len(),
+        order: meta.order,
+        machine: Some(spec),
+        source: Source::Prefab { path: path.to_string(), package: package.to_string(), prefab: Arc::new(prefab) },
+    };
+    Ok(Some(Loaded { kind, colliders }))
+}
+
+/// The catalog is built again at its next refresh (`machine.save` wrote a kind file).
+pub(crate) fn invalidate(world: &World) {
+    if let Some(mut reg) = world.runtime_mut::<Registry>() {
+        reg.mounted = None;
+    }
 }
 
 /// One kind as `build.catalog` lists it.
@@ -705,12 +1036,27 @@ pub(crate) fn kind_json(k: &KindDef) -> Value {
     let rope = k.chain().map(|(segments, pitch)| json!({"segments": segments, "pitch": pitch, "radius": ROPE_RADIUS}));
     let mut v = json!({
         "kind": k.name, "doc": k.doc, "tool": k.item, "sockets": k.sockets, "radius": k.radius,
-        "bar": k.bar(), "box": k.room_box().map(|(_, half)| half), "rope": rope,
+        "bar": k.bar(), "box": k.room_box().filter(|_| k.machine.is_none()).map(|(_, half)| half), "rope": rope,
         "source": k.source_path(), "package": k.package(),
     });
     // A box that is not about the origin (a room derived from an off-centre collider).
-    if let Some((center, _)) = k.room_box().filter(|(c, _)| *c != [0.0, 0.0]) {
+    if let Some((center, _)) = k.room_box().filter(|(c, _)| *c != [0.0, 0.0] && k.machine.is_none()) {
         v["box_center"] = json!(center);
+    }
+    // A machine kind: the room each of its bodies needs, by layer above the one it is spawned on.
+    if let Some(m) = &k.machine {
+        let rooms: Vec<Value> = k
+            .rooms
+            .iter()
+            .filter_map(|r| match r.shape {
+                RoomShape::Box { center, half } => Some(json!({"layer": r.layer, "center": center, "box": half})),
+                _ => None,
+            })
+            .collect();
+        v["machine"] = json!({
+            "bodies": k.bodies, "connectors": m.connectors, "scripts": m.scripts, "root": m.root.is_some(),
+            "layers": m.top + 1, "rooms": rooms,
+        });
     }
     v
 }

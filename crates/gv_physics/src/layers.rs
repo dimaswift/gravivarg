@@ -317,6 +317,37 @@ pub fn blocker_depths_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>,
     out
 }
 
+/// What a copy of `e`'s collider at pose `at` on depth layer `layer` would be inside by more
+/// than `tolerance` (m), with how deep: every solid collider whose category bits meet its own
+/// and whose layer meets `layer` (colliders on every layer count), `e` itself where it is
+/// included, and none left out for a joint: a copy is joined to nothing yet. Entity order. A
+/// pair of shapes without a depth (polylines) that intersects counts as `f32::MAX`.
+pub fn copy_blockers_at(st: &PhysicsState, e: Entity, at: &Transform2D, layer: i32, tolerance: f32) -> Vec<(Entity, f32)> {
+    let Some(mine) = st.bodies.get(&e) else { return Vec::new() };
+    let Some((co, pose)) = collider_at(st, mine, Some(at)) else { return Vec::new() };
+    if co.is_sensor() || !co.is_enabled() {
+        return Vec::new();
+    }
+    let aabb = co.shape().compute_aabb(&pose);
+    let mut out = Vec::new();
+    for (other, entry) in st.bodies.iter() {
+        let Some((oc, opose)) = collider_of(st, entry) else { continue };
+        if oc.is_sensor()
+            || !oc.is_enabled()
+            || !layers_meet(Some(layer), layer_of(oc.user_data))
+            || !co.collision_groups().test(oc.collision_groups())
+            || !aabb_overlap(&aabb, &oc.shape().compute_aabb(&opose))
+        {
+            continue;
+        }
+        let depth = penetration(&pose, co.shape(), &opose, oc.shape());
+        if depth > tolerance {
+            out.push((*other, depth));
+        }
+    }
+    out
+}
+
 /// The bounding outline of `e`'s collider with the body at pose `at` (or where it is): the
 /// bounding box of the collider turned with its body, cut down to the axis-aligned world box of
 /// the shape. So a round part's outline does not grow as it turns and a turned bar's stays slim.

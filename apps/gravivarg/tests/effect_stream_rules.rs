@@ -171,7 +171,7 @@ fn an_agent_session_counts_what_the_real_engines_counted() {
     // discover: what the engine says about itself
     let methods = app.api.infos().count();
     println!("{methods} methods without the control plane's own");
-    assert_eq!(methods, 208, "docs/ARCHITECTURE.md: 208 methods in the game build");
+    assert_eq!(methods, 213, "docs/ARCHITECTURE.md: 213 methods in the game build");
     for (m, host, mutates, scriptable) in [
         ("effect.emit", false, false, true),
         ("effect.list", true, false, false),

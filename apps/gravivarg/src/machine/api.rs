@@ -133,7 +133,7 @@ struct ScriptParams {
 // ------------------------------------------------------------------------------------ resolving
 
 /// The machine an entity belongs to.
-enum Of {
+pub(super) enum Of {
     /// A machine with a root.
     Rooted(Entity),
     /// No root: the bodies bound to the entity. `roots`: those of members among them (the
@@ -141,7 +141,7 @@ enum Of {
     Loose { set: Connected, roots: Vec<Entity> },
 }
 
-fn of(app: &App, method: &str, e: Entity) -> Result<Of, ApiError> {
+pub(super) fn of(app: &App, method: &str, e: Entity) -> Result<Of, ApiError> {
     let w = &app.world;
     if !w.is_alive(e) {
         return Err(ApiError::not_found("entity", e).hint(format!("{method}: machine.list lists the machines, build.state the parts")));
@@ -241,7 +241,7 @@ fn commit(app: &mut App, plan: Plan) -> (Entity, bool) {
     }
 }
 
-fn text(method: &str, field: &str, v: &Option<String>) -> Result<(), ApiError> {
+pub(super) fn text(method: &str, field: &str, v: &Option<String>) -> Result<(), ApiError> {
     match v {
         Some(s) if s.len() > MAX_TEXT || s.chars().any(char::is_control) => {
             Err(ApiError::invalid(format!("{method}: {field} must be plain text of {MAX_TEXT} bytes at most"))

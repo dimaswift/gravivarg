@@ -429,7 +429,17 @@ fn files_that_are_not_kinds_are_skipped_and_logged() {
         ("broken", "{\"components\": {".into(), "EOF"),
         ("not_json", "this is not JSON".into(), "expected"),
         ("empty", "{\"entities\": []}".into(), "it has no body"),
-        ("machine", two.to_string(), "machine kinds (several bodies and their joints) arrive with the machine plugin"),
+        ("machine", two.to_string(), "entities[1] 'b' is not bound to entities[0] 'a'"),
+        ("machine_outside", json!({"entities": [
+            {"name": "a", "components": {"physics.RigidBody": {"kind": "dynamic"}, "physics.Collider": circle()}},
+            {"name": "w", "components": {"build.Fastener": {"kind": "weld"},
+                "physics.Joint": {"a": "@a", "b": "@nobody", "kind": {"fixed": {"anchor_a": [0.0, 0.0], "anchor_b": [0.0, 0.0], "angle": 0.0}}}}},
+        ]}).to_string(), "'@nobody' names no entity of the file"),
+        ("machine_board_pin", json!({"entities": [
+            {"name": "a", "components": {"physics.RigidBody": {"kind": "dynamic"}, "physics.Collider": circle()}},
+            {"name": "b", "components": {"physics.RigidBody": {"kind": "dynamic"}, "physics.Collider": circle()}},
+            {"name": "p", "components": {"build.Anchor": {"host": null, "local": [0.0, 0.0], "layer": 0}}},
+        ]}).to_string(), "is a pin of the board"),
         (
             "no_body",
             entity(json!({"render.Visual": {"mesh": "builtin:/prim/box?w=0.01&h=0.01&d=0.006", "material": "pm/wood"}})),

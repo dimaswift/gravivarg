@@ -840,9 +840,9 @@ pub fn spawn_blockers(app: &mut App, k: &KindDef, pos: [f32; 2], rot: f32, layer
 /// depth layer and drawn there, it is a `build.Part` of its kind, and it is safe to throw
 /// around: contacts predicted along its motion ([`SOFT_CCD`]) and a collider without holes (the
 /// holes of a cooked part only take pins).
-fn dress(app: &mut App, e: Entity, kind: &KindDef, sockets: Vec<[f32; 2]>, layer: i32) {
+fn dress(app: &mut App, e: Entity, kind: &str, sockets: Vec<[f32; 2]>, layer: i32) {
     app.world.insert(e, DepthLayer { index: layer });
-    app.world.insert(e, Part { kind: kind.name.clone(), sockets });
+    app.world.insert(e, Part { kind: kind.to_string(), sockets });
     if let Some(mut rb) = app.world.get_mut::<RigidBody>(e) {
         rb.soft_ccd = SOFT_CCD;
     }
@@ -901,6 +901,26 @@ pub fn spawn(
             .with("parts", json!(have))
             .with("max_parts", json!(MAX_PARTS)));
     }
+    if let Some(m) = &k.machine {
+        if layer + m.top > MAX_LAYER {
+            return Err(ApiError::invalid(format!(
+                "build.spawn: a {kind_name} spans {} layers, and from layer {layer} it would reach layer {} (layers are {MIN_LAYER}..={MAX_LAYER})",
+                m.top + 1,
+                layer + m.top
+            ))
+            .hint(format!("spawn it on layer {} or lower", MAX_LAYER - m.top)));
+        }
+        let have = connectors(&app.world);
+        if have + m.connectors > MAX_CONNECTORS {
+            return Err(ApiError::bad_state(format!(
+                "build.spawn: the workshop has {have} connectors and a {kind_name} brings {}, {MAX_CONNECTORS} at most",
+                m.connectors
+            ))
+            .hint("delete connectors first (build.delete): pins, fasteners and ropes count")
+            .with("connectors", json!(have))
+            .with("max_connectors", json!(MAX_CONNECTORS)));
+        }
+    }
     if room != Room::Authored {
         let blocked = spawn_blockers(app, &k, pos, rot, layer);
         if room == Room::Clear && !blocked.is_empty() {
@@ -921,14 +941,17 @@ pub fn spawn(
             .with("max_forced_overlap", json!(MAX_FORCED_OVERLAP)));
         }
     }
+    let machine_name = name.map(str::to_string);
     let name = name.unwrap_or(&k.name);
     let made: Vec<Entity> = match &k.source {
+        // A machine: its entities as the file says, each body dressed as a part on its layer.
+        Source::Prefab { path, prefab, .. } if k.machine.is_some() => spawn_machine(app, &k, path, prefab, pos, rot, layer, machine_name)?,
         // What the kind file says the part is, then what the workshop makes of every part.
         Source::Prefab { path, prefab, .. } => {
             let sp = spawn_resolved(app, prefab, Some(Placement { pos, rot }), Some(name.to_string()))?;
             let root =
                 sp.entities.first().map(|s| s.entity).ok_or_else(|| ApiError::internal(format!("build.spawn: {path} spawned nothing")))?;
-            dress(app, root, &k, k.sockets.clone(), layer);
+            dress(app, root, &k.name, k.sockets.clone(), layer);
             sp.entities.iter().map(|s| s.entity).collect()
         }
         Source::BuiltIn => match k.name.as_str() {
@@ -946,6 +969,55 @@ pub fn spawn(
         }
     }
     Ok(made)
+}
+
+/// A machine kind's entities at `pos` turned `rot`, its lowest layer `layer`: each body a part
+/// of its own kind (the file's `build.Part`, else the machine's kind) dressed as [`dress`] does,
+/// its pins on their layers, its root of this kind (named `name` when given) at its pivot. The
+/// bodies first, then the rest in the file's order.
+#[allow(clippy::too_many_arguments)]
+fn spawn_machine(
+    app: &mut App,
+    k: &KindDef,
+    path: &str,
+    prefab: &gv_assets::scene::ResolvedPrefab,
+    pos: [f32; 2],
+    rot: f32,
+    layer: i32,
+    name: Option<String>,
+) -> Result<Vec<Entity>, ApiError> {
+    let Some(m) = &k.machine else { return Err(ApiError::internal(format!("build.spawn: {path} is no machine kind"))) };
+    let sp = spawn_resolved(app, prefab, Some(Placement { pos, rot }), None)?;
+    let ids: Vec<Entity> = sp.entities.iter().map(|s| s.entity).collect();
+    for &i in &m.bodies {
+        let Some(&e) = ids.get(i) else { continue };
+        let at = layer + app.world.get::<DepthLayer>(e).map_or(0, |d| d.index);
+        let part = app.world.get::<Part>(e).map(|p| p.clone());
+        let part = part.unwrap_or_else(|| Part { kind: k.name.clone(), sockets: Vec::new() });
+        dress(app, e, &part.kind, part.sockets, at);
+    }
+    for &i in &m.pins {
+        let Some(&e) = ids.get(i) else { continue };
+        if let Some(mut a) = app.world.get_mut::<Anchor>(e) {
+            a.layer += layer;
+        }
+    }
+    if let Some(r) = m.root.and_then(|i| ids.get(i).copied()) {
+        let pivot = app.world.get_mut::<crate::machine::Machine>(r).map(|mut mm| {
+            mm.kind = Some(k.name.clone());
+            if name.is_some() {
+                mm.name = name;
+            }
+            mm.pivot
+        });
+        if let Some(t) = pivot.and_then(|p| crate::machine::root_pose(&app.world, &p)) {
+            app.world.insert(r, t);
+        }
+    }
+    follow(app);
+    let mut out: Vec<Entity> = m.bodies.iter().filter_map(|i| ids.get(*i).copied()).collect();
+    out.extend(ids.iter().enumerate().filter(|(i, _)| !m.bodies.contains(i)).map(|(_, e)| *e));
+    Ok(out)
 }
 
 /// A chain of capsule segments along +X of `rot`, joined end to end by revolute links.
@@ -1541,6 +1613,69 @@ pub struct Shift {
     pub nudged: Vec<Entity>,
 }
 
+/// How a [`Rule::Bound`] set (a machine) meets the ground, from its connectors.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ground {
+    /// Its pins of the board (`host` none): each holds a member, and goes where the machine goes.
+    pub world_pins: Vec<Entity>,
+    /// The points of the board its slides and springs hold ([`is_board_point`]): no shape, no
+    /// layer; they go where the machine goes.
+    pub board_points: Vec<Entity>,
+    /// What holds it to a body that cannot move and is no point of the board (the bench, a
+    /// post): `(connector, that body)`, a fastener to it or a pin in it that holds a member.
+    pub held: Vec<(Entity, Entity)>,
+}
+
+/// [`Ground`] of `set`, a `bound` set: its connectors that reach outside its bodies.
+pub fn ground_of(world: &World, set: &Connected) -> Ground {
+    let member = |e: Entity| set.bodies.binary_search(&e).is_ok();
+    let mut g = Ground::default();
+    for c in &set.connectors {
+        if let Some(a) = world.get::<Anchor>(*c) {
+            match a.host {
+                None => g.world_pins.push(*c),
+                Some(h) if !member(h) && a.lock.is_some_and(|l| member(l.part)) => g.held.push((*c, h)),
+                Some(_) => {}
+            }
+        } else if world.has::<Fastener>(*c)
+            && let Some(j) = world.get::<Joint>(*c)
+        {
+            for end in [j.a, j.b] {
+                if member(end) || !world.is_alive(end) {
+                    continue;
+                }
+                if is_board_point(world, end) {
+                    g.board_points.push(end);
+                } else {
+                    g.held.push((*c, end));
+                }
+            }
+        }
+    }
+    g.board_points.sort_unstable();
+    g.board_points.dedup();
+    g
+}
+
+/// The pins of the board of a machine (`set`, a `bound` set) that change layer with it, or why
+/// it cannot change layer: it is held to the ground.
+fn grounded(world: &World, set: &Connected) -> Result<Vec<Entity>, Refused> {
+    let g = ground_of(world, set);
+    if let Some((c, body)) = g.held.first() {
+        return Err(Refused::new(held_text(world, *c, *body), vec![*body]));
+    }
+    Ok(g.world_pins)
+}
+
+/// "it is held by weld 9v0 to 3v0, which does not move" (a [`Ground::held`] pair).
+pub fn held_text(world: &World, c: Entity, body: Entity) -> String {
+    let name = world.get::<gv_core::Name>(body).map_or_else(|| body.to_string(), |n| format!("{} {body}", n.0));
+    match world.get::<Fastener>(c) {
+        Some(f) => format!("it is held by {} {c} to {name}, which does not move", f.kind.name()),
+        None => format!("it turns on pin {c} of {name}, which does not move"),
+    }
+}
+
 /// Pairs of bodies joined by a joint that ends when only one of them changes layer: a pin's
 /// lock (the pin's host, or a world pin itself, and the part on it) and a hand's grip (the hand
 /// and what it holds).
@@ -1687,19 +1822,31 @@ fn seat_turn(mut depth: impl FnMut(i32) -> f32, loose: f32) -> Option<i32> {
 /// pin, and if it does not fit as it is, it is turned about the pin, a degree at a time up to
 /// [`SEAT_TURN`] either way, until it does (a gear's teeth find the gaps of its neighbour's).
 pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> Result<Shift, Refused> {
+    shift_by(app, root, delta, rider, Rule::Carried)
+}
+
+/// [`shift`] of what `rule` joins to `root`: [`Rule::Carried`] (a part and what it carries:
+/// `build.snap`, the hop, the editor) or [`Rule::Bound`] (a whole machine: `machine.shift`, the
+/// hop of a machine's pivot body). With `bound` the pins of the board that hold a member change
+/// layer with it, and a machine held to the ground (a weld to the bench, a pin in it) is refused:
+/// the ground does not move. Any other rule is taken as `carried`.
+pub fn shift_by(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>, rule: Rule) -> Result<Shift, Refused> {
     if app.world.has::<Anchor>(root) || app.world.has::<Fastener>(root) || app.world.has::<crate::connect::Cable>(root) {
         return Err(Refused::new(
             format!("{root} is a connector (a pin, a fastener or a rope), not a body: it goes where its bodies go"),
             vec![root],
         ));
     }
-    let set = connected_set(&app.world, root, Rule::Carried);
+    let bound = rule == Rule::Bound;
+    let set = connected_set(&app.world, root, if bound { Rule::Bound } else { Rule::Carried });
     if set.cut {
         return Err(Refused::new(
             format!("more than {MAX_SET} bodies or connectors are joined to it: too many to move as one"),
             Vec::new(),
         ));
     }
+    // A machine's pins of the board go with it; what holds it to the ground refuses it.
+    let world_pins = if bound { grounded(&app.world, &set)? } else { Vec::new() };
     let group = set.bodies;
     let mut to = Vec::with_capacity(group.len());
     for e in &group {
@@ -1781,6 +1928,12 @@ pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> 
     let came_from: Vec<Option<i32>> = group.iter().map(|e| layer_of(&app.world, *e)).collect();
     for (e, n) in group.iter().zip(&to).map(|(e, n)| (*e, *n)).chain(rider_to) {
         app.world.insert(e, DepthLayer { index: n });
+    }
+    // Before the tidy, which frees a part that is not on its pin's layer.
+    for pe in world_pins {
+        if let Some(mut a) = app.world.get_mut::<Anchor>(pe) {
+            a.layer = a.layer.saturating_add(delta);
+        }
     }
     sync_world(&mut app.world);
     let released = tidy(app);
@@ -2506,7 +2659,7 @@ fn register_api(app: &mut App) {
         "build.catalog",
         spec(
             "build",
-            "Kinds build.spawn makes: parts and tool items, with sockets, the room they need (radius, bar, box, rope) and the file each comes from; the limits",
+            "Kinds build.spawn makes: parts, tool items and machines, with sockets, the room they need (radius, bar, box, rope; a machine's per body and layer) and the file each comes from; the limits",
         )
         .returns::<crate::results::Catalog>()
         .example(json!({})),
@@ -2520,6 +2673,11 @@ fn register_api(app: &mut App) {
                 "max_forced_overlap": MAX_FORCED_OVERLAP,
                 "bounds": BOUNDS,
             });
+            // How many are machine kinds; left out when none are (the reply as it was).
+            let machines = cat.kinds().iter().filter(|k| k.machine.is_some()).count();
+            if machines > 0 {
+                reply["machines"] = json!(machines);
+            }
             // Kind files that are not kinds, with why (each was logged once).
             if !cat.skipped().is_empty() {
                 reply["skipped"] = cat.skipped().iter().map(|s| json!({"file": s.file, "reason": s.reason})).collect();
@@ -2536,7 +2694,11 @@ fn register_api(app: &mut App) {
         settled(|app, p: SpawnParams| {
             let room = if p.force { Room::Forced } else { Room::Clear };
             let es = spawn(app, &p.kind, p.pos, p.rot, p.layer, p.name.as_deref(), room)?;
-            Ok(json!({"entity": es[0], "entities": es, "kind": p.kind, "layer": p.layer}))
+            let mut reply = json!({"entity": es[0], "entities": es, "kind": p.kind, "layer": p.layer});
+            if let Some(r) = es.iter().find(|e| app.world.has::<crate::machine::Machine>(**e)) {
+                reply["root"] = json!(r);
+            }
+            Ok(reply)
         }),
     );
     api.add(

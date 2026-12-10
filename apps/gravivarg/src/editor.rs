@@ -25,6 +25,7 @@ use crate::build::{
 };
 use crate::connect::{self, Cable, RopePoint};
 use crate::hand::TURN_STEP;
+use crate::machine::whole;
 use crate::tools::{self, Aim, Tool};
 use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, Plugin, Serialize, Stage, Transform2D, Value, World, json, spec};
 use gv_engine::input::InputView;
@@ -91,6 +92,8 @@ struct History {
 
 struct Drag {
     root: Entity,
+    /// It drags the selected machine: `offset` is its pivot minus the grabbed point.
+    machine: bool,
     /// The plane the pointer moves the root on.
     layer: i32,
     /// Root position minus the grabbed point.
@@ -102,6 +105,10 @@ struct Drag {
 pub struct Editor {
     /// The selected part, pin or fastener.
     pub selected: Option<Entity>,
+    /// The selection is the machine of the selected part (a second click on it, or
+    /// `editor.select {machine: true}`): a move, turn, layer change, duplicate or delete acts on
+    /// the whole machine (docs/systems/machine.md, "A machine as a whole").
+    pub machine: bool,
     pub check: Check,
     /// The layer `editor.spawn` uses when it is not given one.
     pub layer: i32,
@@ -303,17 +310,17 @@ fn too_many(root: Entity) -> ApiError {
 // ------------------------------------------------------------------------------------ moving
 
 /// One thing a move puts somewhere else.
-struct Mover {
-    e: Entity,
-    from: Transform2D,
+pub(crate) struct Mover {
+    pub(crate) e: Entity,
+    pub(crate) from: Transform2D,
     /// Its depth layer, when it has a collider to check.
-    check_on: Option<i32>,
+    pub(crate) check_on: Option<i32>,
     /// A pin fixed to the world: its `local` is its world position.
-    world_pin: bool,
+    pub(crate) world_pin: bool,
 }
 
 /// Where `from` goes when the root goes from `r0` to `r`.
-fn carried(r0: &Transform2D, r: &Transform2D, from: &Transform2D) -> Transform2D {
+pub(crate) fn carried(r0: &Transform2D, r: &Transform2D, from: &Transform2D) -> Transform2D {
     let rel = to_local(r0, from.pos);
     Transform2D { pos: to_world(r, rel), rot: from.rot + (r.rot - r0.rot) }
 }
@@ -514,46 +521,74 @@ pub fn move_root(app: &mut App, root: Entity, to: Transform2D, check: Check, sli
     let r0 = build::pose(&app.world, root).ok_or_else(|| ApiError::bad_state(format!("{root} has no pose")).hint("pick another entity"))?;
     let ms = movers(&app.world, root)?;
     let set: BTreeSet<Entity> = moving_set(&app.world, root).0.into_iter().collect();
-    let now: Vec<Vec<Hit>> = {
-        let st = app.world.resource::<PhysicsState>();
-        ms.iter().map(|m| m.check_on.map(|l| blockers(&st, check, m.e, &m.from, l)).unwrap_or_default()).collect()
-    };
-    let (t, blocked_by) = if slide {
-        slide_along(app, &ms, &set, &now, &r0, &to, check)
-    } else {
-        match fits(app, &ms, &set, &now, &r0, &to, check) {
-            Ok(()) => (1.0, Vec::new()),
-            Err(b) => {
-                return Err(ApiError::bad_state(format!("editor.move: {} in the way", names(&app.world, &b)))
-                    .hint("move what is in the way, go around it, pass slide: true to go as far as it fits, or check: \"shapes\" (meshing gears' boxes overlap)")
-                    .with("blocked_by", json!(b)));
-            }
+    let (t, blocked_by) = match way(app, &ms, &set, &r0, &to, check, slide) {
+        Ok(w) => w,
+        Err(b) => {
+            return Err(ApiError::bad_state(format!("editor.move: {} in the way", names(&app.world, &b)))
+                .hint("move what is in the way, go around it, pass slide: true to go as far as it fits, or check: \"shapes\" (meshing gears' boxes overlap)")
+                .with("blocked_by", json!(b)));
         }
     };
     let r = lerp(&r0, &to, t);
     let mut out = Moved { entity: root, moved: Vec::new(), fraction: t, pos: r.pos, rot: r.rot, blocked_by };
     if t > 0.0 {
-        for m in &ms {
-            let p = carried(&r0, &r, &m.from);
-            if let Some(mut tf) = app.world.get_mut::<Transform2D>(m.e) {
-                *tf = p;
-            }
-            if m.world_pin
-                && let Some(mut a) = app.world.get_mut::<build::Anchor>(m.e)
-            {
-                a.local = p.pos;
-            }
-            out.moved.push(m.e);
-        }
+        out.moved = put(app, &ms, &r0, &r);
         settle(app, &out.moved);
     }
     Ok(out)
 }
 
+/// How far `ms` get when the root goes from `r0` towards `to` (`set`: everything that moves,
+/// which blocks none of them): with `slide`, the fraction of the way before something is in it
+/// and what; without, all of it or Err(what is in the way at `to`).
+pub(crate) fn way(
+    app: &App,
+    ms: &[Mover],
+    set: &BTreeSet<Entity>,
+    r0: &Transform2D,
+    to: &Transform2D,
+    check: Check,
+    slide: bool,
+) -> Result<(f32, Vec<Entity>), Vec<Entity>> {
+    let now: Vec<Vec<Hit>> = {
+        let st = app.world.resource::<PhysicsState>();
+        ms.iter().map(|m| m.check_on.map(|l| blockers(&st, check, m.e, &m.from, l)).unwrap_or_default()).collect()
+    };
+    if slide {
+        Ok(slide_along(app, ms, set, &now, r0, to, check))
+    } else {
+        fits(app, ms, set, &now, r0, to, check).map(|()| (1.0, Vec::new()))
+    }
+}
+
+/// Put `ms` where the root going from `r0` to `r` takes them (a pin of the board keeps its
+/// `local` there too). What was put, in order.
+pub(crate) fn put(app: &mut App, ms: &[Mover], r0: &Transform2D, r: &Transform2D) -> Vec<Entity> {
+    let mut moved = Vec::with_capacity(ms.len());
+    for m in ms {
+        let p = carried(r0, r, &m.from);
+        if let Some(mut tf) = app.world.get_mut::<Transform2D>(m.e) {
+            *tf = p;
+        }
+        if m.world_pin
+            && let Some(mut a) = app.world.get_mut::<build::Anchor>(m.e)
+        {
+            a.local = p.pos;
+        }
+        moved.push(m.e);
+    }
+    moved
+}
+
+/// A pose `t` of the way from `a` to `b`.
+pub(crate) fn along(a: &Transform2D, b: &Transform2D, t: f32) -> Transform2D {
+    lerp(a, b, t)
+}
+
 /// After an edit: every body is what its `body.Body` says (in stasis no tick applies what was
 /// written raw), pins and fastener marks follow their bodies, the moved bodies stand still, and
 /// the physics world has it all.
-fn settle(app: &mut App, moved: &[Entity]) {
+pub(crate) fn settle(app: &mut App, moved: &[Entity]) {
     crate::body::apply_all(app);
     connect::pay_out(app);
     build::follow(app);
@@ -650,6 +685,66 @@ fn target(app: &App, entity: Option<Entity>, method: &str) -> Result<Entity, Api
     Ok(e)
 }
 
+/// Whether an edit of `e` acts on the selected machine: the selection is a machine and `e` is
+/// its selected part.
+fn machine_selected(app: &App, e: Entity) -> bool {
+    let ed = editor(app);
+    ed.machine && ed.selected == Some(e)
+}
+
+/// The machine of `e` as the editor edits it (`machine.move` and the others take the same).
+fn machine_of(app: &App, method: &str, e: Entity) -> Result<whole::Whole, ApiError> {
+    whole::whole(app, method, e)
+}
+
+/// Move the selected machine of `e` (rigid, about its pivot) to `to`, checked with `check`;
+/// stasis only, as [`move_root`].
+fn move_machine(
+    app: &mut App,
+    e: Entity,
+    to: impl FnOnce(&Transform2D) -> Transform2D,
+    check: Check,
+    slide: bool,
+) -> Result<Moved, ApiError> {
+    const M: &str = "editor.move";
+    if !stasis(app) {
+        return Err(ApiError::bad_state("editor.move works in stasis (the simulation paused)")
+            .hint("editor.pause first; machine.move moves a machine in a running simulation"));
+    }
+    sync_world(&mut app.world);
+    let w = machine_of(app, M, e)?;
+    let to = to(&w.pivot);
+    let m = whole::move_whole(app, M, &w, to, check, slide)?;
+    settle(app, &m.moved);
+    Ok(Moved { entity: e, moved: m.moved, fraction: m.fraction, pos: m.pos, rot: m.rot, blocked_by: m.blocked_by })
+}
+
+/// What the inspector shows of a selected machine, over the description of its selected part:
+/// `what` "machine", its pivot's pose, its lowest layer, and `machine` {root, name, kind,
+/// bodies, scripts, members, connectors, pivot_body}.
+fn describe_machine(app: &App, e: Entity, d: &mut Value) {
+    let Ok(w) = machine_of(app, "editor.state", e) else { return };
+    let world = &app.world;
+    let m = w.root.and_then(|r| world.get::<crate::machine::Machine>(r).map(|m| m.clone()));
+    let (name, kind) = (m.as_ref().and_then(|m| m.name.clone()), m.as_ref().and_then(|m| m.kind.clone()));
+    d["part"] = d["kind"].clone();
+    d["what"] = json!("machine");
+    d["kind"] = json!(name.clone().or(kind.clone()).unwrap_or_else(|| "machine".into()));
+    d["pos"] = json!(w.pivot.pos);
+    d["rot"] = json!(w.pivot.rot);
+    d["deg"] = json!(w.pivot.rot.to_degrees());
+    d["layer"] = json!(w.bodies.iter().filter_map(|b| layer_of(world, *b)).min());
+    d["axles"] = json!([]);
+    d["fixed"] = json!([]);
+    d["ropes"] = json!([]);
+    d["set"] = json!(w.bodies.len());
+    d["machine"] = json!({
+        "root": w.root, "name": name, "kind": kind, "bodies": w.bodies.len(), "scripts": w.scripts.len(),
+        "members": w.bodies.len() + w.scripts.len(), "connectors": w.fasteners.len() + w.grounded.len() + w.pins.len(),
+        "pivot_body": w.pivot_body,
+    });
+}
+
 /// Places to try for a new `kind` near `near`: `near` itself, then rings around it.
 fn spots(kind: &build::KindDef, near: [f32; 2]) -> Vec<[f32; 2]> {
     let step = kind.spread();
@@ -674,21 +769,29 @@ pub fn free_spot(app: &mut App, kind: &build::KindDef, near: [f32; 2], rot: f32,
 /// where the editor's check finds it clear too, so that it can be moved and turned at once (a
 /// spot clear for its shape may be inside another's box). False when there is none.
 fn clear_for_check(app: &mut App, kind: &build::KindDef, es: &[Entity], tries: &[[f32; 2]], rot: f32, layer: i32, check: Check) -> bool {
-    let (Some(&e), Some(&at)) = (es.first(), tries.first()) else { return false };
+    let (Some(_), Some(&at)) = (es.first(), tries.first()) else { return false };
     if check == Check::None {
         return true;
     }
+    // Every body spawned (a machine kind has several, each on its layer), where it would be.
+    let bodies: Vec<(Entity, Transform2D, i32)> = es
+        .iter()
+        .filter(|x| app.world.has::<Collider>(**x))
+        .filter_map(|x| Some((*x, build::pose(&app.world, *x)?, layer_of(&app.world, *x).unwrap_or(layer))))
+        .collect();
     for p in tries {
+        let d = [p[0] - at[0], p[1] - at[1]];
         let clear = {
             let st = app.world.resource::<PhysicsState>();
-            blockers(&st, check, e, &Transform2D { pos: *p, rot }, layer)
-                .iter()
-                .all(|h| h.depth <= OVERLAP_TOLERANCE || es.contains(&h.other))
+            bodies.iter().all(|(b, t, l)| {
+                blockers(&st, check, *b, &Transform2D { pos: [t.pos[0] + d[0], t.pos[1] + d[1]], rot: t.rot }, *l)
+                    .iter()
+                    .all(|h| h.depth <= OVERLAP_TOLERANCE || es.contains(&h.other))
+            })
         };
         if !clear || !build::spawn_blockers(app, kind, *p, rot, layer).iter().all(|b| es.contains(b)) {
             continue;
         }
-        let d = [p[0] - at[0], p[1] - at[1]];
         if d != [0.0, 0.0] {
             for x in es {
                 if let Some(mut tf) = app.world.get_mut::<Transform2D>(*x) {
@@ -732,6 +835,8 @@ pub fn spawn_near(app: &mut App, kind_name: &str, layer: i32, near: Option<[f32;
     let at = build::pose(&app.world, es[0]).map_or(tries[first], |t| t.pos);
     let mut ed = editor(app);
     ed.selected = es.first().copied();
+    // A machine kind is selected as the machine it is.
+    ed.machine = k.machine.is_some();
     ed.note = if clear {
         format!("spawned {kind_name} {}", es[0])
     } else {
@@ -806,6 +911,9 @@ fn reset(app: &mut App) -> Result<Value, ApiError> {
 }
 
 fn delete(app: &mut App, e: Entity) -> Result<Value, ApiError> {
+    if machine_selected(app, e) {
+        return delete_machine(app, e);
+    }
     if what(&app.world, e).is_none() {
         return Err(ApiError::bad_state(format!(
             "editor.delete: {e} is not a part, a pin, a fastener (screw, weld, bolt, slide, spring) or a rope"
@@ -817,14 +925,47 @@ fn delete(app: &mut App, e: Entity) -> Result<Value, ApiError> {
     let mut ed = editor(app);
     if ed.selected.is_some_and(|s| gone.contains(&s) || s == e) {
         ed.selected = None;
+        ed.machine = false;
     }
     ed.note = format!("deleted {}", gone.len().max(1));
     Ok(json!({"deleted": gone}))
 }
 
+/// Delete the selected machine (`machine.delete`): every body, the connectors between them, its
+/// pins, root and scripts. The editor deletes at once, as it deletes a part (no tick runs in
+/// stasis): what `machine.delete` marked is removed now, without signals.
+fn delete_machine(app: &mut App, e: Entity) -> Result<Value, ApiError> {
+    const M: &str = "editor.delete";
+    let w = machine_of(app, M, e)?;
+    let marked = whole::delete_whole(app, M, &w)?;
+    let mut gone = Vec::new();
+    for x in marked.bodies.iter().chain(&marked.with) {
+        if app.world.is_alive(*x) {
+            gone.extend(build::delete(app, *x));
+        }
+    }
+    crate::hand::drop_lost_grips(app);
+    sync_world(&mut app.world);
+    gone.sort_unstable();
+    gone.dedup();
+    let mut ed = editor(app);
+    ed.selected = None;
+    ed.machine = false;
+    ed.note = format!("deleted the machine: {} parts", w.bodies.len());
+    Ok(json!({"deleted": gone, "machine": marked.root, "bodies": marked.bodies}))
+}
+
 fn change_layer(app: &mut App, e: Entity, delta: i32) -> Result<Value, ApiError> {
     if delta != 1 && delta != -1 {
         return Err(ApiError::invalid(format!("editor.layer: delta must be 1 or -1, got {delta}")).hint("call it once per layer"));
+    }
+    if machine_selected(app, e) {
+        let w = machine_of(app, "editor.layer", e)?;
+        let s = whole::shift_whole(app, "editor.layer", &w, delta)?;
+        build::follow(app);
+        sync_world(&mut app.world);
+        editor(app).note = format!("machine on layers {}..={}", s.layers[0], s.layers[1]);
+        return Ok(serde_json::to_value(s).unwrap_or(Value::Null));
     }
     if app.world.has::<Cable>(e) || app.world.has::<Fastener>(e) {
         return Err(ApiError::bad_state(format!("editor.layer: {e} is a rope or a fixing: it goes where what it joins goes"))
@@ -851,12 +992,19 @@ fn change_layer(app: &mut App, e: Entity, delta: i32) -> Result<Value, ApiError>
 }
 
 fn turn(app: &mut App, e: Entity, by: f32, slide: bool) -> Result<Moved, ApiError> {
-    let t = build::pose(&app.world, e).unwrap_or_default();
     let check = editor(app).check;
+    if machine_selected(app, e) {
+        // A machine turns about its pivot.
+        return move_machine(app, e, |p| Transform2D { pos: p.pos, rot: p.rot + by }, check, slide);
+    }
+    let t = build::pose(&app.world, e).unwrap_or_default();
     move_root(app, e, Transform2D { pos: t.pos, rot: t.rot + by }, check, slide)
 }
 
 fn duplicate(app: &mut App, e: Entity) -> Result<Value, ApiError> {
+    if machine_selected(app, e) {
+        return duplicate_machine(app, e);
+    }
     let Some(kind) = app.world.get::<Part>(e).map(|p| p.kind.clone()) else {
         return Err(
             ApiError::bad_state(format!("editor.duplicate: {e} is not a part or tool")).hint("pins and fasteners are made with tool items")
@@ -869,12 +1017,45 @@ fn duplicate(app: &mut App, e: Entity) -> Result<Value, ApiError> {
     spawn_near(app, &kind, layer, Some(near), t.rot)
 }
 
+/// Another of the selected machine (`machine.copy`) beside it: to the right, the left, below or
+/// above, a machine's width (or height) and a centimetre away, then twice and three times as
+/// far; the copy is selected as a machine.
+fn duplicate_machine(app: &mut App, e: Entity) -> Result<Value, ApiError> {
+    const M: &str = "editor.duplicate";
+    let w = machine_of(app, M, e)?;
+    let [wx, hy] = whole::extent(app, &w);
+    let mut last = None;
+    for k in 1..=3 {
+        let (dx, dy) = (k as f32 * (wx + 0.01), k as f32 * (hy + 0.01));
+        for by in [[dx, 0.0], [-dx, 0.0], [0.0, -dy], [0.0, dy]] {
+            let at = [w.pivot.pos[0] + by[0], w.pivot.pos[1] + by[1]];
+            match whole::copy_whole(app, M, &w, at, 0.0, None) {
+                Ok(c) => {
+                    let mine = c.map.iter().find(|[o, _]| *o == e).map(|[_, c]| *c).or(c.bodies.first().copied());
+                    let mut ed = editor(app);
+                    ed.selected = mine;
+                    ed.machine = true;
+                    ed.note = format!("duplicated the machine: {} parts", c.bodies.len());
+                    return Ok(serde_json::to_value(c).unwrap_or(Value::Null));
+                }
+                // No room there (or outside the workshop): the next place.
+                Err(err) if err.data.get("blocked_by").is_some() || err.code == gv_core::codes::INVALID_PARAMS => last = Some(err),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Err(last
+        .unwrap_or_else(|| ApiError::bad_state(format!("{M}: no room for a copy of the machine")))
+        .hint("make room beside it, or copy it with machine.copy {entity, at | by, layer} where there is room"))
+}
+
 /// A new world (a project opened or started): no checkpoint, selection or drag of the old one.
 pub(crate) fn forget(app: &App) {
     let mut ed = editor(app);
     ed.checkpoint = None;
     ed.paused_hash = None;
     ed.selected = None;
+    ed.machine = false;
     ed.drag = None;
     ed.blocked.clear();
     ed.was_paused = Some(true);
@@ -1120,7 +1301,13 @@ fn cancel(app: &App) -> String {
         ed.tool = Tool::Select;
         return "select".into();
     }
+    // From a machine back to its part, then to nothing.
+    if ed.machine && ed.selected.is_some() {
+        ed.machine = false;
+        return "part selected".into();
+    }
     ed.selected = None;
+    ed.machine = false;
     "nothing selected".into()
 }
 
@@ -1154,6 +1341,7 @@ fn press(app: &mut App, screen: [f32; 2], shift: bool) {
                 let mut ed = editor(app);
                 if done.select.is_some() {
                     ed.selected = done.select;
+                    ed.machine = false;
                 }
                 ed.note = done.note;
             }
@@ -1165,17 +1353,38 @@ fn press(app: &mut App, screen: [f32; 2], shift: bool) {
     }
     match pick_screen(app, screen) {
         Some((e, layer, at)) => {
+            // A second click on the selected part selects its machine; a click on a member of
+            // the selected machine keeps it (and drags it by its pivot); a click elsewhere goes
+            // back to selecting parts.
+            let (sel, machine) = {
+                let ed = editor(app);
+                (ed.selected.filter(|s| app.world.is_alive(*s)), ed.machine)
+            };
+            let w = match sel {
+                Some(s) if machine || s == e => machine_of(app, "editor", s).ok().filter(|w| w.bodies.binary_search(&e).is_ok()),
+                _ => None,
+            };
+            if let (Some(w), Some(s)) = (w, sel) {
+                let mut ed = editor(app);
+                ed.selected = Some(s);
+                ed.machine = true;
+                ed.blocked.clear();
+                ed.drag = Some(Drag { root: s, machine: true, layer, offset: [w.pivot.pos[0] - at[0], w.pivot.pos[1] - at[1]] });
+                return;
+            }
             let root_pos = build::pose(&app.world, e).map_or(at, |t| t.pos);
             let rope = app.world.has::<Cable>(e);
             let mut ed = editor(app);
             ed.selected = Some(e);
+            ed.machine = false;
             ed.blocked.clear();
             // A rope is picked, not dragged: it goes where what it ties goes.
-            ed.drag = (!rope).then_some(Drag { root: e, layer, offset: [root_pos[0] - at[0], root_pos[1] - at[1]] });
+            ed.drag = (!rope).then_some(Drag { root: e, machine: false, layer, offset: [root_pos[0] - at[0], root_pos[1] - at[1]] });
         }
         None => {
             let mut ed = editor(app);
             ed.selected = None;
+            ed.machine = false;
             ed.drag = None;
             ed.blocked.clear();
         }
@@ -1183,17 +1392,24 @@ fn press(app: &mut App, screen: [f32; 2], shift: bool) {
 }
 
 fn drag_to(app: &mut App, screen: [f32; 2]) {
-    let Some((root, layer, offset)) = editor(app).drag.as_ref().map(|d| (d.root, d.layer, d.offset)) else { return };
+    let Some((root, layer, offset, machine)) = editor(app).drag.as_ref().map(|d| (d.root, d.layer, d.offset, d.machine)) else { return };
     let aspect = aspect(app);
     let Some(p) = screen_to_layer(&app.world, screen, aspect, layer) else { return };
-    let Some(t) = build::pose(&app.world, root) else { return };
+    // A machine is dragged by its pivot, a part by its origin.
+    let t = if machine { machine_of(app, "editor.move", root).ok().map(|w| w.pivot) } else { build::pose(&app.world, root) };
+    let Some(t) = t else { return };
     let to = [p[0] + offset[0], p[1] + offset[1]];
     if build::dist(to, t.pos) < 1e-6 {
         return;
     }
     let to = [to[0].clamp(-BOUNDS, BOUNDS), to[1].clamp(-BOUNDS, BOUNDS)];
     let check = editor(app).check;
-    match move_root(app, root, Transform2D { pos: to, rot: t.rot }, check, true) {
+    let moved = if machine {
+        move_machine(app, root, |p| Transform2D { pos: to, rot: p.rot }, check, true)
+    } else {
+        move_root(app, root, Transform2D { pos: to, rot: t.rot }, check, true)
+    };
+    match moved {
         Ok(m) => {
             let mut ed = editor(app);
             ed.blocked = m.blocked_by.clone();
@@ -1291,7 +1507,13 @@ pub fn overlay(app: &App, viewport: [f32; 2]) -> Vec<Value> {
             out.push(json!({"line": [w[0][0], w[0][1], w[1][0], w[1][1]], "color": color, "thickness": thick}));
         }
     };
-    if let Some(sel) = ed.selected.filter(|e| app.world.is_alive(*e)) {
+    let machine = ed.selected.filter(|e| ed.machine && app.world.is_alive(*e)).and_then(|e| machine_of(app, "editor", e).ok());
+    if let Some(w) = &machine {
+        // A selected machine: every member outlined as the selection is.
+        for b in w.bodies.iter().take(1024) {
+            outline(*b, "accent", 2.5, &mut out);
+        }
+    } else if let Some(sel) = ed.selected.filter(|e| app.world.is_alive(*e)) {
         for e in moving_set(&app.world, sel).0.into_iter().take(256) {
             if e != sel && what(&app.world, e).is_some() {
                 outline(e, "accent", 1.0, &mut out);
@@ -1368,6 +1590,10 @@ struct SelectParams {
     /// A part, a pin, a fastener (screw, weld, bolt, slide, spring) or a rope; null selects
     /// nothing.
     entity: Option<Entity>,
+    /// Select the machine of that part (a second click on it does): moves, turns, layers,
+    /// duplicate and delete then act on the whole machine (default false).
+    #[serde(default)]
+    machine: bool,
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
@@ -1521,6 +1747,11 @@ fn state(app: &mut App, p: StateParams) -> Result<Value, ApiError> {
             let (set, cut) = moving_set(&app.world, e);
             d["set"] = json!(set.len());
             d["set_cut"] = json!(cut);
+            // The root of the machine it is a member of (the inspector offers to select it).
+            d["machine_root"] = json!(crate::machine::root_of_member(&app.world, e));
+            if ed.machine {
+                describe_machine(app, e, &mut d);
+            }
             d
         }),
         "checkpoint": ed.checkpoint.as_ref().map(|c| json!({"tick": c.tick})),
@@ -1574,7 +1805,7 @@ fn register_api(app: &mut App) {
     );
     api.add(
         "editor.select",
-        spec("editor", "Select a part, a pin, a fastener (screw, weld, bolt, slide, spring) or a rope (null: nothing)")
+        spec("editor", "Select a part, a pin, a fastener (screw, weld, bolt, slide, spring) or a rope (null: nothing); machine: true selects the part's machine")
             .mutates()
             .no_rollback()
             .host()
@@ -1591,11 +1822,26 @@ fn register_api(app: &mut App) {
                     .hint("build.state lists what the editor can select"));
                 }
             }
+            if p.machine {
+                let Some(e) = p.entity else {
+                    return Err(ApiError::invalid("editor.select: machine: true selects the machine of a part: give entity")
+                        .hint("{\"entity\": \"9v0\", \"machine\": true}"));
+                };
+                machine_of(app, "editor.select", e)?;
+            }
             let mut ed = editor(app);
             ed.selected = p.entity;
+            ed.machine = p.machine;
             ed.blocked.clear();
             drop(ed);
-            Ok(json!({"selected": p.entity.map(|e| describe(&app.world, e))}))
+            let selected = p.entity.map(|e| {
+                let mut d = describe(&app.world, e);
+                if p.machine {
+                    describe_machine(app, e, &mut d);
+                }
+                d
+            });
+            Ok(json!({"selected": selected, "machine": p.machine}))
         },
     );
     api.add(
@@ -1620,11 +1866,19 @@ fn register_api(app: &mut App) {
                 return Err(ApiError::invalid("editor.move: give to or by, and rot or turn, not both")
                     .hint("{\"by\": [0.01, 0]} or {\"to\": [0.1, 0.05], \"turn\": 0.26}"));
             }
-            let t = build::pose(&app.world, e).unwrap_or_default();
-            let pos = p.to.or(p.by.map(|d| [t.pos[0] + d[0], t.pos[1] + d[1]])).unwrap_or(t.pos);
-            let rot = p.rot.or(p.turn.map(|d| t.rot + d)).unwrap_or(t.rot);
             let check = p.check.unwrap_or(editor(app).check);
-            let m = move_root(app, e, Transform2D { pos, rot }, check, p.slide)?;
+            let at = |t: &Transform2D| {
+                let pos = p.to.or(p.by.map(|d| [t.pos[0] + d[0], t.pos[1] + d[1]])).unwrap_or(t.pos);
+                let rot = p.rot.or(p.turn.map(|d| t.rot + d)).unwrap_or(t.rot);
+                Transform2D { pos, rot }
+            };
+            // The selected machine moves by its pivot; a part by its origin.
+            let m = if machine_selected(app, e) {
+                move_machine(app, e, at, check, p.slide)?
+            } else {
+                let t = build::pose(&app.world, e).unwrap_or_default();
+                move_root(app, e, at(&t), check, p.slide)?
+            };
             let mut ed = editor(app);
             ed.blocked = m.blocked_by.clone();
             ed.note = format!("moved {}", m.moved.len());
@@ -1713,6 +1967,7 @@ fn register_api(app: &mut App) {
                 let mut ed = editor(app);
                 if done.select.is_some() {
                     ed.selected = done.select;
+                    ed.machine = false;
                 }
                 ed.note = done.note;
             }

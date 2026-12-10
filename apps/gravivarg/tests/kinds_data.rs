@@ -1462,7 +1462,9 @@ fn hostile_kind_files_are_skipped_one_by_one() {
         err.data
     );
     let two = skipped.iter().find(|(f, _)| f.ends_with("/two_bodies.prefab.json")).map(|(_, r)| r.as_str()).unwrap_or_default();
-    assert!(two.contains("2 entities") && two.contains("one body"), "{two}");
+    // Two bodies are a machine kind (docs/systems/machine.md, "Machine kinds"): these two are
+    // not joined, so they are no machine either.
+    assert!(two.contains("is not bound to") && two.contains("a machine kind is one machine"), "{two}");
     // Names no file can have: an error that says so, each time.
     let long = "x".repeat(300);
     for name in [long.as_str(), "../../etc/passwd", "gear_20/../gear_12", "with.dot", "", "gear_20 ", "GEAR_20", "sub/in_a_folder", "NaN"] {

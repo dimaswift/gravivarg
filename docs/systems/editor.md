@@ -83,8 +83,8 @@ their bodies, and the physics world is synced.
   `near` (default: the middle of the view on that layer) — first where its shape touches nothing,
   then moved on to where the editor's check finds it clear too, so it can be moved and turned at
   once (`box_clear: false` when there was no such spot near). It becomes the selection.
-- `editor.duplicate {entity?}`: the same kind, turned the same, beside the original. A part or
-  a tool item only (a connector is refused: "is not a part or tool"); the inspector's
+- `editor.duplicate {entity?}`: the same kind, turned the same, beside the original (a selected
+  machine: the whole machine, below). A part or a tool item only (a connector is refused: "is not a part or tool"); the inspector's
   Duplicate button is on only when the selection is one (`ed.selected.what` is `part` or
   `tool`: it was on for a selected weld and always refused, stage 4's review).
 - `editor.delete {entity?}`: a part with its pins and fasteners, or a connector of any kind (a
@@ -96,6 +96,34 @@ their bodies, and the physics world is synced.
   parts on those pins, but not the host of the pin the part itself turns on, and nothing over
   a rope. A chassis goes with its wheels; a wheel comes off its axle and goes alone. A part
   held to the board by a slide or a spring does not change layer.
+
+## A machine (stasis)
+
+A **second click on the selected part** (or the inspector's "Whole machine", or
+`editor.select {entity, machine: true}`) selects the **machine** it is in: its bound set, the
+same the `machine.*` methods take ([machine.md](machine.md#in-the-editor-and-the-hand)). The
+inspector shows its name, how many members (parts and scripts) and its root, with "Just this
+part" to go back; the overlay outlines every member. Then:
+
+- a **drag** moves the whole machine by its pivot along the way (`machine::whole`, the same as
+  `machine.move {slide: true}`, with the editor's check), and `editor.move` places it;
+- **turn** (buttons, wheel, R/T) turns it about its pivot; **layer** (buttons, Q/E) shifts it
+  all or nothing (`machine.shift`);
+- **Duplicate** (D) copies it whole (`machine.copy`) beside itself, right, left, below or above
+  (k times its width or height and a centimetre, k = 1..3: the first with room), and selects
+  the copy as a machine;
+- **Delete** removes it at once, members, connectors, pins of the board, root and scripts (no
+  tick runs in stasis: no `destroyed` signals, as for a part);
+- **Escape** goes back to the part, a **click** elsewhere selects what is there (nothing:
+  nothing).
+
+Undo takes a machine edit back as any other (the history is the world). A machine held by a
+hand, or held to the bench by a fastener, is refused with what holds it, as `machine.move` is.
+
+`editor.state` says `machine_root` when the selected part is in a rooted machine, and for a
+machine `what: "machine"`, `kind` (its name, else its kind, else "machine"), `machine {root,
+name, kind, bodies, scripts, members, connectors, pivot_body}`. A machine kind picked in the
+parts panel's "Machines" is spawned whole and selected as a machine.
 
 ## Tools
 
@@ -211,6 +239,11 @@ old overlaps left to the shapes, slides that stop at a thin part, spawning clear
 duplicate / delete / layers, the mouse and keys through `ui_input::platform_event` (pick, drag,
 a fast flick across a rod, turn, layer, duplicate, delete, Space), projects in memory storage,
 and the shipped panels driven through `ui.act`.
+
+`cargo test -p gravivarg --test machine_whole` (`the_editor_selects_and_edits_a_machine`): a
+second click selects the machine, the inspector's text and buttons, the overlay on every
+member, a drag, a turn about the pivot, a layer, `editor.move`, Duplicate and Delete of the
+whole, Escape and a click on nothing, all without a tick.
 
 `cargo test -p gravivarg --test tools`: every tool with the mouse and keys (the hover target
 and its snap, an axle through a wheel's hub, a new motor parked, a motor that keeps its speed,

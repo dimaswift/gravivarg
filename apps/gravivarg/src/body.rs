@@ -1086,6 +1086,15 @@ fn announce(app: &mut App) {
     }
     marked.sort();
     for e in marked {
+        // What is no body (a pin, a machine's root or script entity: `machine.delete` marks
+        // them with its bodies) goes with them at the end of the tick, without a signal.
+        if !app.world.has::<Collider>(e) {
+            app.send_event(Announced(e));
+            if let Some(mut d) = app.world.get_mut::<Destroy>(e) {
+                d.announced = true;
+            }
+            continue;
+        }
         let data = {
             let world = &app.world;
             let table = world.resource::<Materials>();
@@ -1458,6 +1467,74 @@ fn afresh(mut script: Value) -> Value {
     script
 }
 
+/// The capture a copy is made of: what `body.copy` and `machine.copy` (and `machine.save`)
+/// spawn. Every component of the listed entities by NAME, relative to `origin`
+/// ([`capture_entities`]), but a destruction's mark, `exclude` and the scripts: those come
+/// apart ([`Capture::put_scripts`]), afresh and with their `vars` as they are (id-shaped strings
+/// in them are not remapped, ADR 0009 §5).
+pub(crate) struct Capture {
+    pub prefab: gv_assets::scene::ResolvedPrefab,
+    /// The references to entities outside the list that the capture took out.
+    pub dropped: Vec<gv_assets::scene::DroppedRef>,
+    /// (position in the list, its `script.Script` afresh).
+    pub scripts: Vec<(usize, Value)>,
+}
+
+pub(crate) fn capture_for_copy(app: &App, method: &str, list: &[Entity], origin: Placement, exclude: &[&str]) -> Result<Capture, ApiError> {
+    let mut leave: Vec<String> = std::iter::once(Destroy::NAME).chain(exclude.iter().copied()).map(str::to_string).collect();
+    let mut scripts = Vec::new();
+    for (i, e) in list.iter().enumerate() {
+        if app.world.components_of(*e).contains(&SCRIPT) {
+            let s = app.world.get_json(*e, SCRIPT).map_err(|err| ApiError::internal(format!("{method}: {SCRIPT} of {e}: {err}")))?;
+            scripts.push((i, afresh(s)));
+        }
+    }
+    if !scripts.is_empty() {
+        leave.push(SCRIPT.to_string());
+    }
+    let options = CaptureOptions { origin, exclude: leave };
+    // The callers' checks leave one way for the capture to fail: a component with no JSON form.
+    let (prefab, report) = capture_entities(app, list, &options).map_err(|err| {
+        let name = err.data.get("component").and_then(Value::as_str).unwrap_or("one of its components").to_string();
+        ApiError { message: format!("{method}: {}", err.message), ..err }.hint(format!(
+            "{name} cannot be written as JSON, so a copy cannot take it: remove it from the original (entity.remove) to copy the rest"
+        ))
+    })?;
+    Ok(Capture { prefab, dropped: report.dropped, scripts })
+}
+
+impl Capture {
+    /// The scripts onto the copies (`made[i]` is the copy of the `i`th listed entity). On an
+    /// error nothing of the copy is left: `made` is despawned.
+    pub(crate) fn put_scripts(&self, app: &mut App, method: &str, made: &[Entity]) -> Result<(), ApiError> {
+        for (i, s) in &self.scripts {
+            let Some(c) = made.get(*i).copied() else { continue };
+            if let Err(err) = app.world.set_json(c, SCRIPT, s.clone()) {
+                for m in made {
+                    app.world.despawn(*m);
+                }
+                return Err(ApiError::internal(format!("{method}: a script does not go onto its copy {c}: {err}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A reference a copy left out, as `body.copy` and `machine.copy` answer it.
+pub(crate) fn copy_dropped(d: &gv_assets::scene::DroppedRef) -> results::CopyDropped {
+    results::CopyDropped {
+        component: d.component.clone(),
+        pointer: d.pointer.clone(),
+        id: d.id.clone(),
+        dropped: match d.dropped {
+            Dropped::Field => "field",
+            Dropped::Element => "element",
+            Dropped::Component => "component",
+        }
+        .into(),
+    }
+}
+
 /// `body.copy`: a loose copy of one part, made in the call. It only writes state (components,
 /// and the new body in the physics world, as `build.spawn` does): no signal, event or effect
 /// is born in it, and the copy's script runs its `on_spawn` in the next tick. So the copy can
@@ -1527,53 +1604,19 @@ fn copy(app: &mut App, p: CopyParams) -> Result<results::Copied, ApiError> {
             .hint(format!("move what is in the way (blocked_by) or pick another spot (at, by) or layer: a {kind} needs {}", k.room_text()))
             .with("blocked_by", json!(blocked)));
     }
-    // Everything it is by NAME, but the mark of a destruction and its script (below).
-    let mut exclude = vec![Destroy::NAME.to_string()];
-    let script = if app.world.components_of(e).contains(&SCRIPT) {
-        exclude.push(SCRIPT.to_string());
-        let s = app.world.get_json(e, SCRIPT).map_err(|err| ApiError::internal(format!("{M}: {SCRIPT} of {e}: {err}")))?;
-        Some(afresh(s))
-    } else {
-        None
-    };
-    let options = CaptureOptions { origin: Placement { pos: from.pos, rot: from.rot }, exclude };
-    // The checks above leave one way for the capture to fail: a component with no JSON form.
-    let (prefab, report) = capture_entities(app, &[e], &options).map_err(|err| {
-        let name = err.data.get("component").and_then(Value::as_str).unwrap_or("one of its components").to_string();
-        ApiError { message: format!("{M}: {}", err.message), ..err }.hint(format!(
-            "{name} cannot be written as JSON, so a copy cannot take it: remove it from the original (entity.remove) to copy the rest"
-        ))
-    })?;
-    let made = spawn_resolved(app, &prefab, Some(Placement { pos, rot }), None)?;
+    // Everything it is by NAME, but the mark of a destruction and its script (apart).
+    let cap = capture_for_copy(app, M, &[e], Placement { pos: from.pos, rot: from.rot }, &[])?;
+    let made = spawn_resolved(app, &cap.prefab, Some(Placement { pos, rot }), None)?;
     let c = made.entities.first().map(|s| s.entity).ok_or_else(|| ApiError::internal(format!("{M}: the copy of {e} spawned nothing")))?;
     app.world.insert(c, DepthLayer { index: layer });
     if let Some(mut v) = app.world.get_mut::<Visual>(c) {
         v.z = crate::build::layer_z(layer);
     }
-    if let Some(s) = script
-        && let Err(err) = app.world.set_json(c, SCRIPT, s)
-    {
-        app.world.despawn(c);
-        return Err(ApiError::internal(format!("{M}: the script of {e} does not go onto its copy: {err}")));
-    }
+    cap.put_scripts(app, M, &[c])?;
     apply(app, c);
     // In the physics world before the call returns, as build.spawn's part is.
     sync_world(&mut app.world);
-    let dropped = report
-        .dropped
-        .into_iter()
-        .map(|d| results::CopyDropped {
-            component: d.component,
-            pointer: d.pointer,
-            id: d.id,
-            dropped: match d.dropped {
-                Dropped::Field => "field",
-                Dropped::Element => "element",
-                Dropped::Component => "component",
-            }
-            .into(),
-        })
-        .collect();
+    let dropped = cap.dropped.iter().map(copy_dropped).collect();
     Ok(results::Copied { entity: c, of: e, kind, pos, rot, layer, dropped })
 }
 
