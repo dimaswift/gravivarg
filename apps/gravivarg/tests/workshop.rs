@@ -670,7 +670,9 @@ fn a_screw_joins_two_parts_on_adjacent_layers() {
     let st = call(app, "build.state", json!({}));
     let fast = st["fasteners"].as_array().unwrap();
     assert_eq!(fast.len(), 1, "{st}");
-    assert_eq!((fast[0]["kind"].clone(), fast[0]["a"].clone(), fast[0]["b"].clone()), (json!("screw"), json!(b), json!(a)));
+    // The one behind first, as `joint.make` and `build.fix` make a screw (the item made them
+    // the other way round before the stage 4 review).
+    assert_eq!((fast[0]["kind"].clone(), fast[0]["a"].clone(), fast[0]["b"].clone()), (json!("screw"), json!(a), json!(b)));
     // After: one rigid piece across two layers.
     step(app, 30);
     let rel = |app: &App| [pos(app, b)[0] - pos(app, a)[0], pos(app, b)[1] - pos(app, a)[1]];

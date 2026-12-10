@@ -97,7 +97,7 @@
 
       { "type": "separator" },
       { "type": "row", "children": [
-        { "type": "button", "id": "inspector.duplicate", "label": "Duplicate", "enabled": "{ed.selected.kind != null}", "tooltip": "D",
+        { "type": "button", "id": "inspector.duplicate", "label": "Duplicate", "enabled": "{ed.selected.what == 'part' || ed.selected.what == 'tool'}", "tooltip": "D",
           "on_click": { "call": "editor.duplicate", "else": { "set": "state.error", "value": "{error.message}" } } },
         { "type": "button", "id": "inspector.delete", "label": "Delete", "style": "danger", "tooltip": "Delete or Backspace",
           "on_click": { "call": "editor.delete", "else": { "set": "state.error", "value": "{error.message}" } } },

@@ -23,12 +23,13 @@
 //! {strength | stress}` and `joint.set` give the limits, `joint.break` breaks one, `joint.info`
 //! and `joint.list` show limits, load, peak and count. Without one it never breaks. A weld, a
 //! screw or a bolt with a `yield_torque` bends before it breaks: a weld sags, then snaps.
-use crate::build::{self, Anchor, BoardPoint, Fastener, FastenerKind, MAX_CONNECTORS, MAX_SET, MIN_LAYER, PIN_RADIUS, Rule, WELD_REACH};
+use crate::build::{self, Anchor, Fastener, FastenerKind, MAX_CONNECTORS, MAX_SET, MIN_LAYER, PIN_RADIUS, Rule, WELD_REACH};
 use crate::connect::{self, Cable, RopePoint, refused};
 use crate::hand::Hand;
 use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, Plugin, Serialize, Stage, Value, World, json, spec};
 use gv_physics::{Collider, Joint, JointKind, Motor, MotorModel, PhysicsState, RigidBody};
 
+mod bend;
 pub mod stress;
 pub use stress::{Bending, Carried, Limits, Stress};
 
@@ -239,7 +240,7 @@ fn body(app: &App, which: &str, e: Entity) -> Result<(), ApiError> {
         );
     }
     let is_body = (w.has::<RigidBody>(e) || w.has::<Collider>(e)) && build::pose(w, e).is_some();
-    let connector = w.has::<Anchor>(e) || w.has::<Fastener>(e) || w.has::<Cable>(e) || w.has::<BoardPoint>(e);
+    let connector = w.has::<Anchor>(e) || w.has::<Fastener>(e) || w.has::<Cable>(e) || build::is_board_point(w, e);
     if !is_body || connector || !build::buildable(w, e) {
         return Err(refused(
             M,

@@ -327,6 +327,17 @@ impl Component for BoardPoint {
     const NAME: &'static str = "build.BoardPoint";
 }
 
+/// `e` is a point of the board ([`board_point`]): a `build.BoardPoint` on a fixed body without a
+/// shape, a part or a look. The component written as data on anything else (a part, the bench)
+/// makes nothing a point of the board: [`tidy`] takes it off again, with a warning.
+pub fn is_board_point(world: &World, e: Entity) -> bool {
+    world.has::<BoardPoint>(e)
+        && world.get::<RigidBody>(e).is_some_and(|rb| rb.kind == BodyKind::Fixed)
+        && !world.has::<Collider>(e)
+        && !world.has::<Part>(e)
+        && !world.has::<Visual>(e)
+}
+
 /// `build.Kit`: scene placeholder replaced by a catalog part at the entity's `core.Transform2D`
 /// on the first tick (so scenes can place parts without repeating their components).
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
@@ -417,8 +428,10 @@ pub enum Rule {
     /// Welds, screws, bolts, rope links, slides, springs and docks.
     Fastened,
     /// `fastened`, plus the pins a member hosts and the parts on those pins: one way, from a
-    /// host to what turns on it, never from a part to the host of its pin. What changes layer
-    /// together.
+    /// host to what turns on it, not from a part to the host of its pin, unless that host
+    /// hangs on nothing else (no fastener, on no pin, its pins hold only members) and the set
+    /// is more than the root alone: a chassis takes the wheels it turns on, a wheel comes off
+    /// its axle. What changes layer together.
     Carried,
     /// Welds, screws, bolts, rope links, slides, springs, and hinges both ways; not ropes and
     /// not docks. A machine.
@@ -511,7 +524,56 @@ enum Edge {
 /// the logarithm of their number), not their product. Measured in tests/perf.rs
 /// (`perf_connected_set_on_a_welded_chain`; docs/systems/joint.md, "Cost").
 pub fn connected_set(world: &World, root: Entity, rule: Rule) -> Connected {
-    walk(world, root, rule.follow())
+    let mut set = walk(world, root, rule.follow());
+    if rule == Rule::Carried {
+        carry_lone_hosts(world, root, &mut set);
+    }
+    set
+}
+
+/// The `carried` set also takes the hosts of its pins that hang on nothing else: a body (that
+/// can move) with no fastener, on no pin, whose pins hold members of the set or nothing (the
+/// rear wheels of a cart, whose pins the chassis turns on). Not when the set is the root
+/// alone: a body that carries nothing comes off its pins (a wheel taken off its axle).
+fn carry_lone_hosts(world: &World, root: Entity, set: &mut Connected) {
+    if set.cut || set.bodies.len() < 2 {
+        return;
+    }
+    let pins = anchors(world);
+    let fastened: BTreeSet<Entity> = fasteners(world)
+        .into_iter()
+        .filter(|(_, _, a, b)| world.is_alive(*a) && world.is_alive(*b))
+        .flat_map(|(_, _, a, b)| [a, b])
+        .collect();
+    let on_a_pin: BTreeSet<Entity> = pins.iter().filter_map(|(_, a)| a.lock.map(|l| l.part)).collect();
+    let members: BTreeSet<Entity> = set.bodies.iter().copied().collect();
+    // The hosts of pins a member turns on, outside the set, in order.
+    let hosts: BTreeSet<Entity> = pins
+        .iter()
+        .filter(|(_, a)| a.lock.is_some_and(|l| members.contains(&l.part)))
+        .filter_map(|(_, a)| a.host)
+        .filter(|h| !members.contains(h) && *h != root && world.is_alive(*h))
+        .collect();
+    for h in hosts {
+        let lone = is_dynamic(world, h)
+            && !fastened.contains(&h)
+            && !on_a_pin.contains(&h)
+            && pins.iter().filter(|(_, a)| a.host == Some(h)).all(|(_, a)| a.lock.is_none_or(|l| members.contains(&l.part)));
+        if !lone {
+            continue;
+        }
+        let hosted: Vec<Entity> = pins.iter().filter(|(_, a)| a.host == Some(h)).map(|(pe, _)| *pe).collect();
+        if set.bodies.len() >= MAX_SET || set.connectors.len() + hosted.len() > MAX_SET {
+            set.cut = true;
+            return;
+        }
+        set.bodies.push(h);
+        set.connectors.extend(hosted);
+    }
+    set.bodies.sort();
+    set.bodies.dedup();
+    set.connectors.sort();
+    set.connectors.dedup();
 }
 
 /// The segments of the rope `segment` is part of: its links only (a rope screwed to a gear
@@ -1386,6 +1448,17 @@ pub fn tidy(app: &mut App) -> Vec<Entity> {
         app.world.despawn(j);
     }
     if !app.world.store::<BoardPoint>().is_empty() {
+        // Written as data on a body that is not a point of the board (a part, the bench): the
+        // mark comes off, the body stays.
+        let marked: Vec<Entity> =
+            app.world.store::<BoardPoint>().iter().map(|(e, _)| e).filter(|e| !is_board_point(&app.world, *e)).collect();
+        for e in marked {
+            log::warn!(
+                target: "build",
+                "build.BoardPoint on {e}, which is not a point of the board (it has a shape, a part or a look, or is not fixed): removed (joint.make makes points of the board)"
+            );
+            app.world.remove::<BoardPoint>(e);
+        }
         let held: BTreeSet<Entity> = fasteners(&app.world).into_iter().flat_map(|(_, _, a, b)| [a, b]).collect();
         let loose: Vec<Entity> = app.world.store::<BoardPoint>().iter().map(|(e, _)| e).filter(|e| !held.contains(e)).collect();
         for e in loose {
@@ -1611,7 +1684,7 @@ pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> 
     let group = set.bodies;
     let mut to = Vec::with_capacity(group.len());
     for e in &group {
-        if app.world.has::<BoardPoint>(*e) {
+        if is_board_point(&app.world, *e) {
             return Err(Refused::new(
                 format!("it is held to the board by a slide or a spring (board point {e}), which does not move"),
                 vec![*e],
@@ -1836,34 +1909,55 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
     }
     match p.kind.as_str() {
         "screw" => {
-            let mut doubled = None;
+            // The first refusal of a pair that is there (a fixing already, an axle).
+            let mut first_refusal = None;
             // From above (the two layers behind the screw), else from below.
             for (la, lb) in [(layer - 1, layer - 2), (layer + 1, layer + 2)] {
                 let (Some(a), Some(b)) = (body_at(app, at, la, &[item]), body_at(app, at, lb, &[item])) else { continue };
-                // One screw holds two bodies at a point; a second one there adds only a joint.
+                // The joint's first body is the one behind, as `joint.make` and `build.fix` make
+                // a screw.
+                let (behind, front) = if la < lb { (a, b) } else { (b, a) };
+                // One fixing holds two bodies at a point; a second one there adds only a joint.
                 let here = fasteners(&app.world).into_iter().find(|(j, k, x, y)| {
-                    *k == FastenerKind::Screw
+                    *k != FastenerKind::Link
                         && ((*x == a && *y == b) || (*x == b && *y == a))
                         && fastener_pos(&app.world, *j, *x).is_some_and(|sp| dist(sp, at) < 2.0 * PIN_RADIUS)
                 });
-                if let Some((j, ..)) = here {
-                    doubled = Some(j);
+                if let Some((j, k, ..)) = here {
+                    let why = if k == FastenerKind::Screw {
+                        "these two are already screwed together here".to_string()
+                    } else {
+                        format!("these two are already fixed together here (a {})", k.name())
+                    };
+                    let mut r = ToolRefused::new(
+                        why,
+                        format!(
+                            "one fixing holds two bodies at a point (the {} in data.fastener): to hold them more firmly, use this one {:.0} mm or more from it",
+                            k.name(),
+                            2000.0 * PIN_RADIUS
+                        ),
+                    );
+                    if k == FastenerKind::Screw {
+                        r = r.with("screw", json!(j));
+                    }
+                    first_refusal.get_or_insert(r.with("fastener", json!(j)));
                     continue;
                 }
-                let Some(j) = fixed_between(app, FastenerKind::Screw, a, b, at) else { continue };
-                crate::joint::stress::hand_down(app, item, j);
-                app.world.despawn(item);
-                return Ok(Used { made: "screw", entity: j, bodies: vec![a, b], consumed: true });
+                // The one way a fixing is made (`joint.make`, `build.fix`): it refuses a part
+                // screwed to the body it turns on.
+                match crate::connect::fasten(app, "build.use", FastenerKind::Screw, behind, front, at) {
+                    Ok(j) => {
+                        crate::joint::stress::hand_down(app, item, j);
+                        app.world.despawn(item);
+                        return Ok(Used { made: "screw", entity: j, bodies: vec![behind, front], consumed: true });
+                    }
+                    Err(e) => {
+                        first_refusal.get_or_insert(ToolRefused::from_api("build.use", e));
+                    }
+                }
             }
-            if let Some(j) = doubled {
-                return Err(ToolRefused::new(
-                    "these two are already screwed together here",
-                    format!(
-                        "one screw holds two bodies at a point (the screw in data.screw): to hold them more firmly, use this one {:.0} mm or more from it",
-                        2000.0 * PIN_RADIUS
-                    ),
-                )
-                .with("screw", json!(j)));
+            if let Some(r) = first_refusal {
+                return Err(r);
             }
             Err(ToolRefused::new(
                 format!("a screw needs two bodies under it on layers {} and {} (or {} and {})", layer - 1, layer - 2, layer + 1, layer + 2),
@@ -1919,8 +2013,8 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
                 )
                 .with("weld", json!(j)));
             }
-            let j = fixed_between(app, FastenerKind::Weld, a, b, at)
-                .ok_or_else(|| ToolRefused::new("a body has no pose", "the bodies to weld must have a core.Transform2D"))?;
+            let j = crate::connect::fasten(app, "build.use", FastenerKind::Weld, a, b, at)
+                .map_err(|e| ToolRefused::from_api("build.use", e))?;
             crate::joint::stress::hand_down(app, item, j);
             Ok(Used { made: "weld", entity: j, bodies: vec![a, b], consumed: false })
         }
@@ -1944,6 +2038,24 @@ impl ToolRefused {
     fn with(mut self, key: &'static str, v: Value) -> Self {
         self.data.push((key, v));
         self
+    }
+    /// The refusal of method `m` (its message less the method's name, its hint, its data).
+    fn from_api(m: &str, e: ApiError) -> Self {
+        let why = e.message.strip_prefix(m).and_then(|w| w.strip_prefix(": ")).unwrap_or(&e.message).to_string();
+        let hint = e.hint_text().unwrap_or_default().to_string();
+        let mut r = ToolRefused::new(why, hint);
+        if let Some(map) = e.data.as_object() {
+            for (k, v) in map {
+                // The keys a refusal of `connect::fasten` carries.
+                let key: &'static str = match k.as_str() {
+                    "pin" => "pin",
+                    "fastener" => "fastener",
+                    _ => continue,
+                };
+                r = r.with(key, v.clone());
+            }
+        }
+        r
     }
     /// The `build.use` error.
     pub fn api_error(self) -> ApiError {
@@ -2073,7 +2185,7 @@ pub fn delete(app: &mut App, e: Entity) -> Vec<Entity> {
     let mut hung: Vec<Entity> = app.world.store::<crate::connect::Cable>().iter().map(|(c, _)| c).collect();
     hung.extend(app.world.store::<Fastener>().iter().map(|(f, _)| f));
     hung.extend(app.world.store::<Anchor>().iter().map(|(p, _)| p));
-    hung.extend(app.world.store::<BoardPoint>().iter().map(|(p, _)| p));
+    hung.extend(app.world.store::<BoardPoint>().iter().map(|(p, _)| p).filter(|p| is_board_point(&app.world, *p)));
     for g in &gone {
         app.world.despawn(*g);
     }

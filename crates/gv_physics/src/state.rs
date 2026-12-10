@@ -227,6 +227,17 @@ impl PhysicsState {
     pub fn set_gravity(&mut self, g: [f32; 2]) {
         self.world.gravity = Vector::new(g[0], g[1]);
     }
+    /// What gravity pulls on the body of entity `e` with: its mass times its gravity scale, kg,
+    /// and its centre of mass, entity-local. None for a body that is not dynamic (gravity moves
+    /// only those) or without a body.
+    pub fn weight_of(&self, e: Entity) -> Option<(f32, [f32; 2])> {
+        let rb = self.world.bodies.get(self.body_handle(e)?)?;
+        if !rb.is_dynamic() {
+            return None;
+        }
+        let c = rb.local_center_of_mass();
+        Some((rb.mass() * rb.gravity_scale(), [c.x, c.y]))
+    }
     /// Entity of a live body entry for this rapier body.
     pub fn entity_of_body(&self, h: RigidBodyHandle) -> Option<Entity> {
         self.world.bodies.get(h).map(|b| Entity::from_bits(b.user_data as u64))

@@ -275,6 +275,14 @@ pub fn beam(app: &mut App, rig: Rig, y: f32, limits: Value) -> Beam {
     Beam { post, rod, weld, force: m * rig.g(), torque: m * rig.g() * HALF }
 }
 
+/// A [`beam`] whose post the rod passes through (its collider meets nothing): a bend turns
+/// the rod all the way round, nothing in its way.
+pub fn free_beam(app: &mut App, rig: Rig, y: f32, limits: Value) -> Beam {
+    let b = beam(app, rig, y, limits);
+    call(app, "entity.patch", json!({"entity": b.post, "component": "physics.Collider", "pointer": "/mask", "value": 0}));
+    b
+}
+
 /// Every `joint_broke` a tick sent, with the tick: (tick, entity it went to, data). Ticks
 /// are counted as `sim.step` counts them: the first tick is 1 (`world.tick` once it ran).
 pub type Heard = Rc<RefCell<Vec<(u64, Entity, Value)>>>;

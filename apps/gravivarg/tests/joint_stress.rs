@@ -669,7 +669,10 @@ const GOLDEN_BREAKS_B: [(&str, &str, usize); 2] =
 /// weld's `strength` now writes into its Stress (`yield_torque`, `bend_rate`, `max_bend`) and,
 /// with the defaults, by the dent the falling links leave in the beam's weld. What breaks,
 /// when and under what load is part B's: the signals without `why` and `bent` are the same.
-const GOLDEN_BREAKS: [(&str, &str); 2] = [("3969732169bc1b9a", "6f7d5cb212b40c3b"), ("8ac67c0d8dcd47f4", "58395ca271546b8d")];
+/// The defaults' state hash changed on purpose in the stage 4 review fixes (was
+/// 8ac67c0d8dcd47f4): the dent turns the beam with its weld's rest angle (bend.rs); the
+/// signals are the same.
+const GOLDEN_BREAKS: [(&str, &str); 2] = [("3969732169bc1b9a", "6f7d5cb212b40c3b"), ("1688fe8d60dc2602", "58395ca271546b8d")];
 
 #[test]
 fn golden_breaks_of_a_workshop() {

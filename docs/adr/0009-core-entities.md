@@ -155,8 +155,9 @@ than the text above, it is what the code does). Part A, the vocabulary and the r
   selection and inspector and the typed results cover every kind. `dock` is reserved: the
   rules follow it, `joint.make` refuses it ("sockets make docks").
 - **`joint.make {kind, a, b?, at, ...}`** makes every kind but `dock` and `link`. The plugin
-  `joint` (apps/gravivarg/src/joint.rs) has no components and no systems yet: it is the API
-  group over what `build` holds. `build.fix`, `build.axle` and `build.rope` are its short
+  `joint` (apps/gravivarg/src/joint.rs) had no components and no systems in part A: it was
+  the API group over what `build` holds (part B added `joint.Stress` and the system
+  `joint.stress`, part C `joint.Bending`). `build.fix`, `build.axle` and `build.rope` are its short
   forms through the same makers (`connect::fasten`, `axle_as`, `rope_as`). A parameter of
   another kind is refused, never ignored. (`strength` and `stress` came with part B.)
 - **A slide or a spring without a second body is held to a point of the board**: a fixed body
@@ -253,11 +254,24 @@ Part C, bending (joint.md, "Bending"):
   torque over m·g·L/2, and snaps at `max_bend` in the tick the rule gives; the same after a
   restore at every tick of a sag and of its snap; with the workshop's settings and with the
   defaults, natively and in wasm.
-- **The fixed joint is edited in place.** The step is written to the rest angle of the
-  connector's `physics.Joint`; the solver brings the body there in the next tick by
-  correcting its position (no velocity to speak of), measures the load in that tick, and
-  wakes the bodies, so a bending joint is never at rest. Bending adds no energy (measured:
-  the sum of height and motion never rises).
+- **The fixed joint is edited in place, and since stage 4's review what hangs on it turns
+  with it** (`joint/bend.rs`). The step is written to the rest angle of the connector's
+  `physics.Joint`, and the side that hangs on the connector alone (bodies joined by fixed
+  joints, hinges and slides) is turned about its point by the same angle in the same tick;
+  the solver measures the load in the next tick and the bodies are woken, so a bending
+  joint is never at rest. A connector whose two sides are both held (a closed loop) does
+  not bend; a step goes downhill only (the way the side's weight goes down, to the bottom
+  at most); a turning part is kept out of the part it is welded to (it turns on the edge it
+  presses on, and a turn that would take it more than 1 cm off the connector's point tears
+  the connector: it breaks, `why: "bent"`) and out of everything else (the step is halved,
+  then not made). The review found the solver's way (the rest angle alone, the body brought
+  there by position correction) sank a bent block 6 mm into its post, read 105 times the
+  load in a closed loop and fought between two yielding welds side by side. Bending adds no
+  energy (measured: height and motion of a sag never rise; with a weight on the beam, up to
+  `bend_rate` 5, counting what the solver's give holds, by at most 1.3e-6 of it in a tick).
+- **Fixed fasteners that join the same two bodies share their load** (stage 4's review):
+  the solver hands the whole of it to one of them, so each is judged by its share, the
+  least-loading split for their capacities; such a group does not bend.
 - **One component more than the text names: `joint.Bending {still}`**, on a connector that
   is bending: the solved ticks since its last step. `joint.Stress` kept its layout.
 - **`joint_bent` is said once for a bend, and a bend ends after half a second without a
@@ -274,9 +288,12 @@ Part C, bending (joint.md, "Bending"):
   end in the workshop (a weld at 75 % of its break torque sags 29° in 1.15 s and snaps; at
   54 % it sags 22° and holds). A screw and a bolt get none from `strength`: they hold or
   let go. `stress {..}` states everything itself.
-- **`joint.set {joint, bent}`** puts a bend where it says (0 straightens it); it is the only
-  way back. `bend_rate` ends at 30 rad/s, half a radian a tick (measured: faster, the
-  default solver settings pull a weld apart).
+- **`joint.set {joint, bent}`** puts a bend where it says (0 straightens it) and turns what
+  hangs on it there; it is the only way back, and it is refused where a tick's step would
+  not be made (both sides held, a body pushed into another, the connector torn open).
+  `bend_rate` ends at 5 rad/s, a twelfth of a radian a tick: it ended at 30 until stage 4's
+  review measured a rod with a weight overshooting its rest by 12° there and the energy
+  rising by 3.6e-4 of it in a tick (3.1e-6 at 7 rad/s, 1.2e-6 at 5).
 - **Effects**: `bend_weld` and `bend`, from the `thud` synth (no synth kind was added: the
   numbers of `ratchet`, the other candidate, did not fit), when a bend starts and again for
   every 0.05 rad, decided from state alone; 14 dB(A) under the weakest break (effect.md).
@@ -287,7 +304,9 @@ Part C, bending (joint.md, "Bending"):
   signals), and both sets are asserted. One new golden pins a workshop of sags for both
   rigs, and one new golden picture a weld bent under its load at rest, at the workshop's
   camera (`weld_bent_workshop.png`, headless Metal). Every other golden hash and picture is
-  unchanged.
+  unchanged. Stage 4's review changed on purpose the sags' golden (both rigs) and the
+  defaults' state hash of the breaks (the side turns with the step; the signals of the breaks
+  are the same).
 - **Looked at**: a rod welded to a block with a weight screwed to its end, the weld's load
   at 76 % of its break torque: the rod turns stiffly about the bead, which stays on the seam,
   flakes fall at each creak, 26° after a second, the snap in 1.13 s with the weld's sparks.

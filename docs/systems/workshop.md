@@ -225,7 +225,7 @@ is inside anything, and the hash (`227c7f0f567139a4`) is the same natively and i
 | `block` | wooden block, 24 × 24 mm, 6 g: a load, a spacer | none |
 | `weight` | steel weight, 20 × 16 mm, 40 g: a counterweight or a load | none |
 | `rope` | chain rope: 12 linked capsule segments, 96 mm, 8 g each (a rope that winds: `build.rope`) | the two ends |
-| `screw` | tool item: fixes two bodies on adjacent layers together | |
+| `screw` | tool item: fixes two bodies on adjacent layers together, through `joint.make`'s maker (`connect::fasten`): the same screw as `joint.make {kind: "screw"}` (`a` behind, `b` in front), and refused where that is (a part on the body it turns on; two bodies a fixing already holds at that point, `data.fastener` naming it) with the item left where it was | |
 | `anchor` | tool item: leaves a pin on a body or on the bare board | |
 | `motor` | tool item: an anchor whose pin drives the locked part (3 rad/s, 0.2 N·m) | |
 | `welder` | tool item (not used up): welds two bodies of its own layer; an 8 mm square, whose room check is that square | |

@@ -332,7 +332,8 @@ or buttons add `similar` suggestions. Recording is capped at 32 768 ticks, about
 | Frame | -10 | `engine.physics_overlay`: while `render.debug {"physics": true}` is on, asks `physics.debug_shapes` (read-only) and puts the outlines in gv_render's `OverlayLines` before `render.extract` (0); empties it when off (`debug_overlay.rs`). The engine calls `run_stage(Frame)` during loading and in fast batches too. |
 
 The game adds `build.prepare` (Tick 180), `body.apply` (Tick 185), `hand.update` (Tick 200),
-`build.follow` (Tick 520), `body.announce` / `body.remove` (PostTick 890 / 910, around
+`build.top_speed` (Tick 495), `build.follow` (Tick 520), `joint.stress` (Tick 530, see
+[joint.md](joint.md#the-system-jointstress-tick-530)), `body.announce` / `body.remove` (PostTick 890 / 910, around
 `script.signals`), and the effect systems (`effect.motion` Tick 496; `effect.impacts`
 PostTick 880, `effect.destroyed` 895, `effect.streams` 920, `effect.collect` last;
 `effect.sounds` Frame -950, `effect.loops` -940, `effect.particles` -10, before

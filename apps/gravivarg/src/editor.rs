@@ -241,7 +241,7 @@ pub fn describe(world: &World, e: Entity) -> Value {
             .map(|(j, k, a, b)| {
                 // A slide or a spring to the board: its other end is a point made for it.
                 let to = if a == e { b } else { a };
-                let board = world.has::<build::BoardPoint>(to);
+                let board = build::is_board_point(world, to);
                 json!({"entity": j, "kind": k.name(), "how": held_how(k), "to": if board { json!("the board") } else { json!(to) }})
             })
             .collect();
@@ -337,7 +337,7 @@ fn movers(world: &World, root: Entity) -> Result<Vec<Mover>, ApiError> {
         let Some(from) = build::pose(world, e) else { continue };
         // A point of the board made for a slide or a spring goes along, as a pin of the board
         // does: it is where its connector holds, not something that stands in the room.
-        let fixed = world.get::<RigidBody>(e).is_some_and(|rb| rb.kind == BodyKind::Fixed) && !world.has::<build::BoardPoint>(e);
+        let fixed = world.get::<RigidBody>(e).is_some_and(|rb| rb.kind == BodyKind::Fixed) && !build::is_board_point(world, e);
         if fixed && anchor.is_none() {
             let name = world.get::<gv_core::Name>(e).map_or_else(|| e.to_string(), |n| format!("{} {e}", n.0));
             return Err(ApiError::bad_state(format!("it is joined to {name}, which is fixed"))

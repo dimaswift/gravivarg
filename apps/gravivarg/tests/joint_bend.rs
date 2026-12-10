@@ -97,9 +97,13 @@ fn frame(e: &mut Engine) {
 }
 
 /// A [`Beam`] whose weld starts to bend at `c` times the beam's moment m·g·L/2, at up to
-/// `rate` rad/s, and breaks when it has bent `max` (None: never by bending).
+/// `rate` rad/s, and breaks when it has bent `max` (None: never by bending). Its post lets the
+/// rod through (its collider meets nothing): the rod turns about the weld point alone, as the
+/// rule's statics have it. (A rod whose round end presses on its post rolls on it from 25
+/// degrees down: bend.rs; `a_bend_turns_a_part_on_the_edge_it_presses_on`.)
 fn yielding(app: &mut App, rig: Rig, y: f32, c: f32, rate: f32, max: Option<f32>) -> Beam {
     let (post, rod) = beam_parts(app, y, 1);
+    call(app, "entity.patch", json!({"entity": post, "component": "physics.Collider", "pointer": "/mask", "value": 0}));
     let m = mass(app, rod);
     let torque = m * rig.g() * HALF;
     let mut limits = json!({"yield_torque": c * torque, "bend_rate": rate});
@@ -210,7 +214,7 @@ fn a_beam_welded_at_its_left_end_sags_down() {
 #[test]
 fn a_beam_sags_to_where_its_moment_is_its_yield_torque() {
     for rig in RIGS {
-        for (c, rate) in [(0.5f32, 1.0f32), (0.8, 3.0), (0.95, 10.0)] {
+        for (c, rate) in [(0.5f32, 1.0f32), (0.8, 3.0), (0.95, MAX_BEND_RATE)] {
             let mut e = engine(rig);
             let app = &mut e.app;
             let (said, broke) = (hear_bent(app), ear(app));
@@ -388,13 +392,16 @@ fn sounds(app: &mut App) -> Vec<(u64, String, f32)> {
 
 /// The gate: a save at every tick of a sag and of the break that ends it, and of a sag that
 /// comes to rest. Restored from each, the run goes on through the same states (the hash of
-/// every tick), says the same and is heard the same.
+/// every tick, for a second; from the first save, to the end), says the same and is heard the
+/// same. (The sag that comes to rest takes 7 s to sleep at `MAX_BEND_RATE`: every save run to
+/// the end would be 100 000 ticks.)
 #[test]
 fn a_sag_and_its_snap_are_the_same_after_a_restore_at_any_tick() {
+    const WINDOW: usize = 60;
     for rig in RIGS {
         // (what, yield of the moment, rate, max_bend, ticks)
         let cases: [(&str, f32, f32, Option<f32>, u64); 2] =
-            [("a sag and the snap that ends it", 0.5, 1.0, Some(0.3), 40), ("a sag that comes to rest", 0.9, 30.0, None, 150)];
+            [("a sag and the snap that ends it", 0.5, 1.0, Some(0.3), 40), ("a sag that comes to rest", 0.8, MAX_BEND_RATE, None, 450)];
         for (what, c, rate, max, ticks) in cases {
             let mut e = engine(rig);
             let app = &mut e.app;
@@ -439,17 +446,22 @@ fn a_sag_and_its_snap_are_the_same_after_a_restore_at_any_tick() {
                 app.restore(&images[k].1).unwrap();
                 let from = images[k].0;
                 assert_eq!(app.state_hash_hex(), images[k].2, "{rig:?} {what}: restored at tick {from}");
-                for (tick, _, hash) in &images[k + 1..] {
+                // A second on from each (to the end from the first: the whole run).
+                let to = if k == 0 { images.len() } else { (k + 1 + WINDOW).min(images.len()) };
+                for (tick, _, hash) in &images[k + 1..to] {
                     step(app, 1);
                     assert_eq!(&app.state_hash_hex(), hash, "{rig:?} {what}: tick {tick} after a restore at tick {from}");
                 }
-                let expected: Vec<_> = all_said.iter().filter(|s| s.0 > from).cloned().collect();
+                let until = images[to - 1].0;
+                let expected: Vec<_> = all_said.iter().filter(|s| s.0 > from && s.0 <= until).cloned().collect();
                 assert_eq!(said(from), expected, "{rig:?} {what}: what was said after a restore at tick {from}");
                 // A restore empties the list of what was heard: what follows is heard again.
-                let expected: Vec<_> = all_heard.iter().filter(|s| s.0 > from).cloned().collect();
+                let expected: Vec<_> = all_heard.iter().filter(|s| s.0 > from && s.0 <= until).cloned().collect();
                 assert_eq!(sounds(app), expected, "{rig:?} {what}: what was heard after a restore at tick {from}");
             }
-            eprintln!("GATE restore, {rig:?}, {what}: restored at each of {ticks} ticks, the same hashes from each");
+            eprintln!(
+                "GATE restore, {rig:?}, {what}: restored at each of {ticks} ticks, the same hashes from each (for {WINDOW} ticks; to the end from the first)"
+            );
         }
     }
 }
@@ -505,9 +517,13 @@ fn sags_of_a_workshop(rig: Rig) -> (String, String, usize, usize) {
 
 /// (state hash after 240 ticks, digest of what was said and heard, signals, creaks) with the
 /// workshop's settings and with the defaults. Eight signals: `joint_bent` to both bodies of
-/// the two welds and of the screw, `joint_broke` to both of the weld that snaps.
+/// the two welds and of the screw, `joint_broke` to both of the weld that snaps. Changed on
+/// purpose in the stage 4 review fixes (were 0a3d65a7d2d2d781 / 820523dae9dfe847 and
+/// 672ee53e86a0c4b7 / 6a53599393b82e6c): a bend turns what hangs on the connector at once
+/// (bend.rs), so the sagging parts are where their welds' rest angles put them, and the bends,
+/// creaks and the snap come at other ticks and loads; the counts are the same.
 const GOLDEN_SAGS: [(&str, &str, usize, usize); 2] =
-    [("0a3d65a7d2d2d781", "820523dae9dfe847", 8, 38), ("672ee53e86a0c4b7", "6a53599393b82e6c", 8, 37)];
+    [("2d3a3903cefe8397", "0a6d4cff633331b0", 8, 38), ("ea68c012f5164c28", "82f6f7386d505b0b", 8, 37)];
 
 #[test]
 fn golden_sags_of_a_workshop() {
@@ -645,6 +661,8 @@ fn putting_a_bend_somewhere_is_no_blow() {
 /// the post. Returns (post, rod, weight, weld at the post, the moment at the post).
 fn loaded(app: &mut App, rig: Rig, limits: Value) -> (Entity, Entity, Entity, Entity, f32) {
     let (post, rod) = beam_parts(app, 0.1, 1);
+    // The post lets the rod through, as in [`yielding`].
+    call(app, "entity.patch", json!({"entity": post, "component": "physics.Collider", "pointer": "/mask", "value": 0}));
     let d = 2.0 * HALF + 0.0005 + 0.01;
     let weight = spawn(app, "weight", [d, 0.1], 1);
     let torque = (mass(app, rod) * HALF + mass(app, weight) * d) * rig.g();
@@ -953,7 +971,8 @@ fn bending_adds_no_energy() {
 
 /// The fixed joint is edited in place: through a sag the weld is the same entity with the
 /// same joint in the solver, no joint is removed or made, and its load is measured in every
-/// next tick: the moment at the angle the tick before left it at. And where the two parts
+/// next tick: the moment at the angle the tick before left it at (the rod is turned with the
+/// joint, in the tick of the step). And where the two parts
 /// meet stays where they meet: the weld point on the one is the weld point on the other, to
 /// a hundredth of a millimetre, and where `joint.info` (and the weld's mark) puts it.
 #[test]
@@ -980,8 +999,9 @@ fn the_joint_is_edited_in_place_and_the_parts_still_meet_at_the_weld() {
             assert!(solved, "{rig:?}: step {k}");
             near("the force it carries", force, b.force, 0.01);
             near("the torque it carries", torque, b.torque * before.cos(), 0.01);
-            // The rod is where the tick before bent the weld to, and has no speed.
-            assert!((tf(app, b.rod).rot - before).abs() < 1e-4, "{rig:?}: the rod at {}, the weld bent {before}", tf(app, b.rod).rot);
+            // The rod is where this tick's step turned it (a bend turns the side it moves at
+            // once, in the tick: stage 4 review), and has no speed.
+            assert!((tf(app, b.rod).rot - now).abs() < 1e-4, "{rig:?}: the rod at {}, the weld bent {now}", tf(app, b.rod).rot);
             let (v, w) = speed(app, b.rod);
             assert!(v < 1e-4 && w < 1e-3, "{rig:?}: the rod moves at {v} m/s, {w} rad/s");
             // The parts still meet at the weld.
@@ -1360,7 +1380,8 @@ fn the_methods_refuse_what_does_not_bend_with_a_hint() {
     let rig = Rig::Workshop;
     let mut e = engine(rig);
     let app = &mut e.app;
-    let b = beam(app, rig, 0.1, json!({"stress": {"yield_torque": 1.0, "max_bend": 0.5}}));
+    // (Its post lets the rod through: `bent` 1.5 turns the rod up into where the post is.)
+    let b = free_beam(app, rig, 0.1, json!({"stress": {"yield_torque": 1.0, "max_bend": 0.5}}));
     let bare = beam(app, rig, 0.3, json!({}));
     let hung = spawn_turned(app, "rod_11", [0.3, 0.25], 1, -std::f32::consts::FRAC_PI_2);
     let pin = make(app, json!({"kind": "hinge", "a": hung, "at": [0.3, 0.3], "strength": 1.0}));
@@ -1471,8 +1492,9 @@ fn the_methods_refuse_what_does_not_bend_with_a_hint() {
 }
 
 /// Hostile numbers never panic and never leave a number that is none. The fastest rate with
-/// the smallest yield torque throws the rest angle about by half a radian a tick, and the
-/// beam stays a beam: its two parts still meet at the weld. `bent` stays within a turn: a
+/// the smallest yield torque turns the rod by a twelfth of a radian a tick, round to straight
+/// down and no further (a load bends downhill only), and the beam stays a beam: its two parts still meet at the weld
+/// (its post lets the rod through, so nothing stops a turn). `bent` stays within a turn: a
 /// weld bent to the brim bends no further, and with the largest `max_bend` it breaks there.
 /// The smallest `max_bend` breaks at the first step; the slowest rate adds up steps of
 /// 1.7e-8 rad. `joint.Bending` is checked like the Stress beside it, and one that nothing
@@ -1492,7 +1514,7 @@ fn the_ends_of_the_ranges_bend_and_break_and_leave_numbers() {
             let mut e = engine(rig);
             let app = &mut e.app;
             let broke = ear(app);
-            let b = beam(app, rig, 0.1, json!({"stress": limits}));
+            let b = free_beam(app, rig, 0.1, json!({"stress": limits}));
             keep_awake(app, b.rod);
             if let Some(to) = put {
                 call(app, "joint.set", json!({"joint": b.weld, "bent": to}));
@@ -1523,8 +1545,12 @@ fn the_ends_of_the_ranges_bend_and_break_and_leave_numbers() {
                 }
             }
             match name {
-                // Half a radian a tick: past straight down, where the load turns round and bends it back.
-                "the fastest" => assert!(gone.is_none() && furthest > 1.9 && furthest < 2.1, "{rig:?} {name}: bent {furthest} at most"),
+                // A twelfth of a radian a tick, down to straight down and no further: a load
+                // bends downhill only (bend.rs, `to_the_bottom`).
+                "the fastest" => {
+                    let down = std::f32::consts::FRAC_PI_2;
+                    assert!(gone.is_none() && (furthest - down).abs() <= 1e-5, "{rig:?} {name}: bent {furthest} at most")
+                }
                 // A turn and no further.
                 "the fastest, at the brim" => {
                     assert!(gone.is_none() && bent(app, b.weld) == -MAX_BENT, "{rig:?} {name}: bent {}", bent(app, b.weld))

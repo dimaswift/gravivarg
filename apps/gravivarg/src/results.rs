@@ -65,7 +65,8 @@ pub struct Catalog {
     pub kinds: Vec<CatalogKind>,
     /// Most parts in the world.
     pub max_parts: usize,
-    /// Most pins, screws, welds and ropes.
+    /// Most connectors: pins, ropes and every fastener but a rope's links (screws, welds,
+    /// bolts, slides, springs, docks).
     pub max_connectors: usize,
     /// Most bodies `force: true` may push a part into.
     pub max_forced_overlap: usize,

@@ -661,6 +661,20 @@ is, not where it would be put (the game seats parts on pins this way and must no
 its bench). `blocker_depths_at` and `overlap_depth_at` give the depth with it (metres; `f32::MAX`
 for a pair of shapes that has no depth, like polylines), for a caller that picks the best of
 several poses: the game seats a gear at the turn where its teeth are clear of its neighbour's.
+For a caller that moves bodies joined to others with contacts disabled (the game's bends,
+joint.md "How it moves"): `overlap_depth_between(a, at_a, b, at_b)` is the depth with both
+bodies at poses to try (whatever joins them and whatever their layers);
+`deepest_point_between` the point of `a` that is deepest inside `b` and how deep (world,
+metres; None when they are apart or the shapes have no contact query); `push_depth_between`
+the same depth only where the two would collide (their layers meet and no joint between them
+disables contacts), else 0; `point_distance_at(e, at, p)` how far a point is from a body's
+collider at a pose (0 inside). `layers::Boxes` is a grid (5 cm cells) of the solid colliders'
+world boxes, built once (`Boxes::new`), kept up with `put` for a body moved since, and asked
+`near(e, at, margin)` for the bodies whose boxes meet a body's box at a pose: a few cells
+instead of every collider, for many such questions in one tick (entity order, a body over
+256 cells, like a floor, is near everything). `PhysicsState::weight_of(e)` is what gravity
+pulls on: a dynamic body's mass times its gravity scale and its local centre of mass. None of
+them changes state.
 `circle_hits` lists the colliders within a radius of a point; `box_hits(center, half, rot,
 depth)` the colliders a box would be inside by more than `depth` (exact penetration, same
 filters, entity order), for the room a new box-shaped body needs: it may rest on what it touches

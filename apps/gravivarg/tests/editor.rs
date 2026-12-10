@@ -648,3 +648,31 @@ fn the_editor_panels_load_clean_and_drive_the_editor() {
     let msgs: Vec<&str> = problems.as_array().unwrap().iter().map(|p| p["message"].as_str().unwrap()).collect();
     assert!(msgs.len() == 2 && msgs[0].contains("outside the workshop") && msgs[1].contains("not a project name"), "{problems}");
 }
+
+/// The inspector's Duplicate button is on for a part and a tool only: `editor.duplicate`
+/// refuses every fastener ("is not a part or tool"), and a button that is on and always
+/// refuses is the inspector lying to the player (stage 4 review: it was on for a weld). With a
+/// weld selected the button is off and pressing it is refused, nothing made; with a part
+/// selected it is on.
+#[test]
+fn the_inspector_offers_duplicate_for_a_part_and_not_for_a_weld() {
+    let mut e = engine(None);
+    let app = &mut e.app;
+    call(app, "ui.tree", json!({}));
+    let x = spawn(app, "block", [0.1, 0.25], 3);
+    let y = spawn(app, "block", [0.13, 0.25], 3);
+    let weld = ent(&call(app, "joint.make", json!({"kind": "weld", "a": x, "b": y, "at": [0.115, 0.25]}))["connector"]);
+    for _ in 0..2 {
+        assert_eq!(e.frame(DT), Step::Continue);
+    }
+    let app = &mut e.app;
+    call(app, "editor.select", json!({"entity": weld}));
+    let button = view(app, "inspector.duplicate").expect("the inspector shows its buttons for a selected weld");
+    assert_eq!(button["enabled"], json!(false), "the Duplicate button for weld {weld}: {button}");
+    let count = app.world.entities().count();
+    let err = app.call("ui.act", json!({"id": "inspector.duplicate"})).expect_err("a button that is off is not pressed");
+    assert!(err.message.contains("disabled") && app.world.entities().count() == count, "{err:?}");
+    call(app, "editor.select", json!({"entity": x}));
+    let button = view(app, "inspector.duplicate").expect("the inspector shows its buttons for a selected part");
+    assert_ne!(button["enabled"], json!(false), "the Duplicate button for part {x}: {button}");
+}

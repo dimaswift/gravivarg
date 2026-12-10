@@ -83,7 +83,10 @@ their bodies, and the physics world is synced.
   `near` (default: the middle of the view on that layer) — first where its shape touches nothing,
   then moved on to where the editor's check finds it clear too, so it can be moved and turned at
   once (`box_clear: false` when there was no such spot near). It becomes the selection.
-- `editor.duplicate {entity?}`: the same kind, turned the same, beside the original.
+- `editor.duplicate {entity?}`: the same kind, turned the same, beside the original. A part or
+  a tool item only (a connector is refused: "is not a part or tool"); the inspector's
+  Duplicate button is on only when the selection is one (`ed.selected.what` is `part` or
+  `tool`: it was on for a selected weld and always refused, stage 4's review).
 - `editor.delete {entity?}`: a part with its pins and fasteners, or a connector of any kind (a
   slide or a spring to the board takes its board point along) (`build.delete`); clears the
   selection.

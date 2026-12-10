@@ -18,6 +18,7 @@ use gv_core::{Entity, Transform2D};
 use rapier2d::parry;
 use rapier2d::prelude as rp;
 use rapier2d::prelude::{Pose, Vector};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Set in a collider's `user_data` when it has a depth layer.
 const HAS_LAYER: u128 = 1 << 127;
@@ -484,8 +485,193 @@ pub fn overlap_at(st: &PhysicsState, a: Entity, at: Option<&Transform2D>, b: Ent
 /// How deep (metres) the solid colliders of `a` (at pose `at`, when given) and `b` are inside
 /// each other; 0 when they are apart or do not collide at all. See [`overlap`].
 pub fn overlap_depth_at(st: &PhysicsState, a: Entity, at: Option<&Transform2D>, b: Entity) -> f32 {
+    overlap_depth_between(st, a, at, b, None)
+}
+
+/// The point of `a`'s collider (at pose `at_a`, when given) that is deepest inside `b`'s (at
+/// pose `at_b`, when given), world, and how deep it is (metres, > 0). None when they are apart
+/// or touch, or do not collide at all (sensors, category bits). Like [`overlap_depth_at`],
+/// whatever their layers and whatever joins them: for a caller that moves a body joined to
+/// another with contacts disabled and must not push it into that one. A pair of shapes without
+/// a contact query (polylines) has no point: None.
+pub fn deepest_point_between(
+    st: &PhysicsState,
+    a: Entity,
+    at_a: Option<&Transform2D>,
+    b: Entity,
+    at_b: Option<&Transform2D>,
+) -> Option<([f32; 2], f32)> {
+    let (ea, eb) = (st.bodies.get(&a)?, st.bodies.get(&b)?);
+    let ((ca, pa), (cb, pb)) = (collider_at(st, ea, at_a)?, collider_at(st, eb, at_b)?);
+    let solid = |c: &rp::Collider| !c.is_sensor() && c.is_enabled();
+    if a == b
+        || !solid(ca)
+        || !solid(cb)
+        || !ca.collision_groups().test(cb.collision_groups())
+        || !aabb_overlap(&ca.shape().compute_aabb(&pa), &cb.shape().compute_aabb(&pb))
+    {
+        return None;
+    }
+    deepest(&pa, ca.shape(), &pb, cb.shape()).filter(|(p, d)| *d > 0.0 && d.is_finite() && p[0].is_finite() && p[1].is_finite())
+}
+
+/// [`penetration`] with the point of shape 1 that is deepest (world).
+fn deepest(p1: &Pose, s1: &dyn rp::Shape, p2: &Pose, s2: &dyn rp::Shape) -> Option<([f32; 2], f32)> {
+    let pick = |best: Option<([f32; 2], f32)>, x: Option<([f32; 2], f32)>| match (best, x) {
+        (Some(b), Some(x)) => Some(if x.1 > b.1 { x } else { b }),
+        (b, x) => b.or(x),
+    };
+    if let Some(c) = s1.as_compound() {
+        return c.shapes().iter().map(|(lp, s)| deepest(&(*p1 * *lp), &**s, p2, s2)).fold(None, pick);
+    }
+    if let Some(c) = s2.as_compound() {
+        return c.shapes().iter().map(|(lp, s)| deepest(p1, s1, &(*p2 * *lp), &**s)).fold(None, pick);
+    }
+    match parry::query::contact(p1, s1, p2, s2, 0.0) {
+        Ok(Some(c)) if c.dist < 0.0 => Some(([c.point1.x, c.point1.y], -c.dist)),
+        _ => None,
+    }
+}
+
+/// The world boxes of the solid colliders on a grid, for many "what is near this box" queries
+/// in one tick ([`Boxes::near`]), each a few cells instead of every body: built from the poses
+/// the colliders have now; a body moved since with [`Boxes::put`]. Entity order: deterministic.
+#[derive(Default)]
+pub struct Boxes {
+    grid: BTreeMap<(i32, i32), Vec<Entity>>,
+    /// The cells of each body: [x0, y0, x1, y1] (None: in `big`).
+    cells: BTreeMap<Entity, Option<[i32; 4]>>,
+    /// Bodies over [`BOXES_MOST_CELLS`] cells (a floor), or without a finite box: near everything.
+    big: BTreeSet<Entity>,
+}
+
+/// The side of a cell of [`Boxes`], m.
+pub const BOXES_CELL: f32 = 0.05;
+/// A body over this many cells of [`Boxes`] is near every box.
+pub const BOXES_MOST_CELLS: i64 = 256;
+
+impl Boxes {
+    /// The boxes of every solid collider where it is.
+    pub fn new(st: &PhysicsState) -> Boxes {
+        let mut b = Boxes::default();
+        for (e, entry) in st.bodies.iter() {
+            if let Some(bb) = solid_box(st, entry, None) {
+                b.insert(*e, bb);
+            }
+        }
+        b
+    }
+
+    /// Body `e` is at pose `at` now.
+    pub fn put(&mut self, st: &PhysicsState, e: Entity, at: &Transform2D) {
+        self.remove(e);
+        if let Some(bb) = st.bodies.get(&e).and_then(|entry| solid_box(st, entry, Some(at))) {
+            self.insert(e, bb);
+        }
+    }
+
+    /// The bodies whose box comes within `margin` m of the box of `e`'s collider at pose `at`
+    /// (or where it is), `e` left out; sorted. Empty when `e` has no solid collider.
+    pub fn near(&self, st: &PhysicsState, e: Entity, at: Option<&Transform2D>, margin: f32) -> Vec<Entity> {
+        let Some(bb) = st.bodies.get(&e).and_then(|entry| solid_box(st, entry, at)) else { return Vec::new() };
+        let bb = [bb[0] - margin, bb[1] - margin, bb[2] + margin, bb[3] + margin];
+        let mut out: Vec<Entity> = self.big.iter().copied().collect();
+        match cells_of(bb) {
+            Some(c) => {
+                for x in c[0]..=c[2] {
+                    for y in c[1]..=c[3] {
+                        if let Some(v) = self.grid.get(&(x, y)) {
+                            out.extend(v.iter().copied());
+                        }
+                    }
+                }
+            }
+            None => out.extend(self.cells.keys().copied()),
+        }
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|x| *x != e);
+        out
+    }
+
+    fn insert(&mut self, e: Entity, bb: [f32; 4]) {
+        let c = cells_of(bb);
+        match c {
+            Some(c) => {
+                for x in c[0]..=c[2] {
+                    for y in c[1]..=c[3] {
+                        self.grid.entry((x, y)).or_default().push(e);
+                    }
+                }
+            }
+            None => {
+                self.big.insert(e);
+            }
+        }
+        self.cells.insert(e, c);
+    }
+
+    fn remove(&mut self, e: Entity) {
+        match self.cells.remove(&e) {
+            Some(Some(c)) => {
+                for x in c[0]..=c[2] {
+                    for y in c[1]..=c[3] {
+                        if let Some(v) = self.grid.get_mut(&(x, y)) {
+                            v.retain(|y| *y != e);
+                        }
+                    }
+                }
+            }
+            Some(None) => {
+                self.big.remove(&e);
+            }
+            None => {}
+        }
+    }
+}
+
+/// The world box of a body's solid collider at pose `at` (or where it is): [x0, y0, x1, y1].
+fn solid_box(st: &PhysicsState, entry: &BodyEntry, at: Option<&Transform2D>) -> Option<[f32; 4]> {
+    let (co, pose) = collider_at(st, entry, at)?;
+    if co.is_sensor() || !co.is_enabled() {
+        return None;
+    }
+    let a = co.shape().compute_aabb(&pose);
+    Some([a.mins.x, a.mins.y, a.maxs.x, a.maxs.y])
+}
+
+/// The cells of [`Boxes`] a box covers (None: too many, or not a finite box).
+fn cells_of(bb: [f32; 4]) -> Option<[i32; 4]> {
+    if !bb.iter().all(|v| v.is_finite() && v.abs() < 1.0e6) {
+        return None;
+    }
+    let c = bb.map(|v| (v / BOXES_CELL).floor() as i32);
+    let n = (c[2] as i64 - c[0] as i64 + 1) * (c[3] as i64 - c[1] as i64 + 1);
+    (n <= BOXES_MOST_CELLS).then_some(c)
+}
+
+/// How deep body `a` at pose `at_a` and body `b` at `at_b` (where they are when None) would
+/// be inside each other, m, when they push each other apart: both solid, category bits that
+/// meet, depth layers that meet, and no joint between them with contacts disabled. 0 otherwise.
+pub fn push_depth_between(st: &PhysicsState, a: Entity, at_a: Option<&Transform2D>, b: Entity, at_b: Option<&Transform2D>) -> f32 {
     let (Some(ea), Some(eb)) = (st.bodies.get(&a), st.bodies.get(&b)) else { return 0.0 };
-    let (Some((ca, pa)), Some((cb, pb))) = (collider_at(st, ea, at), collider_of(st, eb)) else { return 0.0 };
+    if !layers_meet(ea.layer, eb.layer) || st.world.impulse_joints.joints_between(ea.body, eb.body).any(|(_, j)| !j.data.contacts_enabled) {
+        return 0.0;
+    }
+    overlap_depth_between(st, a, at_a, b, at_b)
+}
+
+/// How far world point `p` is from the collider of `e` at pose `at` (where it is when None),
+/// metres: 0 inside it. None: `e` has no collider.
+pub fn point_distance_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>, p: [f32; 2]) -> Option<f32> {
+    let (co, pose) = collider_at(st, st.bodies.get(&e)?, at)?;
+    Some(co.shape().distance_to_point(&pose, v2(p), true))
+}
+
+/// [`overlap_depth_at`] with both bodies at poses to try, when given.
+pub fn overlap_depth_between(st: &PhysicsState, a: Entity, at_a: Option<&Transform2D>, b: Entity, at_b: Option<&Transform2D>) -> f32 {
+    let (Some(ea), Some(eb)) = (st.bodies.get(&a), st.bodies.get(&b)) else { return 0.0 };
+    let (Some((ca, pa)), Some((cb, pb))) = (collider_at(st, ea, at_a), collider_at(st, eb, at_b)) else { return 0.0 };
     let solid = |c: &rp::Collider| !c.is_sensor() && c.is_enabled();
     if a != b
         && solid(ca)

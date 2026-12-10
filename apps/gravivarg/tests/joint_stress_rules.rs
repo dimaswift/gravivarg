@@ -4,7 +4,7 @@
 //! solver settings and with the defaults. Runs natively and as wasm under node. The analytic
 //! gate is tests/joint_stress.rs.
 use gravivarg::joint::Stress;
-use gravivarg::joint::stress::{BREAK_STRENGTH, DEFAULT_HOLD, QUIET_TICKS, SLIDE_ARM};
+use gravivarg::joint::stress::{BREAK_STRENGTH, DEFAULT_HOLD, MAX_BEND_RATE, QUIET_TICKS, SLIDE_ARM};
 use gv_core::{App, Entity, Value, codes, json};
 use std::path::Path;
 
@@ -1210,7 +1210,8 @@ fn a_stress_out_of_its_ranges_is_refused_and_the_ends_are_taken() {
         (json!({"yield_torque": 0.0}), "yield_torque"),
         (json!({"yield_torque": -3.0}), "yield_torque"),
         (json!({"bend_rate": -0.1}), "bend_rate"),
-        (json!({"bend_rate": 30.5}), "bend_rate"),
+        (json!({"bend_rate": MAX_BEND_RATE + 0.5}), "bend_rate"),
+        (json!({"bend_rate": 30.0}), "bend_rate"),
         (json!({"bend_rate": null}), "expected f32"),
         (json!({"max_bend": 0.0}), "max_bend"),
         (json!({"max_bend": 7.0}), "max_bend"),
@@ -1260,7 +1261,7 @@ fn a_stress_out_of_its_ranges_is_refused_and_the_ends_are_taken() {
     let b2 = beam(app, rig, -0.1, json!({}));
     keep_awake(app, b2.rod);
     let ends = json!({
-        "break_force": 1e-9, "break_torque": 1e6, "yield_torque": 1e6, "bend_rate": 30.0, "max_bend": std::f32::consts::TAU, "bent": -std::f32::consts::TAU,
+        "break_force": 1e-9, "break_torque": 1e6, "yield_torque": 1e6, "bend_rate": MAX_BEND_RATE, "max_bend": std::f32::consts::TAU, "bent": -std::f32::consts::TAU,
         "hold": 600, "quiet": 600, "over": 0, "effect": "x".repeat(64), "load": {"force": 1e12, "torque": 1e12}, "peak": {"force": 0.0, "torque": 0.0},
     });
     call(app, "entity.set", json!({"entity": b2.weld, "components": {"joint.Stress": ends}}));
