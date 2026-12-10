@@ -281,21 +281,53 @@ pub fn blockers_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>, layer
 /// inside each other: for choosing the best of several poses. A pair of shapes without a depth
 /// (polylines) that intersects counts as `f32::MAX`.
 pub fn blocker_depths_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>, layer: i32, tolerance: f32) -> Vec<(Entity, f32)> {
+    depths_among(st, e, at, layer, tolerance, st.bodies.iter())
+}
+
+/// [`blocker_depths_at`] against the bodies of `among` only (sorted; others are not looked at):
+/// the same answer when `among` holds every body whose box meets the box of `e`'s collider at
+/// `at`, as [`Boxes::near`] with no margin gives them. For many checks in one edit (a sliding
+/// move of a whole machine checks each of its bodies at each step of the way): each costs what
+/// is near it, not the world.
+pub fn blocker_depths_among(
+    st: &PhysicsState,
+    e: Entity,
+    at: Option<&Transform2D>,
+    layer: i32,
+    tolerance: f32,
+    among: &[Entity],
+) -> Vec<(Entity, f32)> {
+    depths_among(st, e, at, layer, tolerance, among.iter().filter_map(|o| st.bodies.get_key_value(o)))
+}
+
+/// The bodies a joint without contacts joins to `mine` (they never block each other): the
+/// joints attached to it, not every joint of the world.
+fn joined_to(st: &PhysicsState, mine: &BodyEntry) -> Vec<rp::RigidBodyHandle> {
+    st.world
+        .impulse_joints
+        .attached_joints(mine.body)
+        .filter(|(_, _, _, j)| !j.data.contacts_enabled)
+        .map(|(_, _, _, j)| if j.body1() == mine.body { j.body2() } else { j.body1() })
+        .collect()
+}
+
+fn depths_among<'a>(
+    st: &'a PhysicsState,
+    e: Entity,
+    at: Option<&Transform2D>,
+    layer: i32,
+    tolerance: f32,
+    others: impl Iterator<Item = (&'a Entity, &'a BodyEntry)>,
+) -> Vec<(Entity, f32)> {
     let Some(mine) = st.bodies.get(&e) else { return Vec::new() };
     let Some((co, pose)) = collider_at(st, mine, at) else { return Vec::new() };
     if co.is_sensor() || !co.is_enabled() {
         return Vec::new();
     }
     let aabb = co.shape().compute_aabb(&pose);
-    let joined: Vec<rp::RigidBodyHandle> = st
-        .world
-        .impulse_joints
-        .iter()
-        .filter(|(_, j)| !j.data.contacts_enabled && (j.body1() == mine.body || j.body2() == mine.body))
-        .map(|(_, j)| if j.body1() == mine.body { j.body2() } else { j.body1() })
-        .collect();
+    let joined = joined_to(st, mine);
     let mut out = Vec::new();
-    for (other, entry) in st.bodies.iter() {
+    for (other, entry) in others {
         if *other == e || joined.contains(&entry.body) {
             continue;
         }
@@ -467,20 +499,39 @@ pub fn box_overlap_area(a: &[[f32; 2]], b: &[[f32; 2]]) -> f32 {
 /// layer when `at` is given; category bits respected; sensors and bodies joined to `e` with
 /// contacts disabled never block. Entity order.
 pub fn box_blocker_depths_at(st: &PhysicsState, e: Entity, at: Option<&Transform2D>, layer: i32, tolerance: f32) -> Vec<(Entity, f32)> {
+    box_depths_among(st, e, at, layer, tolerance, st.bodies.iter())
+}
+
+/// [`box_blocker_depths_at`] against the bodies of `among` only (sorted): the same answer when
+/// `among` holds every body whose box meets the box of `e`'s collider at `at` (an outline lies
+/// inside its collider's box), as [`Boxes::near`] with no margin gives them.
+pub fn box_blocker_depths_among(
+    st: &PhysicsState,
+    e: Entity,
+    at: Option<&Transform2D>,
+    layer: i32,
+    tolerance: f32,
+    among: &[Entity],
+) -> Vec<(Entity, f32)> {
+    box_depths_among(st, e, at, layer, tolerance, among.iter().filter_map(|o| st.bodies.get_key_value(o)))
+}
+
+fn box_depths_among<'a>(
+    st: &'a PhysicsState,
+    e: Entity,
+    at: Option<&Transform2D>,
+    layer: i32,
+    tolerance: f32,
+    others: impl Iterator<Item = (&'a Entity, &'a BodyEntry)>,
+) -> Vec<(Entity, f32)> {
     let Some(mine) = st.bodies.get(&e) else { return Vec::new() };
     let Some((co, outline)) = box_of(st, mine, at) else { return Vec::new() };
     if co.is_sensor() || !co.is_enabled() {
         return Vec::new();
     }
-    let joined: Vec<rp::RigidBodyHandle> = st
-        .world
-        .impulse_joints
-        .iter()
-        .filter(|(_, j)| !j.data.contacts_enabled && (j.body1() == mine.body || j.body2() == mine.body))
-        .map(|(_, j)| if j.body1() == mine.body { j.body2() } else { j.body1() })
-        .collect();
+    let joined = joined_to(st, mine);
     let mut out = Vec::new();
-    for (other, entry) in st.bodies.iter() {
+    for (other, entry) in others {
         if *other == e || joined.contains(&entry.body) {
             continue;
         }
@@ -601,6 +652,12 @@ impl Boxes {
         if let Some(bb) = st.bodies.get(&e).and_then(|entry| solid_box(st, entry, None)) {
             self.insert(e, bb);
         }
+    }
+
+    /// Body `e` is left out (until it is [`Boxes::put`] or [`Boxes::refresh`]ed again): a
+    /// caller that checks a set of bodies about to move together against the rest of the world.
+    pub fn leave_out(&mut self, e: Entity) {
+        self.remove(e);
     }
 
     /// Body `e` is at pose `at` now.

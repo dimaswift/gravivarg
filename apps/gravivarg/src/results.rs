@@ -1289,8 +1289,12 @@ pub struct MachineCopied {
     /// The copy's bodies, in the order of the original's (`map` pairs them).
     pub bodies: Vec<Entity>,
     /// Every entity copied, [original, copy]: bodies, connectors, the joints that hold parts on
-    /// pins, roots and script entities.
+    /// pins, ropes whose every tie is on one of its bodies (with their drawing), roots and
+    /// script entities.
     pub map: Vec<[Entity; 2]>,
+    /// Ropes tied to one of its bodies and to something that is not (a load, the board): a rope
+    /// binds nothing, so they are not copied.
+    pub left: Vec<Entity>,
     /// Points of the board made for what held the original to the ground (a weld to the bench
     /// holds the copy to a point of the board at the copied place).
     pub board: Vec<Entity>,
@@ -1333,10 +1337,14 @@ pub struct MachineSaved {
     pub written: bool,
     /// Its bodies (each a `build.Part`).
     pub bodies: usize,
-    /// Its connectors (fasteners and pins; the joints that hold parts on pins come with them).
+    /// Its connectors (fasteners, pins and the ropes between its bodies; the joints that hold
+    /// parts on pins come with them).
     pub connectors: usize,
     /// Its script entities.
     pub scripts: usize,
+    /// Ropes tied to one of its bodies and to something that is not (a load, the board): not in
+    /// the kind.
+    pub left: Vec<Entity>,
     /// The file's content.
     pub file: serde_json::Value,
 }

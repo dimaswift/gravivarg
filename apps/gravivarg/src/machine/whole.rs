@@ -42,6 +42,14 @@ pub(crate) struct Whole {
     pub ground: Ground,
     /// The script entities of its roots, sorted.
     pub scripts: Vec<Entity>,
+    /// Ropes whose every tie is on one of its bodies (a stay that holds its boom level), sorted:
+    /// a copy and a saved kind have them. They bind nothing (a machine is its `bound` set).
+    pub ropes: Vec<Entity>,
+    /// The drawings of those ropes (a stretch each between two ties), sorted.
+    pub rope_parts: Vec<Entity>,
+    /// Ropes tied to one of its bodies and to something that is not (a load, the board), sorted:
+    /// not copied, not saved.
+    pub ropes_out: Vec<Entity>,
     /// Where it is: its pivot's world point and the pivot body's angle (no root: its lowest
     /// body's origin and angle).
     pub pivot: Transform2D,
@@ -60,10 +68,11 @@ impl Whole {
             .filter_map(|b| build::layer_of(world, *b))
             .fold(None, |s, l| Some(s.map_or([l, l], |[a, z]: [i32; 2]| [a.min(l), z.max(l)])))
     }
-    /// Its connectors as `MAX_CONNECTORS` counts them: pins and fasteners but a rope's links.
+    /// Its connectors as `MAX_CONNECTORS` counts them: pins, fasteners but a rope's links, and
+    /// the ropes between its bodies.
     fn connectors(&self, world: &World) -> usize {
         let counted = |f: &Entity| world.get::<Fastener>(*f).is_some_and(|f| f.kind != FastenerKind::Link);
-        self.pins.len() + self.fasteners.iter().chain(&self.grounded).filter(|f| counted(f)).count()
+        self.pins.len() + self.fasteners.iter().chain(&self.grounded).filter(|f| counted(f)).count() + self.ropes.len()
     }
 }
 
@@ -122,6 +131,24 @@ pub(crate) fn whole(app: &App, method: &str, e: Entity) -> Result<Whole, ApiErro
     let mut scripts: Vec<Entity> = roots.iter().flat_map(|r| members(w, *r).1).collect();
     scripts.sort_unstable();
     scripts.dedup();
+    // Its ropes: those whose every tie is on one of its bodies come with it; those tied to it
+    // and to something else stay.
+    let (mut ropes, mut rope_parts, mut ropes_out) = (Vec::new(), Vec::new(), Vec::new());
+    for (r, c) in w.store::<crate::connect::Cable>().iter() {
+        if !c.ties.iter().any(|t| member(t.body)) {
+            continue;
+        }
+        if c.ties.len() >= 2 && c.ties.iter().all(|t| !t.board && member(t.body)) {
+            ropes.push(r);
+            rope_parts.extend(c.segments.iter().copied().filter(|s| w.is_alive(*s)));
+        } else {
+            ropes_out.push(r);
+        }
+    }
+    ropes.sort_unstable();
+    rope_parts.sort_unstable();
+    rope_parts.dedup();
+    ropes_out.sort_unstable();
     let pivot_of_root = root.and_then(|r| w.get::<Machine>(r).map(|m| m.pivot)).filter(|p| member(p.body));
     let (pivot, pivot_body) = match pivot_of_root {
         Some(p) => (root_pose(w, &p), p.body),
@@ -131,7 +158,22 @@ pub(crate) fn whole(app: &App, method: &str, e: Entity) -> Result<Whole, ApiErro
         ApiError::bad_state(format!("{method}: {pivot_body}, the body of its pivot, has no pose"))
             .hint("a body has a core.Transform2D: entity.get shows what it has")
     })?;
-    Ok(Whole { root, roots, bodies: set.bodies, fasteners, grounded, pins, locks, ground, scripts, pivot, pivot_body })
+    Ok(Whole {
+        root,
+        roots,
+        bodies: set.bodies,
+        fasteners,
+        grounded,
+        pins,
+        locks,
+        ground,
+        scripts,
+        ropes,
+        rope_parts,
+        ropes_out,
+        pivot,
+        pivot_body,
+    })
 }
 
 /// Refused while a hand holds one of its bodies or pins: a move or a shift would leave the
@@ -260,8 +302,9 @@ struct SaveParams {
     entity: Entity,
     /// The kind's name, and its file's: lower-case letters, digits and underscores, 64 at most.
     name: String,
-    /// The folder package (or draft bundle) the kind file goes into (default: the package of the
-    /// scene the game booted).
+    /// The id of the folder package the kind file goes into (default: the package of the scene
+    /// the game booted; `assets.packages` lists them). A bundle adds no kinds to the catalog, so
+    /// a save into one is refused: `dry_run` returns the file to keep.
     #[serde(default)]
     package: Option<String>,
     /// What it is: the kind's doc (default: "A machine saved in the workshop: ...").
@@ -275,8 +318,9 @@ struct SaveParams {
 // ------------------------------------------------------------------------------------ move
 
 /// What moves with a machine: its bodies (checked on their layers), its pins of the board and
-/// its points of the board. The pins its bodies host go where their hosts go.
-fn movers(app: &App, w: &Whole) -> Vec<Mover> {
+/// its points of the board, and what it carries along (`along`: [`carried_along`]). The pins
+/// its bodies host go where their hosts go.
+fn movers(app: &App, w: &Whole, along: &[Entity]) -> Vec<Mover> {
     let world = &app.world;
     let mut out = Vec::new();
     for b in &w.bodies {
@@ -288,7 +332,54 @@ fn movers(app: &App, w: &Whole) -> Vec<Mover> {
         let Some(from) = build::pose(world, *p) else { continue };
         out.push(Mover { e: *p, from, check_on: None, world_pin: world.has::<Anchor>(*p) });
     }
+    for e in along {
+        let Some(from) = build::pose(world, *e) else { continue };
+        let check_on = world.has::<Collider>(*e).then(|| build::layer_of(world, *e)).flatten();
+        out.push(Mover { e: *e, from, check_on, world_pin: world.has::<Anchor>(*e) });
+    }
     out
+}
+
+/// What a move of the whole carries besides it: what hangs on its ropes (the load on a
+/// crane's rope) with what that is bound to, as a drag of one of its parts carries it (the
+/// `tied` rule, `editor::moving_set`). A rope to the board carries nothing (it pays out). Pins
+/// hosted by those bodies go with their hosts and are not listed. Refused when a hand holds one
+/// of them or one is held to something that cannot move: a part drag refuses those too.
+fn carried_along(app: &App, method: &str, w: &Whole) -> Result<Vec<Entity>, ApiError> {
+    let world = &app.world;
+    if w.ropes_out.is_empty() {
+        return Ok(Vec::new());
+    }
+    let set = build::connected_set(world, w.pivot_body, Rule::Tied);
+    if set.cut {
+        return Err(ApiError::bad_state(format!("{method}: more than {} bodies or connectors are tied to it", build::MAX_SET)).hint(
+            "take some of them apart first (build.delete a rope, joint.break): joint.connected {rule: \"tied\"} lists what is tied",
+        ));
+    }
+    let own: BTreeSet<Entity> = w.bodies.iter().chain(&w.pins).chain(&w.ground.world_pins).chain(&w.ground.board_points).copied().collect();
+    let mut out = Vec::new();
+    for e in set.bodies_and_pins(world) {
+        if own.contains(&e) || world.get::<Anchor>(e).is_some_and(|a| a.host.is_some()) {
+            continue;
+        }
+        if world.has::<Hand>(e) {
+            let player = world.get::<Hand>(e).map_or(0, |h| h.player);
+            return Err(ApiError::bad_state(format!("{method}: hand {e} (player {player}) holds something tied to it"))
+                .hint(format!("let go first: hand.grab {{\"player\": {player}, \"on\": false}} (it lets go in the next tick)"))
+                .with("hand", json!(e)));
+        }
+        let fixed = world.get::<RigidBody>(e).is_some_and(|rb| rb.kind == BodyKind::Fixed) && !build::is_board_point(world, e);
+        if fixed && !world.has::<Anchor>(e) {
+            return Err(ApiError::bad_state(format!(
+                "{method}: what hangs on its ropes is held to {}, which cannot move",
+                names(world, &[e])
+            ))
+            .hint("delete the rope (build.delete), or what holds the load there, then move it")
+            .with("fixed", json!(e)));
+        }
+        out.push(e);
+    }
+    Ok(out)
 }
 
 /// The roots of `w` where their pivots are now.
@@ -337,7 +428,8 @@ pub(crate) fn move_whole(
     not_held(app, method, w)?;
     finite(method, "the pivot's pose", &[to.pos[0], to.pos[1], to.rot])?;
     let r0 = w.pivot;
-    let ms = movers(app, w);
+    let along = carried_along(app, method, w)?;
+    let ms = movers(app, w, &along);
     if !slide {
         let out: Vec<Entity> = ms.iter().filter(|m| !build::inside(editor::carried(&r0, &to, &m.from).pos)).map(|m| m.e).collect();
         if !out.is_empty() {
@@ -346,8 +438,8 @@ pub(crate) fn move_whole(
                 names(&app.world, &out),
                 build::BOUNDS
             ))
-            .hint("parts that leave the workshop are removed: keep the machine inside it")
-            .with("blocked_by", json!(out)));
+            .hint("parts that leave the workshop are removed: keep the machine inside it (outside: its parts that would leave)")
+            .with("outside", json!(out)));
         }
     }
     sync_world(&mut app.world);
@@ -368,7 +460,8 @@ pub(crate) fn move_whole(
         build::follow(app);
         sync_world(&mut app.world);
         if r.rot != r0.rot {
-            turned = turn_velocities(app, &w.bodies, r.rot - r0.rot);
+            let bodies: Vec<Entity> = w.bodies.iter().chain(&along).copied().collect();
+            turned = turn_velocities(app, &bodies, r.rot - r0.rot);
         }
     }
     Ok(results::MachineMoved { root: w.root, moved, fraction: t, pos: r.pos, rot: r.rot, blocked_by, turned })
@@ -480,12 +573,28 @@ fn anchor_of(kind: &JointKind, a_side: bool) -> [f32; 2] {
     if a_side { *anchor_a } else { *anchor_b }
 }
 
-/// What is in the way of the copies of `bodies` (body, pose, layer), the originals included.
-fn copy_blockers(app: &App, bodies: &[(Entity, Transform2D, i32)]) -> Vec<Entity> {
-    let st = app.world.resource::<PhysicsState>();
+/// What is in the way of the copies of `bodies` (body, pose, layer), the originals included. A
+/// copy may be as deep in something that is not of the machine as its original rests in it now
+/// (and [`editor::OVERLAP_TOLERANCE`] more): a machine standing on a floor is copied beside
+/// itself on that floor, whatever the solver lets resting bodies sink in by (with gv's defaults
+/// more than the tolerance).
+fn copy_blockers(app: &App, w: &Whole, bodies: &[(Entity, Transform2D, i32)]) -> Vec<Entity> {
+    let world = &app.world;
+    let st = world.resource::<PhysicsState>();
     let mut out = BTreeSet::new();
     for (b, at, layer) in bodies {
-        for (other, _) in layers::copy_blockers_at(&st, *b, at, *layer, editor::OVERLAP_TOLERANCE) {
+        let hits = layers::copy_blockers_at(&st, *b, at, *layer, editor::OVERLAP_TOLERANCE);
+        if hits.is_empty() {
+            continue;
+        }
+        let rests: BTreeMap<Entity, f32> = match (build::pose(world, *b), build::layer_of(world, *b)) {
+            (Some(now), Some(l)) => layers::copy_blockers_at(&st, *b, &now, l, 0.0).into_iter().filter(|(o, _)| !w.member(*o)).collect(),
+            _ => BTreeMap::new(),
+        };
+        for (other, depth) in hits {
+            if rests.get(&other).is_some_and(|d| depth <= d + editor::OVERLAP_TOLERANCE) {
+                continue;
+            }
             out.insert(other);
         }
     }
@@ -543,21 +652,32 @@ pub(crate) fn copy_whole(
     let to = Transform2D { pos, rot: from.rot + turn };
     let place = |t: &Transform2D| editor::carried(&from, &to, t);
     let world = &app.world;
-    // Layers: the copy's bodies keep theirs relative to its lowest.
-    let lowest = w.layers(world).map_or(0, |l| l[0]);
+    // Layers: the copy's bodies keep theirs relative to its lowest. Worked out in i64: a layer
+    // is any i32 an agent gives.
+    let [lowest, top] = w.layers(world).unwrap_or([0, 0]);
     let layer = layer.unwrap_or(lowest);
-    let delta = layer - lowest;
-    let highest = w.layers(world).map_or(0, |l| l[1]) + delta;
-    let mut pin_layers = w.pins.iter().filter_map(|pe| world.get::<Anchor>(*pe).map(|a| a.layer + delta));
-    if !(MIN_LAYER..=MAX_LAYER).contains(&layer)
-        || !(MIN_LAYER..=MAX_LAYER).contains(&highest)
-        || pin_layers.any(|l| !(MIN_LAYER..=MAX_LAYER + 1).contains(&l))
-    {
+    if !(MIN_LAYER..=MAX_LAYER).contains(&layer) {
+        let way = if layer < MIN_LAYER { "higher" } else { "lower" };
+        return Err(ApiError::invalid(format!("{method}: layer {layer} is outside the layers {MIN_LAYER}..={MAX_LAYER}"))
+            .hint(format!("layer is the copy's lowest layer: give a {way} one, within {MIN_LAYER}..={MAX_LAYER}")));
+    }
+    let delta64 = i64::from(layer) - i64::from(lowest);
+    let span = i64::from(top) - i64::from(lowest) + 1;
+    let highest = i64::from(top) + delta64;
+    let pins_out = w
+        .pins
+        .iter()
+        .filter_map(|pe| world.get::<Anchor>(*pe).map(|a| i64::from(a.layer) + delta64))
+        .any(|l| !(i64::from(MIN_LAYER)..=i64::from(MAX_LAYER) + 1).contains(&l));
+    if highest > i64::from(MAX_LAYER) || pins_out {
+        let at_most = (i64::from(MAX_LAYER) + 1 - span).max(i64::from(MIN_LAYER));
         return Err(ApiError::invalid(format!(
             "{method}: on layer {layer} the copy would span layers {layer}..={highest}, and layers are {MIN_LAYER}..={MAX_LAYER}"
         ))
-        .hint(format!("the machine spans {} layers: give a lower layer", highest - layer + 1)));
+        .hint(format!("the machine spans {span} layers: give a lower layer ({MIN_LAYER}..={at_most})")));
     }
+    // Both within the layers now: the difference is small.
+    let delta = layer - lowest;
     // Limits, before anything is made.
     let (parts, more) = (world.store::<Part>().len(), w.bodies.iter().filter(|b| world.has::<Part>(**b)).count());
     if parts + more > MAX_PARTS {
@@ -599,7 +719,7 @@ pub(crate) fn copy_whole(
         .hint("put the copy inside the workshop (at, by)"));
     }
     sync_world(&mut app.world);
-    let blocked = copy_blockers(app, &tried);
+    let blocked = copy_blockers(app, w, &tried);
     if !blocked.is_empty() {
         return Err(ApiError::bad_state(format!(
             "{method}: no room for the copy at {pos:?} on layer {layer}: {} in the way",
@@ -608,10 +728,17 @@ pub(crate) fn copy_whole(
         .hint("move what is in the way (blocked_by), or pick another place (at, by), turn or layer")
         .with("blocked_by", json!(blocked)));
     }
-    // What is copied, in this order: bodies, fasteners (between them, then to the ground), pins,
-    // the joints that hold parts on them, roots, scripts.
-    let list: Vec<Entity> =
-        [&w.bodies, &w.fasteners, &w.grounded, &w.pins, &w.locks, &w.roots, &w.scripts].into_iter().flatten().copied().collect();
+    // What is copied: bodies, fasteners (between them, then to the ground), pins, the joints
+    // that hold parts on them, the ropes between its bodies with their drawing, roots, scripts.
+    // In the order of their ids: the copy's entities are made, and go to the solver, in the
+    // original's order (Gauss-Seidel solves joints in order: the same order solves the copy as
+    // it solves the original).
+    let mut list: Vec<Entity> = [&w.bodies, &w.fasteners, &w.grounded, &w.pins, &w.locks, &w.ropes, &w.rope_parts, &w.roots, &w.scripts]
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
+    list.sort_unstable();
     let index: BTreeMap<Entity, usize> = list.iter().enumerate().map(|(i, e)| (*e, i)).collect();
     // The holds on the ground, worked out before anything is made.
     let world = &app.world;
@@ -657,9 +784,9 @@ pub(crate) fn copy_whole(
     }
     cap.put_scripts(app, method, &ids)?;
     let copy_of = |e: Entity| index.get(&e).map(|i| ids[*i]);
-    let nb = w.bodies.len();
+    let bodies: Vec<Entity> = w.bodies.iter().filter_map(|b| copy_of(*b)).collect();
     // On their layers, drawn there.
-    for c in &ids[..nb] {
+    for c in &bodies {
         if let Some(l) = app.world.get::<DepthLayer>(*c).map(|d| d.index) {
             app.world.insert(*c, DepthLayer { index: l + delta });
             if let Some(mut v) = app.world.get_mut::<Visual>(*c) {
@@ -717,8 +844,12 @@ pub(crate) fn copy_whole(
             }
         }
     }
-    for c in &ids[..nb] {
+    for c in &bodies {
         crate::body::apply(app, *c);
+    }
+    if !w.ropes.is_empty() {
+        // The copied ropes drawn on the copy's layers.
+        crate::connect::draw_cables(app);
     }
     build::follow(app);
     sync_world(&mut app.world);
@@ -726,12 +857,13 @@ pub(crate) fn copy_whole(
     Ok(results::MachineCopied {
         root,
         of: w.root,
-        bodies: ids[..nb].to_vec(),
+        bodies,
         map: list.iter().zip(&ids).map(|(o, c)| [*o, *c]).collect(),
         board,
         pos: to.pos,
         rot: to.rot,
         layer,
+        left: w.ropes_out.clone(),
         dropped,
     })
 }
@@ -844,10 +976,18 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
             .hint("a kind has one root: take them apart (joint.break) and save each"));
     }
     let lowest = w.layers(world).map_or(0, |l| l[0]);
-    // The pivot body first: a kind's first body is the part build.spawn answers with.
-    let mut bodies = vec![w.pivot_body];
-    bodies.extend(w.bodies.iter().copied().filter(|b| *b != w.pivot_body));
-    let list: Vec<Entity> = [&bodies, &w.fasteners, &w.pins, &w.locks, &w.roots, &w.scripts].into_iter().flatten().copied().collect();
+    // The pivot body first: a kind's first body is the part build.spawn answers with. The rest
+    // in the order of their ids, as a copy's (`copy_whole`): what build.spawn makes of the file
+    // is made in the original's order.
+    let mut rest: Vec<Entity> = [&w.bodies, &w.fasteners, &w.pins, &w.locks, &w.ropes, &w.rope_parts, &w.roots, &w.scripts]
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|e| *e != w.pivot_body)
+        .collect();
+    rest.sort_unstable();
+    let list: Vec<Entity> = std::iter::once(w.pivot_body).chain(rest).collect();
+    let is_body = |e: Entity| w.member(e);
     let cap = crate::body::capture_for_copy(app, method, &list, Placement { pos: w.pivot.pos, rot: w.pivot.rot }, &["physics.Velocity"])?;
     if let Some(d) = cap.dropped.first() {
         return Err(ApiError::bad_state(format!(
@@ -858,9 +998,11 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
         .with("dropped", json!(cap.dropped.iter().map(crate::body::copy_dropped).collect::<Vec<_>>())));
     }
     let mut entities: Vec<(String, serde_json::Map<String, Value>)> = Vec::with_capacity(list.len() + 1);
-    let base = |i: usize, e: Entity, n: &Option<String>| -> String {
+    // The role of each entity (its core.Name), kept where the file's name must differ.
+    let mut roles: Vec<Option<String>> = Vec::with_capacity(list.len() + 1);
+    let base = |e: Entity, n: &Option<String>| -> String {
         n.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| {
-            if i < bodies.len() {
+            if is_body(e) {
                 world.get::<Part>(e).map_or("body".into(), |p| p.kind.clone())
             } else if world.has::<Machine>(e) {
                 "machine".into()
@@ -870,7 +1012,7 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
         })
     };
     let mut prefab = cap.prefab;
-    for (i, (e, ent)) in list.iter().zip(prefab.entities.iter_mut()).enumerate() {
+    for (e, ent) in list.iter().zip(prefab.entities.iter_mut()) {
         let c = &mut ent.components;
         if let Some(Value::Object(d)) = c.get_mut("physics.DepthLayer")
             && let Some(l) = d.get("index").and_then(Value::as_i64)
@@ -888,7 +1030,8 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
         if let Some(Value::Object(m)) = c.get_mut("machine.Machine") {
             m.insert("kind".into(), json!(name));
         }
-        entities.push((base(i, *e, &ent.name), std::mem::take(c)));
+        roles.push(ent.name.clone().filter(|n| !n.is_empty()));
+        entities.push((base(*e, &ent.name), std::mem::take(c)));
     }
     // A machine without a root gets one in its kind: what a kind is (machine.Machine.kind).
     if w.roots.is_empty() {
@@ -896,12 +1039,17 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
         c.insert("machine.Machine".into(), json!({"kind": name, "pivot": {"body": "@#0", "local": [0.0, 0.0]}}));
         c.insert("core.Transform2D".into(), json!({"pos": [0.0, 0.0], "rot": 0.0}));
         let r = entities.len();
-        for (_, comps) in entities.iter_mut().take(bodies.len()) {
-            comps.insert("machine.Member".into(), json!({"machine": format!("@#{r}")}));
+        for ((_, comps), e) in entities.iter_mut().zip(&list) {
+            if is_body(*e) {
+                comps.insert("machine.Member".into(), json!({"machine": format!("@#{r}")}));
+            }
         }
         entities.push(("machine".into(), c));
+        roles.push(None);
     }
-    // Names: unique in the file, so that every reference names one entity.
+    // Names: unique in the file, so that every reference names one entity. Where that is not
+    // the entity's role (two wheels are both "wheel"), the role is written as its core.Name:
+    // the spawned kind's members are found by role as the original's are (machine.members).
     let mut count: BTreeMap<&str, usize> = BTreeMap::new();
     for (n, _) in &entities {
         *count.entry(n.as_str()).or_default() += 1;
@@ -932,6 +1080,11 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
         for v in comps.values_mut() {
             named_refs(v, &names);
         }
+        if let Some(role) = roles.get(i).cloned().flatten()
+            && role != *n
+        {
+            comps.insert("core.Name".into(), json!(role));
+        }
         if let Some(s) = scripts.remove(&i) {
             comps.insert("script.Script".into(), s);
         }
@@ -948,6 +1101,31 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
     Ok((json!({"doc": doc, "entities": out}), w.connectors(world)))
 }
 
+/// The package a kind is saved into: a package id (no path) of a mounted package. Written into,
+/// a bundle is refused: the catalog takes no kinds from one (docs/systems/bundles.md), so
+/// build.spawn could never make what was saved (`dry_run` only returns the file).
+fn target_package(app: &App, method: &str, package: &str, dry_run: bool) -> Result<(), ApiError> {
+    let shown: String = package.chars().take(64).collect();
+    if gv_assets::package::validate_id(package).is_err() {
+        return Err(ApiError::invalid(format!("{method}: package '{shown}' is not a package id"))
+            .hint("give the id of a folder package, e.g. \"core\" ([a-z][a-z0-9_]*, 64 at most; assets.packages lists them): the file goes to its prefabs/kinds/"));
+    }
+    let Some(assets) = app.world.runtime::<gv_assets::Assets>() else {
+        return Err(
+            ApiError::bad_state(format!("{method}: no packages are mounted")).hint("dry_run: true returns the file without writing it")
+        );
+    };
+    match assets.vfs().mount(package) {
+        None => Err(ApiError::invalid(format!("{method}: package '{package}' is not loaded"))
+            .hint("assets.packages lists the loaded packages: give the id of a folder package")),
+        Some(m) if m.is_bundle() && !dry_run => Err(ApiError::bad_state(format!(
+            "{method}: '{package}' is a bundle, and a bundle adds no kinds to the catalog: build.spawn could not make it again"
+        ))
+        .hint("save into a folder package (natively), or pass dry_run: true for the file and keep it yourself")),
+        Some(_) => Ok(()),
+    }
+}
+
 fn save(app: &mut App, p: SaveParams) -> Result<results::MachineSaved, ApiError> {
     const M: &str = "machine.save";
     kind_name(M, &p.name)?;
@@ -960,9 +1138,10 @@ fn save(app: &mut App, p: SaveParams) -> Result<results::MachineSaved, ApiError>
         Some(pk) => pk,
         None => {
             return Err(ApiError::invalid(format!("{M}: no package to save into (the game booted no scene of a package)"))
-                .hint("give package: a folder package or a draft bundle (assets.packages lists them)"));
+                .hint("give package: the id of a folder package (assets.packages lists them), or dry_run: true for the file"));
         }
     };
+    target_package(app, M, &package, p.dry_run)?;
     let cat = crate::catalog::catalog(app, M)?;
     if let Some(k) = cat.get(&p.name)
         && k.machine.is_none()
@@ -979,12 +1158,25 @@ fn save(app: &mut App, p: SaveParams) -> Result<results::MachineSaved, ApiError>
         let mut assets = app.world.runtime_mut::<gv_assets::Assets>().ok_or_else(|| {
             ApiError::bad_state(format!("{M}: no packages are mounted")).hint("dry_run returns the file without writing it")
         })?;
-        assets.write_file(&path, text.as_bytes()).map_err(|e| ApiError::bad_state(format!("{M}: {}", e.message)).hint(e.hint))?;
+        assets.write_file(&path, text.as_bytes()).map_err(|e| {
+            ApiError::bad_state(format!("{M}: {}", e.message))
+                .hint("dry_run: true returns the file without writing it (a bundle adds no kinds); natively, save into a folder package")
+                .with("why", json!(e.hint))
+        })?;
         drop(assets);
         crate::catalog::invalidate(&app.world);
         written = true;
     }
-    Ok(results::MachineSaved { kind: p.name, path, written, bodies: w.bodies.len(), connectors, scripts: w.scripts.len(), file })
+    Ok(results::MachineSaved {
+        kind: p.name,
+        path,
+        written,
+        bodies: w.bodies.len(),
+        connectors,
+        scripts: w.scripts.len(),
+        left: w.ropes_out.clone(),
+        file,
+    })
 }
 
 // ------------------------------------------------------------------------------------ register

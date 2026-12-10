@@ -654,6 +654,33 @@ example script. No golden changed.
   0.1 ms in wasm); a machine of 500 blocks 19, 69 and 3 ms (29, 96 and 6 ms); the tick after a
   copy of 500 runs the pass that roots it (2.5 ms; 5.4 ms).
 
+**Stage 5's review** (three reviewers: a player and a builder, the project's rules, state and
+cost; their tests are `machine_play.rs`, `machine_rules.rs`, `machine_state.rs`) changed:
+- **Ropes aboard**: a rope whose every tie is on a body of the machine (a crane's stay) is
+  copied and saved with it (and allowed in machine kinds); what hangs on a rope from it (a
+  crane's load) comes along when the whole machine moves, as when a part of it is dragged.
+- **A copy is made in its original's order** (its ids'): the solver solves joints in the order
+  they were made, and made bodies first a hung loaded cart's copy broke 8 welds with gv's
+  defaults. A copy's contacts still start cold: with gv's defaults (not the workshop's) a
+  copy of a loaded cart on the floor breaks welds as its original rebuilt from its components
+  does (open: a gv_physics primitive carrying contact warm-start impulses).
+- **Refusals that are right**: a machine kind spawned with a body outside the workshop is
+  refused whole (`outside`); a move out of the workshop names its parts in `outside`, not
+  `blocked_by`; any i32 layer of a copy is refused as params with the way to go (it panicked
+  on overflow); a pivot farther than 20 m (the distance) is refused; a copy beside a machine
+  resting in a floor deeper than the tolerance (gv's defaults) is not refused for the floor.
+- **`machine.save`** takes a package id only (a path wrote wherever it pointed), refuses a
+  bundle unless `dry_run` (a bundle adds no kinds to the catalog), and keeps roles: names the
+  file must make unique carry the role as `core.Name`, so a spawned kind's scripts find their
+  parts by role.
+- **Cost and quiet**: a sliding move of a machine checks each body against a grid of the
+  boxes near it (1 024 blocks: 4.9 s to 0.13 s a call); a world at rest no longer writes
+  `physics.Velocity` or `script.Script` (older than stage 5). The pass logs why members left
+  (`log.tail {target: "machine"}`). The engine crates' docs name no game system, and the
+  gv_physics primitives of the stage have their own tests (`crates/gv_physics/tests/primitives.rs`).
+- No committed golden changed; the review's session digest (`GOLDEN_MACHINE_SESSION`) is
+  pinned as the copy order made it.
+
 ## 6. Tool (`tool` plugin)
 
 A **tool** is a body a hand holds that does work at its tip while the player holds `work`.

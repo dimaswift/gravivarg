@@ -368,17 +368,55 @@ struct Hit {
     area: f32,
 }
 
-fn blockers(st: &PhysicsState, check: Check, e: Entity, at: &Transform2D, layer: i32) -> Vec<Hit> {
-    let hits = match check {
-        Check::Boxes => layers::box_blocker_depths_at(st, e, Some(at), layer, 0.0)
-            .into_iter()
-            .map(|(other, depth)| (other, depth, layers::overlap_depth_at(st, e, Some(at), other)))
-            .collect(),
-        Check::Shapes => {
-            layers::blocker_depths_at(st, e, Some(at), layer, 0.0).into_iter().map(|(other, depth)| (other, depth, depth)).collect()
+/// What a move of the set `set` can run into, for the many checks of one edit (each of its
+/// bodies at each sample of the way): the boxes of the world's bodies where they are, on a grid
+/// ([`layers::Boxes`]), so a check costs what is near the body, not the world. The set's own
+/// bodies are left out (they move along, and [`fits`] never counts them).
+struct Near<'a> {
+    boxes: layers::Boxes,
+    set: &'a BTreeSet<Entity>,
+}
+
+impl<'a> Near<'a> {
+    fn new(st: &PhysicsState, set: &'a BTreeSet<Entity>) -> Near<'a> {
+        let mut boxes = layers::Boxes::new(st);
+        for e in set {
+            boxes.leave_out(*e);
         }
+        Near { boxes, set }
+    }
+
+    /// The bodies not of the set whose box comes near `e`'s at `at`: every one it could be
+    /// inside (a box, or an outline, lies within its collider's box; the margin covers rounding).
+    fn around(&self, st: &PhysicsState, e: Entity, at: &Transform2D) -> Vec<Entity> {
+        self.boxes.near(st, e, Some(at), OVERLAP_TOLERANCE)
+    }
+}
+
+/// What `e` at `at` on `layer` is inside, with how deep: among the bodies `near` gives (none of
+/// its set), or every body of the world without it.
+fn blockers(st: &PhysicsState, check: Check, e: Entity, at: &Transform2D, layer: i32, near: Option<&Near>) -> Vec<Hit> {
+    let among = near.map(|n| n.around(st, e, at));
+    let hits = match check {
+        Check::Boxes => match &among {
+            Some(a) => layers::box_blocker_depths_among(st, e, Some(at), layer, 0.0, a),
+            None => layers::box_blocker_depths_at(st, e, Some(at), layer, 0.0),
+        }
+        .into_iter()
+        .map(|(other, depth)| (other, depth, layers::overlap_depth_at(st, e, Some(at), other)))
+        .collect(),
+        Check::Shapes => match &among {
+            Some(a) => layers::blocker_depths_among(st, e, Some(at), layer, 0.0, a),
+            None => layers::blocker_depths_at(st, e, Some(at), layer, 0.0),
+        }
+        .into_iter()
+        .map(|(other, depth)| (other, depth, depth))
+        .collect(),
         Check::None => Vec::new(),
     };
+    if hits.is_empty() {
+        return Vec::new();
+    }
     let mine = layers::box_outline_at(st, e, Some(at));
     hits.into_iter()
         .map(|(other, depth, shape)| {
@@ -417,7 +455,7 @@ fn deeper(hit: &Hit, before: &[Hit]) -> bool {
 fn fits(
     app: &App,
     ms: &[Mover],
-    set: &BTreeSet<Entity>,
+    near: &Near,
     now: &[Vec<Hit>],
     r0: &Transform2D,
     r: &Transform2D,
@@ -432,8 +470,8 @@ fn fits(
             continue;
         }
         let Some(layer) = m.check_on else { continue };
-        for hit in blockers(&st, check, m.e, &to, layer) {
-            if !set.contains(&hit.other) && deeper(&hit, before) {
+        for hit in blockers(&st, check, m.e, &to, layer, Some(near)) {
+            if !near.set.contains(&hit.other) && deeper(&hit, before) {
                 blocked.insert(hit.other);
             }
         }
@@ -447,7 +485,7 @@ fn fits(
 fn slide_along(
     app: &App,
     ms: &[Mover],
-    set: &BTreeSet<Entity>,
+    near: &Near,
     now: &[Vec<Hit>],
     r0: &Transform2D,
     to: &Transform2D,
@@ -459,11 +497,11 @@ fn slide_along(
     let mut lo = 0.0f32;
     for i in 1..=n {
         let t = i as f32 / n as f32;
-        if let Err(b) = fits(app, ms, set, now, r0, &lerp(r0, to, t), check) {
+        if let Err(b) = fits(app, ms, near, now, r0, &lerp(r0, to, t), check) {
             let mut hi = t;
             for _ in 0..SLIDE_STEPS {
                 let mid = (lo + hi) * 0.5;
-                if fits(app, ms, set, now, r0, &lerp(r0, to, mid), check).is_ok() { lo = mid } else { hi = mid }
+                if fits(app, ms, near, now, r0, &lerp(r0, to, mid), check).is_ok() { lo = mid } else { hi = mid }
             }
             return (lo, b);
         }
@@ -550,14 +588,18 @@ pub(crate) fn way(
     check: Check,
     slide: bool,
 ) -> Result<(f32, Vec<Entity>), Vec<Entity>> {
-    let now: Vec<Vec<Hit>> = {
+    // Built once for every check of the edit (the world does not move during it).
+    let (near, now) = {
         let st = app.world.resource::<PhysicsState>();
-        ms.iter().map(|m| m.check_on.map(|l| blockers(&st, check, m.e, &m.from, l)).unwrap_or_default()).collect()
+        let near = Near::new(&st, set);
+        let now: Vec<Vec<Hit>> =
+            ms.iter().map(|m| m.check_on.map(|l| blockers(&st, check, m.e, &m.from, l, Some(&near))).unwrap_or_default()).collect();
+        (near, now)
     };
     if slide {
-        Ok(slide_along(app, ms, set, &now, r0, to, check))
+        Ok(slide_along(app, ms, &near, &now, r0, to, check))
     } else {
-        fits(app, ms, set, &now, r0, to, check).map(|()| (1.0, Vec::new()))
+        fits(app, ms, &near, &now, r0, to, check).map(|()| (1.0, Vec::new()))
     }
 }
 
@@ -784,7 +826,7 @@ fn clear_for_check(app: &mut App, kind: &build::KindDef, es: &[Entity], tries: &
         let clear = {
             let st = app.world.resource::<PhysicsState>();
             bodies.iter().all(|(b, t, l)| {
-                blockers(&st, check, *b, &Transform2D { pos: [t.pos[0] + d[0], t.pos[1] + d[1]], rot: t.rot }, *l)
+                blockers(&st, check, *b, &Transform2D { pos: [t.pos[0] + d[0], t.pos[1] + d[1]], rot: t.rot }, *l, None)
                     .iter()
                     .all(|h| h.depth <= OVERLAP_TOLERANCE || es.contains(&h.other))
             })
@@ -1321,7 +1363,13 @@ where
             Some(v)
         }
         Err(e) => {
-            let blocked: Vec<Entity> = e.data.get("blocked_by").and_then(|b| serde_json::from_value(b.clone()).ok()).unwrap_or_default();
+            // What is in the way, or the parts that would leave the workshop.
+            let blocked: Vec<Entity> = e
+                .data
+                .get("blocked_by")
+                .or_else(|| e.data.get("outside"))
+                .and_then(|b| serde_json::from_value(b.clone()).ok())
+                .unwrap_or_default();
             let mut ed = editor(app);
             ed.note = e.message.clone();
             ed.blocked = blocked;

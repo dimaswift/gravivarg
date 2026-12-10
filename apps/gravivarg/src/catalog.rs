@@ -106,8 +106,8 @@ pub struct MachineSpec {
     pub pins: Vec<usize>,
     /// Its root (`machine.Machine`), when the file has one.
     pub root: Option<usize>,
-    /// Its connectors as [`crate::build::MAX_CONNECTORS`] counts them: pins and fasteners but a
-    /// rope's links.
+    /// Its connectors as [`crate::build::MAX_CONNECTORS`] counts them: pins, fasteners but a
+    /// rope's links, and its ropes.
     pub connectors: usize,
     /// Its script entities.
     pub scripts: usize,
@@ -777,9 +777,10 @@ fn refers(v: Option<&Value>, by_name: &BTreeMap<String, Vec<usize>>) -> Result<O
 
 /// A machine kind (docs/systems/workshop.md, "Machine kinds"): a file of several entities, each
 /// a body (a dynamic body with a collider: a part of the machine), a fastener between two of
-/// them, a pin one of them hosts, the joint that holds a part on a pin, the machine's root or a
-/// script entity of it. Its bodies are all bound together; nothing refers outside the file;
-/// nothing holds it to the board. Each body needs the room of its collider's box on its layer
+/// them, a pin one of them hosts, the joint that holds a part on a pin, a rope tied to its
+/// bodies only (`build.Cable`) or a stretch of a rope's drawing, the machine's root or a script
+/// entity of it. Its bodies are all bound together (a rope binds nothing); nothing refers
+/// outside the file; nothing holds it to the board. Each body needs the room of its collider's box on its layer
 /// (relative to the one the kind is spawned on).
 fn load_machine(
     app: &App,
@@ -803,8 +804,20 @@ fn load_machine(
             by_name.entry(nm.clone()).or_default().push(i);
         }
     }
+    // The stretches of the ropes' drawings: what a rope's `segments` name.
+    let mut drawn: Vec<usize> = Vec::new();
+    for e in &prefab.entities {
+        if let Some(c) = e.components.get("build.Cable") {
+            for seg in c.get("segments").and_then(Value::as_array).into_iter().flatten() {
+                drawn.extend(refers(Some(seg), &by_name)?);
+            }
+        }
+    }
+    drawn.sort_unstable();
+    drawn.dedup();
     // What each entity is.
     let (mut bodies, mut fasteners, mut pins, mut joints, mut scripts, mut root) = (vec![], vec![], vec![], vec![], vec![], None);
+    let mut ropes = Vec::new();
     for (i, e) in prefab.entities.iter().enumerate() {
         let has = |c: &str| e.components.contains_key(c);
         if has("build.Kit") {
@@ -827,10 +840,14 @@ fn load_machine(
             pins.push(i);
         } else if has("build.Fastener") {
             fasteners.push(i);
+        } else if has("build.Cable") {
+            ropes.push(i);
         } else if has("physics.Joint") {
             joints.push(i);
         } else if has("machine.Member") {
             scripts.push(i);
+        } else if drawn.binary_search(&i).is_ok() && !has("physics.RigidBody") && !has("physics.Collider") {
+            // A stretch of a rope's drawing: a pose and a look.
         } else {
             return Err(format!("{} is no body, connector, root or script entity of a machine", label(&prefab, i)));
         }
@@ -885,6 +902,35 @@ fn load_machine(
                 }
                 _ => return Err(format!("{}'s lock does not name a body and a joint of the file", label(&prefab, pi))),
             }
+        }
+    }
+    // A rope is tied to bodies of the file only (a rope tied to the board holds the kind to it),
+    // its joint between its last two ties, its drawing a stretch for each two ties.
+    for &r in &ropes {
+        let cable = comp(r, "build.Cable").cloned().unwrap_or_default();
+        let ties = cable.get("ties").and_then(Value::as_array).cloned().unwrap_or_default();
+        if ties.len() < 2 {
+            return Err(format!("{} is a rope of fewer than two ties", label(&prefab, r)));
+        }
+        let mut tied = Vec::with_capacity(ties.len());
+        for t in &ties {
+            let on = refers(t.get("body"), &by_name)?.filter(|b| is_body(*b));
+            if on.is_none() || t.get("board").and_then(Value::as_bool) == Some(true) {
+                return Err(format!(
+                    "{} is a rope tied to something that is no body of the file: a kind is carried and holds to nothing",
+                    label(&prefab, r)
+                ));
+            }
+            tied.extend(on);
+        }
+        let segs = cable.get("segments").and_then(Value::as_array).map_or(0, Vec::len);
+        if segs != 0 && segs != ties.len() - 1 {
+            return Err(format!("{} has {segs} stretches of drawing for {} ties: one for each two", label(&prefab, r), ties.len()));
+        }
+        let j = comp(r, "physics.Joint").ok_or_else(|| format!("{} is a rope without its physics.Joint", label(&prefab, r)))?;
+        let (a, b) = (refers(j.get("a"), &by_name)?, refers(j.get("b"), &by_name)?);
+        if a != tied.get(tied.len() - 2).copied() || b != tied.last().copied() {
+            return Err(format!("{}'s physics.Joint is not between its last two ties", label(&prefab, r)));
         }
     }
     if let Some(j) = joints.iter().find(|j| !locks.contains(j)) {
@@ -1000,7 +1046,7 @@ fn load_machine(
     };
     let link = |f: &usize| comp(*f, "build.Fastener").and_then(|v| v.get("kind")).and_then(Value::as_str) != Some("link");
     let spec = MachineSpec {
-        connectors: pins.len() + fasteners.iter().filter(|f| link(f)).count(),
+        connectors: pins.len() + fasteners.iter().filter(|f| link(f)).count() + ropes.len(),
         scripts: scripts.len(),
         bodies: bodies.clone(),
         pins,

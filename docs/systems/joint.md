@@ -539,6 +539,27 @@ holds with a margin of thirty and more. What it does not cover: a copy of someth
 balance like anything made in one go; and a copy turned against the gravity is a structure in
 new balance, not a copy of the old one.
 
+**The order it is made in.** The solver goes through the joints one after another (Gauss-Seidel),
+in the order they were made, so a copy must be made in its original's order to be solved as the
+original is: `machine.copy` and `machine.save` list its entities in the order of the original's
+ids (machine.md). Made bodies first, then fasteners, then pins, a loaded cart hung by its mast
+from a post (wheels on axles) broke 8 of its welds' copies with gv's defaults; in the original's
+order none (`a_copy_of_a_loaded_cart_hung_from_a_post_holds_in_both_rigs`).
+
+**Contacts are not carried.** What a copy does not carry is the solver's own state: a contact's
+warm-start impulses are rapier's, not a component, so a copy's contacts (wheels on a floor)
+start cold. With the workshop's settings (eight substeps) that changes nothing a weld reads
+(the loaded cart's copies, a copy of a copy, a spawned kind of it, a copy while it rolls: no
+weld of limits a tenth over its rest load breaks, `copies_and_spawned_kinds_of_a_loaded_cart_hold_as_the_original_does`).
+With gv's defaults (one step of four iterations) a copy of the loaded cart on the floor
+settles its contacts again in its first ticks and its welds read more than a tenth over their
+rest load while it does: it breaks three of its five welds (one in its first tick, at 1.16 and
+1.25 times their rest load for two others) where its original breaks none. It is exactly what
+the original does when its physics world is rebuilt from its components (the same three welds
+break, the loads of the first ticks agree to 1e-5,
+`with_the_defaults_a_copy_on_the_floor_starts_as_its_original_rebuilt_from_its_components`): the
+copy is exact, the warm state is missing (Known limits).
+
 ### It does break: real overloads
 
 Each with the workshop's settings and with the defaults (`tests/joint_stress.rs` is the
@@ -1295,6 +1316,13 @@ connected`), a chain of welded blocks:
 
 ## Known limits
 
+- **A copy's contacts start cold** ("A copy carries its load"): with gv's default settings a
+  copy of a loaded machine standing on wheels on a floor breaks welds whose limits are a tenth
+  over their rest load, as its original would if its physics world were rebuilt from its
+  components; with the workshop's settings it holds. The way out is a gv_physics primitive that
+  carries the contacts' warm-start impulses (rapier's contact manifolds) of the original's
+  bodies into the copy's after its first narrow phase, which the capture cannot (they are no
+  components).
 - A spring is drawn as a flat band of rings, not a coil, and its rings show its length, not
   its strain (a spring made 35 mm long has narrow rings at rest); a slide's rail is drawn on
   the carrier's layer and does not show the slider's stops.

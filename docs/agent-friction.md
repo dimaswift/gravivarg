@@ -702,7 +702,10 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     the write-back takes the column only when a body is awake (or touches only the rows it
     changes), so the version means "a pose changed". Met again in stage 5, part C
     (`what_whole_machine_edits_cost`): the column's version moves every frame in an empty
-    world, so the test compares every pose instead.
+    world, so the test compares every pose instead. Stage 5's review found `physics.Velocity`
+    and `script.Script` written every tick at rest too; both are now written only where a
+    value changed (`a_world_at_rest_writes_no_column_but_the_poses`), which leaves
+    `core.Transform2D` the one column a world at rest writes.
 134. **A tied rope's segments are no bodies, a loose rope's are** (build, connect): the
     segments of `build.rope` have no collider, those of `build.spawn {kind: "rope"}` are
     parts with one. A method that refuses ropes has to answer both "is not a body" and "is a
@@ -729,4 +732,6 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     writes into a folder package natively; a draft bundle takes the file, but the catalog
     reads kinds from mounted packages only, so the browser's `build.spawn {kind}` does not see
     it (`dry_run` returns the file to keep). Proposal: the catalog reads `prefabs/kinds/` of
-    draft bundles too, marked as drafts.
+    draft bundles too, marked as drafts. Until then (stage 5's review) a save into a bundle is
+    refused with that hint instead of answering `written: true` for a kind nothing can spawn,
+    and `package` takes a package id only (a path wrote wherever it pointed).

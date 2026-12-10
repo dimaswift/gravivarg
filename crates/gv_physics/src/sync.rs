@@ -72,8 +72,8 @@ pub struct Agreement([u64; 7]);
 /// written since it last ran, or since the [`writeback`] after it (which leaves them agreeing),
 /// and no collider waits for its asset (a sync would try it again). None after a restore. The
 /// core.Transform2D column is not compared: the caller vouches that no body's transform was
-/// written since (build.follow, between the write-back and joint.stress, writes the transforms
-/// of the marks of fasteners and pins, which are not bodies).
+/// written since (a game system may write the transforms of entities that are not bodies, such
+/// as markers that follow a joint, between the write-back and its own sync).
 pub fn agreement(world: &World) -> Option<Agreement> {
     let agreed = world.runtime::<PhysicsRuntime>()?.agreed?;
     let now = columns(world);
@@ -81,8 +81,8 @@ pub fn agreement(world: &World) -> Option<Agreement> {
 }
 
 /// What [`sync_world`] does after writes that, since `agreed` ([`agreement`]), were of the
-/// core.Transform2D of `bodies` and the physics.Joint of `joints` and nothing else (joint.Stress's
-/// bends: they turn bodies and set the rest angles of their joints): the same for those alone,
+/// core.Transform2D of `bodies` and the physics.Joint of `joints` and nothing else (a game system
+/// that turns a few bodies and sets the rest angles of their joints): the same for those alone,
 /// in the same order (by entity), so that what it costs grows with them, not with the world.
 /// When `agreed` is None, or anything else it reads was written since (another column), it is
 /// [`sync_world`]. Returns whether it was (false: only `bodies` and `joints` were brought in).
@@ -111,13 +111,21 @@ pub fn sync_written(world: &mut World, agreed: Option<Agreement>, bodies: &[Enti
         let cols = world.store::<Collider>();
         let masses = world.store::<MassProps>();
         let layers = world.store::<DepthLayer>();
-        let mut vels = world.store_mut::<Velocity>();
+        // Read: velocities are written back only where the sync must reset one (a fixed body),
+        // so a sync that changes nothing leaves the column's write version alone.
+        let vels = world.store::<Velocity>();
+        let mut vel_writes = Vec::new();
         let mut tfs = world.store_mut::<Transform2D>();
         for &e in &bodies {
             let (Some(entry), Some(tf)) = (entries.get_mut(&e), tfs.get_mut(e)) else { continue };
             let layer = layers.get(e).map(|l| l.index);
-            update_body(&mut cx, world, e, entry, rbs.get(e), cols.get(e), masses.get(e), layer, tf, vels.get_mut(e));
+            let vel = vels.get(e).copied();
+            if let Some(v) = update_body(&mut cx, world, e, entry, rbs.get(e), cols.get(e), masses.get(e), layer, tf, vel) {
+                vel_writes.push((e, v));
+            }
         }
+        drop(vels);
+        write_velocities(world, vel_writes);
         moved = cx.moved;
     }
     {
@@ -178,7 +186,10 @@ pub fn sync_world(world: &mut World) {
         let cols = world.store::<Collider>();
         let masses = world.store::<MassProps>();
         let layers = world.store::<DepthLayer>();
-        let mut vels = world.store_mut::<Velocity>();
+        // Read: velocities are written back only where the sync must reset one (a fixed body),
+        // so a sync that changes nothing leaves the column's write version alone.
+        let vels = world.store::<Velocity>();
+        let mut vel_writes = Vec::new();
         let mut tfs = world.store_mut::<Transform2D>();
         // Entity order. A new body's entry is recorded right after its rapier body exists (before
         // its collider is built), so nothing that fails later can leave an untracked rapier body.
@@ -188,21 +199,30 @@ pub fn sync_world(world: &mut World) {
             let mass = masses.get(e);
             let layer = layers.get(e).map(|l| l.index);
             let Some(tf) = tfs.get_mut(e) else { continue };
-            let vel = vels.get_mut(e);
+            let vel = vels.get(e).copied();
             match bodies.get_mut(&e) {
-                Some(entry) => update_body(&mut cx, world, e, entry, rb, col, mass, layer, tf, vel),
+                Some(entry) => {
+                    if let Some(v) = update_body(&mut cx, world, e, entry, rb, col, mass, layer, tf, vel) {
+                        vel_writes.push((e, v));
+                    }
+                }
                 None => {
                     if !finite_tf(tf) {
                         log::error!(target: "physics", "entity {e}: core.Transform2D is not finite ({tf:?}); reset to the origin");
                         *tf = Transform2D::default();
                     }
-                    let entry = new_body(&mut cx, e, rb, *tf, vel, layer);
+                    let (entry, write) = new_body(&mut cx, e, rb, *tf, vel, layer);
+                    if let Some(v) = write {
+                        vel_writes.push((e, v));
+                    }
                     let entry = bodies.entry(e).or_insert(entry);
                     build_new_body(&mut cx, world, e, entry, col, mass);
                     cx.moved.push(e);
                 }
             }
         }
+        drop(vels);
+        write_velocities(world, vel_writes);
         remove_orphan_bodies(&mut cx, bodies);
         moved = std::mem::take(&mut cx.moved);
         if rebuilding {
@@ -293,9 +313,31 @@ fn remove_body(cx: &mut Ctx, e: Entity, entry: &BodyEntry) {
     cx.pw.remove_body(entry.body);
 }
 
+/// Velocities the sync reset (`(entity, value)`), written into the column: borrowed for writing
+/// only when there are any.
+fn write_velocities(world: &World, writes: Vec<(Entity, Velocity)>) {
+    if writes.is_empty() {
+        return;
+    }
+    let mut vels = world.store_mut::<Velocity>();
+    for (e, v) in writes {
+        if let Some(c) = vels.get_mut(e) {
+            *c = v;
+        }
+    }
+}
+
 /// Insert the rapier body of a new entry (no collider yet; see [`build_new_body`]). A fixed body
-/// does not move, so its `physics.Velocity` (if any) is zeroed like rapier's.
-fn new_body(cx: &mut Ctx, e: Entity, rb: Option<&RigidBody>, tf: Transform2D, vel: Option<&mut Velocity>, layer: Option<i32>) -> BodyEntry {
+/// does not move, so its `physics.Velocity` (if any) is zeroed like rapier's: the second value
+/// is the velocity its component must be given, when it differs from what it holds.
+fn new_body(
+    cx: &mut Ctx,
+    e: Entity,
+    rb: Option<&RigidBody>,
+    tf: Transform2D,
+    vel: Option<Velocity>,
+    layer: Option<i32>,
+) -> (BodyEntry, Option<Velocity>) {
     let spec = rb_or_fixed(rb);
     let mut b = rp::RigidBodyBuilder::new(body_type(spec.kind))
         .pose(pose_of(&tf))
@@ -309,20 +351,37 @@ fn new_body(cx: &mut Ctx, e: Entity, rb: Option<&RigidBody>, tf: Transform2D, ve
     if spec.lock_rotation {
         b = b.lock_rotations();
     }
+    let mut write = None;
     let vel = match vel {
         Some(v) if spec.kind == BodyKind::Fixed => {
-            *v = Velocity::default();
-            Some(*v)
+            if v != Velocity::default() {
+                write = Some(Velocity::default());
+            }
+            Some(Velocity::default())
         }
         Some(v) => {
             b = b.linvel(v2(v.linvel)).angvel(v.angvel);
-            Some(*v)
+            Some(v)
         }
         None => None,
     };
     let h = cx.pw.insert_body(b);
     let angle = cx.pw.bodies[h].rotation().angle();
-    BodyEntry { body: h, collider: None, rb: rb.cloned(), col: None, col_state: ColState::None, mass: None, pose: tf, angle, vel, layer }
+    (
+        BodyEntry {
+            body: h,
+            collider: None,
+            rb: rb.cloned(),
+            col: None,
+            col_state: ColState::None,
+            mass: None,
+            pose: tf,
+            angle,
+            vel,
+            layer,
+        },
+        write,
+    )
 }
 
 /// Collider and mass of a body just inserted by [`new_body`].
@@ -333,6 +392,9 @@ fn build_new_body(cx: &mut Ctx, world: &World, e: Entity, entry: &mut BodyEntry,
     }
 }
 
+/// Bring a body's rapier body up to date with its components (what was written to them since
+/// the last sync). Returns the velocity its `physics.Velocity` must be given (a fixed body's is
+/// reset to zero), when it differs from what the component holds.
 #[allow(clippy::too_many_arguments)]
 fn update_body(
     cx: &mut Ctx,
@@ -344,8 +406,10 @@ fn update_body(
     mass: Option<&MassProps>,
     layer: Option<i32>,
     tf: &mut Transform2D,
-    mut vel: Option<&mut Velocity>,
-) {
+    vel: Option<Velocity>,
+) -> Option<Velocity> {
+    // The velocity its component must be given (a body made fixed), when it differs.
+    let mut write = None;
     // Any external edit of the entity's physics components (re-enables a quarantined body).
     let mut edited = false;
     // Depth layer: recorded first, so a collider (re)built below is created on it.
@@ -359,9 +423,11 @@ fn update_body(
         edited = true;
         if new.kind == BodyKind::Fixed && old.kind != BodyKind::Fixed {
             // rapier zeroed the velocity and write-back skips fixed bodies: zero the component too.
-            if let Some(v) = vel.as_deref_mut() {
-                *v = Velocity::default();
-                entry.vel = Some(*v);
+            if let Some(v) = vel {
+                if v != Velocity::default() {
+                    write = Some(Velocity::default());
+                }
+                entry.vel = Some(Velocity::default());
             }
         }
     }
@@ -412,8 +478,9 @@ fn update_body(
             cx.moved.push(e);
         }
     }
-    // External write of physics.Velocity.
-    match (vel.as_deref().copied(), entry.vel) {
+    // External write of physics.Velocity (a reset above counts as the value now).
+    let vel = write.or(vel);
+    match (vel, entry.vel) {
         (Some(v), prev) if Some(v) != prev => {
             let body = &mut cx.pw.bodies[entry.body];
             if !body.is_fixed() {
@@ -429,8 +496,8 @@ fn update_body(
                         "entity {e}: physics.Velocity {v:?} written to a fixed body was reset to zero (fixed bodies do not move; make it physics.RigidBody {{\"kind\": \"dynamic\"}} or \"kinematic_velocity\" to move it)"
                     );
                 }
-                if let Some(c) = vel {
-                    *c = Velocity::default();
+                if v != Velocity::default() {
+                    write = Some(Velocity::default());
                 }
                 entry.vel = Some(Velocity::default());
             }
@@ -442,6 +509,7 @@ fn update_body(
     if edited {
         recover_quarantined(cx, e, entry);
     }
+    write
 }
 
 /// rapier freezes recycled contacts' solver arms (contact point relative to the centre of mass)
@@ -1339,7 +1407,10 @@ pub fn writeback(world: &World) {
     let mut st_ref = world.resource_mut::<PhysicsState>();
     let PhysicsState { world: pw, bodies, .. } = &mut *st_ref;
     let mut tfs = world.store_mut::<Transform2D>();
-    let mut vels = world.store_mut::<Velocity>();
+    // Velocities are read first and written only where they changed: a world at rest leaves
+    // the column's write version alone.
+    let vels = world.store::<Velocity>();
+    let mut vel_writes: Vec<(Entity, Velocity)> = Vec::new();
     // What moved ([`crate::Moves`]); a world stepped without the plugin keeps no log.
     let mut rt = world.runtime_mut::<PhysicsRuntime>();
     for (e, entry) in bodies.iter_mut() {
@@ -1367,11 +1438,22 @@ pub fn writeback(world: &World) {
         if let Some(tf) = tfs.get_mut(*e) {
             *tf = pose;
         }
-        if let Some(v) = vels.get_mut(*e) {
+        if let Some(v) = vels.get(*e) {
             let lv = b.linvel();
             let nv = Velocity { linvel: [lv.x, lv.y], angvel: b.angvel() };
-            *v = nv;
+            if *v != nv {
+                vel_writes.push((*e, nv));
+            }
             entry.vel = Some(nv);
+        }
+    }
+    drop(vels);
+    if !vel_writes.is_empty() {
+        let mut vels = world.store_mut::<Velocity>();
+        for (e, nv) in vel_writes {
+            if let Some(v) = vels.get_mut(e) {
+                *v = nv;
+            }
         }
     }
     if let Some(rt) = rt.as_deref_mut() {

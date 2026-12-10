@@ -910,6 +910,33 @@ pub fn spawn(
             ))
             .hint(format!("spawn it on layer {} or lower", MAX_LAYER - m.top)));
         }
+        // Every body inside the workshop, not only the pivot: a body outside would be removed by
+        // the next tick (`remove_outside`), half a machine left behind.
+        if let Source::Prefab { prefab, .. } = &k.source {
+            let outside: Vec<String> = m
+                .bodies
+                .iter()
+                .filter_map(|&i| {
+                    let e = prefab.entities.get(i)?;
+                    let local = e
+                        .components
+                        .get("core.Transform2D")
+                        .and_then(|t| t.get("pos"))
+                        .and_then(|p| Some([p.get(0)?.as_f64()? as f32, p.get(1)?.as_f64()? as f32]));
+                    let c = rotate(local.unwrap_or([0.0, 0.0]), rot);
+                    let at = [pos[0] + c[0], pos[1] + c[1]];
+                    (!inside(at)).then(|| e.name.clone().unwrap_or_else(|| format!("entities[{i}]")))
+                })
+                .collect();
+            if !outside.is_empty() {
+                return Err(ApiError::invalid(format!(
+                    "build.spawn: a {kind_name} at {pos:?} would put {} outside the workshop (|x|, |y| <= {BOUNDS} m)",
+                    outside.join(", ")
+                ))
+                .hint("parts that leave the workshop are removed: spawn the machine farther inside")
+                .with("outside", json!(outside)));
+            }
+        }
         let have = connectors(&app.world);
         if have + m.connectors > MAX_CONNECTORS {
             return Err(ApiError::bad_state(format!(
@@ -1003,6 +1030,9 @@ fn spawn_machine(
         }
     }
     if let Some(r) = m.root.and_then(|i| ids.get(i).copied()) {
+        // A root is named by its machine.Machine (name, kind), never by a core.Name: the name
+        // the file gives it is only what its members' references say.
+        app.world.remove::<gv_core::Name>(r);
         let pivot = app.world.get_mut::<crate::machine::Machine>(r).map(|mut mm| {
             mm.kind = Some(k.name.clone());
             if name.is_some() {

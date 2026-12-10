@@ -550,3 +550,28 @@ fn many_distinct_signal_names_reach_on_signal() {
     assert_eq!(vars(&app, e)["last"], json!("evt_49"));
     assert!(script(&app, e).enabled);
 }
+
+/// A hook that leaves its vars as they were writes nothing: scripts at rest (an `on_tick` that
+/// only reads, one that started long ago) leave the `script.Script` column's write version
+/// alone; a hook that changes a var writes it.
+#[test]
+fn hooks_that_change_no_var_leave_the_script_column_alone() {
+    let mut app = app();
+    put(
+        &mut app,
+        "test:/scripts/still.lua",
+        "function on_spawn(self) self.vars.started = true end\nfunction on_tick(self) local n = self.vars.n end",
+    );
+    put(&mut app, "test:/scripts/count.lua", "function on_tick(self) if self.vars.go then self.vars.n = self.vars.n + 1 end end");
+    let still = spawn(&mut app, "test:/scripts/still.lua", json!({"n": 0}));
+    let count = spawn(&mut app, "test:/scripts/count.lua", json!({"n": 0, "go": false}));
+    app.step(2);
+    assert_eq!(vars(&app, still), json!({"n": 0, "started": true}), "on_spawn wrote its var");
+    let v = app.world.store_version::<gv_script::Script>();
+    app.step(120);
+    assert_eq!(app.world.store_version::<gv_script::Script>(), v, "120 ticks of hooks that change nothing: script.Script not written");
+    app.call("entity.patch", json!({"entity": count, "component": "script.Script", "pointer": "/vars/go", "value": true})).unwrap();
+    app.step(3);
+    assert_eq!(vars(&app, count)["n"], json!(3), "a hook that changes a var writes it");
+    assert!(script(&app, still).enabled && script(&app, count).enabled);
+}

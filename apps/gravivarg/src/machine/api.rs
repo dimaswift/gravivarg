@@ -34,8 +34,9 @@ struct ListParams {
     /// Only the machines of this name (which have a root).
     #[serde(default)]
     name: Option<String>,
-    /// The most to list (default 256, at most 2048); `count` says how many there are.
+    /// The most to list (default 256, 1..=2048); `count` says how many there are.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 2048))]
     limit: Option<usize>,
 }
 
@@ -268,7 +269,7 @@ fn point(app: &App, method: &str, body: Entity, local: Option<[f32; 2]>, at: Opt
         }
         (None, None) => [0.0, 0.0],
     };
-    if !l.iter().all(|v| v.is_finite() && v.abs() <= MAX_LOCAL) {
+    if !super::pivot_fits(l) {
         return Err(ApiError::invalid(format!("{method}: the pivot {l:?} must be finite and within {MAX_LOCAL} m of the body's origin"))
             .hint("a point on the body: [x, y] in its frame (local) or in the world (at)"));
     }

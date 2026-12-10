@@ -38,7 +38,7 @@ pub(crate) fn receivers(app: &App, sig: &Signal) -> Vec<Entity> {
 
 /// What a receiver hears: the signal's data plus `member`, the entity the signal was sent to.
 /// An object gets the field unless it names a `member` of its own (not null), which it keeps:
-/// a signal about a member sent to a machine's root (`member_added {member}`) says which one.
+/// a signal relayed about another entity (`{member: "3v0"}`) says which one.
 /// `null` becomes `{member}`, any other value `{member, value}`.
 pub(crate) fn with_member(data: &Value, target: Entity) -> Value {
     let member = Value::String(target.to_string());

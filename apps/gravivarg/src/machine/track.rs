@@ -15,7 +15,7 @@
 //!
 //! Every root hears `member_added {member}` and `member_removed {member, why}`. A second pass
 //! over what a pass left changes nothing.
-use super::{Listen, MAX_LOCAL, MAX_MEMBERS, Machine, Member, Pivot, is_body, is_connector};
+use super::{Listen, MAX_MEMBERS, Machine, Member, Pivot, is_body, is_connector};
 use crate::build::{self, Anchor, Fastener, FastenerKind};
 use crate::connect::Cable;
 use gv_core::{App, Entity, Signal, Store, Transform2D, World, json};
@@ -340,6 +340,24 @@ impl Said {
     }
 }
 
+/// Why members left their machines, in the log: one line per machine and reason (eight
+/// members named at most). Only the root's scripts that listen hear `member_removed`; an agent
+/// reads it here (`log.tail`). Nothing at rest: a pass in which nobody left says nothing.
+fn told(gone: &[(Entity, &'static str, Entity)]) {
+    let mut by: BTreeMap<(Entity, &'static str), Vec<Entity>> = BTreeMap::new();
+    for (r, why, m) in gone {
+        by.entry((*r, *why)).or_default().push(*m);
+    }
+    for ((r, why), ms) in by {
+        let because = match why {
+            "unbound" => "no longer bound to its pivot body",
+            "fixed" => "it cannot move any more",
+            _ => "the machine holds no more bodies",
+        };
+        log::info!(target: "machine", "machine {r}: {} left (why \"{why}\": {because})", some(&ms));
+    }
+}
+
 fn sorted(mut v: Vec<Entity>) -> Vec<Entity> {
     v.sort_unstable();
     v
@@ -372,6 +390,8 @@ fn run(app: &mut App) -> Pass {
     let mut pass = Pass::default();
     let mut said = Said::default();
     let mut signals: Vec<Signal> = Vec::new();
+    // (root, why, member) of every body that left: the signals' and the log's.
+    let mut gone: Vec<(Entity, &'static str, Entity)> = Vec::new();
 
     // 1. Roots: entities of their own.
     let mut roots = sorted(app.world.store::<Machine>().entities().to_vec());
@@ -437,6 +457,7 @@ fn run(app: &mut App) -> Pass {
             Fate::Fixed => {
                 leave(&mut app.world, m);
                 signals.push(removed(r, m, "fixed"));
+                gone.push((r, "fixed", m));
                 pass.left += 1;
             }
             Fate::Keep => {
@@ -474,7 +495,7 @@ fn run(app: &mut App) -> Pass {
                     (Some(pt), Some(t)) => build::to_local(&t, pt),
                     _ => [0.0, 0.0],
                 };
-                let fits = local.iter().all(|v| v.is_finite() && v.abs() <= MAX_LOCAL);
+                let fits = super::pivot_fits(local);
                 let local = if fits { local } else { [0.0, 0.0] };
                 if let Some(mut m) = app.world.get_mut::<Machine>(r) {
                     m.pivot = Pivot { body: q, local };
@@ -540,6 +561,7 @@ fn run(app: &mut App) -> Pass {
         leave(&mut app.world, b);
         owner.remove(&b);
         signals.push(removed(r, b, "unbound"));
+        gone.push((r, "unbound", b));
         pass.left += 1;
     }
     let mut count: BTreeMap<Entity, usize> = BTreeMap::new();
@@ -555,6 +577,7 @@ fn run(app: &mut App) -> Pass {
             leave(&mut app.world, b);
             owner.remove(&b);
             signals.push(removed(r, b, "full"));
+            gone.push((r, "full", b));
             pass.left += 1;
         }
         count.insert(r, MAX_MEMBERS);
@@ -610,6 +633,7 @@ fn run(app: &mut App) -> Pass {
 
     pass.repaired = said.count();
     said.warn();
+    told(&gone);
     for s in signals {
         app.send_event(s);
     }

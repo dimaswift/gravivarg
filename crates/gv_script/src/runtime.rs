@@ -481,9 +481,10 @@ pub(crate) fn run_entity_hook(
         *vm.host.ctx.borrow_mut() = CallCtx { src: Some(chunk.src.clone()), entity: Some(e), package: None };
         let ret = vm.call_hook(app, HookKind::Entity, args, budget)?;
         let vars = read_vars(vm, ret)?;
-        if let Some(mut s) = app.world.get_mut::<Script>(e)
-            && s.src == *chunk.src
-        {
+        // Written only when the hook changed them: a script whose hook leaves its vars as they
+        // were leaves the column's write version alone.
+        let changed = app.world.get::<Script>(e).is_some_and(|s| s.src == *chunk.src && s.vars != vars);
+        if changed && let Some(mut s) = app.world.get_mut::<Script>(e) {
             s.vars = vars;
         }
         Ok::<(), Failure>(())
@@ -554,10 +555,14 @@ fn run_mod_hook(app: &mut App, vm: &mut ScriptVm, package: &str, chunk: &Rc<Chun
 /// fix) runs the fixed on_spawn before any on_tick.
 fn ensure_started(app: &mut App, vm: &mut ScriptVm, e: Entity, chunk: &Rc<Chunk>) -> bool {
     {
-        let Some(mut s) = app.world.get_mut::<Script>(e) else { return false };
-        if s.started {
-            return true;
+        // Read first: a script that started long ago is not written again (the column's write
+        // version stays as it is while nothing changes).
+        match app.world.get::<Script>(e).map(|s| s.started) {
+            None => return false,
+            Some(true) => return true,
+            Some(false) => {}
         }
+        let Some(mut s) = app.world.get_mut::<Script>(e) else { return false };
         s.started = true;
     }
     let ok = match &chunk.on_spawn {

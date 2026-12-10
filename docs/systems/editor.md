@@ -102,11 +102,18 @@ their bodies, and the physics world is synced.
 A **second click on the selected part** (or the inspector's "Whole machine", or
 `editor.select {entity, machine: true}`) selects the **machine** it is in: its bound set, the
 same the `machine.*` methods take ([machine.md](machine.md#in-the-editor-and-the-hand)). The
-inspector shows its name, how many members (parts and scripts) and its root, with "Just this
-part" to go back; the overlay outlines every member. Then:
+inspector shows its name, how many members (parts and scripts) and its root, and under them,
+wrapped to the panel's width, what the edits do and that Escape goes back (dimmed), with "Just
+this part" to go back; the overlay outlines every member. Then:
 
 - a **drag** moves the whole machine by its pivot along the way (`machine::whole`, the same as
-  `machine.move {slide: true}`, with the editor's check), and `editor.move` places it;
+  `machine.move {slide: true}`, with the editor's check), and `editor.move` places it; what
+  hangs on its ropes (a crane's load) comes along, as when its part is dragged. The way is
+  checked against the bodies near each of its bodies (a grid of boxes built once a drag, the
+  machine's own left out), so a drag costs what the machine has, not the square of it (1 024
+  welded blocks by 0.3 m: 0.13 s in the test profile, 4.9 s before); a drag to the edge of the
+  workshop stops there with every part inside; an `editor.move` that would put a part outside
+  is refused, naming those parts (`data.outside`, outlined as blockers are);
 - **turn** (buttons, wheel, R/T) turns it about its pivot; **layer** (buttons, Q/E) shifts it
   all or nothing (`machine.shift`);
 - **Duplicate** (D) copies it whole (`machine.copy`) beside itself, right, left, below or above

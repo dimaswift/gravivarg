@@ -491,8 +491,8 @@ pub const MOVES_KEPT: usize = 1 << 16;
 /// The bodies whose solid collider box (where physics has it) may have changed, in the order
 /// they did: moved by a step (the write-back sees it), teleported, made, removed, given another
 /// collider, quarantined or re-enabled by a sync. A spatial index of the bodies is brought up to
-/// date with the entries logged since it last read them (gravivarg's bends: docs/systems/
-/// joint.md, "What the system costs") instead of being rebuilt over the world. Runtime only:
+/// date with the entries logged since it last read them (a game system that checks moved
+/// bodies against their neighbours every tick) instead of being rebuilt over the world. Runtime only:
 /// not state, never saved; a restore (and a log that grew past [`MOVES_KEPT`]) starts a new one
 /// whose reader rebuilds. A body that stays where it is logs nothing.
 #[derive(Debug, Clone)]

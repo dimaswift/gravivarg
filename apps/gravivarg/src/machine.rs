@@ -35,8 +35,13 @@ pub use track::{Graph, Pass, forget, passes, track};
 pub const MAX_MEMBERS: usize = MAX_SET;
 /// The longest name or kind, bytes.
 pub const MAX_TEXT: usize = 64;
-/// How far a pivot may be from its body's origin, m, on each axis.
+/// How far a pivot may be from its body's origin, m (the distance: [`pivot_fits`]).
 pub const MAX_LOCAL: f32 = 2.0 * BOUNDS;
+
+/// A pivot's point in its body's frame is finite and within [`MAX_LOCAL`] of the body's origin.
+pub fn pivot_fits(l: [f32; 2]) -> bool {
+    l[0].is_finite() && l[1].is_finite() && l[0] * l[0] + l[1] * l[1] <= MAX_LOCAL * MAX_LOCAL
+}
 /// Tick order of [`track`] as a system: after `joint.stress` (530) broke what was overloaded.
 pub const TRACK_ORDER: i32 = 532;
 /// Tick order of [`follow`]: after the track, the root goes where its pivot is.
@@ -117,7 +122,7 @@ impl Component for Machine {
     const NAME: &'static str = "machine.Machine";
     fn check_invariants(&self) -> Result<(), String> {
         let l = self.pivot.local;
-        if !(l[0].is_finite() && l[1].is_finite() && l[0].abs() <= MAX_LOCAL && l[1].abs() <= MAX_LOCAL) {
+        if !pivot_fits(l) {
             return Err(format!(
                 "pivot.local {l:?} must be finite and within {MAX_LOCAL} m of the body's origin: a point on the body, [x, y] in its frame"
             ));

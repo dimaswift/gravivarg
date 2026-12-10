@@ -13,7 +13,7 @@
       { "type": "group", "id": "inspector.machine", "if": "{ed.selected.what == 'machine'}", "children": [
         { "type": "text", "id": "inspector.machine.what", "style": "wrap",
           "text": "Machine{ed.selected.machine.name == null ? '' : ' ' + ed.selected.machine.name}: {ed.selected.machine.members} members ({ed.selected.machine.bodies} parts, {ed.selected.machine.scripts} scripts){ed.selected.machine.root == null ? ', no root' : ', root ' + ed.selected.machine.root}" },
-        { "type": "text", "id": "inspector.machine.how", "style": "dim",
+        { "type": "text", "id": "inspector.machine.how", "style": "wrap", "color": "dim",
           "text": "Moves, turns, layers, Duplicate and Delete act on the whole machine; Escape goes back to the {ed.selected.part}." },
         { "type": "button", "id": "inspector.machine.part", "label": "Just this part", "small": true, "tooltip": "Escape",
           "on_click": { "call": "editor.select", "params": { "entity": "{ed.selected.entity}" } } }
@@ -89,7 +89,7 @@
             "on_click": { "call": "editor.delete", "params": { "entity": "{f.entity}" }, "else": { "set": "state.error", "value": "{error.message}" } } }
         ] }
       ] },
-      { "type": "text", "id": "inspector.ropes", "if": "{len(default(ed.selected.ropes, [])) > 0}", "style": "dim",
+      { "type": "text", "id": "inspector.ropes", "if": "{len(default(ed.selected.ropes, [])) > 0}", "style": "wrap", "color": "dim",
         "text": "tied to {len(ed.selected.ropes) == 1 ? 'rope' : 'ropes'} {join(ed.selected.ropes, ', ')}" },
 
       { "type": "group", "id": "inspector.rope", "if": "{ed.selected.what == 'rope'}", "children": [

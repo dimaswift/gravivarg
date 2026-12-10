@@ -279,9 +279,10 @@ files in `packages/core/prefabs/kinds/`. Adding a kind is adding a file: no Rust
   It may nest another prefab and patch it, as the cooked kinds do. Every component is checked
   when the catalog is built, so a spawn of a kind that is in the catalog does not fail on its
   content. A file with several bodies is a **machine kind** (bodies, their fasteners and pins,
-  a root and its scripts: [machine.md](machine.md#machine-kinds)); `machine.save` writes one.
-  The catalog keeps the room per body, each on a layer relative to the spawn's, and
-  `build.spawn` makes all of it or nothing.
+  ropes between its bodies, a root and its scripts: [machine.md](machine.md#machine-kinds));
+  `machine.save` writes one into a folder package. The catalog keeps the room per body, each on
+  a layer relative to the spawn's, and `build.spawn` makes all of it or nothing (every body on
+  its layer with room, and inside the workshop).
 - **`build.Part.sockets`** on the body are the kind's sockets (part-local points, at most 64).
 - **`body.Body`** says what the part is made of: `material` (a name of the materials table),
   `volume` (m³: the mass is the material's density × volume, so state mass / density; without

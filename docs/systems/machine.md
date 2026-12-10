@@ -113,6 +113,12 @@ The root hears (and through the relay every script entity of the machine, with `
 - **`member_removed {member, why}`**: a body left, alive: `why` is `"unbound"` (no longer bound
   to the pivot body), `"fixed"` (it cannot move any more) or `"full"` (over 2 048).
 
+The log says why too, for an agent without a listening script: one info line per machine and
+reason in the pass that let them go (target `machine`, naming up to eight members), e.g.
+`machine 23v1: 25v1 left (why "unbound": no longer bound to its pivot body)`; `log.tail
+{"target": "machine"}` reads it (`an_agent_reads_in_the_log_why_a_part_left_its_machine`). A
+pass in which nobody left says nothing.
+
 A member that is **destroyed** is not removed: its `machine.Member` goes with it, and the
 scripts hear the `destroyed` signal it was sent ([body.md](body.md)), with `member`. In the
 same tick its machine's pivot moves if it was the pivot body.
@@ -209,9 +215,9 @@ else the first body's origin. The editor calls the same functions (`machine::who
 |---|---|---|
 | `machine.move` | `entity`, `to` \| `by` (the pivot, m), `rot` \| `turn` (radians; neither: it keeps its angle), `slide?` | `{root, moved, fraction, pos, rot, blocked_by, turned}` |
 | `machine.shift` | `entity`, `delta` (-7..=7, not 0) | `{root, moved, pins, layers [lowest, highest], locked, released}` |
-| `machine.copy` | `entity`, `at` \| `by` (where the copy's pivot goes), `turn?` (more than the original's), `layer?` (the copy's lowest) | `{root, of, bodies, map [[original, copy]...], board, pos, rot, layer, dropped}` |
+| `machine.copy` | `entity`, `at` \| `by` (where the copy's pivot goes), `turn?` (more than the original's), `layer?` (the copy's lowest) | `{root, of, bodies, map [[original, copy]...], board, pos, rot, layer, left, dropped}` |
 | `machine.delete` | `entity` | `{root, bodies, with, connectors, already}` |
-| `machine.save` (host) | `entity`, `name`, `package?`, `doc?`, `dry_run?` | `{kind, path, written, bodies, connectors, scripts, file}` |
+| `machine.save` (host) | `entity`, `name`, `package?` (a folder package's id), `doc?`, `dry_run?` | `{kind, path, written, bodies, connectors, scripts, left, file}` |
 
 - **Move** is rigid about the pivot. Its bodies go where the move takes them; the pins they
   host and the marks of its fasteners follow; **a pin of the board** a part of it turns on and
@@ -221,8 +227,17 @@ else the first body's origin. The editor calls the same functions (`machine::who
   naming what is in the way (`data.blocked_by`); `slide: true` goes along the way and stops at
   the first thing in it (`fraction`, `blocked_by`), as an editor drag does. In a running
   simulation the bodies keep their speed, **turned with the machine** (`turned` counts them):
-  a cart rolling right and turned a quarter rolls up. Out of the workshop (|x|, |y| ≤ 10 m) and
-  non-finite values are refused as params.
+  a cart rolling right and turned a quarter rolls up. A move that would take any of its parts
+  out of the workshop (|x|, |y| ≤ 10 m) is refused as params, naming those parts in
+  `data.outside` (nothing is in its way: `blocked_by` names only what is); a slide stops at the
+  edge. Non-finite values are refused as params.
+- **What hangs on its ropes comes along**: a rope tied to one of its bodies and to a body that
+  is not of it (the load on a crane's rope) carries that body, with what is bound to it, as a
+  drag of a part carries what is tied to it (the `tied` rule): the load keeps its place under
+  the hook and the rope its length, instead of the rope paying out as the machine goes. A rope
+  to the board carries nothing (it pays out, as for a part). Refused when a hand holds what
+  hangs there (`data.hand`) or it is held to something that cannot move (`data.fixed`, hint:
+  delete the rope or the hold first).
 - **Shift** moves every body and pin of the board of it `delta` layers, **all or nothing**
   (`build::shift_by` on the bound set): a body in the way on any layer it goes to, or a layer
   past 0..=7, refuses it all, with `blocked_by`.
@@ -233,12 +248,17 @@ else the first body's origin. The editor calls the same functions (`machine::who
 - **Copy** makes the bound set again, with one capture shared with `body.copy`
   (`body::capture_for_copy`): its bodies where a rigid move about the pivot takes them (`turn`
   more), on the layers they had relative to the lowest (`layer` moves the lowest), its fasteners
-  and pins with references made new, the joints that hold its parts on pins, a root of the same
+  and pins with references made new, the joints that hold its parts on pins, **its ropes tied
+  between its own bodies** (a crane's stay rope: the same ties, length and drum, drawn again on
+  the copy's layers; the copied crane's boom stays up), a root of the same
   name, kind, pivot and `listen`, and its **script entities afresh**: the same `src` and `vars`,
   no other state (no error, no counters a script keeps beyond its vars; `on_spawn` runs at the
   next tick). The joints are **preloaded** as `body.copy`'s are (stage 4): a copy of a loaded
   machine at rest carries its load from its first tick. Velocities are not copied: the copy
-  stands still.
+  stands still. Its entities are made **in the order of the original's ids**, so the solver
+  (which solves joints one after another) meets the copy's joints in the order it meets the
+  original's and solves the copy as it solves the original. A rope tied to one of its bodies
+  and to something that is not of it (a load, the board) is not copied: `left` lists it.
 - **What holds it to the ground is made again on the board**: a pin of the board is a new pin
   of the board at the copied place; **a fastener to a body that cannot move** (the bench, a
   post, a fixed body) holds the copy to a **new point of the board** (`build.BoardPoint`,
@@ -247,9 +267,14 @@ else the first body's origin. The editor calls the same functions (`machine::who
   top weld was made; one point per fastener to the ground.
 - **A copy is refused whole**, nothing made: without room for every body on its layer (the
   original counts: a copy on its original's place is refused, one on other layers with `[0,
-  0]` is not), past layer 7, past the workshop's limits of parts or connectors (1 024 each,
+  0]` is not; a body may be as deep in something that is not of the machine as its original
+  rests in it now, and 0.5 mm more, so a machine standing on a floor is copied beside itself on
+  that floor however far the solver lets resting bodies sink in: with gv's default settings a
+  sled rests 0.8 mm deep), past the workshop's limits of parts or connectors (1 024 each,
   counted as the workshop counts them, `data.max_parts` / `data.max_connectors`), out of the
-  workshop.
+  workshop. A `layer` outside 0..=7 is refused as params with the way to go (`give a higher
+  one` below 0), and one that would put its top layer past 7 with the lowest layers that fit
+  (`the machine spans 3 layers: give a lower layer (0..=5)`); any i32 is answered, none panics.
 - **Scripts' vars are copied as they are** (agent-friction #132): a string in them that looks
   like a name stays the same string, and an entity id in them still names the original's
   entity. The example scripts keep no ids (they find members by name).
@@ -260,15 +285,26 @@ else the first body's origin. The editor calls the same functions (`machine::who
   end of that tick without a signal (`with`). A body marked already is in `already`; marking
   twice changes nothing.
 - **Save** writes the machine as a **kind** (below) into `<package>:/prefabs/kinds/<name>.prefab.json`
-  (default package: the one of the scene the game booted) and refreshes the catalog. It writes a
-  file, not the world: no simulation state changes, it is `host` (refused from script hooks) and
-  `no_rollback` (a restore does not take the file back); `dry_run: true` returns the file only
-  (the browser, a package that is an archive). Refused: a name that is a part kind or not a kind
-  name, a machine held to the ground (a pin of the board, a point of the board, the bench: a kind
-  stands on its own, `data.held_by`), two roots in the set. The file lists the pivot body
-  first and the bodies by kind (`rod_11`, `wheel_1`, `wheel_2`...), positions relative to the
-  pivot, layers to the lowest, the root with `kind: <name>`, the scripts with their vars (a
-  string beginning with `@` escaped as `@@`).
+  of a **folder package** and refreshes the catalog. `package` is a package's id (`[a-z][a-z0-9_]*`,
+  `assets.packages` lists them; default: the one of the scene the game booted): a path, or an id
+  that is not mounted, is refused as params and nothing is written. A bundle (the browser's
+  draft, an archive) adds no kinds to the catalog, so a save into one is refused (`BAD_STATE`,
+  hint: a folder package natively, or `dry_run`); `dry_run: true` returns the file only, to keep.
+  It writes a file, not the world: no simulation state changes, it is `host` (refused from
+  script hooks) and `no_rollback` (a restore does not take the file back). Refused: a name that
+  is a part kind or not a kind name, a machine held to the ground (a pin of the board, a point
+  of the board, the bench: a kind stands on its own, `data.held_by`), two roots in the set. The
+  file lists the pivot body first and the rest in the order of their ids (as a copy makes them),
+  the bodies named by kind (`rod_11`, `wheel_1`, `wheel_2`...), positions relative to the pivot,
+  layers to the lowest, its ropes between its bodies with their drawing (a rope to anything
+  else is left out: `left`), the root with `kind: <name>`, the scripts with their vars (a
+  string beginning with `@` escaped as `@@`). **Roles are kept**: where two entities share a
+  `core.Name` (two lamps named `lamp`), the file must name them apart (`lamp_3`, `lamp_5`: the
+  role and the entity's place in the file) and gives each a `core.Name` component with the
+  role, so in what `build.spawn` makes of it
+  `machine.members {name: "lamp"}` finds both and a script that finds its parts by role works
+  (`a_saved_toggle_machine_spawned_from_the_catalog_works_its_lamps`). The root is named by its
+  `machine.Machine`, never by a `core.Name`.
 
 ```
 call machine.move   {entity: "3v0", by: [0.1, 0], turn: 0.5}
@@ -285,18 +321,24 @@ A kind file with **more than one body** in `prefabs/kinds/` is a **machine kind*
 (`catalog::load_machine`); `machine.save` writes one, and a mod can write one by hand. It holds
 dynamic bodies (each `physics.RigidBody` + `physics.Collider`, layers relative to the lowest,
 0..=7), fasteners (`build.Fastener` + `physics.Joint`), pins hosted by its bodies
-(`build.Anchor`) with the joints that lock parts on them, at most one root
+(`build.Anchor`) with the joints that lock parts on them, ropes tied to its bodies only
+(`build.Cable` of two ties or more with its `physics.Joint` between the last two, and the
+stretches of its drawing, one per two ties, a pose and a look each), at most one root
 (`machine.Machine`) and its script entities (`machine.Member` naming the root +
 `script.Script`). Every entity is checked when the catalog is built, as a part kind's are, and
 the file is skipped with a warning when a body is not bound to the others ("entities[1] 'b' is
 not bound to entities[0] 'a'"), a reference names no entity of the file, a pin is a pin of the
-board, an entity is a kit or a point of the board, or it reaches farther than a kind may.
+board, a rope is tied to the board or to no body of the file, an entity is a kit or a point of
+the board, or it reaches farther than a kind may.
 
 - **`build.catalog`** lists it like a part with `machine {bodies, connectors, scripts, root,
   layers, rooms [{layer, center, box}]}` (the room of each body, by its relative layer), and
   counts `machines` (left out when there are none: the reply is the one it was).
 - **`build.spawn {kind}` makes it whole or not at all**: room for every body on its layer,
-  the top layer within 7, and the workshop's limits are checked first; a refusal spawns nothing.
+  the top layer within 7, **every body inside the workshop** (refused as params with
+  `data.outside`, the names of the bodies that would be out: a part spawned outside would be
+  removed by the next tick, half a cart left), and the workshop's limits are checked first; a
+  refusal spawns nothing.
   Every body becomes a `build.Part` (the part kind its look is, with that kind's sockets; else
   the machine kind) on `layer` + its relative layer; the root is of the kind (`name` names it);
   the reply adds `root`. The scripts start at the next tick.
@@ -327,7 +369,8 @@ board, an entity is a kit or a point of the board, or it reaches farther than a 
 
 - **Refused where written** (`Component::check_invariants`, so `entity.set`, `entity.spawn`,
   `entity.patch`, scene files and snapshot images alike): a pivot that is not finite (`1e39`
-  reads as infinity in an f32) or farther than 20 m from its body's origin, a name or kind
+  reads as infinity in an f32) or farther than 20 m from its body's origin (the distance: 15 m
+  along both axes is 21 m and refused), a name or kind
   over 64 bytes or with a control character, an unknown signal in `listen`, a signal twice. A
   scene that holds one spawns nothing.
 - **Repaired by the next pass, with one warning** (target `machine`, one line per kind of
@@ -410,6 +453,14 @@ five": `machine.track`, `machine.follow`, and what a pass adds to `build.prepare
   Once the bodies sleep after the edits, 60 ticks at rest run no machine pass, write none of
   the stores the pass reads and move nothing; the five cost at most 0.03 / 0.06 ms (cart) and
   0.14 / 0.17 ms (500 blocks) a tick.
+- **A sliding move costs what it moves** (`a_sliding_move_of_a_machine_costs_what_it_moves`,
+  the editor's drag of a machine): each body is checked at each sample of the way against the
+  bodies near it, from a grid of boxes built once a call with the machine's own left out
+  (`gv_physics::layers::Boxes`, `blocker_depths_among`; editor.md). `machine.move {slide: true}`
+  of 256 / 1 024 welded blocks by 0.3 m: 24 / 126 ms native, test profile (5.3 times for 4 times
+  the bodies; the bound asserted: under 8 times and 1.5 s). It was 0.32 / 4.9 s while every
+  check walked every body and every joint of the world. A move of 1 024 blocks without slide
+  (a turn, room checked with shapes): 50 ms (`what_a_machine_of_1024_bodies_costs_to_move_and_copy`).
 
 ## Tests
 
@@ -431,6 +482,35 @@ five": `machine.track`, `machine.follow`, and what a pass adds to `build.prepare
   whole, the `machine_spare.lua` script, every method between ticks, a session of moves,
   copies, shifts and deletes restored at every tick, the editor's machine selection (clicks,
   drag, buttons, Escape) and the saved cart in the parts panel, the cost.
+- `apps/gravivarg/tests/machine_play.rs` (18, native and wasm; a player and a builder, from
+  stage 5's review): a crane whose stay rope holds its boom up, copied, saved, shifted and
+  moved with it; its load on a rope carried by a whole-machine drag as by a part drag; a kind
+  spawned at the edge refused whole; a saved cart refused where it does not fit; a copy of a
+  copy of a copy the same machine; scripts of copies; what belongs to what as a player builds
+  and takes apart; the hop with each part held; loaded welds (limits a tenth over their rest
+  load) after moves, shifts and a neighbour deleted in both rigs, after copies and spawned
+  kinds, parked and rolling, with the workshop's settings; with gv's defaults a copy on the
+  floor breaks what its original rebuilt from its components breaks (Known limits); a rolling
+  cart turned; a drag to the edge; undo of every edit of a
+  selected machine; a sign on a post copied; the loaded cart hung from a post copied; a sled
+  copied beside itself on the floor in both rigs.
+- `apps/gravivarg/tests/machine_rules.rs` (11, native and wasm): a save into a draft bundle
+  refused (`dry_run` gives the file); a move out of the workshop names its parts in `outside`;
+  `machine.list` takes every limit its schema allows; the engine crates name no game system;
+  the gv_physics primitives are tested and documented there; a copy, a duplicate and a saved
+  kind make the same machine (roles kept); a saved toggle machine works its lamps; the log says
+  why a part left; any i32 layer of a copy refused without a panic, with the right way; a pivot
+  21 m away refused.
+- `apps/gravivarg/tests/machine_state.rs` (17, native and wasm): extreme numbers, any entity
+  and raw data refused or repaired without a panic (and the same after a restore at every
+  tick); `machine.save` takes only a package id; a kind with a connector pointing outside it
+  skipped; 2 049 bodies; a long session of everything machines do, the same with and without
+  frames (`golden_machine_session_is_the_same_with_and_without_frames`, digest pinned), after a
+  restore at every tick and through `project.save` / `project.open`; 100 machines asleep write
+  nothing a world without machines does not, and that world writes only `core.Transform2D`;
+  every kind of entity through a capture; a loaded chain's copy after a restore; the worlds of
+  before stage 5 unchanged; what 1 024 bodies cost to move and copy, the relay with fifty
+  scripts, a sliding move that costs what it moves.
 - `apps/gravivarg/tests/catalog.rs`: machine kinds refused (not bound, a reference to no
   entity of the file, a pin of the board); `kinds_data.rs`: two loose bodies are skipped as
   "not bound" (they were "a kind is one body").
@@ -457,3 +537,9 @@ five": `machine.track`, `machine.follow`, and what a pass adds to `build.prepare
   no kinds to the catalog, so there `dry_run` returns the file to keep.
 - **The editor's Delete of a machine sends no signals** (stasis runs no tick, as for a part);
   `machine.delete` between ticks does.
+- **A copy's contacts start cold** (joint.md, "A copy carries its load"): with gv's default
+  settings (not the workshop's) a copy of a loaded cart on the floor breaks welds whose limits
+  are a tenth over their rest load, as the original does when its physics world is rebuilt
+  from its components; the solver's warm state is no component.
+- **A sliding move at the edge** names its own parts that would leave as what stopped it
+  (`blocked_by`, as a part's drag does); a move without slide names them in `outside`.
