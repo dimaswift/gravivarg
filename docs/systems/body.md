@@ -8,7 +8,8 @@ it looks like; `body::apply` writes that into the components physics and renderi
 1 of [ADR 0009](../adr/0009-core-entities.md) §2: the part of the model every later feature
 (effects, joints that break, tools that weld what is weldable) asks "what is this made of?".
 
-`apps/gravivarg/src/body.rs`. Tests: `apps/gravivarg/tests/body.rs`, `tests/kinds.rs`.
+`apps/gravivarg/src/body.rs`. Tests: `apps/gravivarg/tests/body.rs`, `tests/body_copy.rs`,
+`tests/kinds.rs`.
 
 **It changes no behaviour of the workshop.** Every part and fixture got a `body.Body` that
 gives it exactly the mass, inertia, centre, friction and restitution it had (tests/kinds.rs
@@ -27,6 +28,7 @@ call body.set {entity: <rod>, clear: ["friction"]}      # the material's again
 call body.define_material {name: "ice", density: 917, friction: 0.05, look: "pm/glass",
                            effects: {destroy: "shatter"}, tags: ["brittle"]}
 call body.define_material {name: "copper", density: 4480, friction: 0.2}   # every copper body follows at once
+call body.copy {entity: <rod>, by: [0.1, 0], turn: 0.5}  # a loose copy beside it, if there is room
 call body.destroy {entity: <rod>}                       # marked; the next tick announces and removes it
 ```
 
@@ -224,6 +226,7 @@ Typed params and results (`rpc.discover {group: "body"}`); results are declared 
 | `body.info` | | `{entity}` (a body: it has a collider) | `{entity, body, material?, resolved, known, density, volume?, mass?, inertia?, center?, friction, restitution, impact_threshold?, look, tags, overrides, destroying, problem?}` |
 | `body.set` | mutates | `{entity, material?, volume?, friction?, restitution?, look?, impact_threshold?, clear?: ["volume" \| "friction" \| "restitution" \| "look" \| "impact_threshold"]}` | the body's `body.info` after the change |
 | `body.destroy` | mutates | `{entity, effect?}` | `{entity, effect?, already}` |
+| `body.copy` | mutates | `{entity, at \| by, turn?, layer?}`: a part; where the copy goes (`at` its origin, or `by` from the original's), how much more it is turned (rad), its layer (default the original's) | `{entity, of, kind, pos, rot, layer, dropped: [{component, pointer, id, dropped}]}` ("Copying") |
 
 - `body.info`: `material` is what the body states, `resolved` the material that stands for
   it and `known` whether the table has the stated name (false: the default stands in).
@@ -243,11 +246,59 @@ Typed params and results (`rpc.discover {group: "body"}`); results are declared 
 - Errors are structured with hints: NOT_FOUND for a dead entity, BAD_STATE for an entity
   without a collider ("is not a body"), for a hand (`body.destroy`) and while the table
   loads, INVALID_PARAMS for values out of range (the rule and what was sent).
-- `body.copy` is not part of this stage: it arrives with `machine.copy` in stage 5 (both need
-  gv_assets to capture live entities).
+- `body.copy`: "Copying", below.
 
 From Luau: `gv.call("body.set", {entity = e, material = "copper"})`; NaN and infinity arrive
 as null, i.e. a value not stated.
+
+## Copying
+
+`body.copy {entity, at | by, turn?, layer?}` makes a **loose copy of one part** (stage 5, ADR
+0009 §2): `gv_assets::scene::capture_entities` captures the part by NAME relative to its own
+pose and `spawn_resolved` puts that value where the call says.
+
+- **What the copy is**: every component of the original (`build.Part` with its kind and
+  sockets, `body.Body`, `render.Visual`, `physics.Collider`, `physics.RigidBody`,
+  `physics.MassProps`, its name, `effect.Stream`, ...) but its pose, its layer
+  (`physics.DepthLayer`, and `render.Visual.z` at that layer's depth) and two things it never
+  takes: the mark of a destruction (`body.Destroy`: the copy of a body about to go stays) and
+  anything that joins it to something. A part holds no reference to its joints, pins, grips
+  or ropes (they hold references to it), so the copy has none of them and no `joint.Stress`;
+  a reference to another entity that a component of the original does hold is left out and
+  listed in `dropped` (the field set to null, the element taken out of its list, or the whole
+  component when it takes no value without it). A part of the catalog lists nothing there.
+- **At rest**: velocities live in the physics world, not in components, so the copy starts
+  still wherever the original was going. `turn` turns it about its own origin: its rotation
+  is the original's plus `turn`.
+- **Its script starts afresh with the same `vars`** (ADR 0009 §5): `script.Script` is copied
+  apart from the capture, `vars` byte for byte (an entity id in them still names the entity
+  it named: a copy does not remap them; a string that starts with `@` stays one), with
+  `started: false` so its `on_spawn` runs in the next tick. A script the engine stopped for an
+  error (`error` set) runs again without the error; one switched off on purpose
+  (`enabled: false`, no error) stays off.
+- **Refused where `build.spawn` refuses a part of its kind**, changing nothing, with a hint:
+  no room (`spawn_blockers` with the room of its kind, on its layer: the original itself is in
+  the way of a copy in place on its own layer; `blocked_by` lists what is), outside the
+  workshop (`BOUNDS`), a layer outside 0..=7, a full workshop (`MAX_PARTS`: `parts`,
+  `max_parts`), while the catalog or the table loads. Also refused: `at` with `by` or neither
+  (INVALID_PARAMS; `by: [0, 0]` with another `layer` copies in place), numbers that are none,
+  something that is not a part (BAD_STATE: no collider; a body without a `build.Part`, as the
+  bench or one made with `entity.spawn`, since the room check and the part limit need a
+  kind), a hand, a rope or one of its segments (a rope is no body of its own), and a part
+  that carries a component with no JSON form (UNSUPPORTED, `data.component` names it: remove
+  it to copy the rest).
+- **Made at once** (ADR 0009, principle 5): the call only writes state, the copy's components
+  and its body in the physics world (`sync_world` before it returns, as `build.spawn`
+  does). No signal, event or effect is born in it: the copy's `on_spawn` runs in the next
+  tick, from `started: false`, which is state. So a snapshot taken right after the call steps
+  where the run that went on steps (`a_copy_made_between_ticks_is_state_and_nothing_else`,
+  and the principle-5 tests of tests/body.rs, between ticks and from a script inside a tick).
+- **Cost**: no system and no component; one capture and one spawn of one entity per call. A
+  world of copies at rest writes what a world of spawned parts writes
+  (`copies_at_rest_write_what_parts_write`).
+
+From Luau: `gv.call("body.copy", {entity = self.entity, by = {0, 0.05}})`; a refusal is an
+error `gv.try_call` returns.
 
 ## Destroying
 
@@ -351,6 +402,17 @@ default material, and its components stand as written.
   `every_part_of_the_workshop_reports_hits` (the kind files carry no threshold: the body
   gives every part its own when it is made, and a scene saved and loaded gives the same
   colliders).
+- `tests/body_copy.rs` (natively and in wasm): `body.copy`. The copy is the part (every
+  component but its pose and layer, the same mass, at rest, joined to nothing) where `at`,
+  `by`, `turn` and `layer` put it, and so is a copy of a copy; a part on a motor's axle,
+  welded (with a Stress) and marked for destruction is copied loose and unmarked, and stays
+  when the original goes; its script starts afresh with the same `vars` (ids and `@` strings
+  as they were; a failed script runs again, one switched off stays off); every refusal (no
+  room, bounds, layers, `at`/`by`, numbers that are none, a dead entity, no collider, a body
+  made raw, a hand, a loose and a tied rope, a full workshop, a component with no JSON form)
+  leaves the hash as it was;
+  principle 5 with the original moving, scripted and marked; copies asleep write what
+  spawned parts write.
 - `tests/agent_view.rs`: what an agent is told (bundles add no materials; reads store
   nothing). `tests/kinds.rs`: the behaviour gate above. `tests/perf.rs`: the cost.
 - `crates/gv_core/tests/core.rs`: the write versions (every way of writing gives a new one;
@@ -370,4 +432,6 @@ default material, and its components stand as written.
 - A refused **binary** image (a snapshot, a save) names the column or the resource and the
   row, not the rule that was broken (postcard keeps no message; engine-wide). The JSON image
   (`snapshot.import {format: "json"}`) says the rule.
-- `body.copy` arrives with `machine.copy` (stage 5).
+- `body.copy` copies parts of the catalog only (the room check and the part limit go by the
+  kind); a body made raw is copied with `entity.get` + `entity.spawn`. A whole machine is
+  `machine.copy` (next).

@@ -1774,6 +1774,8 @@ fn mutating(gear: Entity, rod: Entity) -> Vec<(&'static str, Value)> {
             json!({"name": "pom", "density": 5640.0, "friction": 0.05, "restitution": 0.7, "effects": {"destroy": "crack"}}),
         ),
         ("body.destroy", json!({"entity": gear})),
+        // A copy of the turning rod, with its mourner script and vars, beside the machine.
+        ("body.copy", json!({"entity": rod, "at": [0.25, 0.05], "turn": 0.4})),
     ]
 }
 
@@ -1783,9 +1785,12 @@ fn the_mutating_methods_are_the_tested_ones() {
     let e = engine_over(&[], Some("none"));
     let mut mutating: Vec<&str> = e.app.api.infos().filter(|i| i.group == "body" && i.mutates).map(|i| i.name).collect();
     mutating.sort_unstable();
-    assert_eq!(mutating, ["body.define_material", "body.destroy", "body.set"]);
+    assert_eq!(mutating, ["body.copy", "body.define_material", "body.destroy", "body.set"]);
+    let mut tested: Vec<&str> = self::mutating(Entity::from_bits(0), Entity::from_bits(0)).into_iter().map(|(m, _)| m).collect();
+    tested.sort_unstable();
+    assert_eq!(tested, mutating);
     let all: Vec<&str> = e.app.api.infos().filter(|i| i.group == "body").map(|i| i.name).collect();
-    assert_eq!(all.len(), 5, "{all:?}");
+    assert_eq!(all.len(), 6, "{all:?}");
 }
 
 /// Principle 5 of ADR 0009 for every mutating method, called between ticks: it only writes
@@ -1794,7 +1799,7 @@ fn the_mutating_methods_are_the_tested_ones() {
 #[test]
 fn a_call_between_ticks_only_writes_state() {
     let root = scripted("between");
-    for i in 0..3 {
+    for i in 0..4 {
         let mut e = floor_over(&[&root]);
         let app = &mut e.app;
         let (witness, gear, rod) = in_motion(app);
@@ -1822,7 +1827,7 @@ fn a_call_between_ticks_only_writes_state() {
 #[test]
 fn a_call_from_a_script_inside_a_tick_only_writes_state() {
     let root = scripted("inside");
-    for i in 0..3 {
+    for i in 0..4 {
         let mut e = floor_over(&[&root]);
         let app = &mut e.app;
         let (witness, gear, rod) = in_motion(app);

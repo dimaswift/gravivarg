@@ -684,3 +684,26 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     4 740 to 4 940 Hz. "A slow, low ratchet" for a creaking weld could not be built from it;
     the creaks are `thud`s. Proposal: a `noise` parameter on `ratchet` (as `thud` has), so a
     pawl can be a dull tick as well as a bright click.
+132. **A capture takes every id-shaped string for a reference, `vars` too** (gv_assets,
+    script): `capture_entities` cannot tell an entity field from a string that looks like
+    one, so a script's `vars` holding `"12v0"` came out remapped (a listed entity) or null
+    (one outside the list). ADR 0009 says a copy keeps its `vars` as they are; `body.copy`
+    had to leave `script.Script` out of the capture and write it onto the copy afterwards
+    (`set_json`), and `machine.copy` will meet the same. Proposal: `CaptureOptions.verbatim:
+    [component names]` (copied as they are, `@` strings escaped), or entity references in
+    `vars` that say they are references.
+133. **"A world at rest writes nothing" cannot be checked on `core.Transform2D`** (physics):
+    `physics.writeback` borrows the column mutably every tick, whatever moved, so its write
+    version is new every tick in a world where every body sleeps. The tests of stages 4 and 5
+    compare with a world of plain parts instead of asserting no write
+    (`copies_at_rest_write_what_parts_write`), which hides the column's true cost. Proposal:
+    the write-back takes the column only when a body is awake (or touches only the rows it
+    changes), so the version means "a pose changed".
+134. **A tied rope's segments are no bodies, a loose rope's are** (build, connect): the
+    segments of `build.rope` have no collider, those of `build.spawn {kind: "rope"}` are
+    parts with one. A method that refuses ropes has to answer both "is not a body" and "is a
+    segment of a rope" for what a player sees as the same thing. Proposal: one word for both
+    in `body.info` (`rope: cable`), or colliders on every segment.
+135. **`joint.connected` has no default `rule`** (joint): `{entity}` alone is refused with
+    "missing field `rule`"; every first call needs a second. Proposal: `fastened` by
+    default, as the editor's selection uses.

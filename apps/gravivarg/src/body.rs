@@ -20,9 +20,11 @@
 use crate::catalog::Skipped;
 use crate::hand::Hand;
 use crate::results;
+use gv_assets::scene::{CaptureOptions, Dropped, Placement, capture_entities, spawn_resolved};
 use gv_assets::{AssetId, AssetPath, Assets, LoadState, Priority};
 use gv_core::{
-    ApiError, App, Component, Deserialize, Entity, JsonSchema, Plugin, Resource, Serialize, Signal, Stage, Transform2D, World, json, spec,
+    ApiError, App, Component, Deserialize, Entity, JsonSchema, Plugin, Resource, Serialize, Signal, Stage, Transform2D, Value, World, json,
+    spec,
 };
 use gv_physics::{BodyKind, Collider, DepthLayer, MAX_IMPACT_THRESHOLD, MassMode, MassProps, RigidBody, sync_world};
 use gv_render::Visual;
@@ -1225,6 +1227,27 @@ struct DestroyParams {
     effect: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CopyParams {
+    /// The body to copy: a part of the catalog (it has a build.Part), not a hand, not a segment
+    /// of a rope.
+    entity: Entity,
+    /// Where the copy goes: its origin, [x, y] in metres. Give `at` or `by`.
+    #[serde(default)]
+    at: Option<[f32; 2]>,
+    /// Where the copy goes, from the original's origin: [dx, dy] in metres ([0, 0] with
+    /// another `layer`: in place on that layer). Give `at` or `by`.
+    #[serde(default)]
+    by: Option<[f32; 2]>,
+    /// How much more it is turned than the original, radians CCW (default 0).
+    #[serde(default)]
+    turn: Option<f32>,
+    /// Its depth layer, 0..=7 (default: the original's).
+    #[serde(default)]
+    layer: Option<i32>,
+}
+
 /// `e` is alive and has a collider.
 fn is_body(app: &App, method: &str, e: Entity) -> Result<(), ApiError> {
     if !app.world.is_alive(e) {
@@ -1418,6 +1441,142 @@ fn destroy(app: &mut App, p: DestroyParams) -> Result<results::Destroying, ApiEr
     Ok(results::Destroying { entity: p.entity, effect: destroy_effect(&app.world, p.entity), already })
 }
 
+/// The component of a script: a copy's is written apart from the capture, `vars` as they are.
+const SCRIPT: &str = "script.Script";
+
+/// A copy's script starts afresh: its `on_spawn` runs (`started: false`), and one the engine
+/// stopped for an error runs again, without the error. Its `vars` and an `enabled: false` that
+/// was set on purpose stay as they are.
+fn afresh(mut script: Value) -> Value {
+    if let Value::Object(o) = &mut script {
+        if o.get("error").is_some_and(|x| !x.is_null()) {
+            o.insert("error".into(), Value::Null);
+            o.insert("enabled".into(), Value::Bool(true));
+        }
+        o.insert("started".into(), Value::Bool(false));
+    }
+    script
+}
+
+/// `body.copy`: a loose copy of one part, made in the call. It only writes state (components,
+/// and the new body in the physics world, as `build.spawn` does): no signal, event or effect
+/// is born in it, and the copy's script runs its `on_spawn` in the next tick. So the copy can
+/// be made at once (ADR 0009, principle 5).
+fn copy(app: &mut App, p: CopyParams) -> Result<results::Copied, ApiError> {
+    use crate::build::{MAX_LAYER, MAX_PARTS, MIN_LAYER, Part};
+    const M: &str = "body.copy";
+    let e = p.entity;
+    is_body(app, M, e)?;
+    ready(app, M)?;
+    if app.world.has::<Hand>(e) {
+        return Err(ApiError::bad_state(format!("{M}: {e} is a hand")).hint("a hand is a player's and is never copied: copy a part"));
+    }
+    if crate::connect::cable_of(&app.world, e).is_some() || app.world.get::<Part>(e).is_some_and(|p| p.kind == "rope") {
+        return Err(ApiError::bad_state(format!("{M}: {e} is a segment of a rope, which is no body of its own"))
+            .hint("build.rope or joint.make {\"kind\": \"rope\"} ties a rope; build.spawn {\"kind\": \"rope\"} makes a loose one"));
+    }
+    let Some(kind) = app.world.get::<Part>(e).map(|p| p.kind.clone()) else {
+        return Err(ApiError::bad_state(format!("{M}: {e} is not a part (it has no build.Part)")).hint(
+            "body.copy copies the parts of the catalog (build.state lists them); the bench, the boards and bodies made raw are not copied",
+        ));
+    };
+    let Some(from) = app.world.get::<Transform2D>(e).map(|t| *t) else {
+        return Err(
+            ApiError::bad_state(format!("{M}: {e} has no core.Transform2D")).hint("a part has a pose: entity.get shows what it has")
+        );
+    };
+    let pos = match (p.at, p.by) {
+        (Some(at), None) => at,
+        (None, Some(by)) => [from.pos[0] + by[0], from.pos[1] + by[1]],
+        (Some(_), Some(_)) => {
+            return Err(ApiError::invalid(format!("{M}: give `at` or `by`, not both"))
+                .hint("at: where the copy goes; by: how far from the original"));
+        }
+        (None, None) => {
+            return Err(ApiError::invalid(format!("{M}: give `at` (where the copy goes) or `by` (how far from the original)"))
+                .hint("by: [0, 0] with another layer copies it in place on that layer"));
+        }
+    };
+    let turn = p.turn.unwrap_or(0.0);
+    let rot = from.rot + turn;
+    if !(pos[0].is_finite() && pos[1].is_finite() && rot.is_finite()) {
+        return Err(ApiError::invalid(format!("{M}: the copy's pose {pos:?} / rot {rot} must be finite"))
+            .hint("at and by are [x, y] in metres, turn is in radians"));
+    }
+    if !crate::build::inside(pos) {
+        return Err(ApiError::invalid(format!("{M}: {pos:?} is outside the workshop (|x|, |y| <= {} m)", crate::build::BOUNDS))
+            .hint("parts that leave the workshop are removed: put the copy inside it"));
+    }
+    let layer = p.layer.unwrap_or_else(|| app.world.get::<DepthLayer>(e).map_or(0, |d| d.index));
+    if !(MIN_LAYER..=MAX_LAYER).contains(&layer) {
+        return Err(ApiError::invalid(format!("{M}: layer {layer} is outside {MIN_LAYER}..={MAX_LAYER}"))
+            .hint("layer 0 is the one nearest the board"));
+    }
+    let k = crate::build::kind(app, M, &kind)?;
+    let have = app.world.store::<Part>().len();
+    if have + 1 > MAX_PARTS {
+        return Err(ApiError::bad_state(format!("{M}: the workshop is full ({have} of {MAX_PARTS} parts)"))
+            .hint("delete parts first (build.delete, body.destroy, a hand's delete); a rope is 12 parts")
+            .with("parts", json!(have))
+            .with("max_parts", json!(MAX_PARTS)));
+    }
+    // The room build.spawn checks for a new part of its kind.
+    let blocked = crate::build::spawn_blockers(app, &k, pos, rot, layer);
+    if !blocked.is_empty() {
+        return Err(ApiError::bad_state(format!("{M}: no room for a copy of {e} (a {kind}) at {pos:?} on layer {layer}"))
+            .hint(format!("move what is in the way (blocked_by) or pick another spot (at, by) or layer: a {kind} needs {}", k.room_text()))
+            .with("blocked_by", json!(blocked)));
+    }
+    // Everything it is by NAME, but the mark of a destruction and its script (below).
+    let mut exclude = vec![Destroy::NAME.to_string()];
+    let script = if app.world.components_of(e).contains(&SCRIPT) {
+        exclude.push(SCRIPT.to_string());
+        let s = app.world.get_json(e, SCRIPT).map_err(|err| ApiError::internal(format!("{M}: {SCRIPT} of {e}: {err}")))?;
+        Some(afresh(s))
+    } else {
+        None
+    };
+    let options = CaptureOptions { origin: Placement { pos: from.pos, rot: from.rot }, exclude };
+    // The checks above leave one way for the capture to fail: a component with no JSON form.
+    let (prefab, report) = capture_entities(app, &[e], &options).map_err(|err| {
+        let name = err.data.get("component").and_then(Value::as_str).unwrap_or("one of its components").to_string();
+        ApiError { message: format!("{M}: {}", err.message), ..err }.hint(format!(
+            "{name} cannot be written as JSON, so a copy cannot take it: remove it from the original (entity.remove) to copy the rest"
+        ))
+    })?;
+    let made = spawn_resolved(app, &prefab, Some(Placement { pos, rot }), None)?;
+    let c = made.entities.first().map(|s| s.entity).ok_or_else(|| ApiError::internal(format!("{M}: the copy of {e} spawned nothing")))?;
+    app.world.insert(c, DepthLayer { index: layer });
+    if let Some(mut v) = app.world.get_mut::<Visual>(c) {
+        v.z = crate::build::layer_z(layer);
+    }
+    if let Some(s) = script
+        && let Err(err) = app.world.set_json(c, SCRIPT, s)
+    {
+        app.world.despawn(c);
+        return Err(ApiError::internal(format!("{M}: the script of {e} does not go onto its copy: {err}")));
+    }
+    apply(app, c);
+    // In the physics world before the call returns, as build.spawn's part is.
+    sync_world(&mut app.world);
+    let dropped = report
+        .dropped
+        .into_iter()
+        .map(|d| results::CopyDropped {
+            component: d.component,
+            pointer: d.pointer,
+            id: d.id,
+            dropped: match d.dropped {
+                Dropped::Field => "field",
+                Dropped::Element => "element",
+                Dropped::Component => "component",
+            }
+            .into(),
+        })
+        .collect();
+    Ok(results::Copied { entity: c, of: e, kind, pos, rot, layer, dropped })
+}
+
 fn register_api(app: &mut App) {
     let api = &mut app.api;
     api.add(
@@ -1481,6 +1640,17 @@ fn register_api(app: &mut App) {
         .returns::<results::Destroying>()
         .example(json!({"entity": "9v0"})),
         destroy,
+    );
+    api.add(
+        "body.copy",
+        spec(
+            "body",
+            "Copy one part where there is room (at | by, turn, layer): its look, material, collider and script with its vars; at rest, joined to nothing",
+        )
+        .mutates()
+        .returns::<results::Copied>()
+        .example(json!({"entity": "9v0", "by": [0.1, 0.0]})),
+        copy,
     );
 }
 

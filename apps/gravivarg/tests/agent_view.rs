@@ -185,7 +185,7 @@ fn discover_describes_body_and_build_for_a_cold_agent() {
     }
     let reads: Vec<&str> = flags.iter().filter(|(_, m)| !**m).map(|(n, _)| n.as_str()).collect();
     assert_eq!(reads, ["body.info", "body.materials", "build.catalog", "build.motors", "build.state"], "{flags:?}");
-    for m in ["body.define_material", "body.set", "body.destroy", "build.spawn", "build.delete"] {
+    for m in ["body.define_material", "body.set", "body.destroy", "body.copy", "build.spawn", "build.delete"] {
         assert_eq!(flags.get(m), Some(&true), "{m} changes the world");
     }
 }

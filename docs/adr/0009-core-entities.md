@@ -528,6 +528,45 @@ controls its machine's children with `body.destroy`, `body.copy` and `build.spaw
 turn (about the pivot), layer, duplicate and delete then act on the machine. In play the
 hop takes what the held part carries.
 
+**As built in stage 5, part A** (the groundwork in the engine crates and the body plugin;
+docs/systems/assets.md, scripting.md, joint.md and body.md are the reference). No component
+and no system was added, so no golden hash changed; the game build has one method more
+(`body.copy`: 200).
+
+- **gv_assets: `capture_entities(app, &[Entity], &CaptureOptions {origin, exclude})`** →
+  `(ResolvedPrefab, CaptureReport)`. Every component by NAME as `capture_scene` writes it;
+  `core.Transform2D` relative to `origin` (f64, libm), nothing else moved (a world-frame
+  vector or a `physics.DepthLayer` stays as it is: the caller edits the value). A reference
+  between listed entities becomes prefab-local (`"@#i"`, bound on spawn); one to anything
+  else is taken out and reported (`DroppedRef {index, entity, component, pointer, id,
+  alive, dropped: field | element | component}`), never kept as a raw id. Capture, spawn
+  elsewhere, capture again gives the same value. Refusals: an empty list, a dead entity, one
+  listed twice, an unknown `exclude`, a component with no JSON form. 10 000 entities: 72 ms
+  to capture and 48 ms to spawn (native debug test build; 101 and 62 ms in wasm).
+  **For `machine.copy`**: the capture takes every id-shaped string for a reference,
+  including those in a script's `vars` (agent-friction #132); `body.copy` copies
+  `script.Script` apart to keep `vars` as they are, and the machine plugin has to choose
+  the same or say otherwise.
+- **gv_script: the relay** is a runtime hook, `set_relay(app, |app, signal| receivers)` /
+  `clear_relay`. `dispatch()` runs the target's script, then each receiver (sorted, once,
+  not the target, not dead, only those with a script) with the data and `member: <target>`
+  (an object gains the field; null becomes `{member}`; anything else `{member, value}`), in
+  the same cascade round, then the mods. Budget and errors are those of the target's
+  delivery. No hook: nothing changes.
+- **gv_physics: no preload.** The gate was measured first, and it holds without one: at
+  rest the load is in the poses (each weld stretched by what hangs on it), and a capture
+  carries the poses. Copies of welded chains of 16, 32 and 64 blocks, settled and spawned
+  beside themselves with limits a tenth over each link's static load, read within 0.065 %
+  of static from their first solved tick in both rigs and break nothing in 600 ticks; the
+  same chains with the poses they were made with break every link (ticks 3 to 138).
+  Warm-starting the joints' impulses changes the first reading by 1e-5 and the poses by
+  2.4e-7 m, so nothing was built: `joint.make` is unchanged (joint.md, "A copy carries its
+  load"; tests/joint_copy.rs).
+- **`body.copy {entity, at | by, turn?, layer?}`**: a loose copy of one part of the catalog
+  (the room check and the part limit go by its kind; other bodies, hands and ropes are
+  refused), made at once because the call only writes state; at rest, joined to nothing,
+  not marked; its script starts afresh with the same `vars` (body.md, "Copying").
+
 ## 6. Tool (`tool` plugin)
 
 A **tool** is a body a hand holds that does work at its tip while the player holds `work`.
@@ -650,6 +689,9 @@ None of them is a line of Rust of its own.
    table went from 19 to 21 effects, and the tests that count it with it.
 5. `machine`: gv_assets capture of an entity list, the gv_script relay; tracking, roots,
    scripts, move / shift / copy / delete / save; the editor's machine selection and the hop.
+   Part A (the capture, the relay, the measurement that made a preload unnecessary, and
+   `body.copy`; §5, "As built in stage 5, part A") added no component and no system and
+   changed no golden.
 6. `dock`, `sense`, `power`: sockets and plugs, watches, the solver, one motor; battery,
    electric motor, button, lamp, wire.
 7. `tool`: the kit, verbs, torch + rods, screwdriver + screws, bolts, nuts; the hand's

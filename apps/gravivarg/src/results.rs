@@ -366,6 +366,40 @@ pub struct Destroying {
     pub already: bool,
 }
 
+/// `body.copy`.
+#[derive(Serialize, JsonSchema)]
+pub struct Copied {
+    /// The copy: a new body, at rest, joined to nothing.
+    pub entity: Entity,
+    /// The body it is a copy of.
+    pub of: Entity,
+    /// Its kind (`build.Part.kind`).
+    pub kind: String,
+    /// Its origin, [x, y] in metres.
+    pub pos: [f32; 2],
+    /// Its rotation, radians CCW: the original's and the turn.
+    pub rot: f32,
+    /// Its depth layer.
+    pub layer: i32,
+    /// What the copy does not hold of the original's references to other entities (a part of
+    /// the catalog holds none). Its script's `vars` are copied as they are and are not listed.
+    pub dropped: Vec<CopyDropped>,
+}
+
+/// A reference to another entity that `body.copy` left out of the copy.
+#[derive(Serialize, JsonSchema)]
+pub struct CopyDropped {
+    /// The component NAME.
+    pub component: String,
+    /// JSON pointer of the field in the component.
+    pub pointer: String,
+    /// The id it held.
+    pub id: String,
+    /// "field" (set to null), "element" (taken out of its list) or "component" (the copy has
+    /// no such component: it takes no value without that reference).
+    pub dropped: String,
+}
+
 // ------------------------------------------------------------------------------------ effect.*
 
 /// `effect.emit`.
