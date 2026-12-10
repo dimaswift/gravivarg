@@ -21,6 +21,8 @@
 //! - **Hooks:** `on_spawn(self)`, `on_tick(self, dt)` (Tick 100); `on_<name>(self, data)` /
 //!   `on_signal(self, name, data)` from [`gv_core::Signal`] (PostTick 900). Mods: `on_load(self)`,
 //!   `on_tick(self, dt)`, `on_signal(self, entity, name, data)`.
+//! - **Relay:** [`set_relay`] lets a game name extra receivers of a signal sent to an entity
+//!   (they hear it with `member`, after the target's own script).
 //! - **API:** `script.eval`, `script.signal`, `script.reload`, `script.list`, `script.errors`,
 //!   `script.stats`, `script.load_mod`, `script.unload_mod`.
 //! - **Agent programs** (module `agent`, docs/systems/agent.md): `agent.run {code}` runs a Luau
@@ -33,12 +35,14 @@ mod bindings;
 mod component;
 mod diag;
 mod math;
+mod relay;
 mod runtime;
 mod vm;
 
 pub use component::{MAX_HOOK_BUDGET, MAX_SIGNAL_ROUNDS, MAX_VARS_DEPTH, ModState, Mods, Script, Settings, Vars};
 pub use diag::{ChunkInfo, ErrorKind, HookStat, ScriptError};
 pub use math::{FloatParity, pow};
+pub use relay::{Relay, RelayFn, clear_relay, set_relay};
 
 /// Agent programs: continue the running one (engines call this once per frame, between ticks).
 pub use agent::pump as agent_pump;

@@ -721,18 +721,34 @@ fn run_mods_tick(app: &mut App, vm: &mut ScriptVm, dt: f64) {
     }
 }
 
-/// Deliver one signal: the target entity's `on_<name>` (else `on_signal`), then every mod's
-/// `on_signal(self, entity, name, data)`.
-pub(crate) fn dispatch(app: &mut App, vm: &mut ScriptVm, sig: &Signal) {
-    if let Some(chunk) = entity_chunk(app, vm, sig.entity)
-        && ensure_started(app, vm, sig.entity, &chunk)
+/// One entity's script hears a signal: its `on_<name>` (else `on_signal`), started first.
+fn hear(app: &mut App, vm: &mut ScriptVm, e: Entity, name: &str, data: &serde_json::Value) {
+    if let Some(chunk) = entity_chunk(app, vm, e)
+        && ensure_started(app, vm, e, &chunk)
     {
-        let data = json_to_lua(&vm.lua, &sig.data, &vm.array_mt).unwrap_or(Value::Nil);
-        if let Some(f) = chunk.named(&sig.name) {
-            run_entity_hook(app, vm, sig.entity, &chunk, &format!("on_{}", sig.name), &f, vec![data]);
+        let data = json_to_lua(&vm.lua, data, &vm.array_mt).unwrap_or(Value::Nil);
+        if let Some(f) = chunk.named(name) {
+            run_entity_hook(app, vm, e, &chunk, &format!("on_{name}"), &f, vec![data]);
         } else if let Some(f) = &chunk.on_signal {
-            let name = vm.lua.create_string(&*sig.name).map(Value::String).unwrap_or(Value::Nil);
-            run_entity_hook(app, vm, sig.entity, &chunk, "on_signal", &f.clone(), vec![name, data]);
+            let name = vm.lua.create_string(name).map(Value::String).unwrap_or(Value::Nil);
+            run_entity_hook(app, vm, e, &chunk, "on_signal", &f.clone(), vec![name, data]);
+        }
+    }
+}
+
+/// Deliver one signal: the target entity's `on_<name>` (else `on_signal`), then the extra
+/// receivers the app's relay names (crate::relay; the data plus `member`, in entity order), then
+/// every mod's `on_signal(self, entity, name, data)`.
+pub(crate) fn dispatch(app: &mut App, vm: &mut ScriptVm, sig: &Signal) {
+    hear(app, vm, sig.entity, &sig.name, &sig.data);
+    let members = crate::relay::receivers(app, sig);
+    if !members.is_empty() {
+        let data = crate::relay::with_member(&sig.data, sig.entity);
+        for e in members {
+            if faulted(app, vm) {
+                return;
+            }
+            hear(app, vm, e, &sig.name, &data);
         }
     }
     let mods: Vec<(String, String)> =

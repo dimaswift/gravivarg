@@ -47,9 +47,36 @@ Hooks are globals of the script (or fields of a table the chunk returns). All op
 | `on_signal(self, name, data)` | a signal without its own `on_<name>` handler | same |
 | mod `on_load(self)` | first tick after the mod is loaded, once | `{package, src, vars}` |
 | mod `on_tick(self, dt)` | every tick, before entity scripts | same |
-| mod `on_signal(self, entity, name, data)` | every signal delivered to scripts, after the target's handler | same |
+| mod `on_signal(self, entity, name, data)` | every signal delivered to scripts, after the target's handler (and the relay's receivers) | same |
 
 Order: mods in `script.Mods` order, then entities in `script.Script` store order (deterministic).
+
+### The relay: extra receivers of a signal
+
+A game can name other script entities that hear a signal sent to an entity (a machine's parts
+hear what is sent to one of them). It sets one hook on the app, a runtime resource that is never
+state; there is none by default, and without one nothing of this section happens:
+
+```rust
+gv_script::set_relay(app, |app: &App, sig: &Signal| -> Vec<Entity> { /* from components only */ });
+gv_script::clear_relay(app); // true when there was one
+```
+
+- For every signal delivered to scripts (PostTick 900, and `script.signal` between ticks), after
+  the target's own `on_<name>` / `on_signal` and before the mods, the hook is asked for extra
+  receivers. They hear the signal in the same cascade round, in entity order, each once; the
+  target itself, dead entities and entities without `script.Script` are left out.
+- Each hears it as the target would (`on_<name>(self, data)`, else `on_signal(self, name, data)`;
+  `on_spawn` first if it has not run), with the data plus **`member`**, the id of the entity the
+  signal was sent to: an object gets the field (replacing one of that name), `nil` becomes
+  `{member}`, any other value `{member, value}`. The target hears the data as it was sent.
+- Budget and errors are the target's: one hook call under `hook_budget`; a failing receiver is
+  disabled with its error and recorded with its entity, and the others still hear; a fault skips
+  the rest of the tick's Lua. The per-tick caps count signals, not receivers: a relayed signal is
+  one delivery however many hear it.
+- The hook must answer from simulation state only (components, resources), since what it
+  answers changes the simulation; it is asked once per delivered signal, and costs nothing when
+  it is not set. A restore keeps it (it is not state).
 
 The signals the engine and the game send, each documented where it is born: `contact_begin`,
 `contact_end`, `sensor_enter`, `sensor_exit`, `impact` ([physics.md](physics.md)); `destroyed`
@@ -296,6 +323,12 @@ golden hash.
   point, budget as a setting, memory bombs and watchdog timeouts as faults (also between ticks),
   bounded JSON conversion, signal fan-out cap, clipped text, host methods refused in hooks,
   validated `script.Settings`, deeply nested vars refused, `script.eval` result and error shapes.
+- `tests/relay.rs`: the relay: receivers hear after the target in entity order (listed out of
+  order, twice, with the target, a dead entity and one without a script), with `member` for
+  object, number and nil data, at `on_signal` too; in the same round (one round a tick, inside
+  a tick and between ticks); a runaway receiver is killed by the target's budget, disabled and
+  recorded while the rest hear; a relay that names nobody, one taken away and none give the
+  same state hash; a restore keeps the relay and the same steps follow.
 - `tests/determinism.rs`: snapshot/restore mid-run (same app and fresh app, with scripts and
   mods, a mod loaded after the snapshot), hooks that try to keep state in top-level locals,
   JSON round trip, seeds, **golden hash** (wanderers + spinners + echo ping-pong + mod, 300
