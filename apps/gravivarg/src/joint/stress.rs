@@ -12,14 +12,17 @@
 //! fastener is removed, a hinge frees its part and keeps its pin, `joint_broke` goes to both
 //! bodies and an effect plays. A connector without a Stress never breaks.
 //!
-//! The bending fields (`yield_torque`, `bend_rate`, `max_bend`, `bent`) are in the layout and
-//! checked, and nothing reads them yet: the next part of stage 4 makes a weld sag.
+//! A fixed connector (weld, screw, bolt) with a `yield_torque` **bends** before it breaks: in a
+//! tick whose torque is over it, the rest angle of its joint moves the way the load pushes, by
+//! `bend_rate` × dt × min(1, (|torque| − yield) / yield). `bent` is the sum of the steps and
+//! stays when the load goes (plastic); past `max_bend` the connector breaks. `joint_bent` is
+//! sent when a bend starts, and it creaks as it goes ([`Bending`] remembers that it is at it).
 use super::{Seen, finite2, seen};
 use crate::build::{self, Anchor, BoardPoint, Fastener, FastenerKind};
 use crate::connect::refused;
 use crate::effect::{self, Emit, Source};
 use gv_core::{ApiError, App, Component, Deserialize, Entity, JsonSchema, Serialize, Signal, Value, World, json};
-use gv_physics::{Joint, PhysicsState, sync_world};
+use gv_physics::{Joint, JointKind, PhysicsState, sync_world};
 
 /// `hold` when nothing states it: the ticks in a row a load must be over a limit.
 pub const DEFAULT_HOLD: u16 = 2;
@@ -49,6 +52,39 @@ pub const SLIDE_ARM: f32 = build::RAIL_PAST;
 /// The strength of a break's effect when the load is at the limit (and of a break that was
 /// asked for): it rises to 1 at twice the limit.
 pub const BREAK_STRENGTH: f32 = 0.7;
+/// A connector that keeps bending is heard again each time it has bent this much more, rad
+/// (2.9 degrees: a weld that sags at 1 rad/s ticks twenty times in a second, which is a creak;
+/// one that creeps ticks now and then).
+pub const CREAK_EVERY: f32 = 0.05;
+/// How far a connector bends at most, rad (a turn): `bent` stays within it either way, and a
+/// connector without a `max_bend` that has bent a turn bends no further.
+pub const MAX_BENT: f32 = std::f32::consts::TAU;
+/// `bend_rate` is within this, rad/s (0: it does not bend): half a radian a tick. Up to it
+/// the solver brings the bodies to the new rest angle within the tick; faster, the default
+/// solver settings no longer hold a weld together (measured on a beam: its two weld points
+/// 12 mm apart at 60 rad/s, 38 mm at 100).
+pub const MAX_BEND_RATE: f32 = 30.0;
+/// What `joint.make` and `joint.set` give a `yield_torque` that states no rate, rad/s.
+pub const DEFAULT_BEND_RATE: f32 = 1.0;
+/// The least `max_bend`, rad.
+pub const MIN_MAX_BEND: f32 = 1.0e-6;
+/// The least `bend_rate` `joint.make` and `joint.set` take, rad/s (0, which data may state,
+/// is a rate that does not bend).
+pub const MIN_BEND_RATE: f32 = 1.0e-6;
+/// `strength` gives a weld a `yield_torque` of this part of its `break_torque`, and this
+/// `max_bend`, rad (docs/systems/joint.md, "The short form": chosen by looking).
+pub const WELD_YIELD_PART: f32 = 0.5;
+pub const WELD_MAX_BEND: f32 = 0.5;
+/// A bend that paused for fewer solved ticks than this goes on: it does not start anew, says
+/// no second `joint_bent` and makes no second first creak (half a second).
+pub const BEND_PAUSE: u16 = 30;
+/// The strength of a bend's effect when it creeps: it rises to 1 at the full `bend_rate`.
+pub const BEND_STRENGTH: f32 = 0.5;
+
+/// The kinds that bend over a `yield_torque`: the fixed ones.
+pub(super) fn bends(kind: &str) -> bool {
+    matches!(kind, "weld" | "screw" | "bolt")
+}
 
 fn default_hold() -> u16 {
     DEFAULT_HOLD
@@ -82,7 +118,7 @@ mod check {
             Err(format!("the effect's name must be 1..={} bytes long, got {}", effect::MAX_NAME, s.len()))
         }
     }
-    fn within(what: &str, v: f32, lo: f32, hi: f32) -> Result<f32, String> {
+    pub(super) fn within(what: &str, v: f32, lo: f32, hi: f32) -> Result<f32, String> {
         if v.is_finite() && (lo..=hi).contains(&v) { Ok(v) } else { Err(format!("{what} must be {lo:e}..={hi:e}, got {v:e}")) }
     }
     fn opt_limit<'de, D: Deserializer<'de>>(d: D, what: &str) -> Result<Option<f32>, D::Error> {
@@ -100,13 +136,16 @@ mod check {
     }
     pub fn de_max_bend<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
         let v = Option::<f32>::deserialize(d)?;
-        v.map(|x| within("max_bend (rad)", x, 1.0e-6, std::f32::consts::TAU)).transpose().map_err(D::Error::custom)
+        v.map(|x| within("max_bend (rad)", x, MIN_MAX_BEND, MAX_BENT)).transpose().map_err(D::Error::custom)
     }
     pub fn de_bend_rate<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
-        within("bend_rate (rad/s)", f32::deserialize(d)?, 0.0, 100.0).map_err(D::Error::custom)
+        within("bend_rate (rad/s)", f32::deserialize(d)?, 0.0, MAX_BEND_RATE).map_err(D::Error::custom)
     }
     pub fn de_bent<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
-        within("bent (rad)", f32::deserialize(d)?, -std::f32::consts::TAU, std::f32::consts::TAU).map_err(D::Error::custom)
+        within("bent (rad)", f32::deserialize(d)?, -MAX_BENT, MAX_BENT).map_err(D::Error::custom)
+    }
+    pub fn de_still<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+        ticks("still", u16::deserialize(d)?, 0, BEND_PAUSE).map_err(D::Error::custom)
     }
     pub fn de_hold<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
         ticks("hold", u16::deserialize(d)?, 1, MAX_HOLD).map_err(D::Error::custom)
@@ -153,13 +192,16 @@ pub struct Stress {
     /// hinge (a parked motor holds whatever torque it is given) or a spring (it carries none).
     #[serde(default, deserialize_with = "check::de_break_torque")]
     pub break_torque: Option<f32>,
-    /// Reserved for bending (nothing reads it yet): the torque a weld starts to bend at, N·m.
+    /// The torque a weld, a screw or a bolt starts to bend at, N·m (1e-9..=1e6). None: it does
+    /// not bend. Not read for any other kind.
     #[serde(default, deserialize_with = "check::de_yield_torque")]
     pub yield_torque: Option<f32>,
-    /// Reserved for bending (nothing reads it yet): the fastest it bends, rad/s, 0..=100.
+    /// The fastest it bends, rad/s, 0..=30: at twice the yield torque or more. Just over the
+    /// yield torque it creeps: `bend_rate` × min(1, (torque − yield) / yield). 0 (the default
+    /// of a Stress written as data): it does not bend.
     #[serde(default, deserialize_with = "check::de_bend_rate")]
     pub bend_rate: f32,
-    /// Reserved for bending (nothing reads it yet): the bend it breaks at, rad, up to a turn.
+    /// The bend it breaks at, rad, 1e-6 up to a turn. None: bending never breaks it.
     #[serde(default, deserialize_with = "check::de_max_bend")]
     pub max_bend: Option<f32>,
     /// The ticks in a row the load must be over a limit before it breaks, 1..=600 (default 2).
@@ -180,7 +222,9 @@ pub struct Stress {
     /// `joint.stress` breaks it (`joint.break` writes that).
     #[serde(default, deserialize_with = "check::de_over")]
     pub over: u16,
-    /// Reserved for bending (nothing writes it yet): how far it has bent, rad.
+    /// State: how far it has bent, rad, within a turn either way: the sum of the steps its
+    /// joint's rest angle (of its second body against its first) has made. It stays when the
+    /// load goes; `joint.set {bent}` is the only thing that takes a bend out.
     #[serde(default, deserialize_with = "check::de_bent")]
     pub bent: f32,
     /// State of the rule against false breaks: solved ticks left in which the load is read and
@@ -217,6 +261,22 @@ impl Default for Stress {
             joint: None,
         }
     }
+}
+
+/// `joint.Bending`: on a connector that bends, from the tick its bend starts until it has
+/// made no step for [`BEND_PAUSE`] solved ticks, or falls asleep. It is what tells a bend that
+/// goes on from one that starts (`joint_bent`, the first creak), and it is state like the
+/// Stress beside it.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Bending {
+    /// Solved ticks since its last step, 0..=30: 0 while it bends.
+    #[serde(default, deserialize_with = "check::de_still")]
+    pub still: u16,
+}
+
+impl Component for Bending {
+    const NAME: &'static str = "joint.Bending";
 }
 
 /// What of its load a kind of connector is judged by.
@@ -273,6 +333,18 @@ pub struct Limits {
     /// gravity swings for a while: state how long.
     #[serde(default)]
     pub quiet: Option<u16>,
+    /// weld, screw, bolt: the torque it starts to bend at, N·m, 1e-9..=1e6. Left out: it
+    /// does not bend. Over it the connector gives the way the load pushes, and stays bent.
+    #[serde(default)]
+    pub yield_torque: Option<f32>,
+    /// With `yield_torque`: the fastest it bends, rad/s, 1e-6..=30 (default 1): at twice the
+    /// yield torque or more; just over it, it creeps.
+    #[serde(default)]
+    pub bend_rate: Option<f32>,
+    /// With `yield_torque`: the bend it breaks at, rad, 1e-6..=6.2832. Left out: bending
+    /// never breaks it (it sags until its torque has fallen to the yield torque).
+    #[serde(default)]
+    pub max_bend: Option<f32>,
 }
 
 /// What a method asks of a connector's limits.
@@ -290,7 +362,7 @@ pub(super) fn asked(m: &str, kind: &str, strength: Option<f32>, stress: Option<&
     }
     if strength.is_some() && stress.is_some() {
         return Err(ApiError::invalid(format!("{m}: `strength` and `stress` both state the limits")).hint(
-            "pass one of them: strength (N) is the short form, stress {break_force, break_torque, hold, effect, quiet} states each",
+            "pass one of them: strength (N) is the short form, stress {break_force, break_torque, hold, effect, quiet, yield_torque, bend_rate, max_bend} states each",
         ));
     }
     let c = counts(kind);
@@ -310,7 +382,7 @@ pub(super) fn asked(m: &str, kind: &str, strength: Option<f32>, stress: Option<&
         if !(s.is_finite() && (MIN_STRENGTH..=MAX_LIMIT).contains(&s)) {
             return Err(bad(
                 format!("strength must be {MIN_STRENGTH:e}..={MAX_LIMIT:e} N, got {s:e}"),
-                "the force it breaks at, N: a 22 g rod weighs 0.021 N in the workshop; a weld holding it by its end needs ten times that (its torque limit is strength x 5.5 mm)",
+                "the force it breaks at, N: a 22 g rod weighs 0.021 N in the workshop; a weld holding it level by its end needs twenty times that (it breaks at a torque of strength x 5.5 mm and starts to bend at half of it)",
             ));
         }
         return Ok(Some(Asked::Strength(s)));
@@ -324,12 +396,35 @@ pub(super) fn asked(m: &str, kind: &str, strength: Option<f32>, stress: Option<&
         };
         return Err(bad(format!("break_torque is refused for a {kind}: {why}"), "state break_force (or strength) for it"));
     }
-    let hint =
-        "e.g. {\"break_force\": 0.5, \"break_torque\": 0.003}: N and N·m, each 1e-9..=1e6; hold 1..=600 ticks (default 2), quiet 0..=600";
-    for (what, v) in [("break_force (N)", l.break_force), ("break_torque (N·m)", l.break_torque)] {
+    if l.yield_torque.is_some() && !bends(kind) {
+        return Err(bad(
+            format!(
+                "yield_torque is refused for a {kind}: only a weld, a screw and a bolt bend (a fixed joint gives; a {kind} moves as it is)"
+            ),
+            "state break_force (or strength) for it; make the connection a weld to let it sag before it snaps",
+        ));
+    }
+    if l.yield_torque.is_none()
+        && let Some(what) =
+            [("bend_rate", l.bend_rate.is_some()), ("max_bend", l.max_bend.is_some())].iter().find(|(_, set)| *set).map(|(n, _)| *n)
+    {
+        return Err(bad(
+            format!("{what} without yield_torque: a connector bends over its yield torque, and none is stated"),
+            "state yield_torque (N·m) with it, e.g. {\"yield_torque\": 0.0006, \"bend_rate\": 1, \"max_bend\": 0.5}",
+        ));
+    }
+    let hint = "e.g. {\"break_force\": 0.5, \"break_torque\": 0.003, \"yield_torque\": 0.0015}: N and N·m, each 1e-9..=1e6; hold 1..=600 ticks (default 2), quiet 0..=600; bend_rate 1e-6..=30 rad/s (default 1), max_bend 1e-6..=6.2832 rad";
+    for (what, v) in [("break_force (N)", l.break_force), ("break_torque (N·m)", l.break_torque), ("yield_torque (N·m)", l.yield_torque)]
+    {
         if let Some(v) = v {
             check::limit(what, v).map_err(|e| bad(e, hint))?;
         }
+    }
+    if let Some(r) = l.bend_rate {
+        check::within("bend_rate (rad/s)", r, MIN_BEND_RATE, MAX_BEND_RATE).map_err(|e| bad(e, hint))?;
+    }
+    if let Some(m) = l.max_bend {
+        check::within("max_bend (rad)", m, MIN_MAX_BEND, MAX_BENT).map_err(|e| bad(e, hint))?;
     }
     if let Some(h) = l.hold {
         check::ticks("hold", h, 1, MAX_HOLD).map_err(|e| bad(e, hint))?;
@@ -344,14 +439,21 @@ pub(super) fn asked(m: &str, kind: &str, strength: Option<f32>, stress: Option<&
 }
 
 /// The Stress of a connector of `kind` once `asked` is given to it: the limits are what was
-/// asked, the count starts anew, and what it has read so far stays. A connector that had none
-/// waits its quiet ticks first.
+/// asked, the count starts anew, and what it has read so far and how far it has bent stay. A
+/// connector that had none waits its quiet ticks first.
 pub(super) fn given(old: Option<&Stress>, kind: &str, asked: &Asked) -> Stress {
     let mut s = old.cloned().unwrap_or_default();
     match asked {
         Asked::Strength(x) => {
             s.break_force = Some(*x);
             s.break_torque = arm(kind).map(|a| (x * a).clamp(MIN_LIMIT, MAX_LIMIT));
+            // A weld is a bead of metal: it gives before it tears. A screw and a bolt hold by
+            // the friction under their head, which holds or lets go: `strength` gives them no
+            // yield (`stress {yield_torque}` does).
+            (s.yield_torque, s.bend_rate, s.max_bend) = match (kind, s.break_torque) {
+                ("weld", Some(t)) => (Some((t * WELD_YIELD_PART).clamp(MIN_LIMIT, MAX_LIMIT)), DEFAULT_BEND_RATE, Some(WELD_MAX_BEND)),
+                _ => (None, 0.0, None),
+            };
         }
         Asked::Limits(l) => {
             s.break_force = l.break_force;
@@ -361,6 +463,9 @@ pub(super) fn given(old: Option<&Stress>, kind: &str, asked: &Asked) -> Stress {
             if let Some(q) = l.quiet {
                 s.quiet = q;
             }
+            s.yield_torque = l.yield_torque;
+            s.bend_rate = if l.yield_torque.is_some() { l.bend_rate.unwrap_or(DEFAULT_BEND_RATE) } else { 0.0 };
+            s.max_bend = l.max_bend;
         }
     }
     s.over = 0;
@@ -391,6 +496,8 @@ struct Watched {
     joint: Option<Entity>,
     hinge: bool,
     torque_counts: bool,
+    /// A fixed kind (weld, screw, bolt): it bends over its `yield_torque`.
+    bends: bool,
 }
 
 fn watched(
@@ -405,10 +512,16 @@ fn watched(
             return None;
         }
         let kind = f.kind.name();
-        return Some(Watched { kind, joint: joints.contains(e).then_some(e), hinge: false, torque_counts: counts(kind) == Counts::Both });
+        return Some(Watched {
+            kind,
+            joint: joints.contains(e).then_some(e),
+            hinge: false,
+            torque_counts: counts(kind) == Counts::Both,
+            bends: bends(kind),
+        });
     }
     let a = anchors.get(e)?;
-    Some(Watched { kind: "hinge", joint: a.lock.map(|l| l.joint), hinge: true, torque_counts: false })
+    Some(Watched { kind: "hinge", joint: a.lock.map(|l| l.joint), hinge: true, torque_counts: false, bends: false })
 }
 
 /// How far over its limits a load is: the larger of force / break_force and, where the torque
@@ -427,6 +540,25 @@ struct Due {
     ratio: f32,
     load: Carried,
     effect: Option<String>,
+    why: &'static str,
+    bent: f32,
+}
+
+/// A fixed connector whose rest angle moves in this tick.
+struct Bent {
+    e: Entity,
+    kind: &'static str,
+    /// The rest angle of its joint from now on, rad.
+    angle: f32,
+    /// The torque that bent it, N·m (its size), and how far it has bent in all, rad.
+    torque: f32,
+    bent: f32,
+    /// It was not bending: `joint_bent` is sent and it creaks.
+    starts: bool,
+    /// |bent| passed another [`CREAK_EVERY`]: it creaks again.
+    creaks: bool,
+    /// How fast it bends, 0..=1 of its `bend_rate`.
+    speed: f32,
 }
 
 fn size(x: f32) -> f32 {
@@ -434,19 +566,44 @@ fn size(x: f32) -> f32 {
 }
 
 /// Tick 530: every connector with a Stress whose joint the solver worked on in this tick gets
-/// its load, its peak and its count; what has been over a limit for `hold` ticks breaks now.
-/// A joint that sleeps is not read and its Stress is not written: a world at rest writes
-/// nothing here. With no Stress in the world it returns at once.
+/// its load, its peak and its count; what has been over a limit for `hold` ticks breaks now,
+/// and a fixed connector over its yield torque bends. A joint that sleeps is not read and its
+/// Stress is not written: a world at rest writes nothing here. With no Stress in the world it
+/// returns at once.
 pub(super) fn stress(app: &mut App) {
     if app.world.store::<Stress>().is_empty() {
+        // What a Stress that was taken away left behind.
+        if !app.world.store::<Bending>().is_empty() {
+            let stale: Vec<Entity> = app.world.store::<Bending>().iter().map(|(e, _)| e).collect();
+            for e in stale {
+                app.world.remove::<Bending>(e);
+            }
+        }
         return;
     }
-    let (mut changed, mut due): (Vec<(Entity, Stress)>, Vec<Due>) = (Vec::new(), Vec::new());
+    let dt = app.world.try_resource::<gv_core::Time>().map(|t| t.dt).filter(|dt| dt.is_finite() && *dt > 0.0).unwrap_or(1.0 / 60.0);
+    let (mut changed, mut due, mut bent): (Vec<(Entity, Stress)>, Vec<Due>, Vec<Bent>) = (Vec::new(), Vec::new(), Vec::new());
+    // The connectors whose bend goes on or pauses: what their `joint.Bending` becomes (None: it
+    // goes).
+    let mut pauses: Vec<(Entity, Option<Bending>)> = Vec::new();
     {
         let w = &app.world;
         let st = w.resource::<PhysicsState>();
         let (fasteners, anchors, joints) = (w.store::<Fastener>(), w.store::<Anchor>(), w.store::<Joint>());
-        for (e, s) in w.store::<Stress>().iter() {
+        let (stresses, bendings) = (w.store::<Stress>(), w.store::<Bending>());
+        // Nothing that sleeps is bending, and nothing without a Stress: such a `joint.Bending`
+        // goes (once: a world at rest has none and writes nothing).
+        for (e, _) in bendings.iter() {
+            let awake = stresses.contains(e)
+                && watched(e, &fasteners, &anchors, &joints)
+                    .and_then(|on| on.joint)
+                    .and_then(|j| st.joint_load(j))
+                    .is_some_and(|l| l.solved);
+            if !awake {
+                pauses.push((e, None));
+            }
+        }
+        for (e, s) in stresses.iter() {
             let Some(on) = watched(e, &fasteners, &anchors, &joints) else { continue };
             let relocked = on.hinge && s.joint != on.joint;
             let solved = on.joint.and_then(|j| st.joint_load(j)).filter(|l| l.solved);
@@ -477,20 +634,75 @@ pub(super) fn stress(app: &mut App) {
             // Asked for (`joint.break`), or counted before: it goes, asleep or not.
             let forced = n.over >= n.hold;
             let r = ratio(&n, n.load, on.torque_counts);
+            // The tick is judged: the solver worked on the joint and its quiet ticks are over.
+            let mut judged = false;
             if !forced && solved.is_some() {
                 if n.quiet > 0 {
                     n.quiet -= 1;
                     n.over = 0;
                 } else if r > 1.0 {
+                    judged = true;
                     // A tick at k times the limit counts as k ticks at it.
                     let k = if r >= n.hold as f32 { n.hold } else { r as u16 };
                     n.over = n.over.saturating_add(k.max(1)).min(n.hold);
                 } else {
+                    judged = true;
                     n.over = 0;
                 }
             }
+            let mut why = if forced { "asked" } else { why_of(&n, n.load, on.torque_counts) };
+            // A fixed connector over its yield torque bends in a tick that is judged, unless
+            // it breaks in it.
+            let bending = bendings.get(e);
+            let mut stepped = false;
+            if judged
+                && on.bends
+                && n.over < n.hold
+                && let (Some(l), Some(j)) = (solved, joints.get(e))
+                && let JointKind::Fixed { angle, .. } = j.kind
+                && let Some((step, speed)) = bend_step(&n, l.torque, dt)
+            {
+                // What the two numbers can hold of the step is the step: `bent` is the sum of
+                // what the rest angle really moved, and stays within a turn.
+                let was = n.bent;
+                let now = (was + step).clamp(-MAX_BENT, MAX_BENT);
+                let to = angle + (now - was);
+                if to.is_finite() && to != angle && now != was {
+                    n.bent = now;
+                    stepped = true;
+                    if n.max_bend.is_some_and(|max| now.abs() >= max) {
+                        // Bent as far as it goes: it breaks, in this tick.
+                        n.over = n.hold;
+                        why = "bent";
+                    } else {
+                        let every = |x: f32| (x.abs() / CREAK_EVERY) as u32;
+                        bent.push(Bent {
+                            e,
+                            kind: on.kind,
+                            angle: to,
+                            torque: n.load.torque,
+                            bent: now,
+                            starts: bending.is_none(),
+                            creaks: every(now) != every(was),
+                            speed,
+                        });
+                        if bending.is_none_or(|b| b.still != 0) {
+                            pauses.push((e, Some(Bending { still: 0 })));
+                        }
+                    }
+                }
+            }
+            // A solved tick without a step: the bend pauses, and after [`BEND_PAUSE`] of them
+            // it is over.
+            if !stepped
+                && solved.is_some()
+                && let Some(b) = bending
+            {
+                let still = b.still.saturating_add(1);
+                pauses.push((e, (still < BEND_PAUSE).then_some(Bending { still })));
+            }
             if n.over >= n.hold {
-                due.push(Due { e, kind: on.kind, ratio: r, load: n.load, effect: n.effect.clone() });
+                due.push(Due { e, kind: on.kind, ratio: r, load: n.load, effect: n.effect.clone(), why, bent: n.bent });
             }
             if n != *s {
                 changed.push((e, n));
@@ -501,6 +713,19 @@ pub(super) fn stress(app: &mut App) {
         if let Some(mut s) = app.world.get_mut::<Stress>(e) {
             *s = n;
         }
+    }
+    for (e, b) in pauses {
+        match b {
+            Some(b) => {
+                app.world.insert(e, b);
+            }
+            None => {
+                app.world.remove::<Bending>(e);
+            }
+        }
+    }
+    for b in bent {
+        bend_now(app, b);
     }
     if due.is_empty() {
         return;
@@ -517,33 +742,101 @@ pub(super) fn stress(app: &mut App) {
     sync_world(&mut app.world);
 }
 
-/// The name of the effect a break of `kind` plays: the one its Stress states, else
-/// `break_<kind>` when the effects table has it, else `break`. The table is not state and
-/// nothing but the name of what is played depends on it.
-fn break_effect(world: &World, kind: &str, stated: Option<String>) -> String {
-    if let Some(e) = stated {
-        return e;
+/// Which limit a load is over by the most: "force" or "torque".
+fn why_of(s: &Stress, load: Carried, torque_counts: bool) -> &'static str {
+    let f = s.break_force.map_or(0.0, |limit| load.force / limit);
+    let t = if torque_counts { s.break_torque.map_or(0.0, |limit| load.torque / limit) } else { 0.0 };
+    if t > f { "torque" } else { "force" }
+}
+
+/// The step the rest angle of a fixed connector makes in a tick in which its joint applied
+/// `torque` to its second body, rad, signed, and how fast that is (0..=1 of `bend_rate`).
+/// None: it does not bend.
+fn bend_step(s: &Stress, torque: f32, dt: f32) -> Option<(f32, f32)> {
+    let y = s.yield_torque?;
+    let over = (torque.abs() - y) / y;
+    if !(over.is_finite() && over > 0.0 && s.bend_rate > 0.0) {
+        return None;
     }
-    let own = format!("break_{kind}");
-    if effect::table(world).effects.contains_key(&own) { own } else { "break".to_string() }
+    let speed = over.min(1.0);
+    let step = s.bend_rate * dt * speed;
+    // `torque` is what the joint applied to its second body to hold it against the load
+    // (physics.md, "Joint load"): the load turns that body the other way, and the rest angle
+    // is the angle of the second body against the first.
+    Some((if torque > 0.0 { -step } else { step }, speed))
+}
+
+/// What a fastener holds: its two bodies (None: the board), the point it holds them at
+/// (None: not a finite one) and the layer it is drawn on.
+type Held = (Option<Entity>, Option<Entity>, Option<[f32; 2]>, i32);
+
+/// The bodies a fastener joins, where it holds them and the layer it is drawn on.
+fn fastened(w: &World, e: Entity) -> Option<Held> {
+    let (ja, jb) = w.get::<Joint>(e).map(|j| (j.a, j.b))?;
+    let board = |e: Entity| w.has::<BoardPoint>(e);
+    let layer = [ja, jb].iter().filter_map(|e| build::layer_of(w, *e)).max().unwrap_or(0);
+    Some((Some(ja).filter(|e| !board(*e)), Some(jb).filter(|e| !board(*e)), build::joint_point(w, e).filter(|p| finite2(*p)), layer))
+}
+
+/// `data` goes to both bodies as signal `name` (once when they are one, to none that is gone).
+fn tell(app: &mut App, bodies: [Option<Entity>; 2], name: &'static str, data: &Value) {
+    let mut told = None;
+    for body in bodies.into_iter().flatten() {
+        if app.world.is_alive(body) && told != Some(body) {
+            app.send_event(Signal { entity: body, name: name.into(), data: data.clone() });
+            told = Some(body);
+        }
+    }
+}
+
+/// The name of the effect a bend or a break of `kind` plays: `<what>_<kind>` when the effects
+/// table has it, else `<what>`. The table is not state and nothing but the name of what is
+/// played depends on it.
+fn effect_of(world: &World, what: &str, kind: &str) -> String {
+    let own = format!("{what}_{kind}");
+    if effect::table(world).effects.contains_key(&own) { own } else { what.to_string() }
+}
+
+/// The rest angle of a bent connector moves: the joint is edited in place (the component;
+/// `physics.sync` of the next tick hands the angle to the solver and wakes the two bodies,
+/// so nothing that bends falls asleep). `joint_bent` goes to both bodies when the bend
+/// starts, and it creaks when it starts and for every [`CREAK_EVERY`] it bends on.
+fn bend_now(app: &mut App, b: Bent) {
+    if let Some(mut j) = app.world.get_mut::<Joint>(b.e)
+        && let JointKind::Fixed { angle, .. } = &mut j.kind
+    {
+        *angle = b.angle;
+    }
+    if !(b.starts || b.creaks) {
+        return;
+    }
+    let Some((a, body_b, pos, layer)) = fastened(&app.world, b.e) else { return };
+    if b.starts {
+        let data = json!({"joint": b.e, "kind": b.kind, "pos": pos, "a": a, "b": body_b, "torque": b.torque, "bent": b.bent});
+        tell(app, [a, body_b], "joint_bent", &data);
+    }
+    if let Some(pos) = pos {
+        let name = effect_of(&app.world, "bend", b.kind);
+        let strength = (BEND_STRENGTH + (1.0 - BEND_STRENGTH) * b.speed).clamp(BEND_STRENGTH, 1.0);
+        let source = Source::Game("bend", Some(b.e));
+        effect::emit(app, Emit { effect: &name, pos, layer, strength, dir: [0.0, 1.0], pitch: 1.0, soft: 0.0, source });
+    }
 }
 
 /// Break connector `d.e` now: a fastener is removed, a hinge frees its part and keeps its pin;
-/// `joint_broke` goes to both bodies and the effect plays at the point.
+/// `joint_broke` goes to both bodies and the effect plays at the point (the one its Stress
+/// states, else `break_<kind>`, else `break`).
 fn break_now(app: &mut App, d: Due) {
     let w = &app.world;
-    let board = |e: Entity| w.has::<BoardPoint>(e);
     // The bodies (none: the board), the point and the layer it is drawn on.
     let (a, b, pos, layer, hinge) = if let Some(anchor) = w.get_cloned::<Anchor>(d.e) {
         let Some(l) = anchor.lock else { return };
-        (anchor.host, Some(l.part), build::pin_pos(w, &anchor), anchor.layer, true)
+        (anchor.host, Some(l.part), build::pin_pos(w, &anchor).filter(|p| finite2(*p)), anchor.layer, true)
     } else {
-        let Some((ja, jb)) = w.get::<Joint>(d.e).map(|j| (j.a, j.b)) else { return };
-        let layer = [ja, jb].iter().filter_map(|e| build::layer_of(w, *e)).max().unwrap_or(0);
-        (Some(ja).filter(|e| !board(*e)), Some(jb).filter(|e| !board(*e)), build::joint_point(w, d.e), layer, false)
+        let Some((a, b, pos, layer)) = fastened(w, d.e) else { return };
+        (a, b, pos, layer, false)
     };
-    let pos = pos.filter(|p| finite2(*p));
-    let name = break_effect(w, d.kind, d.effect);
+    let name = d.effect.clone().unwrap_or_else(|| effect_of(w, "break", d.kind));
     if hinge {
         build::unlock(app, d.e);
         if let Some(mut s) = app.world.get_mut::<Stress>(d.e) {
@@ -553,14 +846,18 @@ fn break_now(app: &mut App, d: Due) {
     } else {
         app.world.despawn(d.e);
     }
-    let data = json!({"joint": d.e, "kind": d.kind, "pos": pos, "a": a, "b": b, "force": d.load.force, "torque": d.load.torque});
-    let mut told = None;
-    for body in [a, b].into_iter().flatten() {
-        if app.world.is_alive(body) && told != Some(body) {
-            app.send_event(Signal { entity: body, name: "joint_broke".into(), data: data.clone() });
-            told = Some(body);
-        }
-    }
+    let data = json!({
+        "joint": d.e,
+        "kind": d.kind,
+        "pos": pos,
+        "a": a,
+        "b": b,
+        "force": d.load.force,
+        "torque": d.load.torque,
+        "why": d.why,
+        "bent": d.bent,
+    });
+    tell(app, [a, b], "joint_broke", &data);
     if let Some(pos) = pos {
         let strength = (BREAK_STRENGTH + (1.0 - BREAK_STRENGTH) * (d.ratio - 1.0).clamp(0.0, 1.0)).clamp(BREAK_STRENGTH, 1.0);
         let source = Source::Game("break", Some(d.e));
@@ -583,6 +880,11 @@ pub(super) fn shown(world: &World, connector: Entity) -> Value {
             "peak": {"force": s.peak.force, "torque": s.peak.torque},
             "over": s.over,
             "quiet": s.quiet,
+            "yield_torque": s.yield_torque,
+            "bend_rate": s.bend_rate,
+            "max_bend": s.max_bend,
+            "bent": s.bent,
+            "bending": world.get::<Bending>(connector).is_some_and(|b| b.still == 0),
         }),
     }
 }
@@ -609,6 +911,11 @@ pub(super) struct SetParams {
     /// Start the peak anew (default false).
     #[serde(default)]
     reset_peak: bool,
+    /// weld, screw, bolt: how far it is bent from now on, rad, within a turn either way and
+    /// under its `max_bend`: the rest angle of its joint is put there (0 straightens it). The
+    /// two bodies are brought to it by the next tick. Nothing else takes a bend out.
+    #[serde(default)]
+    bent: Option<f32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -650,7 +957,8 @@ fn wake(app: &App, s: &Seen) {
     }
 }
 
-/// `joint.set`: give a connector limits, change them or take them away; start its peak anew.
+/// `joint.set`: give a connector limits, change them or take them away; start its peak anew;
+/// put its bend where it is asked to be.
 pub(super) fn set(app: &mut App, p: SetParams) -> Result<Value, ApiError> {
     const M: &str = "joint.set";
     let s = connector(app, M, p.joint)?;
@@ -668,23 +976,45 @@ pub(super) fn set(app: &mut App, p: SetParams) -> Result<Value, ApiError> {
         (Some(a), _) => Some(given(old.as_ref(), s.kind, a)),
         (None, true) => None,
         (None, false) => {
-            if !p.reset_peak {
+            if !p.reset_peak && p.bent.is_none() {
                 return Err(ApiError::invalid(format!("{M}: nothing to set"))
-                    .hint("pass strength (N), stress {break_force, break_torque, hold, effect, quiet} (null: no limits any more), or reset_peak: true"));
+                    .hint("pass strength (N), stress {break_force, break_torque, hold, effect, quiet, yield_torque, bend_rate, max_bend} (null: no limits any more), reset_peak: true, or bent (rad; 0 straightens a bent weld)"));
             }
             let Some(old) = old.clone() else {
+                let what = if p.reset_peak { "there is no peak to start anew" } else { "it has not bent" };
                 return Err(refused(
                     M,
-                    format!("{} has no Stress: there is no peak to start anew", s.connector),
+                    format!("{} has no Stress: {what}", s.connector),
                     "give it limits first (strength, or stress {}: its load and peak are then kept and nothing breaks it)",
                 ));
             };
             Some(old)
         }
     };
+    // The bend it is to have: checked before anything is written.
+    let rest = match p.bent {
+        None => None,
+        Some(to) => Some(bend_to(app, M, &s, new.as_ref(), to)?),
+    };
+    // Limits under which what it has bent already breaks it are refused: a `max_bend` the
+    // bend it keeps is at or past (`bend_to` holds a bend given in the same call to them).
+    if rest.is_none()
+        && let Some(n) = &new
+        && let Some(max) = n.max_bend
+        && n.bent.abs() >= max
+    {
+        return Err(refused(
+            M,
+            format!("{} has bent {} rad and the max_bend asked for is {max}: it would break", s.connector, n.bent),
+            "take the bend out in the same call (bent: 0), state a larger max_bend in `stress`, or break it with joint.break",
+        ));
+    }
     let new = new.map(|mut n| {
         if p.reset_peak {
             n.peak = Carried::default();
+        }
+        if let Some((_, to)) = rest {
+            n.bent = to;
         }
         n
     });
@@ -694,13 +1024,70 @@ pub(super) fn set(app: &mut App, p: SetParams) -> Result<Value, ApiError> {
         }
         None if old.is_some() => {
             app.world.remove::<Stress>(s.connector);
+            app.world.remove::<Bending>(s.connector);
         }
         _ => {}
     }
-    if want.is_some() {
+    if let Some((angle, _)) = rest {
+        // The joint is edited in place; a bend that was going on is over, and one that
+        // follows starts anew.
+        if let Some(mut j) = app.world.get_mut::<Joint>(s.connector)
+            && let JointKind::Fixed { angle: a, .. } = &mut j.kind
+            && *a != angle
+        {
+            *a = angle;
+        }
+        app.world.remove::<Bending>(s.connector);
+    }
+    if want.is_some() || rest.is_some() {
         wake(app, &s);
     }
     Ok(json!({"connector": s.connector, "kind": s.kind, "stress": shown(&app.world, s.connector)}))
+}
+
+/// `joint.set {bent: to}` on connector `s` whose Stress will be `stress`: the rest angle its
+/// joint gets and the bend it then has, or why not.
+fn bend_to(app: &App, m: &str, s: &Seen, stress: Option<&Stress>, to: f32) -> Result<(f32, f32), ApiError> {
+    if !bends(s.kind) {
+        return Err(refused(
+            m,
+            format!("a {} does not bend: `bent` is refused", s.kind),
+            "only a weld, a screw and a bolt bend (joint.info shows `bent` in their stress)",
+        ));
+    }
+    let Some(stress) = stress else {
+        return Err(ApiError::invalid(format!("{m}: `stress: null` takes the Stress away and `bent` is kept in it"))
+            .hint("straighten it first (bent: 0), then take the limits away; or pass stress {} to keep the bend and have no limits"));
+    };
+    let hint =
+        "rad, within a turn either way (-6.2832..=6.2832) and under max_bend: 0 straightens it; joint.info shows where it is (stress.bent)";
+    if !(to.is_finite() && (-MAX_BENT..=MAX_BENT).contains(&to)) {
+        return Err(ApiError::invalid(format!("{m}: bent must be {:e}..={MAX_BENT:e} rad, got {to:e}", -MAX_BENT)).hint(hint));
+    }
+    if let Some(max) = stress.max_bend
+        && to.abs() >= max
+    {
+        return Err(refused(
+            m,
+            format!("bent {to} is at or past its max_bend {max}: it would break"),
+            "pass less than max_bend (0 straightens it), give it a larger max_bend in `stress`, or break it with joint.break",
+        ));
+    }
+    let angle = match app.world.get::<Joint>(s.connector).map(|j| j.kind.clone()) {
+        Some(JointKind::Fixed { angle, .. }) => angle,
+        _ => {
+            return Err(refused(
+                m,
+                format!("{} {} has no fixed joint to bend", s.kind, s.connector),
+                "joint.info shows its joint (`physics`); a connector the workshop made has one",
+            ));
+        }
+    };
+    let rest = angle + (to - stress.bent);
+    if !rest.is_finite() {
+        return Err(ApiError::internal(format!("{m}: the rest angle of {} is not a number", s.connector)));
+    }
+    Ok((rest, to))
 }
 
 /// `joint.break`: the connector is over its limit as of now; the next `joint.stress` breaks

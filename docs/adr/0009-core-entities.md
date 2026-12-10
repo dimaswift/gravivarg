@@ -147,7 +147,7 @@ peak, limits, bent), `set {joint, strength | limits}`, `break {joint}`.
 
 **As built in stage 4** (docs/systems/joint.md is the reference; where it is more specific
 than the text above, it is what the code does). Part A, the vocabulary and the rule; part B
-(after it) made connectors carry a load and break; bending is the part that follows.
+(after it) made connectors carry a load and break; part C made welds bend before they break.
 
 - **The vocabulary is `build.Fastener.kind`**, extended from `screw, weld, link` to `screw,
   weld, link, bolt, slide, spring, dock`, saved by position (new kinds at the end, pinned by a
@@ -197,8 +197,8 @@ Part B, stress and breaking:
   counted: 4 for a Stress that is new and for a hinge whose part was just put on; an author
   may state 0 to 600) and `joint` (a hinge's: the lock joint the count is of, so that a lock
   that was remade starts anew). `load` and `peak` are sizes. The bending fields
-  (`yield_torque`, `bend_rate`, `max_bend`, `bent`) are in the layout, checked, and read by
-  nothing yet. Every field is checked whenever a Stress is read.
+  (`yield_torque`, `bend_rate`, `max_bend`, `bent`) were in the layout and checked from part
+  B on, and read from part C on. Every field is checked whenever a Stress is read.
 - **`hold` counts a tick at k times the limit as k ticks**, so with the default `hold` of 2 a
   load of twice the limit breaks in its tick. Without that no blow would ever break
   anything: a blow lasts one tick (a 40 g weight dropped 5 cm on a welded beam reads 38
@@ -240,6 +240,61 @@ Part B, stress and breaking:
   than the hardest hit by peak and by A-weighted level, nothing clipped (effect.md).
 - **No golden changed.** A world without a Stress has no column of it and hashes as before;
   one new golden pins a workshop of breaks for both rigs, natively and in wasm.
+
+Part C, bending (joint.md, "Bending"):
+
+- **The rule is the text's, with its numbers**: in a tick that is counted and in which the
+  connector does not break, a weld, a screw or a bolt whose torque is over its
+  `yield_torque` moves its rest angle by `bend_rate` × dt × min(1, (|torque| − yield) /
+  yield) rad, the way the load pushes its second body; `bent` is the signed sum; at
+  `max_bend` it breaks in that tick. Any other kind refuses a `yield_torque`. The gate is
+  analytic: a beam (m, L) welded by its end rests where m·g·(L/2)·cos(angle) is the yield
+  torque (measured within 0.0002° of acos; the gate asked for 3°), never moves with a yield
+  torque over m·g·L/2, and snaps at `max_bend` in the tick the rule gives; the same after a
+  restore at every tick of a sag and of its snap; with the workshop's settings and with the
+  defaults, natively and in wasm.
+- **The fixed joint is edited in place.** The step is written to the rest angle of the
+  connector's `physics.Joint`; the solver brings the body there in the next tick by
+  correcting its position (no velocity to speak of), measures the load in that tick, and
+  wakes the bodies, so a bending joint is never at rest. Bending adds no energy (measured:
+  the sum of height and motion never rises).
+- **One component more than the text names: `joint.Bending {still}`**, on a connector that
+  is bending: the solved ticks since its last step. `joint.Stress` kept its layout.
+- **`joint_bent` is said once for a bend, and a bend ends after half a second without a
+  step**, not after one tick without one. The text says "sent when it starts"; by "the tick
+  before made no step" a loaded beam that sags to rest would have said it 24 times (its
+  torque wobbles around the yield torque as it slows down). Thirty solved ticks without a
+  step end a bend.
+- **`joint_broke` carries `why`** (`"force"`, `"torque"`, `"bent"`, or `"asked"` for
+  `joint.break`) **and `bent`**. The text had neither.
+- **There is no `hold` for bending**: one tick over the yield torque is one step, so a blow
+  dents a weld by up to `bend_rate` / 60 rad a tick.
+- **`strength` on a weld gives a yield torque**: half its break torque, 1 rad/s, a
+  `max_bend` of 0.5 rad, the three numbers kept after looking at a rod with a weight on its
+  end in the workshop (a weld at 75 % of its break torque sags 29° in 1.15 s and snaps; at
+  54 % it sags 22° and holds). A screw and a bolt get none from `strength`: they hold or
+  let go. `stress {..}` states everything itself.
+- **`joint.set {joint, bent}`** puts a bend where it says (0 straightens it); it is the only
+  way back. `bend_rate` ends at 30 rad/s, half a radian a tick (measured: faster, the
+  default solver settings pull a weld apart).
+- **Effects**: `bend_weld` and `bend`, from the `thud` synth (no synth kind was added: the
+  numbers of `ratchet`, the other candidate, did not fit), when a bend starts and again for
+  every 0.05 rad, decided from state alone; 14 dB(A) under the weakest break (effect.md).
+- **Goldens.** Part B's hashes hold for its workshop when the two welds state their limits
+  (a weld without a yield torque is part B's weld) and its signals without the new keys.
+  As the scene was written, with `strength`, its two state hashes and two signal digests
+  changed on purpose (what `strength` writes into a weld's Stress; `why` and `bent` in the
+  signals), and both sets are asserted. One new golden pins a workshop of sags for both
+  rigs, and one new golden picture a weld bent under its load at rest, at the workshop's
+  camera (`weld_bent_workshop.png`, headless Metal). Every other golden hash and picture is
+  unchanged.
+- **Looked at**: a rod welded to a block with a weight screwed to its end, the weld's load
+  at 76 % of its break torque: the rod turns stiffly about the bead, which stays on the seam,
+  flakes fall at each creak, 26° after a second, the snap in 1.13 s with the weld's sparks.
+  It reads as a joint giving way; the rod does not bow (joint.md, "Known limits").
+- **`joint.set` refuses limits under which what a connector has bent already breaks it**
+  (a `max_bend` at or under its `bent`, a weld's `strength` on a weld bent past 0.5 rad),
+  unless the same call takes the bend out.
 
 ## 4. Effect (`effect` plugin; sprites in gv_render/gv_gfx, loops in gv_audio)
 
@@ -561,13 +616,19 @@ None of them is a line of Rust of its own.
    component, `effect.Stream`, and no golden hash changed; the content (sparks, dust,
    shards, the arc) was tuned by looking at headless renders (effect.md, "Content").
 4. `joint`: the connector vocabulary and `connected_set`, `joint.make`, stress and breaking;
-   then bending. Part A is done (the vocabulary, `connected_set`, `joint.make`, `joint.info`,
-   `joint.list`, `joint.connected`; §3, "As built in stage 4"): it added four kinds to
-   `build.Fastener` and the component `build.BoardPoint`, so the golden hashes of worlds with
-   a fastener changed by that fingerprint; motion did not. Part B is done (`joint.Stress`,
-   the `joint.stress` system, `joint.set`, `joint.break`, `joint_broke`, six break effects):
-   it added one component and one system and changed no golden. Bending is the part that
-   follows.
+   then bending. **Done, in three commits.** Part A (the vocabulary, `connected_set`,
+   `joint.make`, `joint.info`, `joint.list`, `joint.connected`; §3, "As built in stage 4")
+   added four kinds to `build.Fastener` and the component `build.BoardPoint`, so the golden
+   hashes of worlds with a fastener changed by that fingerprint; motion did not. Part B
+   (`joint.Stress`, the `joint.stress` system, `joint.set`, `joint.break`, `joint_broke`, six
+   break effects) added one component and one system and changed no golden. Part C (bending:
+   `yield_torque`, `bend_rate`, `max_bend`, `bent`, `joint.Bending`, `joint_bent`,
+   `joint.set {bent}`, two bend effects) added one component and changed, on purpose, the
+   golden of part B's own workshop as it is written with `strength` (a weld's `strength` now
+   gives a yield torque, and `joint_broke` says why); part B's hashes are still asserted for
+   that workshop with the welds' limits stated. No other golden changed in the stage's last
+   two parts; part C added a golden of sags and a golden picture of a bent weld. The effects
+   table went from 19 to 21 effects, and the tests that count it with it.
 5. `machine`: gv_assets capture of an entity list, the gv_script relay; tracking, roots,
    scripts, move / shift / copy / delete / save; the editor's machine selection and the hop.
 6. `dock`, `sense`, `power`: sockets and plugs, watches, the solver, one motor; battery,
@@ -614,6 +675,17 @@ None of them is a line of Rust of its own.
   0.001 ms in wasm under node); a test holds ten times that. No budget was set.
 - A new connector that is overloaded breaks four ticks later than it could (the quiet ticks
   of the rule against false breaks), and a blow of up to twice a limit passes (`hold: 2`).
+- Bending (stage 4): 500 welds that all bend in every tick take 0.33 ms in `joint.stress`
+  against 0.12 ms held under their yield torque, and add 0.15 to 0.2 ms to a tick of 7 ms
+  (2 to 3 %) in the test profile (0.39 to 0.52 against 0.13 to 0.16 ms in wasm under node,
+  0.4 to 0.8 ms of a tick of 8 to 10 ms); a test holds several times that. No budget was
+  set.
+- A weld made with `strength` gives at half its break torque (it held up to all of it in
+  part B): between half and 0.57 of it, it sags and holds; from there it sags for about a
+  second and snaps. A weld that is to hold to its limit states `stress {break_force,
+  break_torque}`. A blow over the yield torque dents a weld (no `hold` for bending). A weld
+  just over its yield torque keeps its island awake while it creeps to rest: 8 s for one
+  that ends at 60°, 50 s for one that ends at 14°, at 1 rad/s (joint.md, "Known limits").
 - A chain of more than sixteen connectors in series made in one go (more than four with
   rapier's default solver) carries up to twice its static load while it settles, and breaks
   if its limits are within that: the author gives it limits of more than twice its load,

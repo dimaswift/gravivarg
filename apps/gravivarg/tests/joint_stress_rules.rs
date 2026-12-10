@@ -1210,7 +1210,7 @@ fn a_stress_out_of_its_ranges_is_refused_and_the_ends_are_taken() {
         (json!({"yield_torque": 0.0}), "yield_torque"),
         (json!({"yield_torque": -3.0}), "yield_torque"),
         (json!({"bend_rate": -0.1}), "bend_rate"),
-        (json!({"bend_rate": 100.5}), "bend_rate"),
+        (json!({"bend_rate": 30.5}), "bend_rate"),
         (json!({"bend_rate": null}), "expected f32"),
         (json!({"max_bend": 0.0}), "max_bend"),
         (json!({"max_bend": 7.0}), "max_bend"),
@@ -1260,7 +1260,7 @@ fn a_stress_out_of_its_ranges_is_refused_and_the_ends_are_taken() {
     let b2 = beam(app, rig, -0.1, json!({}));
     keep_awake(app, b2.rod);
     let ends = json!({
-        "break_force": 1e-9, "break_torque": 1e6, "yield_torque": 1e6, "bend_rate": 100.0, "max_bend": std::f32::consts::TAU, "bent": -std::f32::consts::TAU,
+        "break_force": 1e-9, "break_torque": 1e6, "yield_torque": 1e6, "bend_rate": 30.0, "max_bend": std::f32::consts::TAU, "bent": -std::f32::consts::TAU,
         "hold": 600, "quiet": 600, "over": 0, "effect": "x".repeat(64), "load": {"force": 1e12, "torque": 1e12}, "peak": {"force": 0.0, "torque": 0.0},
     });
     call(app, "entity.set", json!({"entity": b2.weld, "components": {"joint.Stress": ends}}));
@@ -1333,9 +1333,7 @@ fn the_methods_refuse_what_they_cannot_do_with_a_hint() {
         assert!(err.message.contains(says), "{err:?}");
     }
     // A field nobody knows, a number that is none: refused by the parameters' own types.
-    for limits in
-        [json!({"stress": {"yield_torque": 1.0}}), json!({"stress": {"hold": 1.5}}), json!({"strength": "much"}), json!({"stress": 3})]
-    {
+    for limits in [json!({"stress": {"yield": 1.0}}), json!({"stress": {"hold": 1.5}}), json!({"strength": "much"}), json!({"stress": 3})] {
         let before = app.state_hash_hex();
         let err = app.call("joint.make", weld_of(limits.clone())).expect_err("refused");
         assert_eq!((err.code, app.state_hash_hex()), (codes::INVALID_PARAMS, before), "{limits}: {err:?}");

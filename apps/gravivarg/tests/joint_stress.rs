@@ -112,6 +112,13 @@ fn a_welded_beam_holds_ten_percent_under_its_limits_and_breaks_ten_percent_over(
             assert_eq!(runs_until_it_breaks(app, weld, 30), Some(BREAKS_AT), "{rig:?} {case}");
             let data = told_both(&heard, BREAKS_AT, post, rod);
             assert_eq!((&data["joint"], &data["kind"], &data["a"], &data["b"]), (&json!(weld), &json!("weld"), &json!(post), &json!(rod)));
+            // Why: the limit it was furthest over. And how far it had bent: not at all with
+            // limits that state no yield torque; with `strength` (a weld's yield torque is half
+            // its break torque) one step of a sixtieth of a radian, in the first of the two
+            // ticks it was over.
+            assert_eq!(data["why"], if case == "force" { "force" } else { "torque" }, "{rig:?} {case}: {data}");
+            let bent = f(&data["bent"]);
+            assert!(if case == "strength" { (bent + 1.0 / 60.0).abs() < 1e-6 } else { bent == 0.0 }, "{rig:?} {case}: bent {bent}");
             near("force in joint_broke", f(&data["force"]), force, 0.01);
             near("torque in joint_broke", f(&data["torque"]), torque, 0.02);
             let at: [f32; 2] = serde_json::from_value(data["pos"].clone()).unwrap();
@@ -131,26 +138,32 @@ fn a_welded_beam_holds_ten_percent_under_its_limits_and_breaks_ten_percent_over(
     }
 }
 
-/// What `strength` asks of a weld that holds a beam by its end: ten times the beam's weight,
-/// because the moment is what a short bead cannot take (L/2 over the bead's 5.5 mm arm).
+/// What `strength` asks of a weld that holds a beam by its end: twenty times the beam's
+/// weight. The moment is what a short bead cannot take (L/2 over the bead's 5.5 mm arm: ten
+/// times the weight), and a weld starts to give at half the torque it breaks at. Under that
+/// it sags, and snaps when it has sagged half a radian (tests/joint_bend.rs).
 #[test]
 fn a_strength_holds_by_the_arm_of_its_kind() {
     for rig in RIGS {
         let mut e = engine(rig);
         let app = &mut e.app;
+        let heard = ear(app);
         let (post, rod) = beam_parts(app, 0.1, 1);
         let m = mass(app, rod);
         let torque = m * rig.g() * HALF;
-        let strength = 1.1 * torque / WELD_ARM;
-        assert!(strength > 10.0 * m * rig.g());
+        let strength = 2.2 * torque / WELD_ARM;
+        assert!(strength > 20.0 * m * rig.g());
         let r = call(app, "joint.make", json!({"kind": "weld", "a": post, "b": rod, "at": seam(0.1), "strength": strength}));
         let weld = ent(&r["connector"]);
         near("break_force", f(&r["stress"]["break_force"]), strength, 1e-6);
         near("break_torque", f(&r["stress"]["break_torque"]), strength * WELD_ARM, 1e-6);
+        near("yield_torque", f(&r["stress"]["yield_torque"]), 1.1 * torque, 1e-5);
         keep_awake(app, rod);
         step(app, 600);
-        assert!(alive(app, weld), "{rig:?}");
-        assert_eq!(u(&shown(app, weld)["over"]), 0);
+        assert!(alive(app, weld) && heard.borrow().is_empty(), "{rig:?}");
+        let s = shown(app, weld);
+        assert_eq!((u(&s["over"]), f(&s["bent"])), (0, 0.0), "{rig:?}: {s}");
+        assert!(tf(app, rod).rot.abs() < 1e-4);
     }
 }
 
@@ -563,15 +576,26 @@ fn a_break_is_the_same_after_a_restore_at_any_of_its_ticks() {
 /// A workshop where a weld, a screw, a hinge, a spring and a link of a chain break and a
 /// second weld holds: the state after 90 ticks and the `joint_broke` signals on the way are
 /// one thing natively and in wasm (this test runs in both and holds the same constants).
-/// Returns (hash, digest of the signals, how many signals).
-fn breaks_of_a_workshop(rig: Rig) -> (String, String, usize) {
+/// `stated`: the two welds that take a `strength` state the same limits as `stress
+/// {break_force, break_torque}` instead, which gives them no yield torque: the workshop of
+/// part B, before welds bent. Returns (hash, digest of the signals, digest of the signals as
+/// part B sent them: without `why` and `bent`, how many signals).
+fn breaks_of_a_workshop(rig: Rig, stated: bool) -> (String, String, String, usize) {
     let mut e = engine(rig);
     let app = &mut e.app;
     let heard = ear(app);
     let g = rig.g();
+    // What a weld is asked to hold: the short form, or the limits it gave a weld in part B.
+    let holds = |strength: f32| {
+        if stated {
+            json!({"stress": {"break_force": strength, "break_torque": strength * WELD_ARM}})
+        } else {
+            json!({"strength": strength})
+        }
+    };
     // A weld under its moment, and one that holds.
     let weak = beam(app, rig, 0.1, json!({"stress": {"break_torque": 0.9 * ROD_11 * g * HALF}}));
-    let strong = beam(app, rig, 0.2, json!({"strength": 100.0 * ROD_11 * g}));
+    let strong = beam(app, rig, 0.2, holds(100.0 * ROD_11 * g));
     // A screw two layers share, holding half of what hangs on it.
     let arm = spawn(app, "rod_5", [HALF + 0.07, 0.2], 2);
     make(app, json!({"kind": "screw", "a": arm, "b": strong.rod, "at": [HALF + 0.05, 0.2], "strength": 0.5 * ROD_5_KG * g}));
@@ -590,26 +614,82 @@ fn breaks_of_a_workshop(rig: Rig) -> (String, String, usize) {
     );
     // A chain of eight whose fourth link holds a tenth less than hangs on it.
     let chain = chain(app, 8, None, 0.6);
-    call(app, "joint.set", json!({"joint": chain.welds[3], "strength": 0.9 * chain.below[3] * g}));
+    let mut link = holds(0.9 * chain.below[3] * g);
+    link["joint"] = json!(chain.welds[3]);
+    call(app, "joint.set", link);
+    assert_eq!(stress_of(app, strong.weld).unwrap().yield_torque.is_some(), !stated);
+    assert_eq!(stress_of(app, chain.welds[3]).unwrap().yield_torque.is_some(), !stated);
     step(app, 90);
     assert!(!alive(app, weak.weld) && alive(app, strong.weld) && !alive(app, chain.welds[3]) && alive(app, chain.welds[2]), "{rig:?}");
+    // The welds with a yield torque are far under it (the beam at a fifth) or carry no moment
+    // (the link). With the workshop's settings nothing bends. With the defaults (ten times
+    // the gravity) the links that fall off the chain land on the beam in tick 46 with 2.4
+    // times its weld's yield torque for that one tick: one step of a sixtieth of a radian, a
+    // dent (and not a break: over the break torque for one tick, and `hold` is two).
+    let dent = stress_of(app, strong.weld).unwrap().bent;
+    assert!(
+        if stated || rig == Rig::Workshop { dent == 0.0 } else { (dent + 1.0 / 60.0).abs() < 1e-6 },
+        "{rig:?} stated {stated}: bent {dent}"
+    );
     let h = heard.borrow();
-    let said: Vec<String> = h.iter().map(|(tick, to, data)| format!("{tick} {to} {data}")).collect();
-    (app.state_hash_hex(), format!("{:016x}", gv_core::snapshot::fnv1a(said.join("\n").as_bytes())), h.len())
+    assert!(h.iter().all(|(_, _, data)| data["bent"] == 0.0 && data["why"].is_string()), "{h:?}");
+    let digest = |as_part_b: bool| {
+        let said: Vec<String> = h
+            .iter()
+            .map(|(tick, to, data)| {
+                let data: serde_json::Map<String, Value> = data
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, _)| !as_part_b || (*k != "why" && *k != "bent"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                format!("{tick} {to} {}", Value::Object(data))
+            })
+            .collect();
+        format!("{:016x}", gv_core::snapshot::fnv1a(said.join("\n").as_bytes()))
+    };
+    (app.state_hash_hex(), digest(false), digest(true), h.len())
 }
 
 /// What a `rod_11` weighs, kg (its kind file).
 const ROD_11: f32 = 0.021810625;
 
-/// (state hash after 90 ticks, digest of the signals, signals). With the workshop's settings
-/// eight signals: screw 2 (tick 5), weld 2, hinge 1, link 2 (tick 6), spring 1 (tick 8). With
-/// the defaults seven: there the spring swings back under its limit a tick after its quiet
-/// ticks (it is over for one counted tick, and `hold` is two), and holds.
-const GOLDEN_BREAKS: [(&str, &str, usize); 2] = [("518dea54eda23151", "66c57748bada25e9", 8), ("ba162ab7f95a4eb3", "4c2c1302e9f89b6b", 7)];
+/// Part B's goldens: (state hash after 90 ticks, digest of the signals, signals). With the
+/// workshop's settings eight signals: screw 2 (tick 5), weld 2, hinge 1, link 2 (tick 6),
+/// spring 1 (tick 8). With the defaults seven: there the spring swings back under its limit a
+/// tick after its quiet ticks (it is over for one counted tick, and `hold` is two), and holds.
+/// They hold for the workshop whose welds state their limits (no yield torque: a weld that
+/// does not bend is the weld of part B) and for the signals without `why` and `bent`.
+const GOLDEN_BREAKS_B: [(&str, &str, usize); 2] =
+    [("518dea54eda23151", "66c57748bada25e9", 8), ("ba162ab7f95a4eb3", "4c2c1302e9f89b6b", 7)];
+
+/// The same workshop as it is written since part C, the welds with a `strength`: (state hash,
+/// digest of the signals with `why` and `bent`). The states differ from part B's by what a
+/// weld's `strength` now writes into its Stress (`yield_torque`, `bend_rate`, `max_bend`) and,
+/// with the defaults, by the dent the falling links leave in the beam's weld. What breaks,
+/// when and under what load is part B's: the signals without `why` and `bent` are the same.
+const GOLDEN_BREAKS: [(&str, &str); 2] = [("3969732169bc1b9a", "6f7d5cb212b40c3b"), ("8ac67c0d8dcd47f4", "58395ca271546b8d")];
 
 #[test]
 fn golden_breaks_of_a_workshop() {
-    let got: Vec<(String, String, usize)> = RIGS.iter().map(|rig| breaks_of_a_workshop(*rig)).collect();
-    let got: Vec<(&str, &str, usize)> = got.iter().map(|(a, b, n)| (a.as_str(), b.as_str(), *n)).collect();
-    assert_eq!(got, GOLDEN_BREAKS, "the breaks of a workshop changed (native vs wasm drift, or a sim change)");
+    for (i, rig) in RIGS.iter().enumerate() {
+        let (hash, _, as_part_b, signals) = breaks_of_a_workshop(*rig, true);
+        assert_eq!(
+            (hash.as_str(), as_part_b.as_str(), signals),
+            GOLDEN_BREAKS_B[i],
+            "{rig:?}: a workshop without a yield torque is no longer part B's"
+        );
+        let (hash, digest, as_part_b, signals) = breaks_of_a_workshop(*rig, false);
+        assert_eq!(
+            (as_part_b.as_str(), signals),
+            (GOLDEN_BREAKS_B[i].1, GOLDEN_BREAKS_B[i].2),
+            "{rig:?}: what breaks, and when, with what load"
+        );
+        assert_eq!(
+            (hash.as_str(), digest.as_str()),
+            GOLDEN_BREAKS[i],
+            "{rig:?}: the breaks of a workshop changed (native vs wasm drift, or a sim change)"
+        );
+    }
 }

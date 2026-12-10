@@ -53,8 +53,10 @@ Order: mods in `script.Mods` order, then entities in `script.Script` store order
 
 The signals the engine and the game send, each documented where it is born: `contact_begin`,
 `contact_end`, `sensor_enter`, `sensor_exit`, `impact` ([physics.md](physics.md)); `destroyed`
-([body.md](body.md)); `joint_broke {joint, kind, pos, a, b, force, torque}` to both bodies of
-a connector that broke ([joint.md](joint.md#the-system-jointstress-tick-530)).
+([body.md](body.md)); `joint_broke {joint, kind, pos, a, b, force, torque, why, bent}` to both
+bodies of a connector that broke ([joint.md](joint.md#the-system-jointstress-tick-530)) and
+`joint_bent {joint, kind, pos, a, b, torque, bent}` to both bodies of a weld, a screw or a bolt
+in the tick it starts to bend ([joint.md](joint.md#bending-a-weld-sags-before-it-snaps)).
 An entity spawned during the tick starts next tick. Hook failures disable only that entity's
 script (`enabled = false`, `error`), record a `script.errors` entry and log it (target `script`);
 the vars of the failing call are not written back. The engine keeps running. A source that

@@ -21,7 +21,8 @@
 //!
 //! A connector with a `joint.Stress` carries a load and breaks ([`stress`]): `joint.make
 //! {strength | stress}` and `joint.set` give the limits, `joint.break` breaks one, `joint.info`
-//! and `joint.list` show limits, load, peak and count. Without one it never breaks.
+//! and `joint.list` show limits, load, peak and count. Without one it never breaks. A weld, a
+//! screw or a bolt with a `yield_torque` bends before it breaks: a weld sags, then snaps.
 use crate::build::{self, Anchor, BoardPoint, Fastener, FastenerKind, MAX_CONNECTORS, MAX_SET, MIN_LAYER, PIN_RADIUS, Rule, WELD_REACH};
 use crate::connect::{self, Cable, RopePoint, refused};
 use crate::hand::Hand;
@@ -29,7 +30,7 @@ use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, Plugin, Serialize,
 use gv_physics::{Collider, Joint, JointKind, Motor, MotorModel, PhysicsState, RigidBody};
 
 pub mod stress;
-pub use stress::{Carried, Limits, Stress};
+pub use stress::{Bending, Carried, Limits, Stress};
 
 /// `joint.stress` runs in Tick at this order: after `physics.writeback` (510) and
 /// `build.follow` (520).
@@ -188,7 +189,8 @@ struct MakeParams {
     /// Every kind but a rope: the force it breaks at, N, 1e-6..=1e6 (left out: it never
     /// breaks). The short form of `stress`: `break_force` = strength, `break_torque` =
     /// strength × the arm of the kind (weld 5.5 mm, screw 2.8 mm, bolt 3.4 mm, slide 6 mm); a
-    /// hinge and a spring are judged by force only.
+    /// hinge and a spring are judged by force only. A weld also bends before it breaks: over
+    /// half its `break_torque`, at up to 1 rad/s, and it snaps when it has bent 0.5 rad.
     #[serde(default)]
     strength: Option<f32>,
     /// Every kind but a rope: the limits, each stated (instead of `strength`).
@@ -828,7 +830,7 @@ fn register_api(app: &mut App) {
         "joint.make",
         spec(
             "joint",
-            "Make a connector: weld (one layer), screw | bolt (adjacent layers, a point inside both), hinge (a part on what is behind it, or the board), slide (axis, travel, spring?), spring (at_b, stiffness), rope; b left out = the board (slide, spring, rope); strength (N) or stress {..}: it breaks over that load",
+            "Make a connector: weld (one layer), screw | bolt (adjacent layers, a point inside both), hinge (a part on what is behind it, or the board), slide (axis, travel, spring?), spring (at_b, stiffness), rope; b left out = the board (slide, spring, rope); strength (N) or stress {..}: it breaks over that load (a weld bends first)",
         )
         .mutates()
         .returns::<crate::results::Made>()
@@ -839,7 +841,7 @@ fn register_api(app: &mut App) {
         "joint.info",
         spec(
             "joint",
-            "Read a connector (or any joint): kind, bodies, point, layers, the load it carried in the last tick (a rope: its tension) and its stress (limits, load, peak, count)",
+            "Read a connector (or any joint): kind, bodies, point, layers, the load it carried in the last tick (a rope: its tension) and its stress (limits, load, peak, count, how far it has bent)",
         )
         .returns::<crate::results::JointInfo>()
         .example(json!({"joint": "5v0"})),
@@ -866,7 +868,7 @@ fn register_api(app: &mut App) {
         "joint.set",
         spec(
             "joint",
-            "Give a connector limits, change them or take them away: strength (N) or stress {break_force, break_torque, hold, effect, quiet} (null: none any more); reset_peak starts its peak anew",
+            "Give a connector limits, change them or take them away: strength (N) or stress {break_force, break_torque, hold, effect, quiet, yield_torque, bend_rate, max_bend} (null: none any more); reset_peak starts its peak anew; bent (rad) puts a bent weld, screw or bolt where it says (0 straightens it)",
         )
         .mutates()
         .returns::<crate::results::StressSet>()
@@ -884,7 +886,7 @@ fn register_api(app: &mut App) {
 }
 
 /// The `joint` plugin: the connector vocabulary's API (the connectors themselves are the build
-/// plugin's components), `joint.Stress` and the system that breaks what is overloaded.
+/// plugin's components), `joint.Stress` and the system that bends and breaks what is overloaded.
 pub struct JointPlugin;
 
 impl Plugin for JointPlugin {
@@ -893,7 +895,10 @@ impl Plugin for JointPlugin {
     }
     fn build(&self, app: &mut App) {
         app.world.register::<Stress>(
-            "On a connector (a fastener's joint, a pin): the load it breaks at {break_force, break_torque, hold, effect} and what joint.stress keeps of it {load, peak, over, quiet, joint}; yield_torque, bend_rate, max_bend and bent are reserved for bending. Without it a connector never breaks.",
+            "On a connector (a fastener's joint, a pin): the load it breaks at {break_force, break_torque, hold, effect}, the torque a weld, screw or bolt bends over {yield_torque, bend_rate, max_bend} and what joint.stress keeps of it {load, peak, over, quiet, joint, bent}. Without it a connector never breaks or bends.",
+        );
+        app.world.register::<Bending>(
+            "On a connector that bends: {still} solved ticks since its last step (0 while it bends); gone half a second after the bend ended. Written by joint.stress only.",
         );
         app.add_system(Stage::Tick, "joint.stress", STRESS_ORDER, stress::stress);
         register_api(app);

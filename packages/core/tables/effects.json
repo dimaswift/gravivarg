@@ -556,6 +556,46 @@
         }
       ]
     },
+    "bend": {
+      "doc": "A fixed connector gives under a torque over its yield (joint.Stress), of a kind with no effect of its own: a short dry tick, once when the bend starts and again for every 0.05 rad it bends on. A screw or a bolt that turns in its hole.",
+      "sound": {
+        "ref": [
+          "synth:thud?freq=480&decay=0.01&drop=0.8&noise=0.5&brightness=0.8&seed=1",
+          "synth:thud?freq=510&decay=0.01&drop=0.8&noise=0.5&brightness=0.8&seed=2",
+          "synth:thud?freq=455&decay=0.011&drop=0.8&noise=0.5&brightness=0.8&seed=3"
+        ],
+        "volume": 0.3,
+        "jitter": 0.08
+      },
+      "particles": []
+    },
+    "bend_weld": {
+      "doc": "A weld sags: a low tick of strained metal for every 0.05 rad it gives (twenty a second at 1 rad/s: a creak; one now and then when it creeps), and a flake of scale off the bead.",
+      "sound": {
+        "ref": [
+          "synth:thud?freq=260&decay=0.012&drop=1.5&noise=0.25&brightness=1&seed=1",
+          "synth:thud?freq=285&decay=0.011&drop=1.5&noise=0.25&brightness=1&seed=2",
+          "synth:thud?freq=238&decay=0.013&drop=1.5&noise=0.25&brightness=1&seed=3"
+        ],
+        "volume": 0.3,
+        "jitter": 0.08
+      },
+      "particles": [
+        {
+          "count": 2,
+          "life": 0.6,
+          "speed": 0.1,
+          "spread": 6.2831,
+          "gravity": 1.0,
+          "drag": 2.0,
+          "size": [0.0016, 0.0012],
+          "color": [[0.06, 0.055, 0.05, 1.0], [0.06, 0.055, 0.05, 0.9]],
+          "blend": "alpha",
+          "shape": "dot",
+          "stretch": 1.5
+        }
+      ]
+    },
     "arc": {
       "doc": "An electric arc, a weld burning: a white-blue glow that a running effect.Stream holds at its place (steady, and on the part it rides), sparks along its direction and a little smoke that rises. Made for an effect.Stream at rate 60; emitted once, the glow is a flash.",
       "loop": {

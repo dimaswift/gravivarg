@@ -35,7 +35,7 @@ read as what it is ("Content" says what each looks like).
 ## Quick start (what an agent sends)
 
 ```
-call effect.list {}                                   # 19 effects (variants, particles, loop), the impact settings
+call effect.list {}                                   # 21 effects (variants, particles, loop), the impact settings
 call effect.info {name: "impact_glass"}               # 3 clink variants, volume 0.37, 1 particle recipe (from 0.25), used_by ["glass.impact"]
 call effect.emit {effect: "impact_metal", pos: [0, 0.05], strength: 0.6, dir: [0, 1]}   # {emitted: true}, whatever the name
 call build.spawn {kind: "marble", pos: [0, 0.2], layer: 1}
@@ -557,6 +557,17 @@ over a short ringing body), three variants each:
 | a spring | `break_spring` | a twang that rings on (660 Hz, 0.1 s decay) and a glint of wire |
 | a slide, a dock, a kind without its own | `break` | a dry snap (620 Hz) and a few chips |
 
+Two more are what a **connector that bends** plays
+([joint.md](joint.md#bending-a-weld-sags-before-it-snaps)): `bend_<kind>`, else `bend`, once
+when the bend starts and again for every 0.05 rad it bends on, at strength 0.5 (it creeps)
+to 1 (the full `bend_rate`). Both are the `thud` synth, short enough to be a tick: one is a
+tick, twenty a second (a weld that sags at 1 rad/s) are a creak. Three variants each:
+
+| A bend of | Effect | What it is |
+|---|---|---|
+| a weld | `bend_weld` | a low tick of strained metal (238 to 285 Hz, 0.05 s) and a flake of scale off the bead |
+| a screw, a bolt | `bend` | a dry tick, an octave higher (455 to 510 Hz, 0.04 s); nothing to see |
+
 **What each looks like.** Parts are centimetres across, particles are millimetres and live
 tenths of a second; the workshop's gravity (0.981 m/s²) pulls a free particle 5 mm in 0.1 s.
 Judged on headless renders: every effect at three ages (3, 14 and 36 ticks for what breaks;
@@ -592,6 +603,8 @@ renders them at 3, 10 and 24 ticks at strength 0.7 and 1, as a break emits them.
 | `break_hinge` | 2 / 3 / 5 | the clip: 1 brass dot (4 mm, stretched 2, 1 s, 0.3 m/s within half a radian of up, no drag, falling); 4 tan specks (1.6 mm, 0.5 s) | **the pin stays where it is**; one brass piece jumps straight up off it (two holes of the board up after a sixth of a second) and falls back, while the part drops away under the pin; the specks are next to nothing |
 | `break_spring` | 1 / 4 / 8 | 8 glints (additive sparks, blue-white, 1.4 mm, 0.4 s, 0.45 m/s, drag 4, stretched 3) | thin blue-white streaks from the end that let go, gone in under half a second; told from a weld's sparks by colour |
 | `break` | 1 / 3 / 6 | 6 chips (as a screw's, 2.4 mm) | a few dark specks at the point |
+| `bend_weld` | 1 / 1 / 2 (a creak plays at 0.5 to 1: 1 or 2) | 2 flakes of scale (near-black alpha dots, 1.6 mm, 0.6 s, 0.1 m/s all round, drag 2, falling) | looked at in the workshop, a rod sagging on its weld at the workshop's camera and close: single dark specks that leave the bead and fall under the seam, a thin trail of them while the weld gives (a creak every third tick at 1 rad/s) and none once it holds. They say where the joint is giving; on the dark post they are hard to see, under the rod they show |
+| `bend` | 0 | none | nothing: a screw that turns in its hole is seen to turn |
 
 A tap shows nothing: at strength 0.1 no impact effect makes a particle (the lowest `from` is
 0.2, the dust of wood), and a marble let go from 2 cm (strength 0.22) raises two puffs of
@@ -685,6 +698,8 @@ frequency weighted by power. `cargo test -p gravivarg --test effect measure_ -- 
 | `break_bolt` | 0.69 | 0.080 / 0.200 / 0.400 | 0.399..0.400 | 0.095 | 0.35..0.39 | 392..455 |
 | `break_hinge` | 0.62 | 0.083 / 0.209 / 0.417 | 0.417..0.418 | 0.099 | 0.22..0.25 | 455..515 |
 | `break_spring` | 0.48 | 0.068 / 0.170 / 0.340 | 0.339..0.341 | 0.080 | 0.42..0.50 | 677..768 |
+| `bend` | 0.3 | 0.032 / 0.080 / 0.161 | 0.133..0.161 | 0.024..0.025 | 0.040..0.046 | 680..778 |
+| `bend_weld` | 0.3 | 0.032 / 0.080 / 0.161 | 0.135..0.161 | 0.032..0.033 | 0.050..0.058 | 378..450 |
 
 - The level is linear in the strength (half the strength, half the peak) and nothing clips
   (`clipped: 0` in every render). The impact volumes were set so that every impact peaks near
@@ -727,6 +742,24 @@ frequency weighted by power. `cargo test -p gravivarg --test effect measure_ -- 
   `cargo test -p gravivarg --test effect_sound measure_candidates -- --ignored --nocapture`
   with `GV_CANDIDATES=<file>` measures candidate sounds from a JSON file the same way
   (`{"name": {"ref": ["synth:snap?..", ..], "volume": 0.6}}`): how the six were tuned.
+- **A creak is under the break that ends it**
+  (`a_creak_is_quieter_than_the_break_that_ends_it_told_apart_and_never_clips`). Nobody on
+  this job can hear, so a creak is numbers. Each variant of `bend` and `bend_weld` at full
+  strength (a creak plays at 0.5 to 1) peaks at 0.133 to 0.161, under 0.8 of the weakest
+  break's peak (a weld at 0.7: 0.235), and its A-weighted level is 14.6 to 14.9 dB (`bend`)
+  and 14.0 to 14.4 dB (`bend_weld`) **under** that break (the test holds 10 dB): a creak
+  leads up to the snap and does not hide it. Each is over in under 0.06 s, so twenty a
+  second stay ticks. A second of creak at twenty a second with `break_weld` at full strength
+  at its end peaks at 0.417 (`bend`) and 0.444 (`bend_weld`), no sample clipped, and one or
+  two voices are still sounding 0.05 s after it (ticks that short do not pile up). The two
+  were built from `thud` with numbers (the candidates were measured as the breaks were,
+  `measure_candidates`); the `ratchet` synth, the other kind that ticks, has its centroid at
+  4 to 5.8 kHz whatever its `freq` (slow and low, 3 clicks at 20 a second with `freq` 120 Hz:
+  4 900 Hz; one click with `freq` 100 to 300 Hz: 4 740 to 4 820 Hz), which is a click of
+  plastic and no strained metal. No
+  synth kind was added. Every effect at full strength peaks over 0.1 (a rule of
+  tests/effect.rs that the first tuning of `bend`, at 0.086, failed: both volumes went from
+  0.22 to 0.3).
 - **Heaps** (tests/effect_sound.rs; the output of the mixer, the knee of its limiter is
   0.75): thirty mixed parts poured at once peak at 0.574; thirty weights one after the other
   at 0.684; thirty marbles and weights from one height (60 bursts in a tick, 3 sounds) at
@@ -751,7 +784,11 @@ variants at most 1.20 and 1.19 apart. The break effects
 0.35..0.39 s), hinge (455..515 Hz, 1.4 times shorter than the bolt), spring (677..768 Hz, and
 the longest: 0.42..0.50 s), `break` (709..819 Hz, 2.4 times shorter than the spring), weld
 (918..1049 Hz, 0.25..0.29 s), screw (1451..1660 Hz, the shortest); every pair is 1.3 apart in
-centroid or in length, the variants of one at most 1.17.
+centroid or in length, the variants of one at most 1.17. The two creaks: `bend_weld`
+(378..450 Hz) and `bend` (680..778 Hz) are 1.51 apart in centroid, and each is told from
+every break and from every hit, by its centroid or by its length (a creak is the shortest
+sound there is, 0.04 to 0.06 s; the next is a plastic hit at 0.08 s); their variants differ
+by less than 1.3.
 
 The parts as they are played, each at the pitch of its mass, are told apart pair by pair
 across materials, and so is every pair of impact effects at the two ends of the band the mass
@@ -1027,7 +1064,8 @@ kind is one burst a body as strong as its energy; a part set down at one speed s
 same whatever the phase; rolling and sliding are silent; the machines over 20 seconds; heaps
 and the level budget; every hit heard at any frame rate and speed; the same hit sounds the
 same whichever part was spawned first; where a sound is heard (the listener); a break is
-heard over the hardest hit and never clips; the breaks of different kinds are told apart.
+heard over the hardest hit and never clips; the breaks of different kinds are told apart; a
+creak is quieter than the break that ends it, told apart and never clips.
 
 `tests/effect_state.rs`: sessions with and without effects end in the same state, exact
 restores, the motion of the golden runs bit for bit, `scene.load {clear}` and restores

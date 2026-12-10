@@ -267,7 +267,7 @@ const PITCHES: [f32; 3] = [0.5, 1.0, 2.0];
 /// docs/systems/effect.md, "Levels": (effect, volume, peak at strength 0.2 / 0.5 / 1 of the
 /// first variant, peak over the variants, rms, length s, centroid Hz).
 #[allow(clippy::type_complexity)]
-const DOC_LEVELS: [(&str, f32, [f32; 3], [f32; 2], [f32; 2], [f32; 2], [f32; 2]); 17] = [
+const DOC_LEVELS: [(&str, f32, [f32; 3], [f32; 2], [f32; 2], [f32; 2], [f32; 2]); 19] = [
     ("impact_metal", 0.28, [0.038, 0.094, 0.188], [0.188, 0.210], [0.032, 0.035], [0.33, 0.42], [695.0, 831.0]),
     ("impact_metal_bright", 0.3, [0.039, 0.097, 0.195], [0.190, 0.202], [0.028, 0.029], [0.26, 0.30], [1434.0, 1719.0]),
     ("impact_plastic", 0.42, [0.040, 0.101, 0.202], [0.141, 0.202], [0.032, 0.041], [0.08, 0.09], [445.0, 513.0]),
@@ -285,6 +285,8 @@ const DOC_LEVELS: [(&str, f32, [f32; 3], [f32; 2], [f32; 2], [f32; 2], [f32; 2])
     ("break_bolt", 0.69, [0.0800, 0.1999, 0.3998], [0.3991, 0.3998], [0.0946, 0.0948], [0.347, 0.393], [392.0, 455.0]),
     ("break_hinge", 0.62, [0.0834, 0.2085, 0.4170], [0.4170, 0.4180], [0.0987, 0.0989], [0.217, 0.246], [455.0, 515.5]),
     ("break_spring", 0.48, [0.0681, 0.1701, 0.3403], [0.3392, 0.3405], [0.0797, 0.0798], [0.423, 0.497], [677.0, 768.0]),
+    ("bend", 0.3, [0.0322, 0.0804, 0.1609], [0.1328, 0.1609], [0.0237, 0.0247], [0.040, 0.046], [680.2, 778.3]),
+    ("bend_weld", 0.3, [0.0322, 0.0804, 0.1609], [0.1352, 0.1609], [0.0316, 0.0326], [0.050, 0.058], [378.4, 449.5]),
 ];
 
 /// Every effect of the shipped table, every variant, at strengths 0.05, 0.2, 0.5 and 1 and at
@@ -737,6 +739,124 @@ fn the_breaks_of_different_kinds_are_told_apart() {
         );
         if b.centroid[1] / b.centroid[0] >= APART || b.seconds[1] / b.seconds[0] >= APART {
             wrong.push(format!("the variants of {} differ as much as kinds do", show_band(b)));
+        }
+    }
+    assert!(wrong.is_empty(), "{} things wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The effects a fixed connector plays as it bends (`joint.Stress`, a `yield_torque`): the
+/// common one and the weld's own.
+const BENDS: [&str; 2] = ["bend", "bend_weld"];
+
+/// A weld that sags creaks: a tick when the bend starts and one for every 0.05 rad it bends
+/// on, twenty a second at 1 rad/s. Nobody here can hear, so in numbers:
+/// - a tick is heard for under 0.06 s (to 1 % of its peak), so a creak is ticks and no tone;
+///   the mixer holds two voices of it at most (its tail under that 1 % included);
+/// - the loudest a creak plays (full strength: bending at its full rate) peaks at 0.8 of the
+///   weakest break (strength 0.7) of any kind or lower and is 10 dB(A) or more quieter to
+///   the ear (measured: 14.0 to 14.9): the snap that ends a sag is heard over it;
+/// - a tick is told apart from every break and from every hit (1.3 apart in centroid or in
+///   length), the weld's from the common one, and the three takes of each differ by less;
+/// - a second of it at its fastest, a tick every three ticks at full strength, with the
+///   break of the weld at full strength in the frame of the last tick: no sample over full
+///   scale, and the peak under the knee of the limiter (0.75).
+#[test]
+fn a_creak_is_quieter_than_the_break_that_ends_it_told_apart_and_never_clips() {
+    assert_eq!(gravivarg::joint::stress::CREAK_EVERY, 0.05);
+    let mut e = workshop();
+    let at = [0.0, 0.12];
+    let mut wrong = Vec::new();
+    // The weakest break: every break effect, every variant, at the strength of a load at
+    // its limit.
+    let weakest = gravivarg::joint::stress::BREAK_STRENGTH;
+    let (mut break_peak, mut break_db) = (f32::MAX, f64::MAX);
+    for name in BREAKS {
+        for v in 0..3 {
+            let one = single(&mut e.app, name, v);
+            let (_, peak, _, _, x) = hear(&mut e, &one, weakest, 1.0, at);
+            break_peak = break_peak.min(peak);
+            break_db = break_db.min(a_weighted_db(&x));
+        }
+    }
+    for name in BENDS {
+        let (mut peaks, mut under, mut len) = ([f32::MAX, 0.0f32], [f64::MAX, f64::MIN], 0.0f64);
+        for v in 0..3 {
+            let one = single(&mut e.app, name, v);
+            let (h, peak, _, clipped, x) = hear(&mut e, &one, 1.0, 1.0, at);
+            let db = break_db - a_weighted_db(&x);
+            peaks = [peaks[0].min(peak), peaks[1].max(peak)];
+            under = [under[0].min(db), under[1].max(db)];
+            len = len.max(h.seconds);
+            if clipped != 0 || peak >= break_peak * 0.8 || db < 10.0 || h.seconds >= 0.06 {
+                wrong.push(format!(
+                    "{name} variant {v} at full strength: peak {peak:.3} (the weakest break {break_peak:.3}), {db:.1} dB(A) under it, {:.3} s long, {clipped} clipped",
+                    h.seconds
+                ));
+            }
+        }
+        println!(
+            "{name} at full strength: peak {:.3}..{:.3} (the weakest break {break_peak:.3}), {:.1}..{:.1} dB(A) under the weakest break, {len:.3} s at the longest",
+            peaks[0], peaks[1], under[0], under[1]
+        );
+    }
+    // Told apart: from each other, from every break, from every hit.
+    let bends: Vec<Band> = BENDS.iter().map(|n| band(&mut e, n, n, n, 1.0)).collect();
+    let others: Vec<Band> = BREAKS.iter().chain(IMPACTS.iter()).map(|n| band(&mut e, n, n, n, 1.0)).collect();
+    for (i, b) in bends.iter().enumerate() {
+        println!("{}", show_band(b));
+        if b.centroid[1] / b.centroid[0] >= APART || b.seconds[1] / b.seconds[0] >= APART {
+            wrong.push(format!("the variants of {} differ as much as kinds do", show_band(b)));
+        }
+        for o in bends[i + 1..].iter().chain(others.iter()) {
+            if !told_apart(b, o) {
+                wrong.push(format!(
+                    "{} | {}: centroids {:.2} apart, lengths {:.2} apart",
+                    show_band(b),
+                    show_band(o),
+                    gap(b.centroid, o.centroid),
+                    gap(b.seconds, o.seconds)
+                ));
+            }
+        }
+    }
+    println!(
+        "bend | bend_weld: centroids {:.2} apart, lengths {:.2} apart",
+        gap(bends[0].centroid, bends[1].centroid),
+        gap(bends[0].seconds, bends[1].seconds)
+    );
+    // A second of the fastest creak, then the snap.
+    for name in BENDS {
+        let takes: Vec<String> = (0..3).map(|v| single(&mut e.app, name, v)).collect();
+        let snap = single(&mut e.app, "break_weld", 0);
+        call(&mut e.app, "audio.stop", json!({"all": true}));
+        call(&mut e.app, "audio.render_offline", json!({"seconds": 0.05}));
+        let (mut peak, mut clipped, mut loudest_voices) = (0.0f32, 0u64, 0u64);
+        for i in 0..20usize {
+            let from = last(&mut e.app);
+            call(&mut e.app, "effect.emit", json!({"effect": takes[i % 3], "pos": at, "strength": 1.0}));
+            if i == 19 {
+                call(&mut e.app, "effect.emit", json!({"effect": snap, "pos": at, "strength": 1.0}));
+            }
+            frame(&mut e);
+            let b = bursts_after(&mut e.app, from);
+            assert!(b.iter().all(|b| b["outcome"] == "played"), "{b:?}");
+            // Three ticks: a twentieth of a second.
+            let (_, r) = render(&mut e.app, 0.05);
+            peak = peak.max(f(&r["peak"]));
+            clipped += u(&r["clipped"]);
+            if i < 19 {
+                loudest_voices = loudest_voices.max(u(&r["voices_after"]));
+            }
+        }
+        let (_, r) = render(&mut e.app, 2.0);
+        peak = peak.max(f(&r["peak"]));
+        clipped += u(&r["clipped"]);
+        assert_eq!(r["voices_after"], 0);
+        println!(
+            "a second of {name} at twenty a second, then break_weld at full strength: peak {peak:.3}, {clipped} clipped, {loudest_voices} voices left after a twentieth of a second at most"
+        );
+        if clipped != 0 || peak >= 0.75 || loudest_voices > 2 {
+            wrong.push(format!("a second of {name} and the snap: peak {peak:.3}, {clipped} clipped, {loudest_voices} voices over"));
         }
     }
     assert!(wrong.is_empty(), "{} things wrong:\n{}", wrong.len(), wrong.join("\n"));

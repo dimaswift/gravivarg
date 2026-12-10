@@ -865,6 +865,17 @@ pub struct StressShown {
     /// Solved ticks left in which the load is read and not counted (a new Stress, a hinge
     /// whose part was just put on).
     pub quiet: u16,
+    /// The torque a weld, a screw or a bolt starts to bend at, N·m (null: it does not bend).
+    pub yield_torque: Option<f32>,
+    /// The fastest it bends, rad/s: at twice the yield torque or more (0: it does not bend).
+    pub bend_rate: f32,
+    /// The bend it breaks at, rad (null: bending never breaks it).
+    pub max_bend: Option<f32>,
+    /// How far it has bent, rad: the sum of the steps its rest angle made. It stays when the
+    /// load goes; `joint.set {bent}` puts it elsewhere.
+    pub bent: f32,
+    /// Its last solved tick made a step: it is bending now.
+    pub bending: bool,
 }
 
 /// What `joint.set` left on the connector.

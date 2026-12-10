@@ -642,3 +642,45 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     why (`hand.state` shows `grip: null`). Proposal: `hand.state` keeps what the last grab
     found (`last_grab: {gripped, nearest: {entity, layer}}`), so "the part is a layer in
     front of the hand" can be read instead of guessed.
+126. **Nothing fastens a part to the board by itself** (joint, build): to look at a rod
+    welded to a post in the live workshop there was no post. `joint.make {kind: "weld"}` and
+    `{kind: "screw"}` want a second body, `build.fix` refuses a part on the bare board, and
+    the catalog has no fixed kind. What worked: `build.spawn {kind: "block"}` and then
+    `entity.patch {component: "physics.RigidBody", pointer: "/kind", value: "fixed"}`, which
+    no hint names. Proposal: `joint.make {kind: "weld" | "screw" | "bolt", a, at}` without
+    `b` fastens to a point of the board, as a slide and a spring already do
+    (`build.BoardPoint`), or the catalog gets a post.
+127. **The mark of a connector is not in the picture taken right after it was made** (build,
+    render): a weld's bead and a screw's head are entities `build.follow` places in the next
+    tick, so a screenshot between `joint.make` and the first step shows two parts and no
+    fastener. The first pictures of the sag looked like a rod floating beside a post.
+    Proposal: the makers place the mark themselves (or `render.screenshot` says when marks
+    are pending).
+128. **A program that steps several ticks before a frame hears less than the game plays**
+    (effect, gv-mcp): the effects of the ticks of one frame are merged ("the same sound is
+    started once in a frame"), so `gv.step(3)` between two frames turns three creaks into
+    one, and a run that steps 60 ticks and then asks `effect.recent` sees the bursts but
+    `audio.render_offline` of that session does not sound like the game at 60 frames a
+    second. The tests frame after every tick to hear what a player hears. Proposal: a step
+    mode that renders (or at least mixes) one frame a tick, `sim.step {ticks, frames:
+    "each"}`, and a note in `effect.recent` when bursts of several ticks shared a frame.
+129. **There is no reading of energy** (physics): "bending adds no energy" had to be
+    measured in Rust (`RigidBody::kinetic_energy` through `PhysicsState`, the heights from
+    the transforms). `physics.body` gives mass, inertia and the velocities, from which an
+    agent can work it out body by body, in f32 through JSON. Proposal: `physics.body`
+    returns `kinetic_energy`, and `physics.stats` the sum over the awake bodies.
+130. **A torque that hovers at a threshold flickers, and the rule that reads it has to know**
+    (physics, joint): as a sagging beam with a weight on it slows down, the torque its weld
+    reads crosses the yield torque back and forth from tick to tick (24 single-tick gaps in
+    one sag with the workshop's settings). "It started bending" needed a pause of half a
+    second to mean one thing, found only by counting the starts. Nothing in `joint_load`
+    says how steady a reading is. Proposal: the load carries the spread over the last few
+    solved ticks (or a smoothed value next to the raw one), so rules that compare it with a
+    threshold can ask for a steady reading instead of each inventing a hysteresis.
+131. **`synth:ratchet` cannot be made low** (gv_audio): its `freq` ("click ping frequency")
+    hardly moves what is heard. Each click is `click(freq, decay, 0.5, ..)`, half of it white
+    noise, and the noise sets the spectrum: measured with `measure_candidates`, one click at
+    `freq` 100, 300 Hz and three at 20 a second with `freq` 120 Hz all have their centroid at
+    4 740 to 4 940 Hz. "A slow, low ratchet" for a creaking weld could not be built from it;
+    the creaks are `thud`s. Proposal: a `noise` parameter on `ratchet` (as `thud` has), so a
+    pawl can be a dull tick as well as a bright click.

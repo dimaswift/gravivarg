@@ -197,7 +197,7 @@ fn an_agent_session_counts_what_the_real_engines_counted() {
 
     // the package file was read
     let list = call(app, "effect.list", json!({}));
-    assert_eq!(list["effects"].as_array().unwrap().len(), 20, "19 shipped (effect.md) and rev_flare");
+    assert_eq!(list["effects"].as_array().unwrap().len(), 22, "21 shipped (effect.md) and rev_flare");
     let flare = call(app, "effect.info", json!({"name": "rev_flare"}));
     assert_eq!(flare["file"], "revstage3:/tables/effects.json");
     assert_eq!(flare["particles"].as_array().unwrap().len(), 2);
@@ -569,7 +569,7 @@ fn the_quick_start_of_the_document_is_what_happens() {
     let mut e = engine(None);
     let app = &mut e.app;
     let list = call(app, "effect.list", json!({}));
-    assert_eq!(list["effects"].as_array().unwrap().len(), 19, "19 effects");
+    assert_eq!(list["effects"].as_array().unwrap().len(), 21, "21 effects");
     let glass = call(app, "effect.info", json!({"name": "impact_glass"}));
     println!("impact_glass: {glass}");
     assert_eq!(glass["sound"]["ref"].as_array().unwrap().len(), 3, "3 clink variants");
