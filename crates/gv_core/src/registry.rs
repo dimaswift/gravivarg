@@ -39,6 +39,11 @@ pub trait Resource: Serialize + DeserializeOwned + JsonSchema + Default + 'stati
     /// `false` for large opaque state (e.g. the rapier world) that must not be dumped as JSON by
     /// `world.resource`; expose it through dedicated API methods instead.
     const INSPECT: bool = true;
+    /// `true`: the resource is left out of world images (binary and JSON, so of state hashes)
+    /// while it equals its `Default` (compared by its binary bytes), and an image without it
+    /// restores it to `Default` without a restore note. For a resource most worlds leave at its
+    /// default: registering one changes no image or hash of a world that does not use it.
+    const SPARSE: bool = false;
     /// Invariants serde cannot express. Checked by `world.set_resource`, scene resource patches,
     /// snapshot import/restore and save loads. Default: no extra checks.
     fn check_invariants(&self) -> Result<(), String> {
@@ -86,6 +91,8 @@ pub struct ResourceInfo {
     pub doc: Arc<str>,
     pub type_id: TypeId,
     pub inspect: bool,
+    /// [`Resource::SPARSE`].
+    pub sparse: bool,
     pub(crate) ser: ResSer,
     pub(crate) de: ResDe,
     pub(crate) default: ResDefault,
@@ -94,9 +101,20 @@ pub struct ResourceInfo {
     pub(crate) layout: fn() -> u64,
     pub(crate) trace: fn() -> LayoutTrace,
     pub(crate) fingerprint: Arc<OnceLock<u64>>,
+    /// The binary bytes of `Default` (a sparse resource's, computed once).
+    pub(crate) default_bytes: Arc<OnceLock<Vec<u8>>>,
 }
 
 impl ResourceInfo {
+    /// A sparse resource whose binary bytes are `bytes` is at its default: images leave it out.
+    pub(crate) fn left_out(&self, bytes: &[u8]) -> bool {
+        self.sparse
+            && bytes
+                == self
+                    .default_bytes
+                    .get_or_init(|| postcard::to_stdvec((self.ser)((self.default)().as_ref())).unwrap_or_default())
+                    .as_slice()
+    }
     pub fn schema(&self) -> Schema {
         (self.schema)()
     }
@@ -818,6 +836,7 @@ impl Registry {
             doc: doc.into(),
             type_id: TypeId::of::<R>(),
             inspect: R::INSPECT,
+            sparse: R::SPARSE,
             ser: res_ser::<R>,
             de: res_de::<R>,
             default: res_default::<R>,
@@ -826,6 +845,7 @@ impl Registry {
             layout: type_fingerprint::<R>,
             trace: layout_trace::<R>,
             fingerprint: Arc::default(),
+            default_bytes: Arc::default(),
         });
         self.res_by_name.insert(R::NAME, index);
         Registered { index, new: true }

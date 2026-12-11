@@ -932,6 +932,9 @@ fn all_versions(app: &App) -> Vec<(&'static str, u64)> {
         ("power.Load", w.store_version::<gravivarg::power::Load>()),
         ("power.Motor", w.store_version::<gravivarg::power::Motor>()),
         ("power.Switch", w.store_version::<gravivarg::power::Switch>()),
+        ("tool.Tool", w.store_version::<gravivarg::tool::Tool>()),
+        ("tool.Spent", w.store_version::<gravivarg::tool::Spent>()),
+        ("tool.Shown", w.store_version::<gravivarg::tool::Shown>()),
     ]
 }
 

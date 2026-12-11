@@ -715,6 +715,50 @@ self-describing JSON checked on write, so a new verb does not refuse old saves.
   The editor's Select / Axle / Motor / Fix / Rope are renamed **modes** there, so "tool"
   means one thing.
 
+**As built in stage 7, part A** (the mechanisms; docs/systems/tool.md is the reference). One
+plugin, three components (`tool.Tool`, `tool.Spent`, `tool.Shown`), one resource (`tool.Kit`),
+two systems (`tool.work` 202, `tool.follow` 521), six methods (`tool.use`, `tool.load`,
+`tool.info`, `tool.list`, `tool.kit`, `hand.work`; the game build: 232) and one engine
+primitive, `Resource::SPARSE`. No golden changed: the core packages ship no tools table yet,
+the kit is left out of images while it is empty, and the new columns are empty in every
+existing world (the game's hash is still `e088bc4fc1fcad92`).
+
+- **No Rust names a tool or a consumable.** The tests' welder, driver, cutter, maker and wand,
+  their rods, screws, bolts, nuts and pellets are a test package's `tables/tools.json` and kind
+  files. The torch, the screwdriver, their consumables, the old items' retirement and the
+  editor's modes are part B.
+- **`tool.Tool` has two more fields** than above: `left` (the ticks `tool.use` still asks for;
+  0 for a hand's work) and `on` (`tool.use {on}`'s body), so an agent's work and a hand's are
+  one state, both snapshotted. `tool.Spent {uses}` on a connector a join made is what
+  `unjoin {returns: loaded}` gives back; `tool.Shown` is a loaded consumable drawn on its tool
+  (the def's `shows`).
+- **The kit is state, the table is not.** A world with an empty kit gets the packages' before
+  its next tick and keeps it (a save keeps its kit; `project.new` starts again from the
+  packages'). A table file is read whole: a bad row leaves the file out, with the reason, as
+  materials and effects tables are; a bundle's table is left out.
+- **Verbs as JSON**: `Verbs` is an array in JSON images and its JSON text in binary ones, with
+  a stable schema, so the kit's layout names no verb (`verbs_are_self_describing...`). Every
+  write checks the defs whole, including a join's limits as `joint.make` checks them.
+- **The work, stated**: each tick the first verb that applies runs; another target starts it
+  again; at the verb's ticks it is done through its method (`joint.make`, `build.delete`,
+  `build.spawn`), `tool_done`, and the work ends (one weld per press). None applies: the note
+  of the verb that got furthest (in the way > partly there > nothing), `tool_refused` when it
+  changes. The press of F starts the work afresh, the release loses the progress, a dropped
+  tool stops. `use` stays on the press of F; a hand holding a tool ignores it.
+- **Signals go to the tool** (its script, and its machine's through the relay), not to the
+  hand: `tool_started`, `tool_work` (a signal verb's every tick, with the verb's `name` in the
+  data), `tool_done`, `tool_refused`.
+- **`effect` is a stream** on the tool, on while the verb is worked; there is no one-shot effect
+  for a verb done.
+- **`tool.use` writes the tool's state at once** (not queued input: it is a world method, so a
+  snapshot right after holds it) and the next tick works it; `ticks` defaults to the def's
+  longest verb and the work ends sooner when a verb is done. `tool.load` puts consumables in
+  without bodies, for scenes and agents.
+- Measured in the test profile, native / wasm: no tool, `tool.work` 0.0002 / 0.0004 ms; ten
+  hands each working a driver in every tick (a screw in and out, again and again), 0.31 /
+  0.43 ms, 55 % of that small world's tick; `tool.follow` 0.005 / 0.007 ms. At rest nothing is
+  written.
+
 ## 7. Docks, senses and power (`dock`, `sense`, `power` plugins)
 
 **Dock.** `dock.Socket { host, local, dir, accepts: tag, reach, strength, on, plug? }` is a
@@ -985,7 +1029,10 @@ None of them is a line of Rust of its own.
    state, the counts and the sprites are as they were). The tests that list the catalog or
    count the effects (26) follow. **Stage 6 done, in three commits** (one a part).
 7. `tool`: the kit, verbs, torch + rods, screwdriver + screws, bolts, nuts; the hand's
-   `work`; the old welder and screw items go; editor modes.
+   `work`; the old welder and screw items go; editor modes. Part A (the mechanisms; §6, "As
+   built in stage 7, part A") added one plugin, three components, one resource, two systems,
+   six methods (226 to 232: the tests that count them follow) and `Resource::SPARSE` in
+   gv_core, and changed no golden.
 8. Inspector read-outs, an agent session through gv-mcp over the five use cases, the system
    docs.
 

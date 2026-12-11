@@ -51,8 +51,10 @@ apps/gravivarg          the game binary (native + web): `body` (what things are 
                         value of an entity compared in every tick, a named signal when
                         it flips), `power` (nets of batteries, lamps, electric motors and
                         switches joined by docked wires: one bus voltage a net, a DC
-                        motor's drive on a motor pin), `editor` + `project` (stasis mode, moving parts,
-                        projects) and `sandbox`
+                        motor's drive on a motor pin), `tool` (tools as data: the kit
+                        from the packages' `tables/tools.json`, a tool's verbs worked at
+                        its tip by a hand holding F or by `tool.use`), `editor` +
+                        `project` (stasis mode, moving parts, projects) and `sandbox`
                         (showcase extras)
 apps/gv-mcp             MCP server for agents (stdio) + engine launcher/bridge
 tools/xtask             `cargo xtask …`: bootstrap check fmt test web serve cook golden mcp ci
@@ -134,12 +136,14 @@ Stages per fixed tick: `PreTick → Tick → PostTick`; per frame: `Frame` (must
 state); `Startup` once; `PostRestore` after a snapshot restore (rebuild runtime caches).
 Within a stage systems run by `(order, registration)`. Conventional `Tick` orders: input 0,
 scripts 100, game logic 200, physics sync 490 / step 500 / write-back 510, post-physics 600.
-The game's systems around the step: the hand 200, `dock.update` 205 (plugs dock),
+The game's systems around the step: the hand 200, `tool.work` 202 (the tools worked do a tick
+of work), `dock.update` 205 (plugs dock),
 `sense.update` 207 (watches flip), `power.solve` 210 (the nets solved, electric motor pins
 driven, devices powered), then `power.book` 515 (what flowed in the step booked with the speeds
-it ended at, batteries drained), `build.follow` 520, `joint.stress` 530 (what is
-overloaded breaks), `dock.out` 531 (plugs that came out), `machine.track` 532,
-`machine.follow` 540 (docs/systems/dock.md, sense.md, power.md, joint.md, machine.md).
+it ended at, batteries drained), `build.follow` 520, `tool.follow` 521 (what a tool holds drawn
+on it), `joint.stress` 530 (what is overloaded breaks), `dock.out` 531 (plugs that came out),
+`machine.track` 532, `machine.follow` 540 (docs/systems/dock.md, sense.md, power.md, tool.md,
+joint.md, machine.md).
 A panicking system pauses the sim and records `last_panic` (agents see it in `sim.status`).
 Release web builds (`web-size`) abort on panic instead (docs/systems/platform.md).
 
@@ -155,9 +159,9 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 `JsonSchema` with `deny_unknown_fields`; `rpc.discover` is generated from the code.
 - Names: `<group>.<verb>` (engine, app, sim, world, entity, snapshot, log, perf, physics,
   script, assets, scene, bundle, save, settings, render, audio, input, control) plus the built-ins
-  `rpc.discover` and `rpc.batch`: 226 methods in the game build, which adds the groups body,
-  effect, build, joint, machine, dock, sense, power, hand, editor and project (the engine logs the
-  number at start; `rpc.discover` is authoritative).
+  `rpc.discover` and `rpc.batch`: 232 methods in the game build, which adds the groups body,
+  effect, build, joint, machine, dock, sense, power, hand, tool, editor and project (the engine
+  logs the number at start; `rpc.discover` is authoritative).
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `host` (reads or writes
   host state: wall clock and timings, files, saves, settings, platform, runtime diagnostics;
   refused from script hooks so the simulation depends only on simulation state, allowed from
@@ -230,6 +234,10 @@ programs (`agent.run`) get a second VM of their own, outside the simulation stat
 - `App::snapshot()` → postcard bytes of the whole sim state (tick, allocator incl. free list,
   every column by NAME, every resource). `restore` + same inputs ⇒ identical continuation;
   re-snapshot ⇒ identical bytes. Tested natively and under wasm with a golden hash.
+- A resource that declares `Resource::SPARSE` is left out of images while it equals its
+  `Default` (by its binary bytes), so adding one changes no hash of a world that does not use
+  it; restored from an image without it, it is `Default` again, with no note (`tool.Kit`, empty
+  while no package ships a tools table: docs/systems/tool.md).
 - Columns and resources of unregistered types (a mod that is not loaded) are kept as **orphans**
   and written back verbatim (postcard and JSON images alike); registering the type later adopts
   them, dropping rows of entities despawned meanwhile.

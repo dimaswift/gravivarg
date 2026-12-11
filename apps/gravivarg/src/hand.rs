@@ -236,12 +236,14 @@ fn try_grab(app: &mut App, e: Entity, h: &mut Hand) {
         let (Some(tt), Some(th)) = (app.world.get::<Transform2D>(t).map(|x| *x), app.world.get::<Transform2D>(e).map(|x| *x)) else {
             return;
         };
-        let at = to_local(&tt, pos);
+        // A tool is held by its grip (put there now, when there is room); anything else where
+        // the hand touches it.
+        let (at, angle) = crate::tool::snap(app, t, e, th).unwrap_or((to_local(&tt, pos), tt.rot - th.rot));
         let (mass, own, centre) = load_of(&app.world, t);
         // About the hand: the body's own inertia plus its mass at the grip's distance.
         let inertia = own + mass * dist(at, centre) * dist(at, centre);
         let j = app.world.spawn_named("grip");
-        let kind = JointKind::Fixed { anchor_a: [0.0, 0.0], anchor_b: at, angle: tt.rot - th.rot };
+        let kind = JointKind::Fixed { anchor_a: [0.0, 0.0], anchor_b: at, angle };
         app.world.insert(j, Joint { a: e, b: t, kind, contacts_enabled: false });
         h.grip = Some(Grip { target: t, joint: j, pin: None, mass, inertia });
         h.angle = th.rot;
@@ -381,6 +383,10 @@ fn snap(app: &mut App, e: Entity, h: &mut Hand, delta: i32) {
 }
 
 fn use_tool(app: &mut App, e: Entity, h: &mut Hand) {
+    // A hand holding a tool works it while `work` is held: it ignores `use`.
+    if h.grip.is_some_and(|g| crate::tool::is_tool(&app.world, g.target)) {
+        return;
+    }
     let held_tool = h.grip.filter(|g| build::is_tool(&app.world, g.target));
     match held_tool {
         Some(g) => match build::use_item(app, g.target) {
@@ -575,6 +581,13 @@ fn step_hand(app: &mut App, e: Entity, input: &PlayerInput, dt: f32) {
     if let Some(more) = input.actions.len().checked_sub(MAX_ACTIONS_PER_TICK).filter(|n| *n > 0) {
         h.note = format!("{}; dropped {more} more actions ({MAX_ACTIONS_PER_TICK} a tick at most)", h.note);
     }
+    // The tool it holds works while `work` is held (a press starts it again; letting go loses
+    // the progress). A hand without a tool ignores `work`.
+    if let Some(g) = h.grip
+        && crate::tool::is_tool(&app.world, g.target)
+    {
+        crate::tool::from_hand(app, g.target, input.just_pressed("work"), input.is_held("work"));
+    }
     if h.solid {
         // A bare hand is a bullet (full CCD: it knocks thin parts instead of jumping through
         // them). A hand that holds something moves like what it holds: rapier's CCD sweep takes
@@ -656,6 +669,9 @@ pub const SPAWN_KEYS: [(&str, &str); 13] = [
     ("n", "welder"),
 ];
 
+/// The key of the held control `work` (also `use` when pressed).
+pub const WORK_KEY: &str = "f";
+
 /// Keys that send an action with a value.
 const ACTION_KEYS: [(&str, &str, f32); 9] = [
     ("e", "hop", 1.0),
@@ -681,7 +697,7 @@ fn local_layer(world: &World, player: u32) -> i32 {
 /// Mouse and keyboard → the local player: the cursor is the point under the mouse on the plane
 /// of the hand's layer; right button = materialize, left = grab, wheel = scroll (one hop a
 /// gesture), Q E = hop, Z X = snap,
-/// F = use, R T = turn, Delete = delete, 1..0 B M N = spawn. Emits only on device activity, so
+/// F = use (pressed) and work (held), R T = turn, Delete = delete, 1..0 B M N = spawn. Emits only on device activity, so
 /// an idle device leaves the player to `input.player`.
 ///
 /// A function of the world and the devices and nothing else (the binder's contract): it keeps
@@ -731,6 +747,13 @@ fn device_binder() -> impl Fn(&World, &InputState, u32) -> Vec<PlayerChange> {
             if device.just_pressed(key) {
                 out.push(action(name, value, ""));
             }
+        }
+        // F is `use` when pressed and `work` while held.
+        if device.just_pressed(WORK_KEY) {
+            out.push(PlayerChange::Down("work".into()));
+        }
+        if device.released.iter().any(|k| k == WORK_KEY) {
+            out.push(PlayerChange::Up("work".into()));
         }
         for (key, kind) in SPAWN_KEYS {
             if device.just_pressed(key) {
@@ -915,9 +938,15 @@ fn register_api(app: &mut App) {
     });
     api.add(
         "hand.use",
-        input("Apply the tool item the hand holds (screw, anchor, motor, welder), else flip the switch or switch the motor pin under the hand")
+        input("Apply the tool item the hand holds (screw, anchor, motor, welder), else flip the switch or switch the motor pin under the hand; a hand holding a tool ignores it (hand.work)")
             .example(json!({})),
         |app, p: PlayerOnly| send_action(app, p.player, "use", 0.0, ""),
+    );
+    api.add(
+        "hand.work",
+        input("Hold (on: true) or release work (F held): the tool the hand holds works at its tip; letting go loses its progress")
+            .example(json!({"on": true})),
+        |app, p: HoldParams| send(app, p.player, if p.on { json!({"press": ["work"]}) } else { json!({"release": ["work"]}) }),
     );
     api.add(
         "hand.spawn",
@@ -960,6 +989,7 @@ impl Plugin for HandPlugin {
             &[
                 ("materialize", "held: the hand is a physical body (refused inside a collider of its layer)"),
                 ("grab", "held: a solid hand grips the body it touches, else the nearest anchor pin of its layer"),
+                ("work", "held: the tool the hand holds works at its tip (a press starts it again; a hand without a tool ignores it)"),
             ],
             &[
                 ("hop", "value ±1: move the hand (and what it holds) one depth layer"),
@@ -969,7 +999,10 @@ impl Plugin for HandPlugin {
                 ),
                 ("snap", "value ±1: send what the hand holds to the adjacent layer and let go"),
                 ("turn", "value n (-6..=6): rotate the grip by n × 15 degrees"),
-                ("use", "apply the held tool item, else flip the switch or switch the motor pin under the hand"),
+                (
+                    "use",
+                    "apply the held tool item, else flip the switch or switch the motor pin under the hand (a hand holding a tool ignores it)",
+                ),
                 ("spawn", "text = catalog kind: spawn it at the hand"),
                 ("delete", "remove the held part, or the connector under the hand"),
             ],

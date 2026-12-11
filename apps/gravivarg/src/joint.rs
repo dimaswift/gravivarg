@@ -245,7 +245,7 @@ fn body(app: &App, which: &str, e: Entity) -> Result<(), ApiError> {
         return Err(refused(
             M,
             format!("`{which}` ({e}) is not a body a connector can join"),
-            "pass a part or another body with a shape (the bench): not a hand, a tool item, a pin, a fastener or a rope",
+            "pass a part or another body with a shape (the bench): not a hand, a tool (tool.Tool: it works with tool.use), a tool item, a pin, a fastener or a rope",
         ));
     }
     Ok(())
@@ -348,6 +348,17 @@ fn make(app: &mut App, p: MakeParams) -> Result<Value, ApiError> {
     }
     with_stress(&app.world, connector, &mut made);
     Ok(made)
+}
+
+/// Would joint.make take these limits for a connector of `kind`? For data that names them
+/// before anything is made (a tool's join in `tables/tools.json`): the same checks, the same
+/// words.
+pub(crate) fn limits_ok(kind: &str, strength: Option<f32>, stress: Option<&Value>) -> Result<(), String> {
+    let limits: Option<Limits> = match stress {
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| format!("stress: {e}"))?),
+        None => None,
+    };
+    stress::asked(M, kind, strength, limits.as_ref()).map(|_| ()).map_err(|e| e.message.trim_start_matches("joint.make: ").to_string())
 }
 
 /// `stress` of a reply or a row: there when the connector has a Stress, left out when it has

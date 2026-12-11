@@ -261,6 +261,9 @@ impl World {
         for (info, r) in self.registry.resources.iter().zip(&self.resources) {
             if let Some(r) = r {
                 let bytes = postcard::to_stdvec((info.ser)(r.borrow().as_ref())).map_err(fe)?;
+                if info.left_out(&bytes) {
+                    continue;
+                }
                 resources.insert(info.name.to_string(), Part { schema: Some(info.schema_fingerprint()), bytes });
             }
         }
@@ -431,6 +434,9 @@ impl World {
         let mut opaque = serde_json::Map::new();
         for (info, r) in self.registry.resources.iter().zip(&self.resources) {
             let Some(r) = r else { continue };
+            if info.sparse && info.left_out(&postcard::to_stdvec((info.ser)(r.borrow().as_ref())).map_err(fe)?) {
+                continue;
+            }
             if compact && !info.inspect {
                 resources.insert(info.name.to_string(), Value::String("<opaque>".into()));
                 let bytes = postcard::to_stdvec((info.ser)(r.borrow().as_ref())).map_err(fe)?;
@@ -563,7 +569,7 @@ fn set_tick_alloc(w: &mut World, tick: u64, alloc: Allocator) -> Result<(), Refl
 }
 
 fn note_missing_resources(w: &mut World, seen: &[String]) {
-    for info in &w.registry.resources {
+    for info in w.registry.resources.iter().filter(|i| !i.sparse) {
         if !seen.iter().any(|s| s == info.name || s.strip_suffix(JSON_SUFFIX) == Some(info.name)) {
             w.notes.push(format!("resource '{}' was not in the image (added since it was written?): it starts from Default", info.name));
         }

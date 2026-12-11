@@ -430,6 +430,66 @@ fn unloaded_mod_resources_survive_and_compact_json_keeps_opaque() {
     assert_eq!(a.state_hash_hex(), h);
 }
 
+/// A sparse resource (`Resource::SPARSE`) is left out of images while it is at its default:
+/// registering one changes no image, hash or JSON export of a world that does not use it, an
+/// image without it restores it to `Default` without a note, and once it is used it is written
+/// and restored like any other.
+#[test]
+fn a_sparse_resource_at_its_default_is_left_out_of_images() {
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct Kit {
+        tools: std::collections::BTreeMap<String, u32>,
+    }
+    impl gv_core::Resource for Kit {
+        const NAME: &'static str = "test.Kit";
+        const SPARSE: bool = true;
+    }
+    let plain = demo_app();
+    let mut kit = demo_app();
+    kit.world.register_resource::<Kit>("a sparse resource");
+    assert!(kit.world.registry().resource_info("test.Kit").unwrap().sparse);
+    // At its default: the same image, hash and JSON as a world without it.
+    let bytes = plain.snapshot().unwrap();
+    assert_eq!(kit.snapshot().unwrap(), bytes);
+    assert_eq!(kit.state_hash_hex(), plain.state_hash_hex());
+    let j = kit.call("snapshot.export", json!({"format": "json"})).unwrap();
+    assert!(j["resources"].get("test.Kit").is_none(), "{}", j["resources"]);
+    // An image without it: Default, and no note says it was missing.
+    kit.world.resource_mut::<Kit>().tools.insert("torch".into(), 1);
+    kit.restore(&bytes).unwrap();
+    assert_eq!(*kit.world.resource::<Kit>(), Kit::default());
+    assert!(kit.world.restore_notes().iter().all(|n| !n.contains("test.Kit")), "{:?}", kit.world.restore_notes());
+    // Used: written, hashed and restored like any resource, in both formats.
+    kit.world.resource_mut::<Kit>().tools.insert("torch".into(), 2);
+    let used = kit.snapshot().unwrap();
+    assert_ne!(used, bytes);
+    assert_ne!(kit.state_hash_hex(), plain.state_hash_hex());
+    let j = kit.call("snapshot.export", json!({"format": "json"})).unwrap();
+    assert_eq!(j["resources"]["test.Kit"], json!({"tools": {"torch": 2}}));
+    kit.world.resource_mut::<Kit>().tools.clear();
+    kit.restore(&used).unwrap();
+    assert_eq!(kit.world.resource::<Kit>().tools.get("torch"), Some(&2));
+    kit.world.resource_mut::<Kit>().tools.clear();
+    kit.call("snapshot.import", json!({"format": "json", "data": j})).unwrap();
+    assert_eq!(kit.world.resource::<Kit>().tools.get("torch"), Some(&2));
+    // Back at its default, it leaves the image again.
+    kit.world.resource_mut::<Kit>().tools.clear();
+    assert_eq!(kit.snapshot().unwrap(), bytes);
+    // A resource that is not sparse is written at its default too, and noted when missing.
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+    struct Dense {
+        tools: std::collections::BTreeMap<String, u32>,
+    }
+    impl gv_core::Resource for Dense {
+        const NAME: &'static str = "test.Dense";
+    }
+    let mut dense = demo_app();
+    dense.world.register_resource::<Dense>("not sparse");
+    assert_ne!(dense.snapshot().unwrap(), bytes);
+    dense.restore(&bytes).unwrap();
+    assert!(dense.world.restore_notes().iter().any(|n| n.contains("test.Dense")), "{:?}", dense.world.restore_notes());
+}
+
 /// Pending work for the test loading gate (a runtime resource: gate fns cannot capture).
 struct Pending(usize);
 

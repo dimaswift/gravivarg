@@ -808,3 +808,10 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     drawn as a straight 100 mm line. It reads as a wire, but not as a hanging one. Proposal: a
     drawn sag (a catenary of the rope's length between the ties, a few stretches) for ropes
     of the `power.Wire` kind or for any slack rope.
+149. **`physics.set_gravity` does not hold in the workshop scene** (build, stage 7 A): to take
+    pictures of the test tools floating in the air, gravity was set to 0, and the next tick's
+    `build.prepare` put the workshop scale's gravity back (connect.rs `apply_scale`; documented
+    in workshop.md's Systems table, but the call itself said nothing): the plates fell onto the
+    bench. Proposal: `physics.set_gravity` answers with a `note` when `build.Workshop.scale`
+    will set gravity again (the scale in the data), with the hint to set the scale to null
+    first.

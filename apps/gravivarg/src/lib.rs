@@ -15,6 +15,7 @@ pub mod project;
 pub mod results;
 pub mod sandbox;
 pub mod sense;
+pub mod tool;
 pub mod tools;
 
 /// The scene the game boots when `--scene` is not given: the workshop (a bench, a starter kit
@@ -35,7 +36,8 @@ pub fn configure(cfg: &mut gv_engine::EngineConfig) {
 /// Every game plugin, in order: the sandbox extras, bodies and materials, effects (what hits
 /// and destruction sound like), building (parts, tools, connectors), machines (who belongs to
 /// what, roots and their scripts), docks (sockets and plugs), watches, power (circuits of
-/// batteries, lamps, motors and switches), the players' ghost hands, the editor (stasis / hand modes, selection, start / reset) and projects.
+/// batteries, lamps, motors and switches), the players' ghost hands, tools (what a hand holds
+/// works at its tip), the editor (stasis / hand modes, selection, start / reset) and projects.
 /// `scene` is the scene the engine will boot (`EngineConfig::scene`; None = the package's own
 /// start scene, the showcase): the showcase gets its player marker.
 pub fn add_plugins_for(app: &mut gv_core::App, mode: &'static str, scene: Option<&str>) {
@@ -50,6 +52,7 @@ pub fn add_plugins_for(app: &mut gv_core::App, mode: &'static str, scene: Option
         .add_plugin(sense::SensePlugin)
         .add_plugin(power::PowerPlugin)
         .add_plugin(hand::HandPlugin)
+        .add_plugin(tool::ToolPlugin)
         .add_plugin(editor::EditorPlugin)
         .add_plugin(project::ProjectPlugin { scene: new_project_scene(scene) });
 }

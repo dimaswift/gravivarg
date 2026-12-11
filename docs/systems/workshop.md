@@ -16,6 +16,11 @@ of **depth layers**, each with a **ghost hand**, out of parts and connection too
   system, `joint.set`, `joint.break`, the `joint_broke` signal), and a weld **sags before it
   snaps** (`yield_torque`, `joint.Bending`, `joint_bent`): [joint.md](joint.md).
 - `apps/gravivarg/src/hand.rs` (`hand` plugin): one hand per player.
+- `apps/gravivarg/src/tool.rs`, `tool/` (`tool` plugin): **tools as data**. A body with
+  `tool.Tool` works at its tip as its def in the world's kit (`tool.Kit`, from the packages'
+  `tables/tools.json`) says: load a consumable, join, unjoin, spawn, destroy, or hand the work
+  to its script; a hand holding it works it while F is held, an agent with `tool.use`:
+  [tool.md](tool.md).
 - `apps/gravivarg/src/body.rs` (`body` plugin): what every part is made of, and from that its
   mass, friction and look: [body.md](body.md).
 - `apps/gravivarg/src/effect/` (`effect` plugin): what is heard and seen: a part that hits
@@ -608,8 +613,17 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   machine's pivot body, [machine.md](machine.md#in-the-editor-and-the-hand)), `scroll ±n` (wheel movement: see below), `snap ±1` (what it holds goes to the
   adjacent layer alone and the hand lets go),
   `turn n` (the grip angle turns n × 15°, a quarter turn at most per action), `use` (apply the
-  held tool item, else flip the switch or switch the motor pin under the hand), `spawn` (a catalog kind at a ghost
+  held tool item, else flip the switch or switch the motor pin under the hand; a hand that
+  holds a tool, `tool.Tool`, ignores it), `spawn` (a catalog kind at a ghost
   hand, or beside a solid one), `delete` (the held part, else the connector under the hand).
+- **Work** (held, F): the tool the hand holds (`tool.Tool`) works at its tip while `work` is
+  held. The press starts the work afresh; each tick the first verb of the tool's def that
+  applies there does a tick of work, and a verb done ends the work (press again for the next
+  weld); **letting go loses the progress**, and so does a tool dropped while it works. A hand
+  holding anything else, or nothing, ignores `work` ([tool.md](tool.md#the-hands-work)).
+- **A tool is gripped by its grip.** A hand that grabs a body with `tool.Tool` puts it so that
+  its def's `grip.at` is on the hand, turned by `grip.angle` from the hand; where that pose is
+  taken by something else, it holds the tool where it touched it.
   A hand takes four actions a tick (`MAX_ACTIONS_PER_TICK`); more are dropped and its note says
   so.
 - **The wheel hops one layer a gesture.** `scroll` movements at most 8 ticks apart
@@ -648,7 +662,7 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
 | `E` / `Q` | hop +1 / −1 |
 | `X` / `Z` | snap +1 / −1 |
 | `T` / `R` | turn +15° / −15° |
-| `F` | use |
+| `F` | pressed: use; held: work (the tool the hand holds works at its tip; letting go loses its progress) |
 | `Delete`, `Backspace` | delete |
 | `1 2 3` gears 12/20/32, `4 5 6` rods 5/7/11, `7` crank, `8` wheel, `9` rope, `0` screw, `B` anchor, `M` motor, `N` welder | spawn |
 
@@ -673,6 +687,7 @@ cursor set through `input.player` / `hand.move` stays where it was put.
 | `hand.hop`, `hand.snap` | `delta: ±1` | |
 | `hand.turn` | `steps` (−6..=6, not 0) | 15° each: a quarter turn at most per call |
 | `hand.use`, `hand.delete`, `hand.leave` | | |
+| `hand.work` | `on` (default true) | hold / release work (F held): the tool the hand holds works at its tip ([tool.md](tool.md)) |
 | `hand.spawn` | `kind` | |
 | `hand.state` | `player?` | every hand: layer, pos, solid, blocked, grip, note, cursor, held |
 
@@ -710,6 +725,7 @@ the tick they are born in):
 |---|---|---|
 | `joint_broke` | both bodies of a connector that broke (one when the other end is the board) | `{joint, kind, pos, a, b, force, torque, why, bent}`: the connector (a fastener is gone by then; a hinge's pin stays), its kind and point, its two bodies (null: the board), the load that broke it in N and N·m, why (`force`, `torque`, `bent`, `asked`) and how far it had bent ([joint.md](joint.md#the-system-jointstress-tick-530)) |
 | `joint_bent` | both bodies of a weld, a screw or a bolt, in the tick it starts to bend | `{joint, kind, pos, a, b, torque, bent}`: said once for a bend, which ends after half a second without a step ([joint.md](joint.md#bending-a-weld-sags-before-it-snaps)) |
+| `tool_started`, `tool_work`, `tool_done`, `tool_refused` | the tool (and its machine's scripts) | a tool's work begun, handed to its script, done, or refused with the note why ([tool.md](tool.md#signals)) |
 | `destroyed` | a body marked by `body.destroy` | [body.md](body.md) |
 | `impact` | a body that asked for it (`physics.Collider.impact_signal`) | [physics.md](physics.md) |
 
@@ -722,19 +738,23 @@ and its end with a signal: [body.md](body.md). `build.delete` is the silent remo
 |---|---|---|
 | 180 | `build.prepare` | the scale's gravity; kits → parts; remove parts that left the workshop; drop connectors and ropes whose bodies are gone, fasteners that are not what they say (one warning each: joint.md, "Hostile input") and board points nothing holds; keep hosted pins one layer in front of their host, free locks whose part left; drums wind their ropes and every rope joint gets the length that hangs from its last point |
 | 185 | `body.apply` | bodies whose components were written raw get what their `body.Body` says (body.md: nothing to do while nothing was written) |
-| 200 | `hand.update` | one hand per player, stepped from that player's input in id order; then grips that no longer hold are ended |
+| 200 | `hand.update` | one hand per player, stepped from that player's input in id order; then grips that no longer hold are ended; a press of `work` starts the held tool's work, its release ends it |
+| 202 | `tool.work` | every tool that is worked does a tick of work at its tip, in entity order ([tool.md](tool.md#systems)); returns at once while no tool is worked |
 | 490 | `physics.sync` | |
 | 495 | `build.top_speed` | no part goes faster than `MAX_PART_SPEED` (8 m/s) into the physics step |
 | 496 | `effect.motion` | how the awake bodies move as the tick begins is remembered for the tick's hits (effect.md; runtime memory, no state) |
 | 500–510 | physics | |
 | 520 | `build.follow` | pins and fastener marks follow their bodies (a slide's rail lies along its travel, a spring's band runs between its ends); ropes are drawn along their ties; visuals at their layer's depth |
+| 521 | `tool.follow` | what a tool holds is drawn on it (`tool.Shown`), at its pose; writes only what changes |
 | 530 | `joint.stress` | every connector with a `joint.Stress` whose joint was solved in this tick gets its load, its peak and its count; one that has been over a limit for `hold` ticks breaks: a fastener is removed, a hinge frees its part and keeps its pin, `joint_broke` goes to both bodies, the break effect plays; a weld, a screw or a bolt whose torque is over its `yield_torque` moves its rest angle a step (`joint.Bending`, `joint_bent` when it starts, a creak for every 0.05 rad) and breaks at its `max_bend` (joint.md). Returns at once when the world has no Stress; a sleeping joint is neither read nor written |
 | PostTick 890, 910 | `body.announce`, `body.remove` | bodies marked by `body.destroy`: the `destroyed` signal, then (after the scripts, 900) the removal through `build::delete` (body.md) |
 | PostTick 880, 895, 920, last; Frame -950, -940, -10 | `effect.impacts`, `effect.destroyed`, `effect.streams`, `effect.collect`; `effect.sounds`, `effect.loops`, `effect.particles` | the tick's hits and destroyed bodies become bursts of their materials' effects, and every `effect.Stream` that is on emits at its entity's pose; a frame starts their sounds, holds the loops of the streams and feeds the particles to the renderer as sprites (effect.md). They write no state: the stream system reads its component and never writes it |
 
 Between ticks: the `build` prefetcher brings the part catalog up to date with the mounted
 packages and keeps the kinds' collider files requested; the `build` loading gate is closed
-while the catalog is stale (The catalog is data).
+while the catalog is stale (The catalog is data). The `tool` prefetcher brings the packages'
+kit up to date and gives a world with an empty `tool.Kit` the packages' tools; the `tool`
+loading gate is closed until the tools tables were read ([tool.md](tool.md)).
 
 ## Determinism
 

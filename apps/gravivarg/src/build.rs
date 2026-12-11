@@ -369,9 +369,10 @@ pub(crate) fn is_tool(world: &World, e: Entity) -> bool {
     world.get::<Part>(e).is_some_and(|p| known_catalog(world).get(&p.kind).is_some_and(|k| k.item))
 }
 
-/// Can connectors (screws, welds, anchors) attach to `e`? Any body that is not a hand or a tool.
+/// Can connectors (screws, welds, anchors) attach to `e`? Any body that is not a hand, a tool
+/// item or a tool (`tool.Tool`, and what it shows loaded: nothing is welded onto a torch).
 pub(crate) fn buildable(world: &World, e: Entity) -> bool {
-    !world.has::<Hand>(e) && !is_tool(world, e)
+    !world.has::<Hand>(e) && !is_tool(world, e) && !crate::tool::is_tool_body(world, e)
 }
 
 // ------------------------------------------------------------------------------------ queries

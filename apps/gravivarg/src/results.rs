@@ -1667,3 +1667,92 @@ pub struct PowerWire {
     /// What was done.
     pub note: String,
 }
+
+/// A tool as the `tool.*` methods show it.
+#[derive(Serialize, JsonSchema)]
+pub struct ToolState {
+    /// The tool body.
+    pub tool: Entity,
+    /// Its def (a name of `tool.Kit`).
+    pub def: String,
+    /// The kit has its def (false: it does nothing; `tool.kit` lists the defs).
+    pub known: bool,
+    /// Consumables in it, by kind.
+    pub loaded: BTreeMap<String, u32>,
+    /// What its def holds, by kind: how many at most.
+    pub holds: BTreeMap<String, u32>,
+    /// It is being worked (a hand holds work on it, or tool.use asked).
+    pub working: bool,
+    /// Ticks of work done on the target.
+    pub progress: u32,
+    /// The verb it works now (null: none).
+    pub verb: Option<String>,
+    /// The ticks of work that verb takes.
+    pub ticks: Option<u32>,
+    /// What the work is on (the two bodies of a join, the connector of an unjoin...).
+    pub target: Vec<Entity>,
+    /// Ticks of work tool.use still asks for (0: a hand drives it).
+    pub left: u32,
+    /// The body tool.use named.
+    pub on: Option<Entity>,
+    /// Why the last tick of work did nothing ("" when it did something).
+    pub note: String,
+    /// Where its tip is, world [x, y] m (null: no def or no pose).
+    pub tip: Option<[f32; 2]>,
+    /// Its depth layer.
+    pub layer: Option<i32>,
+    /// The hand that holds it.
+    pub holder: Option<Entity>,
+    /// Its def's verbs, in order.
+    pub verbs: Vec<String>,
+}
+
+/// `tool.list`.
+#[derive(Serialize, JsonSchema)]
+pub struct ToolList {
+    /// The tools, by entity (at most `limit`).
+    pub tools: Vec<ToolState>,
+    /// How many tools the filter kept.
+    pub count: usize,
+}
+
+/// `tool.kit`.
+#[derive(Serialize, JsonSchema)]
+pub struct ToolKit {
+    /// This world's tools by name (`tool.Kit`).
+    pub tools: BTreeMap<String, crate::tool::ToolDef>,
+    /// The names the packages' tables give (what a world without a kit gets).
+    pub packaged: Vec<String>,
+    /// Which table file each of the packages' tools came from.
+    pub files: BTreeMap<String, String>,
+    /// Table files that were left out, with why.
+    pub skipped: Vec<CatalogSkipped>,
+}
+
+/// `tool.use`.
+#[derive(Serialize, JsonSchema)]
+pub struct ToolUsed {
+    /// The tool.
+    pub tool: Entity,
+    /// Its def.
+    pub def: String,
+    /// Ticks of work asked for.
+    pub ticks: u32,
+    /// The body the work is on.
+    pub on: Option<Entity>,
+    /// What happens next.
+    pub note: String,
+}
+
+/// `tool.load`.
+#[derive(Serialize, JsonSchema)]
+pub struct ToolLoaded {
+    /// The tool.
+    pub tool: Entity,
+    /// The consumable kind.
+    pub kind: String,
+    /// How many of it the tool holds now.
+    pub loaded: u32,
+    /// How many it holds at most.
+    pub holds: u32,
+}

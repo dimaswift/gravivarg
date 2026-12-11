@@ -92,7 +92,10 @@ plug, joint}` and `undocked {socket, plug, why}` (why `pulled`, `asked`, `broken
 `deleted`) to a socket's host and its plug ([dock.md](dock.md#signals)); `power_on {volts}`
 and `power_off {volts}` to a lamp or an electric motor's pin when it is powered or no longer
 (a tenth of its rated volts, held 3 ticks) and `switched {closed}` to a switch that flipped
-([power.md](power.md#signals)); and the signals a
+([power.md](power.md#signals)); `tool_started {verb, targets, ticks}`, `tool_work {name, tip,
+layer, targets, loaded, holder, progress, ticks}` (each tick of a signal verb's work: the
+tool's script does what it means), `tool_done {verb, ...}` and `tool_refused {note, tip,
+layer}` to a tool ([tool.md](tool.md#signals)); and the signals a
 watch sends its entity when it flips, named by the watch (`rise` / `fall` unless it names
 others, e.g. `pressed` / `released`), with `{value, on, op, than}` ([sense.md](sense.md)). The
 machine plugin sets the relay: a signal sent to a member of a machine, a connector of it, a

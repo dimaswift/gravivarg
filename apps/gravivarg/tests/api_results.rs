@@ -1,5 +1,5 @@
 //! Every method of the groups agents use most (entity, physics, build, body, effect, audio,
-//! sim, snapshot, scene, dock, sense, power, machine, joint), and `render.draw` and `render.stats` of the render group, declares its
+//! sim, snapshot, scene, dock, sense, power, machine, joint, tool), and `render.draw` and `render.stats` of the render group, declares its
 //! result type (`MethodSpec::returns`: `rpc.discover` shows it as `result`, agent
 //! programs as the Luau return type), and returns exactly that: each method is called with its
 //! example on a small workshop, and the reply must fit the declared schema with every field
@@ -9,8 +9,10 @@ use gv_core::{App, Entity, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
 
 const DT: f64 = 1.0 / 60.0;
-const GROUPS: [&str; 14] =
-    ["audio", "body", "build", "dock", "effect", "entity", "joint", "machine", "physics", "power", "scene", "sense", "sim", "snapshot"];
+const GROUPS: [&str; 15] = [
+    "audio", "body", "build", "dock", "effect", "entity", "joint", "machine", "physics", "power", "scene", "sense", "sim", "snapshot",
+    "tool",
+];
 /// Methods of other groups that declare their result (the rest of `render` does not yet).
 const METHODS: [&str; 2] = ["render.draw", "render.stats"];
 
@@ -57,8 +59,9 @@ fn spawn(app: &mut App, kind: &str, at: [f32; 2], layer: i32, rot: f32) -> Entit
 /// a socket each on their top edge, one with a marble docked in it (a plug), the other with a
 /// free marble 2 cm above it, a watch on the first rod's height, power (the docked socket's
 /// block a battery, its socket a port; a switch from it to a lamp; two more free sockets with
-/// ports and two free marble plugs for power.wire), a snapshot slot "before", and three looping
-/// voices (the audio examples' voice 3 is the third).
+/// ports and two free marble plugs for power.wire), a tool (a rod with `tool.Tool` of a def put
+/// into the world's kit: the core packages ship no tools), a snapshot slot "before", and three
+/// looping voices (the audio examples' voice 3 is the third).
 struct Fixture {
     ids: Vec<(&'static str, Entity)>,
     item: Entity,
@@ -110,6 +113,14 @@ fn fixture(app: &mut App) -> Fixture {
         "sense.watch",
         json!({"entity": rod, "source": {"component": "core.Transform2D", "pointer": "/pos/1"}, "op": "<", "value": 0.0}),
     );
+    // A tool: its def in the kit, a rod that is it.
+    call(
+        app,
+        "world.set_resource",
+        json!({"name": "tool.Kit", "value": {"tools": {"probe": {"tip": [0.02, 0.0], "reach": 0.004, "holds": {"rod_5": 2}, "verbs": [{"load": {"kinds": ["rod_5"]}}]}}}}),
+    );
+    let tool = spawn(app, "rod_5", [0.5, 0.3], 3, 0.0);
+    call(app, "entity.set", json!({"entity": tool, "components": {"tool.Tool": {"def": "probe"}}}));
     call(app, "sim.step", json!({"ticks": 2}));
     assert_eq!(call(app, "dock.list", json!({}))["docked"], 1, "the fixture's dock");
     let lock = call(app, "build.state", json!({}))["anchors"]
@@ -143,6 +154,7 @@ fn fixture(app: &mut App) -> Fixture {
             ("55v0", wire_pa),
             ("56v0", wire_b),
             ("57v0", wire_pb),
+            ("60v0", tool),
         ],
         item,
     }
