@@ -6,7 +6,10 @@ A **socket** is a point on a part's edge that takes **plugs** of its tag; a plug
 within reach docks, held by a connector that a pull harder than the socket's strength breaks.
 It is how a wire is plugged into a battery, a lamp into a holder, a tool into a charger:
 data, not code. This is stage 6 of [ADR 0009](../adr/0009-core-entities.md) (§7), part A
-(power comes in part B on top of it).
+(power, part B, is on top of it: [power.md](power.md)). A socket with a `power.Port` is a
+device's socket: a wire's plug docked in it joins the port's node to the wire's other end;
+`power.wire` makes a wire of two plugs and a rope and asks both plugs in; a plug pulled out of a
+port while its wire carried current sparks (`power_spark`).
 
 - `apps/gravivarg/src/dock.rs`: the `dock` plugin: `dock.Socket`, `dock.Plug`, the systems
   `dock.update` (Tick 205) and `dock.out` (Tick 531), the socket drawing (from `build::follow`).

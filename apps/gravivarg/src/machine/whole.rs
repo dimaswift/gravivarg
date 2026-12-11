@@ -807,6 +807,7 @@ pub(crate) fn copy_whole(
     }
     cap.put_scripts(app, method, &ids)?;
     crate::dock::reset_copied(app, &ids);
+    crate::power::reset_copied(app, &ids);
     let copy_of = |e: Entity| index.get(&e).map(|i| ids[*i]);
     let bodies: Vec<Entity> = w.bodies.iter().filter_map(|b| copy_of(*b)).collect();
     // On their layers, drawn there.
@@ -1056,6 +1057,7 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
             m.insert("kind".into(), json!(name));
         }
         crate::dock::free_json(c);
+        crate::power::free_json(c);
         roles.push(ent.name.clone().filter(|n| !n.is_empty()));
         entities.push((base(*e, &ent.name), std::mem::take(c)));
     }

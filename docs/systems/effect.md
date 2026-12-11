@@ -35,7 +35,7 @@ read as what it is ("Content" says what each looks like).
 ## Quick start (what an agent sends)
 
 ```
-call effect.list {}                                   # 23 effects (variants, particles, loop), the impact settings
+call effect.list {}                                   # 25 effects (variants, particles, loop), the impact settings
 call effect.info {name: "impact_glass"}               # 3 clink variants, volume 0.37, 1 particle recipe (from 0.25), used_by ["glass.impact"]
 call effect.emit {effect: "impact_metal", pos: [0, 0.05], strength: 0.6, dir: [0, 1]}   # {emitted: true}, whatever the name
 call build.spawn {kind: "marble", pos: [0, 0.2], layer: 1}
@@ -574,6 +574,15 @@ One more is what a **plug docking** plays (`dock`, at the socket, strength 0.8,
 its centroid near 3 kHz) and three small blue-white glints for a tenth of a second. At 0.8 it
 peaks at 0.13, under every hit (0.19..0.21): a plug seated is heard, not over the bench.
 
+Two are what **power** plays ([power.md](power.md)): `switch` when a switch flips (at the
+switch: strength 0.8 at pitch 1 closing, 0.6 at pitch 0.85 opening): a dry click, the `click`
+synth at 2200 to 2450 Hz with noise, 22 to 27 ms, its centroid near 6.3 to 7.4 kHz, nothing to
+see; at 0.8 it peaks at 0.13, as a dock does. And `power_spark` when a plug comes out of a port
+while its wire carried more than 0.02 A (at the plug, strength with the current: 0.2 up to 1
+at 1 A): a crack (the `snap` synth at 1400 to 1620 Hz, 46 to 52 ms, centroid near 4.4 kHz) and
+seven blue-white sparks. Measured by numbers only (below); not judged by ear or on a render of
+their own.
+
 **What each looks like.** Parts are centimetres across, particles are millimetres and live
 tenths of a second; the workshop's gravity (0.981 m/s²) pulls a free particle 5 mm in 0.1 s.
 Judged on headless renders: every effect at three ages (3, 14 and 36 ticks for what breaks;
@@ -611,6 +620,8 @@ renders them at 3, 10 and 24 ticks at strength 0.7 and 1, as a break emits them.
 | `break` | 1 / 3 / 6 | 6 chips (as a screw's, 2.4 mm) | a few dark specks at the point |
 | `break_dock` | 1 / 2 / 4 | 4 glints (additive sparks, blue-white, 2 mm shrinking, 0.18 s, 0.12 m/s, drag 5, stretched 2) | not judged on a render of its own: from the recipe, a few short pale streaks at the socket, gone in a fifth of a second |
 | `dock` | 1 / 2 / 3 | 3 glints (additive puffs, blue-white, 2.4 mm shrinking, 0.12 s, 0.05 m/s, drag 6) | not judged on a render of its own: from the recipe, a small pale flash at the socket for seven frames |
+| `switch` | 0 | none | nothing: a click is heard, not seen |
+| `power_spark` | 1 / 4 / 7 | 7 sparks (additive, blue-white 1.8, 2.0, 2.6 cooling to 0.5, 0.7, 1.4, 1.4 mm shrinking, 0.22 s, 0.25 m/s all round, drag 3, falling a little, stretched 2.5) | not judged on a render of its own: from the recipe, a small burst of short blue-white streaks at the plug, gone in a quarter of a second |
 | `bend_weld` | 1 / 1 / 2 (a creak plays at 0.5 to 1: 1 or 2) | 2 flakes of scale (near-black alpha dots, 1.6 mm, 0.6 s, 0.1 m/s all round, drag 2, falling) | looked at in the workshop, a rod sagging on its weld at the workshop's camera and close: single dark specks that leave the bead and fall under the seam, a thin trail of them while the weld gives (a creak every third tick at 1 rad/s) and none once it holds. They say where the joint is giving; on the dark post they are hard to see, under the rod they show |
 | `bend` | 0 | none | nothing: a screw that turns in its hole is seen to turn |
 
@@ -708,6 +719,8 @@ frequency weighted by power. `cargo test -p gravivarg --test effect measure_ -- 
 | `break_spring` | 0.48 | 0.068 / 0.170 / 0.340 | 0.339..0.341 | 0.080 | 0.42..0.50 | 677..768 |
 | `break_dock` | 0.4 | 0.040 / 0.099 / 0.199 | 0.179..0.205 | 0.038..0.039 | 0.058..0.064 | 1095..1232 |
 | `dock` | 0.32 | 0.033 / 0.081 / 0.163 | 0.140..0.163 | 0.022..0.023 | 0.062..0.080 | 2888..3244 |
+| `switch` | 0.22 | 0.034 / 0.084 / 0.167 | 0.127..0.167 | 0.024..0.029 | 0.022..0.027 | 6335..7370 |
+| `power_spark` | 0.36 | 0.054 / 0.136 / 0.271 | 0.221..0.271 | 0.034..0.038 | 0.046..0.052 | 4338..4584 |
 | `bend` | 0.3 | 0.032 / 0.080 / 0.161 | 0.133..0.161 | 0.024..0.025 | 0.040..0.046 | 680..778 |
 | `bend_weld` | 0.3 | 0.032 / 0.080 / 0.161 | 0.135..0.161 | 0.032..0.033 | 0.050..0.058 | 378..450 |
 

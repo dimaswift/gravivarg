@@ -607,3 +607,58 @@ fn the_panels_pick_tools_drive_motors_wind_ropes_and_set_the_scale() {
     let problems = call(app, "ui.list", json!({}))["problems"].clone();
     assert_eq!(problems, json!([]), "{problems}");
 }
+
+/// An electric motor (a motor pin with `power.Motor`, a battery on its node) in the Motors panel
+/// and the inspector: its buttons set the throttle (the self-powered ones are not shown), the
+/// list says its volts and speed, the inspector its volts, current and speed, and its Motor
+/// toggle is off limits (build.axle refuses to take its drive).
+#[test]
+fn the_panels_drive_an_electric_motor_by_its_throttle() {
+    let mut e = engine(None);
+    call(&mut e.app, "ui.tree", json!({}));
+    frames(&mut e, 3);
+    let app = &mut e.app;
+    call(app, "sim.step", json!({"ticks": 1}));
+    spawn(app, "drum", [0.0, 0.15], 1);
+    let pin = ent(&call(app, "build.axle", json!({"at": [0.0, 0.15], "motor": true}))["pin"]);
+    call(
+        app,
+        "entity.set",
+        json!({"entity": pin, "components": {"power.Motor": {"k": 1.5, "resistance": 3374.0, "rated": 9.0, "node": pin}}}),
+    );
+    call(
+        app,
+        "entity.spawn",
+        json!({"components": {"power.Source": {"voltage": 9.0, "resistance": 1.0, "capacity": 100.0, "charge": 100.0, "node": pin}}}),
+    );
+    call(app, "sim.step", json!({"ticks": 30}));
+    let id = |s: &str| format!("motors.{pin}.{s}");
+    for gone in ["back", "stop", "fwd", "free"] {
+        assert!(view(app, &id(gone)).is_none(), "{gone}: a self-powered motor's button");
+    }
+    assert_eq!(view(app, &id("run")).unwrap()["active"], true, "throttle 1 to begin with");
+    let label = view(app, &id("pick")).unwrap()["label"].as_str().unwrap().to_string();
+    assert!(label.ends_with("9.0 V 6.0"), "its volts and speed: {label}");
+    let throttle = |app: &mut App| call(app, "build.motor", json!({"anchor": pin}))["power"]["throttle"].as_f64().unwrap();
+    act(app, &id("rev"), json!({}));
+    assert_eq!(throttle(app), -1.0);
+    act(app, &id("off"), json!({}));
+    assert_eq!(throttle(app), 0.0);
+    assert_eq!(view(app, &id("off")).unwrap()["active"], true);
+    act(app, &id("run"), json!({}));
+    assert_eq!(throttle(app), 1.0);
+    act(app, &id("pick"), json!({}));
+    let ax = |s: &str| format!("inspector.axle.{pin}.{s}");
+    assert!(view(app, &ax("what")).unwrap()["text"].as_str().unwrap().starts_with("Electric motor"), "{:?}", view(app, &ax("what")));
+    assert_eq!(view(app, &ax("motor")).unwrap()["enabled"], false, "its drive is power's");
+    assert!(view(app, &ax("speed")).is_none() && view(app, &ax("torque")).is_none());
+    let text = view(app, &ax("power")).unwrap()["text"].as_str().unwrap().to_string();
+    // No load: no current (a hair either way), its no-load speed V / k.
+    assert!(text.starts_with("9.00 V, ") && text.contains("0.00 mA, 6.00 rad/s (k 1.500"), "{text}");
+    act(app, &ax("throttle"), json!({"event": "change", "value": 0.5}));
+    assert_eq!(throttle(app), 0.5);
+    act(app, &ax("rev"), json!({}));
+    assert_eq!(throttle(app), -1.0);
+    let problems = call(app, "ui.list", json!({}))["problems"].clone();
+    assert_eq!(problems, json!([]), "{problems}");
+}

@@ -1,5 +1,5 @@
 //! Every method of the groups agents use most (entity, physics, build, body, effect, audio,
-//! sim, snapshot, scene), and `render.draw` and `render.stats` of the render group, declares its
+//! sim, snapshot, scene, dock, sense, power, machine, joint), and `render.draw` and `render.stats` of the render group, declares its
 //! result type (`MethodSpec::returns`: `rpc.discover` shows it as `result`, agent
 //! programs as the Luau return type), and returns exactly that: each method is called with its
 //! example on a small workshop, and the reply must fit the declared schema with every field
@@ -9,8 +9,8 @@ use gv_core::{App, Entity, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
 
 const DT: f64 = 1.0 / 60.0;
-const GROUPS: [&str; 13] =
-    ["audio", "body", "build", "dock", "effect", "entity", "joint", "machine", "physics", "scene", "sense", "sim", "snapshot"];
+const GROUPS: [&str; 14] =
+    ["audio", "body", "build", "dock", "effect", "entity", "joint", "machine", "physics", "power", "scene", "sense", "sim", "snapshot"];
 /// Methods of other groups that declare their result (the rest of `render` does not yet).
 const METHODS: [&str; 2] = ["render.draw", "render.stats"];
 
@@ -55,8 +55,10 @@ fn spawn(app: &mut App, kind: &str, at: [f32; 2], layer: i32, rot: f32) -> Entit
 /// lock joint, a revolute joint with a motor: a parked motor's lock is a fixed joint), a weight
 /// on a rope, a gear alone on layer 2, a screw one layer in front of the rods, two blocks with
 /// a socket each on their top edge, one with a marble docked in it (a plug), the other with a
-/// free marble 2 cm above it, a watch on the first rod's height, a snapshot slot "before", and
-/// three looping voices (the audio examples' voice 3 is the third).
+/// free marble 2 cm above it, a watch on the first rod's height, power (the docked socket's
+/// block a battery, its socket a port; a switch from it to a lamp; two more free sockets with
+/// ports and two free marble plugs for power.wire), a snapshot slot "before", and three looping
+/// voices (the audio examples' voice 3 is the third).
 struct Fixture {
     ids: Vec<(&'static str, Entity)>,
     item: Entity,
@@ -85,6 +87,24 @@ fn fixture(app: &mut App) -> Fixture {
     let (docked, plug) = socket_and_plug(app, 0.2);
     call(app, "dock.plug", json!({"plug": plug, "socket": docked}));
     let (free_socket, free_plug) = socket_and_plug(app, 0.3);
+    // Power: the docked socket's block a battery, a switch from it to a lamp, two free sockets
+    // with ports and two free plugs.
+    let battery = call(app, "entity.get", json!({"entity": docked}))["components"]["dock.Socket"]["host"].clone();
+    let battery = ent(&battery);
+    call(
+        app,
+        "entity.set",
+        json!({"entity": battery, "components": {"power.Source": {"voltage": 9.0, "resistance": 1.0, "capacity": 100.0, "charge": 100.0, "node": battery}}}),
+    );
+    call(app, "entity.set", json!({"entity": docked, "components": {"power.Port": {"node": battery}}}));
+    let lamp = spawn(app, "block", [0.4, -0.2], 0, 0.0);
+    call(app, "entity.set", json!({"entity": lamp, "components": {"power.Load": {"resistance": 89.0, "rated": 9.0, "node": lamp}}}));
+    let switch = ent(&call(app, "entity.spawn", json!({"components": {"power.Switch": {"a": battery, "b": lamp}}}))["entity"]);
+    let (wire_a, wire_pa) = socket_and_plug(app, 0.5);
+    let (wire_b, wire_pb) = socket_and_plug(app, 0.6);
+    for s in [wire_a, wire_b] {
+        call(app, "entity.set", json!({"entity": s, "components": {"power.Port": {"node": s}}}));
+    }
     call(
         app,
         "sense.watch",
@@ -117,6 +137,12 @@ fn fixture(app: &mut App) -> Fixture {
             ("23v0", free_socket),
             ("24v0", rod),
             ("40v0", rope),
+            ("50v0", battery),
+            ("53v0", switch),
+            ("54v0", wire_a),
+            ("55v0", wire_pa),
+            ("56v0", wire_b),
+            ("57v0", wire_pb),
         ],
         item,
     }

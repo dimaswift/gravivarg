@@ -89,7 +89,10 @@ in the tick it starts to bend ([joint.md](joint.md#bending-a-weld-sags-before-it
 `member_added {member}` and `member_removed {member, why}` to a machine's root, which its
 script entities hear through the relay ([machine.md](machine.md#signals)); `docked {socket,
 plug, joint}` and `undocked {socket, plug, why}` (why `pulled`, `asked`, `broken`, `off`,
-`deleted`) to a socket's host and its plug ([dock.md](dock.md#signals)); and the signals a
+`deleted`) to a socket's host and its plug ([dock.md](dock.md#signals)); `power_on {volts}`
+and `power_off {volts}` to a lamp or an electric motor's pin when it is powered or no longer
+(a tenth of its rated volts, held 3 ticks) and `switched {closed}` to a switch that flipped
+([power.md](power.md#signals)); and the signals a
 watch sends its entity when it flips, named by the watch (`rise` / `fall` unless it names
 others, e.g. `pressed` / `released`), with `{value, on, op, than}` ([sense.md](sense.md)). The
 machine plugin sets the relay: a signal sent to a member of a machine, a connector of it, a

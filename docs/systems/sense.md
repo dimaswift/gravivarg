@@ -8,6 +8,13 @@ into a boolean of the entity. A button (a cap pushed in on its slide), a pressur
 (a joint's force) and a battery-low lamp are watches, not code. This is stage 6 of
 [ADR 0009](../adr/0009-core-entities.md) (§7), part A.
 
+**With power** ([power.md](power.md), part B): a watch whose `sets` is `power.Switch /closed`
+on a switch's entity makes the switch the watch's: a button (a watch on its slide's position:
+`pressed` / `released`, wired or not), a fuse (a watch on the switch's own `/current`: over
+its limit it opens, `blown`). A hand's `use` leaves such a switch alone; `power.set` writes it
+and says the watch will write it again when it next flips. The watch runs before the solve
+(207 < 210): it reads the current of the tick before.
+
 - `apps/gravivarg/src/sense.rs`: the `sense` plugin: `sense.Watch`, the system `sense.update`
   (Tick 207) and the API group `sense` (4 methods).
 - `apps/gravivarg/src/results.rs`: what the methods answer (`SenseWatch`, `SenseWatched`,

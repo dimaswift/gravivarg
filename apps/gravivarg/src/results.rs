@@ -149,10 +149,39 @@ pub struct Pin {
     pub layer: i32,
     /// Where it is, world [x, y] m.
     pub pos: Option<[f32; 2]>,
-    /// Its drive, for a motor pin.
+    /// Its drive, for a motor pin (an electric one: what a part locked on it gets at once:
+    /// held when it is braked, else free).
     pub motor: Option<PinMotor>,
     /// The part locked on it: {part, joint, socket}.
     pub lock: Option<crate::build::Lock>,
+    /// An electric motor's (power.Motor): its throttle, volts, current, speed.
+    pub power: Option<PowerPin>,
+}
+
+/// An electric motor pin (`power.Motor`) as `build.motor`, `build.motors` and `build.state`
+/// show it.
+#[derive(Serialize, JsonSchema)]
+pub struct PowerPin {
+    /// Its controller, -1..=1 (`build.motor {throttle}`; 0: idle).
+    pub throttle: f64,
+    /// What it does with nothing to drive: hold (its part held still) or free.
+    pub idle: crate::power::Idle,
+    /// Torque constant, V·s/rad (N·m/A).
+    pub k: f64,
+    /// Winding resistance, Ω.
+    pub resistance: f64,
+    /// The volts it is made for, V.
+    pub rated: f64,
+    /// Its net's volts in the last tick, V.
+    pub volts: f64,
+    /// The current it drew, A (+ motoring, - generating).
+    pub current: f64,
+    /// Its part's speed against the pin's host, rad/s.
+    pub speed: f64,
+    /// Powered: at least a tenth of its rated volts.
+    pub on: bool,
+    /// Its drive runs (neither held nor free).
+    pub running: bool,
 }
 
 /// `build.delete`.
@@ -313,6 +342,8 @@ pub struct MotorState {
     pub motor: PinMotor,
     /// Ropes its part winds (a drum).
     pub winds: Vec<Entity>,
+    /// An electric motor's (power.Motor): its throttle, volts, current, speed.
+    pub power: Option<PowerPin>,
 }
 
 /// `build.motors`.
@@ -1527,4 +1558,104 @@ pub struct SenseList {
     pub count: usize,
     /// How many of them are on.
     pub on: usize,
+}
+
+/// A net as the `power.*` methods show it, solved as it is joined now (the sources' charges as
+/// they are, the motors' speeds as physics has them).
+#[derive(Serialize, JsonSchema)]
+pub struct PowerNet {
+    /// Its name: its lowest node or wire entity.
+    pub net: Entity,
+    /// Its voltage, V (0 when it has no conductance: nothing on it conducts).
+    pub volts: f64,
+    /// It has conductance (a source, a load or a running motor): solved, not skipped.
+    pub live: bool,
+    /// The current its loads and motoring motors draw, A.
+    pub current: f64,
+    /// Its nodes (the entities ports and devices name), sorted.
+    pub nodes: Vec<Entity>,
+    /// Its sources (power.Source), loads, motor pins, by entity.
+    pub sources: Vec<Entity>,
+    pub loads: Vec<Entity>,
+    pub motors: Vec<Entity>,
+    /// The wires docked into it and the closed switches that join it.
+    pub wires: Vec<Entity>,
+    pub switches: Vec<Entity>,
+}
+
+/// `power.nets`.
+#[derive(Serialize, JsonSchema)]
+pub struct PowerNets {
+    /// The nets (with a device, a docked wire or a closed switch), by name (at most `limit`).
+    pub nets: Vec<PowerNet>,
+    /// How many nets there are.
+    pub count: usize,
+    /// How many of each power component the world has.
+    pub sources: usize,
+    pub loads: usize,
+    pub motors: usize,
+    pub switches: usize,
+    pub wires: usize,
+}
+
+/// `power.info`.
+#[derive(Serialize, JsonSchema)]
+pub struct PowerInfo {
+    /// The entity asked about.
+    pub entity: Entity,
+    /// Its power.Source (state: the last tick's volts, current and the charge).
+    pub source: Option<crate::power::Source>,
+    /// That source's EMF now, V (it falls as it drains).
+    pub emf: Option<f64>,
+    /// Its power.Load.
+    pub load: Option<crate::power::Load>,
+    /// Its power.Motor (a powered motor pin).
+    pub motor: Option<crate::power::Motor>,
+    /// Its power.Switch.
+    pub switch: Option<crate::power::Switch>,
+    /// A watch on it sets the switch (a button, a fuse): a hand's `use` does not flip it.
+    pub watched: bool,
+    /// Its power.Port (a socket).
+    pub port: Option<crate::power::Port>,
+    /// The wire it is, or whose plug it is.
+    pub wire_entity: Option<Entity>,
+    pub wire: Option<crate::power::Wire>,
+    /// The nodes the wire's plugs join now ([a's, b's]; null: not docked in a port).
+    pub plug_ports: Option<[Option<Entity>; 2]>,
+    /// The net its node is in, solved now (a switch: the net of `a`).
+    pub net: Option<PowerNet>,
+    /// An open switch: the net of `b`.
+    pub other: Option<PowerNet>,
+}
+
+/// `power.set`.
+#[derive(Serialize, JsonSchema)]
+pub struct PowerSet {
+    /// The switch.
+    pub switch: Entity,
+    /// What it is now.
+    pub closed: bool,
+    /// What it was.
+    pub was: bool,
+    /// A watch sets it (a button, a fuse).
+    pub watched: bool,
+    /// What was done.
+    pub note: String,
+}
+
+/// `power.wire`.
+#[derive(Serialize, JsonSchema)]
+pub struct PowerWire {
+    /// The wire: the rope entity, with power.Wire (`build.delete` removes the rope).
+    pub wire: Entity,
+    /// Its plugs, [a's, b's]: at their seats, docking in the next tick.
+    pub plugs: [Entity; 2],
+    /// The sockets.
+    pub sockets: [Entity; 2],
+    /// The rope's length, m.
+    pub length: f32,
+    /// The plugs were spawned (of `kind`).
+    pub spawned: bool,
+    /// What was done.
+    pub note: String,
 }

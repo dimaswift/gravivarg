@@ -392,10 +392,20 @@ fn use_tool(app: &mut App, e: Entity, h: &mut Hand) {
             }
             Err(why) => h.note = format!("use: {why}"),
         },
-        None => match build::cycle_motor_near(app, pos_of(&app.world, e), h.layer) {
-            Some((pe, m)) => h.note = format!("use: motor {pe} {}", if m.on { format!("on at {} rad/s", m.speed) } else { "off".into() }),
-            None => h.note = "use: hold a tool item, or point at a motor pin on this layer".into(),
-        },
+        None => {
+            // A switch first (a rocker: no watch sets it), then the motor pin, electric or not.
+            let at = pos_of(&app.world, e);
+            if let Some(note) = crate::power::use_near(app, at, h.layer) {
+                h.note = note;
+                return;
+            }
+            match build::cycle_motor_near(app, at, h.layer) {
+                Some((pe, m)) => {
+                    h.note = format!("use: motor {pe} {}", if m.on { format!("on at {} rad/s", m.speed) } else { "off".into() })
+                }
+                None => h.note = "use: hold a tool item, or point at a switch or a motor pin on this layer".into(),
+            }
+        }
     }
 }
 
@@ -905,7 +915,7 @@ fn register_api(app: &mut App) {
     });
     api.add(
         "hand.use",
-        input("Apply the tool item the hand holds (screw, anchor, motor, welder), or switch the motor pin under the hand")
+        input("Apply the tool item the hand holds (screw, anchor, motor, welder), else flip the switch or switch the motor pin under the hand")
             .example(json!({})),
         |app, p: PlayerOnly| send_action(app, p.player, "use", 0.0, ""),
     );
@@ -959,7 +969,7 @@ impl Plugin for HandPlugin {
                 ),
                 ("snap", "value ±1: send what the hand holds to the adjacent layer and let go"),
                 ("turn", "value n (-6..=6): rotate the grip by n × 15 degrees"),
-                ("use", "apply the held tool item, or switch the motor pin under the hand"),
+                ("use", "apply the held tool item, else flip the switch or switch the motor pin under the hand"),
                 ("spawn", "text = catalog kind: spawn it at the hand"),
                 ("delete", "remove the held part, or the connector under the hand"),
             ],

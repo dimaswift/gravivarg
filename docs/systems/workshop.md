@@ -77,8 +77,8 @@ it as `result`, `help("build")` in a program as Luau return types (the shapes af
 | `build.fix` | `at`, `part?` | Fixes the part at `at` to what it **touches** there on its own layer (a weld), else to what lies **behind** it there on any layer behind (a screw through the layers between, put where it goes through both when `at` is just off the one behind), else to what it touches within 12 mm on its layer (a weld; the bench too). Two parts that turn on each other (an axle) are refused with the `pin`: a fixing would stop it. → `{made: "screw" \| "weld", joint, bodies, pos, note}` |
 | `build.rope` | `from`, `to`, `via` [], `slack` 0 | A rope tied at `from` and `to`, running over the `via` points between (a pulley at a boom's tip), taut plus `slack` m. A point is `[x, y]` (the topmost part there, else the bench or a side board, else a point of the board) or `{at, body}` (any other field is refused, and a point that fits neither form is named with the form it came closest to and where it fails). A rope that starts or ends on a **drum** winds on it. → `{cable, ties, length, hang, drum, note}` |
 | `build.cable` | `cable`, `length?` \| `by?` | Reads a rope, or winds it in or out by hand (5 mm hanging at least, 1 m at most) |
-| `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?` | Reads or sets a motor; `anchor` may be the pin or the part it drives |
-| `build.motors` | | Every motor: `{pin, part, kind, host, pos, motor, winds}` (`winds`: the ropes a drum winds) |
+| `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?`, `throttle?` | Reads or sets a motor; `anchor` may be the pin or the part it drives. An electric one (`power.Motor` on the pin, [power.md](power.md)) takes only `throttle` (−1..=1); a self-powered one refuses it |
+| `build.motors` | | Every motor: `{pin, part, kind, host, pos, motor, winds, power}` (`winds`: the ropes a drum winds; `power`: an electric motor's throttle, idle, k, resistance, rated, volts, current, speed, on, running; null for a self-powered one) |
 | `build.workshop` | `scale?` | Reads or sets the scale (below) → `{scale, gravity}` |
 | `build.delete` | `entity` | A part, or a connector of any kind (a pin, a screw, a bolt, a weld, a slide, a spring, a rope) → `{deleted}`: it, and the ropes, pins, fixings and board points that went with it |
 
@@ -521,7 +521,11 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   way (carried by `hand.hop`, a fastened group) is locked only if it meshes with the gears it
   reaches as the pin is; else it arrives unlocked.
 - **Motor pins.** `build.motor {anchor, on?, speed?, max_torque?}` reads or sets the drive; a
-  hand's `use` over a motor pin cycles on → reversed → off. The drive holds its speed with
+  hand's `use` over a motor pin cycles on → reversed → off (an electric motor's throttle:
+  forward → reversed → off; a switch within reach is flipped first, [power.md](power.md)).
+  **An electric motor** is a motor pin with `power.Motor`: `power.solve` (Tick 210) is the
+  only writer of its drive (a DC motor's: its speed and torque from its net's volts), so
+  `build.motor` takes only its `throttle` and `build.axle` does not take its drive away. The drive holds its speed with
   whatever torque that takes up to `max_torque` (a force-model joint motor with a gain of
   100 N·m per rad/s, `MOTOR_GAIN`): a light rod is swung against its weight at the set speed,
   and a blocked part is pushed with `max_torque` and no more. Parked (speed 0), the lock is a
@@ -591,7 +595,7 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   machine's pivot body, [machine.md](machine.md#in-the-editor-and-the-hand)), `scroll ±n` (wheel movement: see below), `snap ±1` (what it holds goes to the
   adjacent layer alone and the hand lets go),
   `turn n` (the grip angle turns n × 15°, a quarter turn at most per action), `use` (apply the
-  held tool item, else switch the motor pin under the hand), `spawn` (a catalog kind at a ghost
+  held tool item, else flip the switch or switch the motor pin under the hand), `spawn` (a catalog kind at a ghost
   hand, or beside a solid one), `delete` (the held part, else the connector under the hand).
   A hand takes four actions a tick (`MAX_ACTIONS_PER_TICK`); more are dropped and its note says
   so.
@@ -670,7 +674,7 @@ has nothing left to sync and leaves the state hash as it was.
 | `build.spawn` | `kind`, `pos`, `layer` 0, `rot` 0, `name?`, `force` false | refuses when something is in the way (`blocked_by`, and the hint says the room the kind needs; with `force` only when more than 8 bodies are), outside the workshop, when it is full, or while the catalog is loading. A block or weight may touch what it rests on (0.2 mm) |
 | `build.use` | `item` | apply a tool item where it is → `{made, entity, bodies, consumed}`; refused when the workshop is full of connectors or the two bodies are already screwed together there |
 | `build.snap` | `entity`, `delta: ±1` | move a body and what it carries one layer (its fastened group, its pins, the parts on them: Groups above; seats and locks) → `{moved, locked, released, nudged}` (`nudged`: pins that moved to let gears mesh); not a hand (`hand.hop`), not a connector (it goes where its bodies go) |
-| `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?` | sets what is given and returns the pin; with no field it only reads (`build.state` lists motors too). A parked motor (on, speed 0) locks its part; one that stays parked keeps the angle it holds |
+| `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?`, `throttle?` | sets what is given and returns the pin; with no field it only reads (`build.state` lists motors too). A parked motor (on, speed 0) locks its part; one that stays parked keeps the angle it holds. An electric motor's `throttle` (−1..=1) is the share of its net's volts it is given ([power.md](power.md)) |
 | `build.delete` | `entity` | part, pin, fastener of any kind or rope → `{deleted}`, with the ropes, pins, fixings and board points that went with it |
 | `build.state` | | parts, anchors (lock, motor), fasteners (`kind`: screw, weld, bolt, slide, spring, dock), cables, scale, layer range |
 | `build.axle`, `build.fix`, `build.rope`, `build.cable`, `build.motors`, `build.workshop` | | Building by pointing (above) |

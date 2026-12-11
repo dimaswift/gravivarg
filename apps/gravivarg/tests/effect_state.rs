@@ -1590,16 +1590,17 @@ fn five_thousand_unknown_names_and_a_thousand_reloads_stay_bounded() {
 }
 
 /// The per-effect counters follow the table: the names of effects it no longer has are given
-/// back when a table file is read again, so in a long session of `effect.define` (3 000 names
-/// here, more than the 2 048 that are counted at once) an effect defined later is still
-/// counted by `effect.info` and `effect.stats`.
+/// back when a table file is read again, so in a long session of `effect.define` (2 970 names
+/// here, more than the 2 048 that are counted at once; 990 a round, as the table holds 1 024
+/// with the 25 shipped) an effect defined later is still counted by `effect.info` and
+/// `effect.stats`.
 #[test]
 fn an_effect_defined_after_two_thousand_others_is_still_counted() {
     let mut e = engine(None);
     step(&mut e.app, 10);
     frame(&mut e);
     for round in 0..3 {
-        for i in 0..1000 {
+        for i in 0..990 {
             let name = format!("made_{round}_{i}");
             call(&mut e.app, "effect.define", json!({"name": name, "sound": {"ref": "synth:clink"}}));
             call(&mut e.app, "effect.emit", json!({"effect": name, "pos": [0.0, 0.1], "strength": 0.5}));
@@ -1611,7 +1612,7 @@ fn an_effect_defined_after_two_thousand_others_is_still_counted() {
         // The table file read again: what the API defined is gone.
         call(&mut e.app, "assets.reload", json!({"path": "core:/tables/effects.json"}));
         wait(&mut e, None);
-        assert_eq!(call(&mut e.app, "effect.list", json!({}))["effects"].as_array().unwrap().len(), 23);
+        assert_eq!(call(&mut e.app, "effect.list", json!({}))["effects"].as_array().unwrap().len(), 25);
     }
     call(&mut e.app, "effect.define", json!({"name": "late", "sound": {"ref": "synth:clink"}}));
     for _ in 0..3 {

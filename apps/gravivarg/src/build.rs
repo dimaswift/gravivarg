@@ -2645,6 +2645,11 @@ struct MotorParams {
     /// Torque limit while it runs, N·m (0 < t <= 100). A parked motor holds whatever the load.
     #[serde(default)]
     max_torque: Option<f32>,
+    /// An electric motor's (a pin with `power.Motor`) controller, -1..=1: the share of its
+    /// net's volts it is given, the sign its way (+: counter-clockwise); 0 idles it. Its speed
+    /// follows its volts: `on`, `speed` and `max_torque` are a self-powered motor's.
+    #[serde(default)]
+    throttle: Option<f32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -2664,7 +2669,8 @@ fn alive(app: &App, method: &str, e: Entity) -> Result<(), ApiError> {
 }
 
 fn anchor_json(world: &World, e: Entity, a: &Anchor) -> Value {
-    json!({"entity": e, "host": a.host, "layer": a.layer, "pos": pin_pos(world, a), "motor": a.motor, "lock": a.lock})
+    let power = crate::power::pin_json(world, e);
+    json!({"entity": e, "host": a.host, "layer": a.layer, "pos": pin_pos(world, a), "motor": a.motor, "lock": a.lock, "power": power})
 }
 
 fn state(app: &mut App, _: NoParams) -> Result<Value, ApiError> {
@@ -2792,7 +2798,7 @@ fn register_api(app: &mut App) {
     );
     api.add(
         "build.motor",
-        spec("build", "Read or set a motor pin: on, speed (rad/s), max_torque (N·m)")
+        spec("build", "Read or set a motor pin: on, speed (rad/s), max_torque (N·m); an electric one's throttle (-1..1)")
             .mutates()
             .returns::<crate::results::Pin>()
             .example(json!({"anchor": "12v0", "speed": -2.0})),
@@ -2818,6 +2824,30 @@ fn register_api(app: &mut App) {
             {
                 return Err(ApiError::invalid("build.motor: speed must be within -100..=100 rad/s and max_torque within (0, 100] N·m")
                     .hint("e.g. {\"speed\": 3.0, \"max_torque\": 0.2}"));
+            }
+            if p.throttle.is_some_and(|t| !(t.is_finite() && (-1.0..=1.0).contains(&t))) {
+                return Err(ApiError::invalid("build.motor: throttle must be within -1..=1").hint("e.g. {\"throttle\": -1} runs it clockwise at full volts"));
+            }
+            if crate::power::is_powered(&app.world, p.anchor) {
+                if p.on.is_some() || p.speed.is_some() || p.max_torque.is_some() {
+                    return Err(ApiError::bad_state(format!(
+                        "build.motor: {} is an electric motor (power.Motor): its speed follows its volts, it has no on, speed or max_torque",
+                        p.anchor
+                    ))
+                    .hint("build.motor {anchor, throttle: -1..1} sets its controller (0 idles it); power.info reads its volts and current"));
+                }
+                if let Some(t) = p.throttle
+                    && let Some(mut x) = app.world.get_mut::<crate::power::Motor>(p.anchor)
+                    && x.throttle != t as f64
+                {
+                    x.throttle = t as f64;
+                }
+                let a = app.world.get_cloned::<Anchor>(p.anchor).ok_or_else(|| ApiError::internal("build.motor: pin vanished"))?;
+                return Ok(anchor_json(&app.world, p.anchor, &a));
+            }
+            if p.throttle.is_some() {
+                return Err(ApiError::bad_state(format!("build.motor: {} is a self-powered motor: throttle is an electric motor's", p.anchor))
+                    .hint("set its speed (rad/s) and max_torque; an electric motor is a pin with power.Motor (power.info)"));
             }
             m.on = p.on.unwrap_or(m.on);
             m.speed = p.speed.unwrap_or(m.speed);

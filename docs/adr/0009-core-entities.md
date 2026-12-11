@@ -794,6 +794,47 @@ systems (`dock.update` 205, `sense.update` 207, `dock.out` 531), nine methods (t
   plug asleep in a socket set weaker than its weight hung on); `sense.Watch` snapshots (an
   untagged enum in postcard failed to restore).
 
+**As built in stage 6, part B** (power; docs/systems/power.md is the reference). One plugin,
+six components (`power.Port`, `power.Wire`, `power.Source`, `power.Load`, `power.Motor`,
+`power.Switch`), one system (`power.solve` 210), four methods (`power.info`, `power.nets`,
+`power.set`, `power.wire`; the game build: 226) and two effects (`switch`, `power_spark`: the
+table has 25). No gv_physics primitive was needed. No golden hash changed.
+
+- **Every device stands between its node and one common return**, so a net is one bus: V by
+  Millman's theorem over the sources (EMF behind a resistance), loads and motors (throttle t,
+  back-EMF k·ω behind R). The EMF of a source falls as it drains: 85 % at a tenth of its
+  capacity (linear from full), to 0 at empty below that. A wire is a rope with `power.Wire
+  {a, b}` on it; a plug docked in a socket with `power.Port {node}` joins that node; a closed
+  switch joins its two nodes. The nets are derived (a search in entity order, which also finds
+  the **bridges**: the current of a wire or switch no loop runs through is what its side puts
+  in; in a loop it is 0, not apportioned) and kept as runtime, never state.
+- **One motor, as a DC motor.** On a pin with `power.Motor` the solve is the only writer of
+  the drive. The rest of the net is a Thevenin source (V_o behind 1/g_o, the motor's own terms
+  left out), so the lock gets a force-model velocity motor of target t·V_o/k and gain
+  k²/(R + t²/g_o): exactly torque k·I for the speed the step ends at, with no lag of a tick for
+  one motor a net. Measured: no load 6 rad/s at V/k, braked with 1, 2, 3 mN·m 4.5, 3.0,
+  1.5 rad/s drawing τ/k, stalled 9/3375 A: the line, to four digits. Rewritten past 0.01 rad/s
+  (or 0.1 % of the gain), so a stalled motor sleeps. `build.Anchor.motor` of a powered pin says
+  only held or loose, written when that changes.
+- **Powered** is |V| at a tenth of `rated` held 3 ticks; for a motor V is what the **rest of
+  its net** gives it (found in this stage: a motor alone on its net, turned, had its own
+  back-EMF across it and said `power_on`; a coasting winch whose wire was pulled said
+  `power_off` two ticks late).
+- **Switches, buttons, fuses** are a switch and a watch: a button's watch on its slide sets
+  `/closed` and says `pressed` wired or not; a fuse's watch reads the switch's own `/current`
+  (the tick before: the watches run first) and is **self-resetting** (it closes again after
+  its hold and pulses while the fault lasts; latching is left for later). `use` flips the
+  nearest switch no watch sets before it turns to a motor pin (an electric one's throttle:
+  forward, reversed, off). A switch on a joint clicks where the joint holds its first body.
+- **Quiet**: the solve keeps its nets while the ten columns it reads (read after its own
+  writes) keep their versions, and does nothing while also nothing flowed and no motor's part
+  turns. Measured in the test profile, native / wasm: none 0.0007 / 0.0013 ms; 100 nets at rest
+  0.0051 / 0.0059; 100 lit 0.22 / 0.27; one net of 1000 devices 0.69 / 0.78, derived anew
+  every tick 1.44 / 1.42; 100 nets whose switches all flip every tick 0.72 / 0.83 ms.
+- **The workshop's drum winds without its rope pulling it back** (stage 1's winch): an electric
+  winch runs at its no-load speed whatever it lifts; a load on a motor is a torque on its part
+  (the DC test brakes the drums with self-powered motors held against them).
+
 ## 8. The use cases, composed
 
 | Use case | Is |
@@ -853,7 +894,10 @@ None of them is a line of Rust of its own.
    electric motor, button, lamp, wire. Part A (docks and watches; §7, "As built in stage 6,
    part A") added two plugins, three components, three systems, nine methods and two effects,
    and changed no golden; the tests that count the methods (213 to 222) and the effects (21 to
-   23) count them.
+   23) count them. Part B (power; §7, "As built in stage 6, part B") added one plugin, six
+   components, one system, four methods and two effects, and changed no golden; the counts
+   (222 to 226 methods, 23 to 25 effects) and effect.md's Levels table follow. The devices as
+   kind files (battery, electric motor, button, lamp, wire) are the next part.
 7. `tool`: the kit, verbs, torch + rods, screwdriver + screws, bolts, nuts; the hand's
    `work`; the old welder and screw items go; editor modes.
 8. Inspector read-outs, an agent session through gv-mcp over the five use cases, the system
@@ -934,6 +978,13 @@ None of them is a line of Rust of its own.
   rapier's default solver) carries up to twice its static load while it settles, and breaks
   if its limits are within that: the author gives it limits of more than twice its load,
   states `quiet`, or sets the limits once it hangs still (joint.md, "Known limits").
+- Power (stage 6, part B): `power.solve` costs nothing measurable without a power component
+  (0.0007 ms in the test profile), 0.005 ms for 100 nets at rest (open switches: the skip),
+  0.22 ms for 100 lit nets solved every tick, 0.7 ms for one net of 1000 devices and for 100
+  nets whose switches all flip every tick, 1.4 ms for the net of 1000 derived anew every tick
+  (0.27 to 1.42 ms in wasm under node); a test holds
+  about ten times that. No budget was set. Several motors on one net see each other's
+  back-EMF a tick late (exact for one motor a net).
 - Left for later, with the seam in place: bounce (restitution above 0), ropes that part,
   sockets that take bodies (magnets), a linear `power.Motor` (solenoid), a moving collider
   surface (conveyor belt), latching switches, series circuits, particle effects that scale

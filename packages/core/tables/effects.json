@@ -609,6 +609,45 @@
         }
       ]
     },
+    "switch": {
+      "doc": "A switch flips (power.Switch: a hand's use on a rocker, a button's watch, power.set, a fuse's watch): a short dry click at the switch; one that opens clicks a little lower (pitch 0.85).",
+      "sound": {
+        "ref": [
+          "synth:click?freq=2300&decay=0.005&noise=0.55&seed=1",
+          "synth:click?freq=2450&decay=0.005&noise=0.55&seed=2",
+          "synth:click?freq=2200&decay=0.006&noise=0.55&seed=3"
+        ],
+        "volume": 0.22,
+        "jitter": 0.04
+      }
+    },
+    "power_spark": {
+      "doc": "A plug comes out of its port while its wire carries current (power.Wire, over 0.02 A): a sharp crack and a spray of blue-white sparks at the plug; stronger with the current, full at 1 A.",
+      "sound": {
+        "ref": [
+          "synth:snap?freq=1500&decay=0.012&crack=1.0&seed=1",
+          "synth:snap?freq=1620&decay=0.011&crack=1.0&seed=2",
+          "synth:snap?freq=1400&decay=0.013&crack=1.0&seed=3"
+        ],
+        "volume": 0.36,
+        "jitter": 0.05
+      },
+      "particles": [
+        {
+          "count": 7,
+          "life": 0.22,
+          "speed": 0.25,
+          "spread": 6.2831,
+          "gravity": 0.6,
+          "drag": 3.0,
+          "size": [0.0014, 0.0004],
+          "color": [[1.8, 2.0, 2.6, 1.0], [0.5, 0.7, 1.4, 1.0]],
+          "blend": "add",
+          "shape": "spark",
+          "stretch": 2.5
+        }
+      ]
+    },
     "bend": {
       "doc": "A fixed connector gives under a torque over its yield (joint.Stress), of a kind with no effect of its own: a short dry tick, once when the bend starts and again for every 0.05 rad it bends on. A screw or a bolt that turns in its hole.",
       "sound": {

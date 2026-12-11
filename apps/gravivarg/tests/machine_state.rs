@@ -926,6 +926,12 @@ fn all_versions(app: &App) -> Vec<(&'static str, u64)> {
         ("dock.Socket", w.store_version::<gravivarg::dock::Socket>()),
         ("dock.Plug", w.store_version::<gravivarg::dock::Plug>()),
         ("sense.Watch", w.store_version::<gravivarg::sense::Watch>()),
+        ("power.Port", w.store_version::<gravivarg::power::Port>()),
+        ("power.Wire", w.store_version::<gravivarg::power::Wire>()),
+        ("power.Source", w.store_version::<gravivarg::power::Source>()),
+        ("power.Load", w.store_version::<gravivarg::power::Load>()),
+        ("power.Motor", w.store_version::<gravivarg::power::Motor>()),
+        ("power.Switch", w.store_version::<gravivarg::power::Switch>()),
     ]
 }
 

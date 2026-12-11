@@ -51,12 +51,30 @@
       { "type": "group", "id": "inspector.axle.{a.pin}", "each": "{default(ed.selected.axles, [])}", "as": "a", "key": "{a.pin}", "children": [
         { "type": "separator" },
         { "type": "text", "id": "inspector.axle.{a.pin}.what", "style": "wrap",
-          "text": "{a.motor == null ? 'Axle' : 'Motor'} {a.pin}: {a.part == null ? 'nothing on it' : a.part + ' turns'} on {a.host == null ? 'the board' : a.host}" },
-        { "type": "toggle", "id": "inspector.axle.{a.pin}.motor", "label": "Motor", "value": "{a.motor != null}", "enabled": "{a.part != null}",
-          "tooltip": "A motor turns the part by itself; without one it turns freely",
+          "text": "{a.power != null ? 'Electric motor' : (a.motor == null ? 'Axle' : 'Motor')} {a.pin}: {a.part == null ? 'nothing on it' : a.part + ' turns'} on {a.host == null ? 'the board' : a.host}" },
+        { "type": "toggle", "id": "inspector.axle.{a.pin}.motor", "label": "Motor", "value": "{a.motor != null}", "enabled": "{a.part != null && a.power == null}",
+          "tooltip": "{a.power == null ? 'A motor turns the part by itself; without one it turns freely' : 'An electric motor: its power.Motor drives it from its net'}",
           "on_change": { "call": "build.axle", "params": { "at": "{a.pos}", "part": "{a.part}", "motor": "{value}" },
             "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } },
-        { "type": "group", "if": "{a.motor != null}", "children": [
+        { "type": "group", "if": "{a.power != null}", "children": [
+          { "type": "text", "id": "inspector.axle.{a.pin}.power", "style": "wrap",
+            "text": "{fmt(a.power.volts, 2)} V, {fmt(a.power.current * 1000, 2)} mA, {fmt(a.power.speed, 2)} rad/s (k {fmt(a.power.k, 3)} V·s/rad, {fmt(a.power.resistance, 1)} Ω, rated {fmt(a.power.rated, 1)} V){a.power.on ? '' : ': no power'}" },
+          { "type": "row", "children": [
+            { "type": "button", "id": "inspector.axle.{a.pin}.rev", "label": "<", "active": "{a.power.throttle < 0}",
+              "tooltip": "Run it the other way: throttle -1",
+              "on_click": { "call": "build.motor", "params": { "anchor": "{a.pin}", "throttle": -1 } } },
+            { "type": "button", "id": "inspector.axle.{a.pin}.off", "label": "Off", "active": "{a.power.throttle == 0}",
+              "tooltip": "{a.power.idle == 'hold' ? 'Throttle 0: it holds its part still' : 'Throttle 0: its part turns freely'}",
+              "on_click": { "call": "build.motor", "params": { "anchor": "{a.pin}", "throttle": 0 } } },
+            { "type": "button", "id": "inspector.axle.{a.pin}.run", "label": ">", "active": "{a.power.throttle > 0}",
+              "tooltip": "Run it: throttle 1, the net's volts",
+              "on_click": { "call": "build.motor", "params": { "anchor": "{a.pin}", "throttle": 1 } } }
+          ] },
+          { "type": "slider", "id": "inspector.axle.{a.pin}.throttle", "label": "throttle", "value": "{a.power.throttle}", "min": -1, "max": 1, "format": "%.2f", "width": -60,
+            "tooltip": "The share of its net's volts it is given, the sign its way: its no-load speed is throttle × volts / k",
+            "on_change": { "call": "build.motor", "params": { "anchor": "{a.pin}", "throttle": "{value}" } } }
+        ] },
+        { "type": "group", "if": "{a.motor != null && a.power == null}", "children": [
           { "type": "row", "children": [
             { "type": "button", "id": "inspector.axle.{a.pin}.back", "label": "<", "active": "{a.motor.on && a.motor.speed < 0}",
               "tooltip": "Run clockwise (a drum lets its rope out)",

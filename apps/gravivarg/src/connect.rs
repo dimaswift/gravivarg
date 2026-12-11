@@ -525,6 +525,15 @@ pub fn axle_as(
         .find(|(_, a)| build::pin_pos(&app.world, a).is_some_and(|pp| dist(pp, p) < 2.0 * PIN_RADIUS));
     if let Some((pin, a)) = here {
         not_on(m, part, on, a.host)?;
+        // An electric motor's drive is the power solve's: a part may go on it, nothing else.
+        let powered = crate::power::is_powered(&app.world, pin);
+        if powered && a.lock.is_some() {
+            return Err(refused(
+                m,
+                format!("pin {pin} is an electric motor (power.Motor): its drive follows its volts"),
+                "build.motor {anchor, throttle} sets its controller; build.delete takes the pin away",
+            ));
+        }
         match a.lock.map(|l| l.part) {
             Some(q) if q == part => {}
             Some(q) => {
@@ -538,7 +547,12 @@ pub fn axle_as(
                 build::lock(app, pin, part, socket);
             }
         }
-        build::set_drive(app, pin, motor.or(if made == "motor" { a.motor } else { None }));
+        let made = if powered {
+            "motor"
+        } else {
+            build::set_drive(app, pin, motor.or(if made == "motor" { a.motor } else { None }));
+            made
+        };
         let host = a.host;
         let note = format!("{made}: {part} turns on {}", host.map_or("the board".to_string(), |h| h.to_string()));
         return Ok(json!({"made": made, "pin": pin, "part": part, "host": host, "pos": p, "layer": layer, "note": note}));
@@ -879,7 +893,7 @@ pub fn motors(world: &World) -> Vec<Value> {
             let winds: Vec<Entity> =
                 ropes.iter().filter(|(_, c)| c.drum.is_some() && Some(c.ties[0].body) == part).map(|(r, _)| *r).collect();
             Some(
-                json!({"pin": e, "part": part, "kind": kind, "host": a.host, "pos": build::pin_pos(world, &a), "motor": m, "winds": winds}),
+                json!({"pin": e, "part": part, "kind": kind, "host": a.host, "pos": build::pin_pos(world, &a), "motor": m, "winds": winds, "power": crate::power::pin_json(world, e)}),
             )
         })
         .collect()

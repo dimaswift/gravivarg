@@ -286,7 +286,7 @@ pub fn describe(world: &World, e: Entity) -> Value {
 
 /// A pin as the inspector shows it: what turns on it, on what, and its drive.
 fn axle_json(world: &World, pin: Entity, a: &build::Anchor) -> Value {
-    json!({"pin": pin, "part": a.lock.map(|l| l.part), "host": a.host, "pos": build::pin_pos(world, a), "motor": a.motor})
+    json!({"pin": pin, "part": a.lock.map(|l| l.part), "host": a.host, "pos": build::pin_pos(world, a), "motor": a.motor, "power": crate::power::pin_json(world, pin)})
 }
 
 /// Everything that moves with `root` in stasis: the bodies and the pins of its `tied` set

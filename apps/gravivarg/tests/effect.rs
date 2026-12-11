@@ -1148,7 +1148,7 @@ fn the_state_hash_does_not_depend_on_the_table_or_on_audio() {
     let scripts = scripted("session");
     let shipped = [packages(), scripts.clone()];
     let (hash, st, list) = session_hash(&shipped, Ears::Frames);
-    assert_eq!(list["effects"].as_array().unwrap().len(), 23);
+    assert_eq!(list["effects"].as_array().unwrap().len(), 25);
     let shipped_impact = list["impact"].clone();
     assert_eq!(u(&shipped_impact["refractory_ticks"]), 6, "{list}");
     assert!(u(&st["total"]["played"]) >= 8 && u(&st["total"]["unknown"]) == 0 && st["audio"] == "on", "{st}");
@@ -1534,6 +1534,8 @@ fn the_api_lists_describes_and_defines_effects() {
         ("impact_rubber", 3, 1),
         ("impact_wood", 3, 1),
         ("motor_hum", 0, 0),
+        ("power_spark", 3, 1),
+        ("switch", 3, 0),
     ];
     assert_eq!(names, shipped.map(|x| x.0));
     for (row, (name, variants, recipes)) in list["effects"].as_array().unwrap().iter().zip(shipped) {
@@ -1975,7 +1977,7 @@ fn table_files_add_replace_and_are_left_out_whole() {
     let app = &mut e.app;
     let list = call(app, "effect.list", json!({}));
     let names: Vec<&str> = list["effects"].as_array().unwrap().iter().map(|r| s(&r["name"])).collect();
-    assert_eq!(names.len(), 24, "the shipped twenty-three and one more: {names:?}");
+    assert_eq!(names.len(), 26, "the shipped twenty-five and one more: {names:?}");
     let row =
         |name: &str| list["effects"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("no {name}")).clone();
     assert_eq!(
@@ -2049,7 +2051,7 @@ fn table_files_add_replace_and_are_left_out_whole() {
     wait(&mut e, None);
     let app = &mut e.app;
     let list = call(app, "effect.list", json!({}));
-    assert_eq!(list["effects"].as_array().unwrap().len(), 24, "a bundle adds no effect");
+    assert_eq!(list["effects"].as_array().unwrap().len(), 26, "a bundle adds no effect");
     let rule: Vec<&Value> =
         list["skipped"].as_array().unwrap().iter().filter(|k| k["file"] == "soundbundle:/tables/effects.json").collect();
     assert_eq!(rule.len(), 1, "{list}");
