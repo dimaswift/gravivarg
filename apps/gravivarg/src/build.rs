@@ -2383,6 +2383,27 @@ pub fn delete(app: &mut App, e: Entity) -> Vec<Entity> {
     } else {
         gone.push(e);
     }
+    // Its sockets go with a part, after it; a socket takes its dock connector with it (the plug
+    // is out). Nothing else changes order: the order things go in is the order their ids are
+    // given again.
+    if app.world.is_registered::<crate::dock::Socket>() && !app.world.store::<crate::dock::Socket>().is_empty() {
+        let sockets: Vec<Entity> = gone.iter().flat_map(|g| crate::dock::hosted_by(&app.world, *g)).collect();
+        for s in sockets {
+            if !gone.contains(&s) {
+                gone.push(s);
+            }
+        }
+        let docks: Vec<Entity> = gone
+            .iter()
+            .filter_map(|g| app.world.get::<crate::dock::Socket>(*g).and_then(|s| s.joint))
+            .filter(|j| app.world.get::<Fastener>(*j).is_some_and(|f| f.kind == FastenerKind::Dock))
+            .collect();
+        for j in docks {
+            if !gone.contains(&j) {
+                gone.push(j);
+            }
+        }
+    }
     // What hung on it goes too (ropes tied to it, pins and fixings in it): reported as well.
     let mut hung: Vec<Entity> = app.world.store::<crate::connect::Cable>().iter().map(|(c, _)| c).collect();
     hung.extend(app.world.store::<Fastener>().iter().map(|(f, _)| f));
@@ -2562,6 +2583,7 @@ pub(crate) fn follow(app: &mut App) {
         set_depth(&app.world, e, layer_z(l));
     }
     crate::connect::draw_cables(app);
+    crate::dock::follow(app);
 }
 
 // ------------------------------------------------------------------------------------ API

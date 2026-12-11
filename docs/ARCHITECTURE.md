@@ -46,7 +46,10 @@ apps/gravivarg          the game binary (native + web): `body` (what things are 
                         rule for what is joined to what, `build::connected_set`),
                         `machine` (a bound set with a root: its kind, name and pivot,
                         members that follow what is bound, its scripts hearing every
-                        member), `editor` + `project` (stasis mode, moving parts,
+                        member), `dock` (sockets on parts' edges and the plugs that
+                        dock into them: a connector a pull breaks), `sense` (watches: a
+                        value of an entity compared in every tick, a named signal when
+                        it flips), `editor` + `project` (stasis mode, moving parts,
                         projects) and `sandbox`
                         (showcase extras)
 apps/gv-mcp             MCP server for agents (stdio) + engine launcher/bridge
@@ -129,6 +132,10 @@ Stages per fixed tick: `PreTick → Tick → PostTick`; per frame: `Frame` (must
 state); `Startup` once; `PostRestore` after a snapshot restore (rebuild runtime caches).
 Within a stage systems run by `(order, registration)`. Conventional `Tick` orders: input 0,
 scripts 100, game logic 200, physics sync 490 / step 500 / write-back 510, post-physics 600.
+The game's systems around the step: the hand 200, `dock.update` 205 (plugs dock),
+`sense.update` 207 (watches flip), then `build.follow` 520, `joint.stress` 530 (what is
+overloaded breaks), `dock.out` 531 (plugs that came out), `machine.track` 532,
+`machine.follow` 540 (docs/systems/dock.md, sense.md, joint.md, machine.md).
 A panicking system pauses the sim and records `last_panic` (agents see it in `sim.status`).
 Release web builds (`web-size`) abort on panic instead (docs/systems/platform.md).
 
@@ -144,9 +151,9 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 `JsonSchema` with `deny_unknown_fields`; `rpc.discover` is generated from the code.
 - Names: `<group>.<verb>` (engine, app, sim, world, entity, snapshot, log, perf, physics,
   script, assets, scene, bundle, save, settings, render, audio, input, control) plus the built-ins
-  `rpc.discover` and `rpc.batch`: 213 methods in the game build, which adds the groups body,
-  effect, build, joint, machine, hand, editor and project (the engine logs the number at start;
-  `rpc.discover` is authoritative).
+  `rpc.discover` and `rpc.batch`: 222 methods in the game build, which adds the groups body,
+  effect, build, joint, machine, dock, sense, hand, editor and project (the engine logs the
+  number at start; `rpc.discover` is authoritative).
 - Flags: `mutates`, `control_only` (not from Lua, e.g. `sim.step`), `host` (reads or writes
   host state: wall clock and timings, files, saves, settings, platform, runtime diagnostics;
   refused from script hooks so the simulation depends only on simulation state, allowed from

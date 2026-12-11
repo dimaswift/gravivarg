@@ -213,6 +213,26 @@ fn watchdog_stops_work_the_interrupt_budget_does_not_see() {
 }
 
 #[test]
+fn the_hook_watchdog_can_be_set_while_the_engine_runs() {
+    // Built with the default (2 s), then set to 0.2 s: the hook is stopped after ~0.2 s, not 2.
+    // A value that is not finite and positive changes nothing (agent-friction #141: a test that
+    // measures bounds, not time, widens its watchdog on a busy machine).
+    let mut app = app();
+    gv_script::set_hook_timeout(&mut app, 0.2);
+    for nonsense in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+        gv_script::set_hook_timeout(&mut app, nonsense);
+    }
+    put(&mut app, "test:/quad.lua", "function on_tick(self) local s = '' for i = 1, 3000000 do s = s .. 'x' end end");
+    spawn(&mut app, "test:/quad.lua", json!({}));
+    let t0 = gv_core::perf::now();
+    assert_eq!(app.step(2), 1);
+    let secs = gv_core::perf::now() - t0;
+    assert!(secs < 1.5, "the watchdog set to 0.2 s fired after {secs:.2} s (the default is 2 s)");
+    let panic = app.last_panic.clone().unwrap();
+    assert!(panic.contains("timeout") && panic.contains("0.2 s"), "{panic}");
+}
+
+#[test]
 fn a_fault_between_ticks_does_not_skip_the_next_tick() {
     // A hook run from the control plane (script.signal) hits the watchdog: that pauses the
     // simulation, but once resumed the next tick (same world.tick) runs its scripts as usual.

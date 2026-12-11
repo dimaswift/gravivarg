@@ -488,6 +488,11 @@ impl World {
     pub fn store_version<T: Component>(&self) -> u64 {
         self.store_versions.get(self.idx::<T>())
     }
+    /// [`World::store_version`] for the component of NAME `name` (None: no component of that
+    /// name is registered): for code that reads a column it knows by name only.
+    pub fn store_version_named(&self, name: &str) -> Option<u64> {
+        self.registry.by_name.get(name).map(|&i| self.store_versions.get(i))
+    }
     #[track_caller]
     pub fn insert<T: Component>(&mut self, e: Entity, v: T) -> Option<T> {
         assert!(self.alloc.is_alive(e), "insert {} on dead entity {e}", T::NAME);

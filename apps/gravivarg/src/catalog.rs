@@ -778,9 +778,10 @@ fn refers(v: Option<&Value>, by_name: &BTreeMap<String, Vec<usize>>) -> Result<O
 /// A machine kind (docs/systems/workshop.md, "Machine kinds"): a file of several entities, each
 /// a body (a dynamic body with a collider: a part of the machine), a fastener between two of
 /// them, a pin one of them hosts, the joint that holds a part on a pin, a rope tied to its
-/// bodies only (`build.Cable`) or a stretch of a rope's drawing, the machine's root or a script
-/// entity of it. Its bodies are all bound together (a rope binds nothing); nothing refers
-/// outside the file; nothing holds it to the board. Each body needs the room of its collider's box on its layer
+/// bodies only (`build.Cable`) or a stretch of a rope's drawing, a socket one of them hosts
+/// (`dock.Socket`, free), the machine's root or a script entity of it. Its bodies are all
+/// bound together (a rope binds nothing, nor does a dock); nothing refers outside the file;
+/// nothing holds it to the board. Each body needs the room of its collider's box on its layer
 /// (relative to the one the kind is spawned on).
 fn load_machine(
     app: &App,
@@ -817,7 +818,7 @@ fn load_machine(
     drawn.dedup();
     // What each entity is.
     let (mut bodies, mut fasteners, mut pins, mut joints, mut scripts, mut root) = (vec![], vec![], vec![], vec![], vec![], None);
-    let mut ropes = Vec::new();
+    let (mut ropes, mut docks) = (Vec::new(), Vec::new());
     for (i, e) in prefab.entities.iter().enumerate() {
         let has = |c: &str| e.components.contains_key(c);
         if has("build.Kit") {
@@ -834,6 +835,11 @@ fn load_machine(
                 return Err(format!("{} is a body and a root: a root is an entity of its own", label(&prefab, i)));
             }
             root = Some(i);
+        } else if has("dock.Socket") {
+            if has("physics.RigidBody") || has("physics.Collider") || has("build.Anchor") || has("build.Fastener") {
+                return Err(format!("{} is a socket and a body or connector: a socket is an entity of its own", label(&prefab, i)));
+            }
+            docks.push(i);
         } else if has("physics.RigidBody") || has("physics.Collider") {
             bodies.push(i);
         } else if has("build.Anchor") {
@@ -849,7 +855,7 @@ fn load_machine(
         } else if drawn.binary_search(&i).is_ok() && !has("physics.RigidBody") && !has("physics.Collider") {
             // A stretch of a rope's drawing: a pose and a look.
         } else {
-            return Err(format!("{} is no body, connector, root or script entity of a machine", label(&prefab, i)));
+            return Err(format!("{} is no body, connector, socket, root or script entity of a machine", label(&prefab, i)));
         }
     }
     if bodies.len() > crate::build::MAX_PARTS {
@@ -931,6 +937,23 @@ fn load_machine(
         let (a, b) = (refers(j.get("a"), &by_name)?, refers(j.get("b"), &by_name)?);
         if a != tied.get(tied.len() - 2).copied() || b != tied.last().copied() {
             return Err(format!("{}'s physics.Joint is not between its last two ties", label(&prefab, r)));
+        }
+    }
+    // A socket is on a body of the file, and free; so is a plug.
+    for &d in &docks {
+        let sock = comp(d, "dock.Socket").cloned().unwrap_or_default();
+        if !refers(sock.get("host"), &by_name)?.is_some_and(is_body) {
+            return Err(format!("{}: its dock.Socket's host is no body of the file (\"@name\")", label(&prefab, d)));
+        }
+        if ["plug", "joint"].iter().any(|k| sock.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(format!("{}: a kind's socket is free (dock.Socket plug and joint null): the tick docks", label(&prefab, d)));
+        }
+    }
+    for &b in &bodies {
+        if let Some(plug) = comp(b, "dock.Plug")
+            && ["socket", "to", "from"].iter().any(|k| plug.get(*k).is_some_and(|v| !v.is_null()))
+        {
+            return Err(format!("{}: a kind's plug is free (dock.Plug socket, to and from null): the tick docks", label(&prefab, b)));
         }
     }
     if let Some(j) = joints.iter().find(|j| !locks.contains(j)) {

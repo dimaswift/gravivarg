@@ -35,7 +35,7 @@ read as what it is ("Content" says what each looks like).
 ## Quick start (what an agent sends)
 
 ```
-call effect.list {}                                   # 21 effects (variants, particles, loop), the impact settings
+call effect.list {}                                   # 23 effects (variants, particles, loop), the impact settings
 call effect.info {name: "impact_glass"}               # 3 clink variants, volume 0.37, 1 particle recipe (from 0.25), used_by ["glass.impact"]
 call effect.emit {effect: "impact_metal", pos: [0, 0.05], strength: 0.6, dir: [0, 1]}   # {emitted: true}, whatever the name
 call build.spawn {kind: "marble", pos: [0, 0.2], layer: 1}
@@ -543,10 +543,10 @@ Every one of these has three variants (seeds and a few percent of frequency apar
 jitter of 0.04..0.07. Two more effects run (`effect.Stream`) and have a loop instead of a
 sound: `arc` and `motor_hum`.
 
-Six more are what a **connector that breaks** plays (`joint.Stress`,
+Seven more are what a **connector that breaks** plays (`joint.Stress`,
 [joint.md](joint.md#stress-a-connector-carries-a-load-and-breaks-jointstress)): the effect its
-Stress names, else `break_<kind>`, else `break`. All are the `snap` synth (a crack of noise
-over a short ringing body), three variants each:
+Stress names, else `break_<kind>`, else `break`. All but the dock's are the `snap` synth (a
+crack of noise over a short ringing body), three variants each:
 
 | A break of | Effect | What it is |
 |---|---|---|
@@ -555,7 +555,8 @@ over a short ringing body), three variants each:
 | a bolt | `break_bolt` | a heavier, longer crack (350 Hz) and larger chips |
 | a hinge | `break_hinge` | a round pop (440 Hz, little crack), and the clip that held the part jumps off the pin |
 | a spring | `break_spring` | a twang that rings on (660 Hz, 0.1 s decay) and a glint of wire |
-| a slide, a dock, a kind without its own | `break` | a dry snap (620 Hz) and a few chips |
+| a dock (a plug pulled or asked out of its socket, [dock.md](dock.md)) | `break_dock` | a dull pop, not a snap (the `thud` synth at 850 to 960 Hz, 14 ms), and a few blue-white glints: nothing broke |
+| a slide, a kind without its own | `break` | a dry snap (620 Hz) and a few chips |
 
 Two more are what a **connector that bends** plays
 ([joint.md](joint.md#bending-a-weld-sags-before-it-snaps)): `bend_<kind>`, else `bend`, once
@@ -567,6 +568,11 @@ tick, twenty a second (a weld that sags at 1 rad/s) are a creak. Three variants 
 |---|---|---|
 | a weld | `bend_weld` | a low tick of strained metal (238 to 285 Hz, 0.05 s) and a flake of scale off the bead |
 | a screw, a bolt | `bend` | a dry tick, an octave higher (455 to 510 Hz, 0.04 s); nothing to see |
+
+One more is what a **plug docking** plays (`dock`, at the socket, strength 0.8,
+[dock.md](dock.md)): a short bright click (the `clink` synth at 1760 to 1960 Hz, 16 to 20 ms;
+its centroid near 3 kHz) and three small blue-white glints for a tenth of a second. At 0.8 it
+peaks at 0.13, under every hit (0.19..0.21): a plug seated is heard, not over the bench.
 
 **What each looks like.** Parts are centimetres across, particles are millimetres and live
 tenths of a second; the workshop's gravity (0.981 m/s²) pulls a free particle 5 mm in 0.1 s.
@@ -603,6 +609,8 @@ renders them at 3, 10 and 24 ticks at strength 0.7 and 1, as a break emits them.
 | `break_hinge` | 2 / 3 / 5 | the clip: 1 brass dot (4 mm, stretched 2, 1 s, 0.3 m/s within half a radian of up, no drag, falling); 4 tan specks (1.6 mm, 0.5 s) | **the pin stays where it is**; one brass piece jumps straight up off it (two holes of the board up after a sixth of a second) and falls back, while the part drops away under the pin; the specks are next to nothing |
 | `break_spring` | 1 / 4 / 8 | 8 glints (additive sparks, blue-white, 1.4 mm, 0.4 s, 0.45 m/s, drag 4, stretched 3) | thin blue-white streaks from the end that let go, gone in under half a second; told from a weld's sparks by colour |
 | `break` | 1 / 3 / 6 | 6 chips (as a screw's, 2.4 mm) | a few dark specks at the point |
+| `break_dock` | 1 / 2 / 4 | 4 glints (additive sparks, blue-white, 2 mm shrinking, 0.18 s, 0.12 m/s, drag 5, stretched 2) | not judged on a render of its own: from the recipe, a few short pale streaks at the socket, gone in a fifth of a second |
+| `dock` | 1 / 2 / 3 | 3 glints (additive puffs, blue-white, 2.4 mm shrinking, 0.12 s, 0.05 m/s, drag 6) | not judged on a render of its own: from the recipe, a small pale flash at the socket for seven frames |
 | `bend_weld` | 1 / 1 / 2 (a creak plays at 0.5 to 1: 1 or 2) | 2 flakes of scale (near-black alpha dots, 1.6 mm, 0.6 s, 0.1 m/s all round, drag 2, falling) | looked at in the workshop, a rod sagging on its weld at the workshop's camera and close: single dark specks that leave the bead and fall under the seam, a thin trail of them while the weld gives (a creak every third tick at 1 rad/s) and none once it holds. They say where the joint is giving; on the dark post they are hard to see, under the rod they show |
 | `bend` | 0 | none | nothing: a screw that turns in its hole is seen to turn |
 
@@ -698,6 +706,8 @@ frequency weighted by power. `cargo test -p gravivarg --test effect measure_ -- 
 | `break_bolt` | 0.69 | 0.080 / 0.200 / 0.400 | 0.399..0.400 | 0.095 | 0.35..0.39 | 392..455 |
 | `break_hinge` | 0.62 | 0.083 / 0.209 / 0.417 | 0.417..0.418 | 0.099 | 0.22..0.25 | 455..515 |
 | `break_spring` | 0.48 | 0.068 / 0.170 / 0.340 | 0.339..0.341 | 0.080 | 0.42..0.50 | 677..768 |
+| `break_dock` | 0.4 | 0.040 / 0.099 / 0.199 | 0.179..0.205 | 0.038..0.039 | 0.058..0.064 | 1095..1232 |
+| `dock` | 0.32 | 0.033 / 0.081 / 0.163 | 0.140..0.163 | 0.022..0.023 | 0.062..0.080 | 2888..3244 |
 | `bend` | 0.3 | 0.032 / 0.080 / 0.161 | 0.133..0.161 | 0.024..0.025 | 0.040..0.046 | 680..778 |
 | `bend_weld` | 0.3 | 0.032 / 0.080 / 0.161 | 0.135..0.161 | 0.032..0.033 | 0.050..0.058 | 378..450 |
 
@@ -711,7 +721,9 @@ frequency weighted by power. `cargo test -p gravivarg --test effect measure_ -- 
   the bench in the same frame** (steel, glass and plastic on wood: four sounds that ask for
   1.45 together, started at 0.9 / 1.45 of that by the level budget; every combination of
   variants) peak at 0.432 at worst.
-- **A break is heard over a hit** (`a_break_is_heard_over_the_hardest_hit_and_never_clips`).
+- **A break is heard over a hit** (`a_break_is_heard_over_the_hardest_hit_and_never_clips`;
+  the six breaks of parts giving way, not `break_dock`: a plug pulled out is a pop at 0.16 to
+  0.2, under the hardest hit, and nothing broke).
   A break plays at strength 0.7 (the load just over the limit) to 1 (twice the limit, and
   every blow that breaks). Nobody on this job can hear, so "heard over" is two numbers, each
   against every impact effect and variant at full strength: the **peak** (the hardest hit is

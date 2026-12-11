@@ -1733,6 +1733,11 @@ fn bending_costs_a_small_part_of_the_tick() {
     eprintln!("COST bending, 500 welds:{line}");
     let (held, bends) = (measured[0], measured[1]);
     assert!(held.0 < 1.0, "500 welds held: {:.4} ms a tick", held.0);
-    assert!(bends.0 < 3.0 && bends.0 < 0.3 * bends.1, "500 welds bending: {:.4} ms of a tick of {:.3} ms", bends.0, bends.1);
+    // 12 ms: about five times the 2.42 ms (native) and 2.79 ms (wasm) measured on a quiet
+    // machine. It was 3.0 ms, which `cargo xtask check` failed at load averages of 24 to 120
+    // with joint.stress unchanged (stage 6: 3.87 and 4.34 ms native, 3.34 ms wasm; the share of
+    // the tick stayed at 27 %): agent-friction #142. The share is the bound that does not move
+    // with the load.
+    assert!(bends.0 < 12.0 && bends.0 < 0.3 * bends.1, "500 welds bending: {:.4} ms of a tick of {:.3} ms", bends.0, bends.1);
     assert!(bends.1 < 3.0 * held.1 + 5.0, "a tick with 500 welds bending: {:.3} ms, held: {:.3} ms", bends.1, held.1);
 }

@@ -923,6 +923,9 @@ fn all_versions(app: &App) -> Vec<(&'static str, u64)> {
         ("machine.Machine", w.store_version::<Machine>()),
         ("machine.Member", w.store_version::<Member>()),
         ("effect.Stream", w.store_version::<effect::Stream>()),
+        ("dock.Socket", w.store_version::<gravivarg::dock::Socket>()),
+        ("dock.Plug", w.store_version::<gravivarg::dock::Plug>()),
+        ("sense.Watch", w.store_version::<gravivarg::sense::Watch>()),
     ]
 }
 

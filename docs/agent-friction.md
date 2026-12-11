@@ -735,3 +735,43 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     draft bundles too, marked as drafts. Until then (stage 5's review) a save into a bundle is
     refused with that hint instead of answering `written: true` for a kind nothing can spawn,
     and `package` takes a package id only (a path wrote wherever it pointed).
+139. **An untagged enum in a component breaks binary snapshots, silently until a restore**
+    (core, persistence): `sense.Watch.source` is `{component, pointer} | {joint}` as
+    `#[serde(untagged)]`; JSON took it, but `app.restore` of a postcard image failed with
+    "Serde Deserialization Error" in the column, row 0, and no hint (postcard cannot tell
+    untagged forms apart: it asks for `deserialize_any`). Registering the component and
+    saving worked; only the first restore said so. Fixed in sense.rs by tagging the forms
+    when the format is not human readable. Proposal: `World::register` round-trips a
+    component's default or example through postcard (or a test walks every registered
+    component through both formats), and the snapshot error names the likely cause.
+140. **`snapshot.export` answers two shapes** (core): `{format: "postcard"}` puts the image in
+    `data`, `{format: "json"}` is the image itself, so `reply.data` is null for JSON and
+    `snapshot.import {format: "json", data: null}` is refused; JSON also leaves the physics
+    world out unless `full: true`, and an import of it hashes differently. Proposal: the same
+    envelope for both (`{format, data}`), and the hint of a JSON import without opaque
+    resources says that the hash will differ.
+141. **A wall-clock watchdog in a test flakes when the machine is busy** (script, effect
+    tests): `effect_state.rs`'s `a_flood_of_bursts_is_bounded_and_counted` has a script emit
+    100 000 bursts in one `on_tick`. Alone it takes 1.0 s (test profile, native); the hook
+    watchdog (`ScriptPlugin.hook_timeout_s`) is 2 s, and the engine always builds the plugin
+    with the default. With the file's other tests on parallel threads and a load average of
+    about 25 from other processes it ran past 2 s in three runs of four during stage 6 ("ran
+    longer than the 2 s watchdog", the sim paused, `last_panic` set): nothing in the
+    simulation changed, only the clock (it also stopped `cargo xtask check`). **Fixed** in
+    stage 6: `gv_script::set_hook_timeout(app, secs)` sets the hook watchdog while the engine
+    runs (`tests/sandbox.rs`), and the flood test sets 60 s. Still open: an `EngineConfig`
+    field for the script watchdogs, for engines that run heavy scripts on purpose.
+142. **`bending_costs_a_small_part_of_the_tick` has a bound 1.24 times what it measures**
+    (joint tests): `joint_bend.rs` asserts `joint.stress` < 3.0 ms with 500 welds bending; it
+    measures 2.42 ms alone on a quiet machine (stage 5 and stage 6 alike; held 0.12 ms, tick
+    9.0 ms), but 3.87 and 4.34 ms native and 3.34 ms wasm inside `cargo xtask check` while the
+    machine ran at a load average of 24 to 120 (10 cores; other processes and the check's own test
+    threads), so two checks in stage 6 failed on it (twice native, once wasm) with no change to
+    `joint.stress`.
+    The test's own comment says its bounds are "several times what was measured, so that a
+    loaded machine passes". The share of the tick (27 %, bound 30 %) does not move with the
+    load. **Changed** in stage 6: the absolute bound is 12 ms (about five times the
+    measurements, as the comment says), the share and the other bounds as they were; the
+    test's comment and joint.md say why. A regression of 25 % (the 2.99 ms of stage 5's first
+    bends in series) no longer fails the absolute bound: a load-free measure of it (a count of
+    the work, or a ratio to a reference load measured alongside) is still to be found.

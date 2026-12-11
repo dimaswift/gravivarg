@@ -57,6 +57,19 @@ pub use agent::{
 
 use gv_core::{App, Plugin, Stage};
 
+/// Set the wall-clock watchdog of one hook call or top-level chunk run, in seconds, while the
+/// engine runs: runtime config as [`ScriptPlugin::hook_timeout_s`] (never state; engines build
+/// the plugin with the default). For a test that measures bounds rather than time on a machine
+/// that may be busy (agent-friction #141). A value that is not finite and positive is ignored.
+pub fn set_hook_timeout(app: &mut App, secs: f64) {
+    if let Some(mut vm) = app.world.runtime_mut::<vm::ScriptVm>()
+        && secs.is_finite()
+        && secs > 0.0
+    {
+        vm.hook_timeout_s = secs;
+    }
+}
+
 /// Default `script.Settings.hook_budget`: interrupts one hook call may use (≈ loop iterations +
 /// calls). About 5-20 ms of pure Lua work natively before a runaway hook is killed.
 pub const DEFAULT_HOOK_BUDGET: u64 = 1_000_000;

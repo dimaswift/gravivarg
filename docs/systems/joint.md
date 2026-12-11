@@ -38,7 +38,7 @@ A connector is the entity a player or an agent addresses: the one `joint.info`, 
 | `slide` | a body sliding along an axis of another, or of the board, within a travel; **sprung** when it has a spring | the joint, `build.Fastener {kind: slide}` | prismatic with limits (and a position motor) | `joint.make` |
 | `spring` | a spring between a point on each of two bodies, or a body and the board | the joint, `build.Fastener {kind: spring}` | spring | `joint.make` |
 | `rope` | a rope of a fixed length between two points, over the points between | the rope joint, `build.Cable` | rope | `joint.make`, `build.rope`, the Rope tool |
-| `dock` | **reserved**: a plug in a socket. The rules below know it and `build.Fastener {kind: dock}` is saved, but nothing makes one yet: `joint.make` refuses it with "sockets make docks" | the joint, `build.Fastener {kind: dock}` | fixed or revolute | (the dock plugin, stage 6) |
+| `dock` | a plug in a socket: made by the `dock` plugin ([dock.md](dock.md)) when a plug comes within reach, with a `joint.Stress` of the socket's strength; `joint.make` refuses it with "sockets make docks" | the joint, `build.Fastener {kind: dock}` | fixed | the dock plugin (stage 6) |
 | `link` | a rope part's own joints between its segments: internal, never addressed | the joint, `build.Fastener {kind: link}` | revolute | `build.spawn {kind: "rope"}` |
 
 `joint.info` answers two more words for joints that are no connectors: `grip` (the joint
@@ -69,7 +69,8 @@ between a hand and what it holds) and `raw` (a `physics.Joint` nothing here made
     The first look was a plain brass line 1.6 mm thick; beside a rope it could not be told
     from one in a picture (both a thin tan line from a point of the board to a weight), so it
     went.
-  - link, dock: nothing of their own.
+  - link, dock: nothing of their own (a dock's socket is drawn by the dock plugin,
+    [dock.md](dock.md)).
 
   Looked at in a headless engine at the workshop's lighting, every kind in one picture, in
   stasis and after 45 ticks: the bolt's six sides read against the rod's round holes, the rail
@@ -985,13 +986,18 @@ same way (`bending_costs_a_small_part_of_the_tick`):
 | | `joint.stress`, native | in wasm (node) | the whole tick, native; wasm | the bound the test holds |
 |---|---|---|---|---|
 | 500 welds held under their yield torque | 0.12 ms (stage 4: 0.227, 0.230) | 0.13 ms (0.268) | 6.7 ms; 7.5 ms | 1.0 ms |
-| 500 welds bending in every tick | 2.42 ms (stage 4: 2.33, 2.27) | 2.79 ms (2.64) | 9.0 ms; 10.3 ms | 3.0 ms and 30 % of the tick; the tick under three times the held one plus 5 ms |
+| 500 welds bending in every tick | 2.42 ms (stage 4: 2.33, 2.27) | 2.79 ms (2.64) | 9.0 ms; 10.3 ms | 12 ms (3.0 until stage 6) and 30 % of the tick; the tick under three times the held one plus 5 ms |
 
 (The first numbers of each pair were measured with bends in series, on a machine at load
 averages of 20 to 60, those in brackets at stage 4: held is cheaper now, the joints by body and
 the boxes no longer being built every tick; bending costs what it did within what the load
 makes of it. A version of bends in series that found the groups of welds from every Stress in
-every tick took bending to 2.99 ms in wasm, at the bound; they are kept now.)
+every tick took bending to 2.99 ms in wasm, at the bound; they are kept now.) The bound of
+`joint.stress` bending was 3.0 ms until stage 6: `cargo xtask check` failed it at load
+averages of 24 to 120 (3.87 and 4.34 ms native, 3.34 ms wasm) with `joint.stress` unchanged
+and its share of the tick at 27 % as on a quiet machine, so it is 12 ms now, about five times
+the measured values; the share (30 %) is the bound that does not move with the load
+(agent-friction #142).
 Part C's step cost 0.33 ms for the 500 (a write of the rest angle); a step now also finds
 the side that turns, keeps it out of the part it is welded to and out of everything else
 (`layers::Boxes`, a grid of the colliders' boxes built once a tick, so each step looks at a
@@ -1306,8 +1312,8 @@ connected`), a chain of welded blocks:
   what the welder and the screw items make never breaks unless `joint.set` says so.
 - **Machines** (stage 5) are the `bound` sets: part B built them ([machine.md](machine.md));
   part C moves, copies, deletes and saves them as a whole.
-- **Docks** (stage 6): sockets and plugs make `dock` connectors; `joint.make` will go on
-  refusing them.
+- **Docks** (stage 6, [dock.md](dock.md)): sockets and plugs make `dock` connectors, which
+  break by these rules (`break_dock`); `joint.make` goes on refusing them.
 - **The editor has no mode for bolts, slides and springs yet** (stage 7 brings the tools):
   until then `joint.make` is the way to make them. The editor selects, describes, moves and
   deletes them like the other fasteners (editor.md).

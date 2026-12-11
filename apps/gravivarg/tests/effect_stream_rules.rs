@@ -171,7 +171,7 @@ fn an_agent_session_counts_what_the_real_engines_counted() {
     // discover: what the engine says about itself
     let methods = app.api.infos().count();
     println!("{methods} methods without the control plane's own");
-    assert_eq!(methods, 213, "docs/ARCHITECTURE.md: 213 methods in the game build");
+    assert_eq!(methods, 222, "docs/ARCHITECTURE.md: 222 methods in the game build");
     for (m, host, mutates, scriptable) in [
         ("effect.emit", false, false, true),
         ("effect.list", true, false, false),
@@ -197,7 +197,7 @@ fn an_agent_session_counts_what_the_real_engines_counted() {
 
     // the package file was read
     let list = call(app, "effect.list", json!({}));
-    assert_eq!(list["effects"].as_array().unwrap().len(), 22, "21 shipped (effect.md) and rev_flare");
+    assert_eq!(list["effects"].as_array().unwrap().len(), 24, "23 shipped (effect.md) and rev_flare");
     let flare = call(app, "effect.info", json!({"name": "rev_flare"}));
     assert_eq!(flare["file"], "revstage3:/tables/effects.json");
     assert_eq!(flare["particles"].as_array().unwrap().len(), 2);
@@ -569,7 +569,7 @@ fn the_quick_start_of_the_document_is_what_happens() {
     let mut e = engine(None);
     let app = &mut e.app;
     let list = call(app, "effect.list", json!({}));
-    assert_eq!(list["effects"].as_array().unwrap().len(), 21, "21 effects");
+    assert_eq!(list["effects"].as_array().unwrap().len(), 23, "23 effects");
     let glass = call(app, "effect.info", json!({"name": "impact_glass"}));
     println!("impact_glass: {glass}");
     assert_eq!(glass["sound"]["ref"].as_array().unwrap().len(), 3, "3 clink variants");

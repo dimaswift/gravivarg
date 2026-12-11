@@ -50,6 +50,11 @@ pub(crate) struct Whole {
     /// Ropes tied to one of its bodies and to something that is not (a load, the board), sorted:
     /// not copied, not saved.
     pub ropes_out: Vec<Entity>,
+    /// The sockets its bodies host (`dock.Socket`), sorted: copied and saved free.
+    pub sockets: Vec<Entity>,
+    /// Dock connectors between one of its bodies and a body that is not one (a plug of another
+    /// machine in its socket, its plug in another's socket), sorted: not copied, not saved.
+    pub docks_out: Vec<Entity>,
     /// Where it is: its pivot's world point and the pivot body's angle (no root: its lowest
     /// body's origin and angle).
     pub pivot: Transform2D,
@@ -60,6 +65,13 @@ pub(crate) struct Whole {
 impl Whole {
     fn member(&self, e: Entity) -> bool {
         self.bodies.binary_search(&e).is_ok()
+    }
+    /// What a copy and a saved kind leave out: the ropes and the docks that tie it to
+    /// something that is not of it, sorted.
+    fn left(&self) -> Vec<Entity> {
+        let mut v: Vec<Entity> = self.ropes_out.iter().chain(&self.docks_out).copied().collect();
+        v.sort_unstable();
+        v
     }
     /// The layers its bodies span, [lowest, highest] (None: none of them has a layer).
     fn layers(&self, world: &World) -> Option<[i32; 2]> {
@@ -149,6 +161,9 @@ pub(crate) fn whole(app: &App, method: &str, e: Entity) -> Result<Whole, ApiErro
     rope_parts.sort_unstable();
     rope_parts.dedup();
     ropes_out.sort_unstable();
+    let mut sockets: Vec<Entity> = set.bodies.iter().flat_map(|b| crate::dock::hosted_by(w, *b)).collect();
+    sockets.sort_unstable();
+    let docks_out = crate::dock::docks_out(w, &set.bodies);
     let pivot_of_root = root.and_then(|r| w.get::<Machine>(r).map(|m| m.pivot)).filter(|p| member(p.body));
     let (pivot, pivot_body) = match pivot_of_root {
         Some(p) => (root_pose(w, &p), p.body),
@@ -171,6 +186,8 @@ pub(crate) fn whole(app: &App, method: &str, e: Entity) -> Result<Whole, ApiErro
         ropes,
         rope_parts,
         ropes_out,
+        sockets,
+        docks_out,
         pivot,
         pivot_body,
     })
@@ -347,7 +364,7 @@ fn movers(app: &App, w: &Whole, along: &[Entity]) -> Vec<Mover> {
 /// of them or one is held to something that cannot move: a part drag refuses those too.
 fn carried_along(app: &App, method: &str, w: &Whole) -> Result<Vec<Entity>, ApiError> {
     let world = &app.world;
-    if w.ropes_out.is_empty() {
+    if w.ropes_out.is_empty() && w.docks_out.is_empty() {
         return Ok(Vec::new());
     }
     let set = build::connected_set(world, w.pivot_body, Rule::Tied);
@@ -733,11 +750,12 @@ pub(crate) fn copy_whole(
     // In the order of their ids: the copy's entities are made, and go to the solver, in the
     // original's order (Gauss-Seidel solves joints in order: the same order solves the copy as
     // it solves the original).
-    let mut list: Vec<Entity> = [&w.bodies, &w.fasteners, &w.grounded, &w.pins, &w.locks, &w.ropes, &w.rope_parts, &w.roots, &w.scripts]
-        .into_iter()
-        .flatten()
-        .copied()
-        .collect();
+    let mut list: Vec<Entity> =
+        [&w.bodies, &w.fasteners, &w.grounded, &w.pins, &w.locks, &w.ropes, &w.rope_parts, &w.roots, &w.scripts, &w.sockets]
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
     list.sort_unstable();
     let index: BTreeMap<Entity, usize> = list.iter().enumerate().map(|(i, e)| (*e, i)).collect();
     // The holds on the ground, worked out before anything is made.
@@ -771,8 +789,13 @@ pub(crate) fn copy_whole(
             }
         })
         .collect();
-    let dropped: Vec<results::CopyDropped> =
-        cap.dropped.iter().filter(|d| !remade.contains(&(d.index, d.component.as_str()))).map(crate::body::copy_dropped).collect();
+    // Nor what a copy's sockets and plugs start without (they start free).
+    let dropped: Vec<results::CopyDropped> = cap
+        .dropped
+        .iter()
+        .filter(|d| !remade.contains(&(d.index, d.component.as_str())) && !crate::dock::is_state_ref(&d.component, &d.pointer))
+        .map(crate::body::copy_dropped)
+        .collect();
     // Made.
     let made = gv_assets::scene::spawn_resolved(app, &cap.prefab, Some(Placement { pos: to.pos, rot: to.rot }), None)?;
     let ids: Vec<Entity> = made.entities.iter().map(|s| s.entity).collect();
@@ -783,6 +806,7 @@ pub(crate) fn copy_whole(
         return Err(ApiError::internal(format!("{method}: the copy made {} entities of {}", ids.len(), list.len())));
     }
     cap.put_scripts(app, method, &ids)?;
+    crate::dock::reset_copied(app, &ids);
     let copy_of = |e: Entity| index.get(&e).map(|i| ids[*i]);
     let bodies: Vec<Entity> = w.bodies.iter().filter_map(|b| copy_of(*b)).collect();
     // On their layers, drawn there.
@@ -863,7 +887,7 @@ pub(crate) fn copy_whole(
         pos: to.pos,
         rot: to.rot,
         layer,
-        left: w.ropes_out.clone(),
+        left: w.left(),
         dropped,
     })
 }
@@ -979,7 +1003,7 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
     // The pivot body first: a kind's first body is the part build.spawn answers with. The rest
     // in the order of their ids, as a copy's (`copy_whole`): what build.spawn makes of the file
     // is made in the original's order.
-    let mut rest: Vec<Entity> = [&w.bodies, &w.fasteners, &w.pins, &w.locks, &w.ropes, &w.rope_parts, &w.roots, &w.scripts]
+    let mut rest: Vec<Entity> = [&w.bodies, &w.fasteners, &w.pins, &w.locks, &w.ropes, &w.rope_parts, &w.roots, &w.scripts, &w.sockets]
         .into_iter()
         .flatten()
         .copied()
@@ -989,7 +1013,8 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
     let list: Vec<Entity> = std::iter::once(w.pivot_body).chain(rest).collect();
     let is_body = |e: Entity| w.member(e);
     let cap = crate::body::capture_for_copy(app, method, &list, Placement { pos: w.pivot.pos, rot: w.pivot.rot }, &["physics.Velocity"])?;
-    if let Some(d) = cap.dropped.first() {
+    // A kind's sockets and plugs are free: what they are docked to is not part of it.
+    if let Some(d) = cap.dropped.iter().find(|d| !crate::dock::is_state_ref(&d.component, &d.pointer)) {
         return Err(ApiError::bad_state(format!(
             "{method}: {} of {} refers to {}, which is not part of the machine",
             d.component, d.entity, d.id
@@ -1030,6 +1055,7 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
         if let Some(Value::Object(m)) = c.get_mut("machine.Machine") {
             m.insert("kind".into(), json!(name));
         }
+        crate::dock::free_json(c);
         roles.push(ent.name.clone().filter(|n| !n.is_empty()));
         entities.push((base(*e, &ent.name), std::mem::take(c)));
     }
@@ -1174,7 +1200,7 @@ fn save(app: &mut App, p: SaveParams) -> Result<results::MachineSaved, ApiError>
         bodies: w.bodies.len(),
         connectors,
         scripts: w.scripts.len(),
-        left: w.ropes_out.clone(),
+        left: w.left(),
         file,
     })
 }

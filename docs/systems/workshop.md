@@ -278,8 +278,10 @@ files in `packages/core/prefabs/kinds/`. Adding a kind is adding a file: no Rust
   `build.spawn`'s `pos` is the part's origin; an off-centre shape uses the collider's `offset`).
   It may nest another prefab and patch it, as the cooked kinds do. Every component is checked
   when the catalog is built, so a spawn of a kind that is in the catalog does not fail on its
-  content. A file with several bodies is a **machine kind** (bodies, their fasteners and pins,
-  ropes between its bodies, a root and its scripts: [machine.md](machine.md#machine-kinds));
+  content. A file with several bodies, or with sockets (`dock.Socket` entities, free, on its
+  bodies: [dock.md](dock.md#machines)), is a **machine kind** (bodies, their fasteners and
+  pins, sockets, ropes between its bodies, a root and its scripts:
+  [machine.md](machine.md#machine-kinds));
   `machine.save` writes one into a folder package. The catalog keeps the room per body, each on
   a layer relative to the spawn's, and `build.spawn` makes all of it or nothing (every body on
   its layer with room, and inside the workshop).

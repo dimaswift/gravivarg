@@ -1292,8 +1292,9 @@ pub struct MachineCopied {
     /// pins, ropes whose every tie is on one of its bodies (with their drawing), roots and
     /// script entities.
     pub map: Vec<[Entity; 2]>,
-    /// Ropes tied to one of its bodies and to something that is not (a load, the board): a rope
-    /// binds nothing, so they are not copied.
+    /// Ropes tied to one of its bodies and to something that is not (a load, the board), and
+    /// docks between one of its sockets and a plug that is not of it (or the other way): a rope
+    /// and a dock bind nothing, so they are not copied.
     pub left: Vec<Entity>,
     /// Points of the board made for what held the original to the ground (a weld to the bench
     /// holds the copy to a point of the board at the copied place).
@@ -1342,9 +1343,188 @@ pub struct MachineSaved {
     pub connectors: usize,
     /// Its script entities.
     pub scripts: usize,
-    /// Ropes tied to one of its bodies and to something that is not (a load, the board): not in
-    /// the kind.
+    /// Ropes tied to one of its bodies and to something that is not (a load, the board), and
+    /// docks to plugs that are not of it: not in the kind.
     pub left: Vec<Entity>,
     /// The file's content.
     pub file: serde_json::Value,
+}
+
+/// A socket as the `dock.*` methods show it.
+#[derive(Serialize, JsonSchema)]
+pub struct DockSocket {
+    /// The socket entity.
+    pub socket: Entity,
+    /// The part it is on.
+    pub host: Entity,
+    /// Where it is, world [x, y] m (null: its host has no pose).
+    pub at: Option<[f32; 2]>,
+    /// The way out of it, a world unit vector.
+    pub dir: Option<[f32; 2]>,
+    /// Its host's depth layer: plugs on that layer dock.
+    pub layer: Option<i32>,
+    /// The tag of the plugs it takes.
+    pub accepts: String,
+    /// How near a plug must come to dock, m.
+    pub reach: f32,
+    /// How hard it holds a plug, N.
+    pub strength: f32,
+    /// It takes plugs.
+    pub on: bool,
+    /// The plug docked in it (null: free).
+    pub plug: Option<Entity>,
+    /// The dock connector that holds the plug.
+    pub joint: Option<Entity>,
+    /// The plug is home (the connector has drawn it to its seat).
+    pub seated: bool,
+    /// The force the connector carried in the last tick the solver worked on it, N
+    /// (`joint.Stress.load.force`; null: free).
+    pub load: Option<f32>,
+}
+
+/// A plug as the `dock.*` methods show it.
+#[derive(Serialize, JsonSchema)]
+pub struct DockPlug {
+    /// The plug body.
+    pub plug: Entity,
+    /// What it is: sockets that accept this tag take it.
+    pub tag: String,
+    /// It docks when it comes within reach.
+    pub armed: bool,
+    /// Its origin, world [x, y] m.
+    pub at: Option<[f32; 2]>,
+    /// Its depth layer.
+    pub layer: Option<i32>,
+    /// The socket it is docked in.
+    pub socket: Option<Entity>,
+    /// The socket `dock.plug` asked it into (the next tick docks it).
+    pub to: Option<Entity>,
+    /// The socket it came out of: it docks again once it has been farther than that socket's
+    /// reach.
+    pub from: Option<Entity>,
+}
+
+/// The socket nearest a free plug that takes its tag.
+#[derive(Serialize, JsonSchema)]
+pub struct DockNearest {
+    /// The socket.
+    pub socket: Entity,
+    /// From the plug's origin to the socket's point, m.
+    pub distance: f32,
+    /// Why the plug does not dock there in the next tick (null: it does).
+    pub why: Option<String>,
+}
+
+/// `dock.info`.
+#[derive(Serialize, JsonSchema)]
+pub struct DockInfo {
+    /// The socket asked about, or the one the plug (the connector) is in.
+    pub socket: Option<DockSocket>,
+    /// The plug asked about, or the one in the socket.
+    pub plug: Option<DockPlug>,
+    /// For a free plug: the nearest socket of its tag.
+    pub nearest: Option<DockNearest>,
+}
+
+/// `dock.list`.
+#[derive(Serialize, JsonSchema)]
+pub struct DockList {
+    /// The sockets, by entity (at most `limit`).
+    pub sockets: Vec<DockSocket>,
+    /// The plugs, by entity (at most `limit`).
+    pub plugs: Vec<DockPlug>,
+    /// How many sockets the filter kept.
+    pub socket_count: usize,
+    /// How many plugs the filter kept.
+    pub plug_count: usize,
+    /// How many plugs are docked in the world.
+    pub docked: usize,
+}
+
+/// `dock.plug`.
+#[derive(Serialize, JsonSchema)]
+pub struct DockPlugging {
+    /// The plug: at its seat now, asked in (it docks in the next tick).
+    pub plug: Entity,
+    /// The socket.
+    pub socket: Entity,
+    /// How far it was moved, m.
+    pub moved: f32,
+    /// Where its origin is now, world [x, y] m (the socket's point).
+    pub at: [f32; 2],
+    /// Its angle now, radians CCW (its +x into the socket).
+    pub rot: f32,
+}
+
+/// `dock.unplug`.
+#[derive(Serialize, JsonSchema)]
+pub struct DockUnplugging {
+    /// The plug.
+    pub plug: Entity,
+    /// Its socket.
+    pub socket: Option<Entity>,
+    /// The dock connector asked to break: the next tick breaks it (null: the plug was only
+    /// asked in by `dock.plug`, and is no longer).
+    pub joint: Option<Entity>,
+    /// The connector was asked to break (false: a request of `dock.plug` was taken back).
+    pub asked: bool,
+}
+
+/// `dock.set`.
+#[derive(Serialize, JsonSchema)]
+pub struct DockSet {
+    /// The entity set.
+    pub entity: Entity,
+    /// It, when it is a socket.
+    pub socket: Option<DockSocket>,
+    /// It, when it is a plug.
+    pub plug: Option<DockPlug>,
+}
+
+/// A watch as the `sense.*` methods show it, with what it reads now.
+#[derive(Serialize, JsonSchema)]
+pub struct SenseWatch {
+    /// The entity it watches and signals.
+    pub entity: Entity,
+    /// What it reads.
+    pub source: crate::sense::Source,
+    /// How the reading is compared with `value`.
+    pub op: crate::sense::Op,
+    /// What it is compared with.
+    pub value: f32,
+    /// Ticks in a row the comparison must come out the other way before it flips.
+    pub hold: u16,
+    /// [the signal when it becomes true, when it becomes false] ("": none).
+    pub signal: [String; 2],
+    /// The boolean field it writes its state into when it flips.
+    pub sets: Option<crate::sense::Field>,
+    /// Its state: the comparison as the watch has it.
+    pub on: bool,
+    /// Ticks in a row the comparison has come out the other way.
+    pub count: u16,
+    /// What it reads now (null: nothing to read).
+    pub reading: Option<f32>,
+    /// The comparison now (null: nothing to read): the watch flips after `hold` ticks of this
+    /// differing from `on`.
+    pub holds: Option<bool>,
+}
+
+/// `sense.watch`.
+#[derive(Serialize, JsonSchema)]
+pub struct SenseWatched {
+    /// The watch as it is now.
+    pub watch: SenseWatch,
+    /// The entity had a watch, which this one replaced.
+    pub replaced: bool,
+}
+
+/// `sense.list`.
+#[derive(Serialize, JsonSchema)]
+pub struct SenseList {
+    /// The watches, by entity (at most `limit`).
+    pub watches: Vec<SenseWatch>,
+    /// How many watches there are.
+    pub count: usize,
+    /// How many of them are on.
+    pub on: usize,
 }

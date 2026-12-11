@@ -757,6 +757,43 @@ together, and everything on a net is in parallel.
 - Not modelled: series circuits (two batteries for twice the voltage), wire resistance,
   short circuits. A net is one bus.
 
+**As built in stage 6, part A** (docks and watches; docs/systems/dock.md and sense.md are the
+reference). Two plugins, three components (`dock.Socket`, `dock.Plug`, `sense.Watch`), three
+systems (`dock.update` 205, `sense.update` 207, `dock.out` 531), nine methods (the game build:
+222) and two effects (`dock`, `break_dock`: the table has 23). No golden hash changed.
+
+- **A socket is an entity of its own** with a `host` part, drawn where its host's point is
+  (from `build::follow`), of its host's machine (`machine::machine_of`). A dock is a
+  `build.Fastener` of kind `dock` (a fixed joint, no contacts) with a `joint.Stress` of the
+  socket's `strength` (and `strength` × 6 mm of torque), so it comes out by the stress rules
+  of stage 4 and `joint_broke`; `dock.out` (right after `joint.stress`) says `undocked {why}`:
+  `pulled`, `asked`, `broken`; `dock.update` says `off` and `deleted`.
+- **Seating, stated**: the dock is made as the pair is (zero error); then once a tick its
+  anchor on the plug moves 0.5 mm and its angle 0.1 rad toward the seat, so the solver draws
+  the plug home at 3 cm/s at most: 3.5 mm in 7 ticks, the longest step 0.5 mm, nothing tied
+  to it thrown.
+- **Order, stated**: the pairs within reach sorted by distance, then plug, then socket (entity
+  order), taken greedily: the nearest wins, a tie goes to the lower plug, then socket, and of
+  two plugs racing for a socket the nearer docks. **No immediate redock**: a plug remembers
+  the socket it came out of (`from`) and docks nowhere until it has left that socket's reach.
+- **A hand pulls a plug out** of a socket of 2 or 4 N (not of 100 N); the dock reads up to
+  6.8 N for a few ticks as the hand's body is stopped (the hand's own limit is 5 N), so a
+  socket a little over 5 N can be jerked out.
+- **`sense.Watch`** as above; a field is read through its JSON (a boolean is 1 or 0), a joint's
+  force and torque from `joint.Stress.load` when it has one, else from the physics load. The
+  relay brings a watch's signal to its entity's machine. In a binary snapshot the two forms of
+  `source` are tagged (postcard cannot tell untagged forms apart); JSON keeps them untagged.
+- **Quiet**: `physics.writeback` writes every pose in every tick, at rest too, so the three
+  systems skip by the column versions they read plus the few poses they depend on (runtime,
+  rebuilt after a restore). A world at rest with docks and watches writes nothing and reads no
+  watch. Measured in the test profile, native / wasm: 100 docked pairs, 100 free sockets and
+  plugs and 200 watches, asleep: `dock.update` 0.026 / 0.030 ms, `sense.update` 0.12 / 0.14 ms;
+  50 docks made and 50 broken a tick and 100 watches flipping: 1.64 / 1.90 ms and 0.16 /
+  0.21 ms.
+- **Found and fixed on the way**: `dock.set {strength}` wakes the pair, as `joint.set` does (a
+  plug asleep in a socket set weaker than its weight hung on); `sense.Watch` snapshots (an
+  untagged enum in postcard failed to restore).
+
 ## 8. The use cases, composed
 
 | Use case | Is |
@@ -813,7 +850,10 @@ None of them is a line of Rust of its own.
    the hop; §5, "As built in stage 5, part C") added five methods and no component or system,
    and changed no golden. **Done, in six commits** (part A four, part B one, part C one).
 6. `dock`, `sense`, `power`: sockets and plugs, watches, the solver, one motor; battery,
-   electric motor, button, lamp, wire.
+   electric motor, button, lamp, wire. Part A (docks and watches; §7, "As built in stage 6,
+   part A") added two plugins, three components, three systems, nine methods and two effects,
+   and changed no golden; the tests that count the methods (213 to 222) and the effects (21 to
+   23) count them.
 7. `tool`: the kit, verbs, torch + rods, screwdriver + screws, bolts, nuts; the hand's
    `work`; the old welder and screw items go; editor modes.
 8. Inspector read-outs, an agent session through gv-mcp over the five use cases, the system

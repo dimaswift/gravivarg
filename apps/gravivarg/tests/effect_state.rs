@@ -1442,6 +1442,10 @@ fn an_image_of_before_the_stage_is_refused_or_read() {
 fn a_flood_of_bursts_is_bounded_and_counted() {
     let scripts = scripted("flood");
     let mut e = engine_from(&[packages(), scripts], None, |_| {});
+    // The script's tick of 100 000 emits takes about 1 s here (test profile); the default 2 s
+    // watchdog fired when the machine was busy (agent-friction #141). This test measures bounds
+    // and counts, not time: a wide watchdog.
+    gv_script::set_hook_timeout(&mut e.app, 60.0);
     step(&mut e.app, 120);
     frame(&mut e);
     let a = actor(&mut e.app, json!({"flood": 100000, "flood_at": 124}));
@@ -1607,7 +1611,7 @@ fn an_effect_defined_after_two_thousand_others_is_still_counted() {
         // The table file read again: what the API defined is gone.
         call(&mut e.app, "assets.reload", json!({"path": "core:/tables/effects.json"}));
         wait(&mut e, None);
-        assert_eq!(call(&mut e.app, "effect.list", json!({}))["effects"].as_array().unwrap().len(), 21);
+        assert_eq!(call(&mut e.app, "effect.list", json!({}))["effects"].as_array().unwrap().len(), 23);
     }
     call(&mut e.app, "effect.define", json!({"name": "late", "sound": {"ref": "synth:clink"}}));
     for _ in 0..3 {

@@ -190,14 +190,18 @@ pub fn is_pivot_body(world: &World, e: Entity) -> bool {
 }
 
 /// The machine `e` belongs to: itself when it is a root, its root when it is a member; a pin
-/// belongs to the machine of its host, else of its part; a fastener to the lower root of its
-/// two bodies. None: a loose body, the ground, anything else.
+/// belongs to the machine of its host, else of its part; a socket (`dock.Socket`) to the
+/// machine of its host; a fastener to the lower root of its two bodies. None: a loose body,
+/// the ground, anything else.
 pub fn machine_of(world: &World, e: Entity) -> Option<Entity> {
     if is_root(world, e) {
         return Some(e);
     }
     if let Some(r) = root_of_member(world, e) {
         return Some(r);
+    }
+    if let Some(h) = crate::dock::host_of(world, e) {
+        return root_of_member(world, h);
     }
     if let Some(a) = world.get::<Anchor>(e) {
         let part = a.lock.map(|l| l.part);

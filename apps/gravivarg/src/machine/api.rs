@@ -150,6 +150,8 @@ pub(super) fn of(app: &App, method: &str, e: Entity) -> Result<Of, ApiError> {
     if let Some(r) = machine_of(w, e) {
         return Ok(Of::Rooted(r));
     }
+    // A socket is of its host's machine.
+    let e = crate::dock::host_of(w, e).unwrap_or(e);
     if w.has::<Member>(e) && !is_body(w, e) {
         return Err(ApiError::bad_state(format!("{method}: {e} is a script entity of a machine that is gone"))
             .hint("the next tick takes it away: machine.list lists the machines"));

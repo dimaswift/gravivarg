@@ -9,7 +9,8 @@ use gv_core::{App, Entity, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
 
 const DT: f64 = 1.0 / 60.0;
-const GROUPS: [&str; 11] = ["audio", "body", "build", "effect", "entity", "joint", "machine", "physics", "scene", "sim", "snapshot"];
+const GROUPS: [&str; 13] =
+    ["audio", "body", "build", "dock", "effect", "entity", "joint", "machine", "physics", "scene", "sense", "sim", "snapshot"];
 /// Methods of other groups that declare their result (the rest of `render` does not yet).
 const METHODS: [&str; 2] = ["render.draw", "render.stats"];
 
@@ -52,8 +53,10 @@ fn spawn(app: &mut App, kind: &str, at: [f32; 2], layer: i32, rot: f32) -> Entit
 /// The world the examples run in, and what their placeholder ids stand for: two rods crossed
 /// at the examples' point (0.1, 0.05) on layers 0 and 1, a wheel on a running motor (its pin and
 /// lock joint, a revolute joint with a motor: a parked motor's lock is a fixed joint), a weight
-/// on a rope, a gear alone on layer 2, a screw one layer in front of the rods, a snapshot
-/// slot "before", and three looping voices (the audio examples' voice 3 is the third).
+/// on a rope, a gear alone on layer 2, a screw one layer in front of the rods, two blocks with
+/// a socket each on their top edge, one with a marble docked in it (a plug), the other with a
+/// free marble 2 cm above it, a watch on the first rod's height, a snapshot slot "before", and
+/// three looping voices (the audio examples' voice 3 is the third).
 struct Fixture {
     ids: Vec<(&'static str, Entity)>,
     item: Entity,
@@ -70,7 +73,25 @@ fn fixture(app: &mut App) -> Fixture {
     let rope = ent(&call(app, "build.rope", json!({"from": [-0.25, 0.2], "to": [-0.25, 0.106]}))["cable"]);
     let gear = spawn(app, "gear_20", [0.3, 0.3], 2, 0.0);
     let item = spawn(app, "screw", [0.1, 0.05], 2, 0.0);
+    // Docks: a socket with a plug in it, and a free socket with a free plug in reach of dock.plug.
+    let socket_and_plug = |app: &mut App, x: f32| {
+        let host = spawn(app, "block", [x, -0.2], 0, 0.0);
+        let s = json!({"dock.Socket": {"host": host, "local": [0.0, 0.012], "dir": [0.0, 1.0], "accepts": "power"}});
+        let socket = ent(&call(app, "entity.spawn", json!({"components": s}))["entity"]);
+        let plug = spawn(app, "marble", [x, -0.16], 0, 0.0);
+        call(app, "entity.set", json!({"entity": plug, "components": {"dock.Plug": {"tag": "power"}}}));
+        (socket, plug)
+    };
+    let (docked, plug) = socket_and_plug(app, 0.2);
+    call(app, "dock.plug", json!({"plug": plug, "socket": docked}));
+    let (free_socket, free_plug) = socket_and_plug(app, 0.3);
+    call(
+        app,
+        "sense.watch",
+        json!({"entity": rod, "source": {"component": "core.Transform2D", "pointer": "/pos/1"}, "op": "<", "value": 0.0}),
+    );
     call(app, "sim.step", json!({"ticks": 2}));
+    assert_eq!(call(app, "dock.list", json!({}))["docked"], 1, "the fixture's dock");
     let lock = call(app, "build.state", json!({}))["anchors"]
         .as_array()
         .unwrap()
@@ -84,7 +105,21 @@ fn fixture(app: &mut App) -> Fixture {
         (0..3).map(|_| call(app, "audio.play", json!({"sound": "synth:motor", "loop": true, "volume": 0.1}))["voice"].clone()).collect();
     assert_eq!(voices, [json!(1), json!(2), json!(3)]);
     let _ = weight;
-    Fixture { ids: vec![("0v0", rod), ("3v0", rod), ("5v0", lock), ("9v0", gear), ("12v0", pin), ("40v0", rope)], item }
+    Fixture {
+        ids: vec![
+            ("0v0", rod),
+            ("3v0", rod),
+            ("5v0", lock),
+            ("9v0", gear),
+            ("12v0", pin),
+            ("20v0", docked),
+            ("22v0", free_plug),
+            ("23v0", free_socket),
+            ("24v0", rod),
+            ("40v0", rope),
+        ],
+        item,
+    }
 }
 
 /// The example with its placeholder entity ids replaced by the fixture's (build.use's item is the

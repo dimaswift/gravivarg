@@ -1562,4 +1562,11 @@ fn versions_change_when_a_column_or_a_resource_may_have_been_written() {
     // No two worlds share a version.
     let b = demo_app();
     assert!(v(&b).0 != after.0 && v(&b).1 != after.1 && v(&b).2 != after.2);
+    // By NAME: the same number as the typed one; none for a name nobody registered.
+    assert_eq!(app.world.store_version_named("test.Velocity"), Some(app.world.store_version::<Velocity>()));
+    assert_eq!(app.world.store_version_named(Transform2D::NAME), Some(app.world.store_version::<Transform2D>()));
+    assert_eq!(app.world.store_version_named("test.Nothing"), None);
+    let named = app.world.store_version_named("test.Velocity");
+    drop(app.world.get_mut::<Velocity>(e));
+    assert_ne!(app.world.store_version_named("test.Velocity"), named, "a write is seen by name too");
 }

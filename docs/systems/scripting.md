@@ -87,9 +87,13 @@ bodies of a connector that broke ([joint.md](joint.md#the-system-jointstress-tic
 `joint_bent {joint, kind, pos, a, b, torque, bent}` to both bodies of a weld, a screw or a bolt
 in the tick it starts to bend ([joint.md](joint.md#bending-a-weld-sags-before-it-snaps));
 `member_added {member}` and `member_removed {member, why}` to a machine's root, which its
-script entities hear through the relay ([machine.md](machine.md#signals)). The machine plugin
-sets the relay: a signal sent to a member of a machine, a connector of it or its root is heard
-by every script entity of that machine.
+script entities hear through the relay ([machine.md](machine.md#signals)); `docked {socket,
+plug, joint}` and `undocked {socket, plug, why}` (why `pulled`, `asked`, `broken`, `off`,
+`deleted`) to a socket's host and its plug ([dock.md](dock.md#signals)); and the signals a
+watch sends its entity when it flips, named by the watch (`rise` / `fall` unless it names
+others, e.g. `pressed` / `released`), with `{value, on, op, than}` ([sense.md](sense.md)). The
+machine plugin sets the relay: a signal sent to a member of a machine, a connector of it, a
+socket of it or its root is heard by every script entity of that machine.
 An entity spawned during the tick starts next tick. Hook failures disable only that entity's
 script (`enabled = false`, `error`), record a `script.errors` entry and log it (target `script`);
 the vars of the failing call are not written back. The engine keeps running. A source that
@@ -251,6 +255,9 @@ the whole `App`. Re-entrant entry (e.g. `gv.call("script.eval")`) is refused, no
   a tick run for minutes. Every 64th interrupt also checks a deadline:
   `ScriptPlugin.hook_timeout_s` (default 2 s) per hook call or chunk run,
   `ScriptPlugin.eval_timeout_s` (default 10 s) per `script.eval`. Hitting it is `kind: "timeout"`.
+  Engines build the plugin with the defaults; `gv_script::set_hook_timeout(app, secs)` sets the
+  hook watchdog while the engine runs (runtime config, never state): a test that measures
+  bounds rather than time widens it, so a busy machine does not fail it (agent-friction #141).
 - Memory limit (`ScriptPlugin.memory_limit`, default 64 MiB) is armed only while Lua runs (with a
   limit, mlua wraps every C API call in a protected call). Hitting it is `kind: "memory"`; the
   host then runs a full GC (Luau has no emergency GC) so the next script does not inherit a full

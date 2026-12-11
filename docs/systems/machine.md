@@ -50,6 +50,8 @@ name, a kind, a pivot, scripts, the signals it listens for.
   so a machine at rest writes nothing. A root has no shape, no look and no physics.
 - **Connectors belong to a machine** without a component: a pin to the machine of its host,
   else of its part; a fastener to the lower root of its two bodies (`machine::machine_of`).
+  A socket (`dock.Socket`, an entity of its own) belongs to the machine of its host; a dock
+  binds nothing, so a plug docked into a machine is not of it ([dock.md](dock.md#machines)).
 - **Every `machine.*` method takes any entity of a machine**: a body, a connector (a pin, a
   weld...), the root, or a script entity.
 
@@ -275,6 +277,10 @@ else the first body's origin. The editor calls the same functions (`machine::who
   workshop. A `layer` outside 0..=7 is refused as params with the way to go (`give a higher
   one` below 0), and one that would put its top layer past 7 with the lowest layers that fit
   (`the machine spans 3 layers: give a lower layer (0..=5)`); any i32 is answered, none panics.
+- **Sockets** (`dock.Socket` entities whose hosts are its bodies) are copied with it, free
+  (no dock, no request: the tick docks what is in reach); a dock to a plug that is not of it
+  is listed in `left`. `machine.move` carries the plugs docked into it, and `machine.save`
+  writes its sockets free ([dock.md](dock.md#machines)).
 - **Scripts' vars are copied as they are** (agent-friction #132): a string in them that looks
   like a name stays the same string, and an entity id in them still names the original's
   entity. The example scripts keep no ids (they find members by name).
@@ -317,10 +323,11 @@ call build.spawn    {kind: "cart", pos: [0.3, 0.1], layer: 2, name: "second"}
 
 ### Machine kinds
 
-A kind file with **more than one body** in `prefabs/kinds/` is a **machine kind**
-(`catalog::load_machine`); `machine.save` writes one, and a mod can write one by hand. It holds
-dynamic bodies (each `physics.RigidBody` + `physics.Collider`, layers relative to the lowest,
-0..=7), fasteners (`build.Fastener` + `physics.Joint`), pins hosted by its bodies
+A kind file with **more than one body** (or with a socket) in `prefabs/kinds/` is a **machine
+kind** (`catalog::load_machine`); `machine.save` writes one, and a mod can write one by hand. It
+holds dynamic bodies (each `physics.RigidBody` + `physics.Collider`, layers relative to the
+lowest, 0..=7), sockets (`dock.Socket` entities whose host is a body of the file, free: `plug`
+and `joint` null, [dock.md](dock.md#machines)), fasteners (`build.Fastener` + `physics.Joint`), pins hosted by its bodies
 (`build.Anchor`) with the joints that lock parts on them, ropes tied to its bodies only
 (`build.Cable` of two ties or more with its `physics.Joint` between the last two, and the
 stretches of its drawing, one per two ties, a pose and a look each), at most one root
