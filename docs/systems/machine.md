@@ -292,10 +292,19 @@ else the first body's origin. The editor calls the same functions (`machine::who
   standing at the sockets: the kind is one tied thing, and spawns wired, powered and running).
   A wire with one plug elsewhere (in another machine's or a free battery's socket) rides with
   neither: its dock in the machine's socket is `left`, as before. `machine.move` carries riders
-  (the tied set); `machine.shift` and `machine.delete` leave them (a plug docked across layers
-  stays docked; a deleted socket's plug comes out in the next tick, `deleted`).
+  (the tied set), and so does a shift of a whole machine (`machine.shift`, the hand's and the
+  editor's hop of its pivot body: `build::shift_by` with `Rule::Bound` adds them to the group,
+  and refuses the hop if one does not fit). Stage 6 review: the shift used to leave them, so a
+  hopped cart drove with its wire docked across layers, its plugs caught on what stood on the
+  layer it left, and a copy or a save of it put the plugs on their own (old) layer, where the
+  copy's sockets could not reach them and the catalog skipped the saved kind. A copy and a save
+  now put each rider on the layer of the host of the socket it is docked in (a plug docked
+  across layers by an edit included). `machine.delete` leaves them (a deleted socket's plug
+  comes out in the next tick, `deleted`).
   `tests/devices.rs`: `a_copy_of_the_cart_takes_its_wire_when_both_plugs_are_in_its_sockets`,
-  `a_saved_cart_spawns_wired_powered_and_running` (both fail without riders).
+  `a_saved_cart_spawns_wired_powered_and_running` (both fail without riders);
+  `tests/machine_riders.rs`: hopped carts (the editor's, the hand's, `machine.shift`) take their
+  wire, drive past a block on the layer they left, and copy and save wired and running.
 - **Scripts' vars are copied as they are** (agent-friction #132): a string in them that looks
   like a name stays the same string, and an entity id in them still names the original's
   entity. The example scripts keep no ids (they find members by name).

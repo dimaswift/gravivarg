@@ -10,8 +10,8 @@ a circuit; a wire pulled out stops what it fed. This is stage 6 of
 [ADR 0009](../adr/0009-core-entities.md) (§7), part B, on top of docks and watches
 ([dock.md](dock.md), [sense.md](sense.md)).
 
-- `apps/gravivarg/src/power.rs`: the `power` plugin: six components, the system `power.solve`
-  (Tick 210), the hand's `use` on switches and electric motors (`use_near`), what machines do
+- `apps/gravivarg/src/power.rs`: the `power` plugin: six components, the systems `power.solve`
+  (Tick 210, before the step) and `power.book` (Tick 515, after it), the hand's `use` on switches and electric motors (`use_near`), what machines do
   with power state (`reset_copied`, `free_json`).
 - `apps/gravivarg/src/power/api.rs`: the API group `power` (4 methods).
 - `apps/gravivarg/src/results.rs`: what the methods answer (`Power*`); `PowerPin` in the motor
@@ -58,10 +58,23 @@ kind files, snapshots): out of range, NaN or an unknown field is INVALID_PARAMS 
 - **A node** is only a name. The custom: a device's body is its node, its sockets' ports name
   it; a socket of a lamp with two sockets names the lamp too (both join the same node).
 
-## The solve: `power.solve` (Tick 210)
+## The solve: `power.solve` (Tick 210) and `power.book` (Tick 515)
 
-After the docks (205: who is plugged in) and the watches (207: a button's switch), before
-physics (490). Only when something it reads changed or something flows (below, "Quiet"):
+Two passes a tick over the same nets. **`power.solve`** runs after the docks (205: who is
+plugged in) and the watches (207: a button's switch), before physics (490), with the speeds
+the step starts at: it decides what the step needs (the drives of the motor pins, steps 4 to 6
+below without the currents). **`power.book`** runs after the step and its write-back (510),
+before `build.follow` (520) and the joints' stress (530), with the speeds the step ended at:
+it books what flowed in the step (steps 2, 3 and the currents of 5). Each runs only when
+running could write something (below, "Quiet").
+
+Why two: a motor's drive is implicit in the step (its torque is the one for the speed the step
+ends at). Booked with the speed it started at, a rotor flicked to 10 rad/s and stopped by its
+generator's drive within the step lit its lamp for the whole tick: 80 times the energy it had
+(`a_generator_spun_and_let_go_gives_its_lamp_no_more_than_its_wheel_loses`, and a motor
+flicked past its speed charged its battery with 28 times what the flick gave). Booked with the
+speed it ended at, the energy booked is never more than the rotor gave up (the implicit step
+loses the rest, it creates none). In a steady state the two are the same.
 
 1. **The nets** (derived, never state). Vertices: every node named by a port, a device or a
    switch, and every wire; in entity order. Edges: each wire's plug docked in a socket with a
@@ -77,22 +90,23 @@ physics (490). Only when something it reads changed or something flows (below, "
    k·ω behind R_m). A net whose conductance is 1e-12 S or less has no voltage (skipped: 0 V,
    nothing flows); a net with conductance but no EMF has 0 V (a lamp alone); a net without a
    battery still solves (a generator and a lamp).
-3. **What each device does**: a source gives (E − V)/R_s and its charge moves by current × dt
-   (kept within 0..=capacity: a battery charges when the current is negative); a load draws
-   V/R_l; a motor draws t·V/R_m − t·k·ω/R_m (negative: it generates). Currents under 1e-12 A
-   are 0. Each writes only what changed.
+3. **What each device does** (booked): a source gives (E − V)/R_s and its charge moves by
+   current × dt (kept within 0..=capacity: a battery charges when the current is negative); a
+   load draws V/R_l; a motor draws t·V/R_m − t·k·ω/R_m (negative: it generates) and its
+   `speed` is ω. Currents under 1e-12 A are 0. Each writes only what changed.
 4. **Powered**: a load is `on` when its net is solved and |V| ≥ `rated` / 10; a motor when the
    **rest of its net** gives it that much (the Thevenin voltage with its own terms left out:
    a motor alone on its net, turned, has its back-EMF across it but is not powered; nor is a
    generator by the lamp it lights). It flips after 3 ticks in a row on the other side
    (`count`): `power_on` / `power_off {volts}` to the device.
-5. **Switches and wires**: a bridge carries what the devices below it put in (the sum over its
-   subtree); a switch or wire in a loop carries 0 (zero resistance: how a loop shares is not
-   modelled). A switch whose `closed` differs from what it `seen` says `switched {closed}` and
-   clicks (`switch`, strength 0.8 closing at pitch 1, 0.6 opening at pitch 0.85), wherever it
-   is wired or not; a switch not yet seen (new, copied, loaded) is taken as it is, silently. A
-   wire that carried more than 0.02 A and has a plug that no longer joins a port sparks there
-   (`power_spark`, strength with the current, full at 1 A).
+5. **Switches and wires**: (booked) a bridge carries what the devices below it put in (the sum
+   over its subtree); a switch or wire in a loop carries 0 (zero resistance: how a loop shares
+   is not modelled). (Solved) a switch whose `closed` differs from what it `seen` says
+   `switched {closed}` and clicks (`switch`, strength 0.8 closing at pitch 1, 0.6 opening at
+   pitch 0.85), wherever it is wired or not; a switch not yet seen (new, copied, loaded) is
+   taken as it is, silently. A wire that carried more than 0.02 A in the last step and has a
+   plug that no longer joins a port sparks there (`power_spark`, strength with the current,
+   full at 1 A).
 6. **The motor pins** (below).
 
 ## One motor
@@ -140,7 +154,12 @@ Motors panel and the inspector (`<`, `Off`, `>`, a slider), a hand's `use` at th
 
 **It hums by data**: an `effect.Stream` of `motor_hum` on the pin, driven by `power.Motor`
 `/speed` (`an_electric_motor_hums_by_its_speed`: scale 1/6, the level is 1 running, 0.5 at half
-throttle, 0 held).
+throttle, 0 held). The hum is the sound of turning: a motor powered but stalled (its part held
+by a brake or a load it cannot lift) is silent, as a stalled DC motor on DC is; the Motors
+panel and the inspector show it powered and drawing current. (The stage 6 review asked for a
+stall to be heard. Not done: a stream has one drive, and the hum's pitch follows the speed;
+a drive of two inputs, speed for the pitch and current for the volume, would change the
+`effect.Stream` schema and the hash of every world with a driven stream, power or not.)
 
 ## The devices, as files
 
@@ -154,7 +173,7 @@ bodies, or sockets: machine.md, "Machine kinds"); no Rust names one.
 | `battery` | 180 | an aluminium body 20 x 32 x 7 mm, `power.Source` 9 V, 1 Ω, 1800 C (half an ampere-hour), its node itself; ONE socket `terminal` on its top (faces up, a brass stud), `power.Port` on the battery |
 | `electric_motor` | 190 | a yellow POM housing 52 x 24 mm; its `pin` 14 mm right of the middle, one layer in front: a motor pin (`build.Anchor` with `motor`) with `power.Motor {k: 1.5, resistance: 66.5, rated: 9, node: housing}` and the `motor_hum` stream; ONE socket `socket` on its left end (faces left) |
 | `button` | 210 | an iron housing 24 x 12 mm and a POM cap 14 x 6 on a sprung `slide` (prismatic, −4..0 mm, sprung to +2 mm, 1.5 N/m stiff): the slide carries `power.Switch {a: housing, b: cap}` and a `sense.Watch` (`position < −1.5 mm`, hold 2) that closes it and says `pressed` / `released`; TWO sockets, `in` on the left (node housing) and `out` on the right (node cap) |
-| `lamp` | 220 | a glass bulb (a sphere drawn on an 18 x 30 mm body) with `power.Load {resistance: 90, rated: 9}` and the `lamp_glow` stream driven by its `/volts` (scale 1/9: full at 9 V, dimmer as they fall); ONE socket `base` on the left of its brass base |
+| `lamp` | 220 | a glass bulb (a sphere drawn on an 18 x 30 mm body) with `power.Load {resistance: 90, rated: 9}` and the `lamp_glow` stream driven by its `/volts` (scale 1/9: full at 9 V, dimmer as they fall); ONE socket `base` at the left end of its brass base (21 x 12 mm under the bulb, 3 mm past the glass on the left: a plug docked there sits in it, as one sits in the battery's terminal) |
 | `wire` | 200 | two plugs (`plug_a`, `plug_b`: brass, 6 x 3 mm) and a rope cable 150 mm long between them with `power.Wire {a, b}`, drawn by `cable_drawn` |
 
 **Why these numbers.** The motor's 66.5 Ω make its stall torque on a full battery 0.2 N·m
@@ -194,12 +213,18 @@ faintly when a hand turns a motor as a generator. Light cast on other things is 
 layer 2 in front of the kit). Alone: the battery a blue block with a silver terminal on top;
 the electric motor a yellow box with its orange motor pin towards its right end and a brass
 stub at its left end (the socket); the button a black housing with a red cap on top and a
-brass stub at each side; the lamp a clear glass bulb on a brass base; the wire a red cable
-lying on the bench between two brass plugs. Wired: a socket with a plug in it is drawn
-green (the battery's terminal, the motor's stub, the lamp's base), the cable a straight red
-line from plug to plug. A battery wired to the motor on two blocks: its wheel (a plain black
-disc, so its turn does not show) and, in its place, a crank, which stands up-left in one
-frame and down-left a sixth of a second later. Battery, button and lamp: off, the cap up and
+brass stub at each side; the lamp a clear glass bulb on a brass base that reaches 3 mm past
+the glass on the left, where its socket is; the wire a red cable lying on the bench between
+two brass plugs. Wired: a socket with a plug in it is drawn green (the battery's terminal,
+the motor's stub, the lamp's base), the cable a straight red line from plug to plug; the
+plug in the lamp's base has its front half inside the green base, as the one in the
+battery's terminal does (stage 6 review: the base was 12 mm under the bulb and the plug hung
+3 mm off it; `tests/device_looks.rs` measures every socket's drawn box against its plug's
+tip). A battery wired to a lamp by `power.wire {kind: "wire"}`: the red cable from the
+terminal down to the lamp's green base, the bulb a white core in a warm halo. A battery
+wired to the motor on two blocks: its wheel (a plain black disc, so its turn does not show)
+and, in its place, a crank, which stands up-left in one frame and down-left a sixth of a
+second later. Battery, button and lamp: off, the cap up and
 the bulb clear; a marble lying on the cap, the cap down in the housing and the bulb a
 cream-white core in a warm halo about twice its size. The cart: the yellow motor at its
 front with its wheel, the battery standing on the steel rod, the free wheel at the back, the
@@ -232,12 +257,15 @@ further left, the wire with it.
 | `power.info {entity}` | | a battery, lamp, motor pin, switch, port, wire or wire plug: its power components, whether a watch sets its switch, its wire, the ports of its plugs, and its net solved now (`net`: volts, live, current drawn, nodes, sources, loads, motors, wires, closed switches) |
 | `power.nets {limit?}` | | every net solved now, by name (its lowest vertex), 1..=2048 (256), and the counts of each component |
 | `power.set {switch, closed}` | mutates | a switch closed or opened; the next tick solves and says `switched`; `was`, whether a watch sets it (it will write it again when it next flips), a note |
-| `power.wire {a, b, plugs? \| kind?, slack?}` | mutates | a wire between two free sockets that are on and have ports: two free plugs of their tag (given, put at the seats at rest) or two spawned of a plug kind, a rope between them (taut + `slack`, 0..=1 m, default 0.01; at most 1 m), `power.Wire` on the rope, the plugs asked in: they dock in the next tick |
+| `power.wire {a, b, plugs? \| kind?, slack?}` | mutates | a wire between two free sockets that are on and have ports. `plugs`: two loose plugs of their tag (a rope is made between them) or the two plugs of a wire plugged in nowhere (its own cable, which must reach); `kind`: a plug kind (two are spawned, a rope made) or a whole-wire kind (two plug bodies and a cable with `power.Wire`, as the core package's `wire`: one is spawned, its cable kept). The plugs are put at the seats at rest and asked in: they dock in the next tick. A rope made here is taut + `slack` (0..=1 m, default 0.01; at most 1 m); `slack` with a cable of its own is refused |
 
 Refusals name what to do: no port on a socket (`entity.set power.Port {node}`), a taken or off
-socket, a plug docked, held by a hand, fastened, of another tag or already a wire's end, a
-wire longer than 1 m, a full workshop (a wire takes 3 connectors and, spawned, 2 parts), a kind
-that makes no plug. Nothing changes the world before every check has passed. `build.motor`
+socket, a plug docked, held by a hand, fastened, of another tag or the end of a wire whose
+other plug was not given, a wire longer than 1 m or a cable too short for the seats, a full
+workshop (a wire takes 3 connectors, 2 with its own cable given, and, spawned, 2 parts), a kind
+that makes no plug of the sockets' tag (the hint lists the kinds of the catalog that do: the
+stage 6 review found that `power.wire` refused every kind the core package ships, the `wire`
+being a whole wire and no plug kind). Nothing changes the world before every check has passed. `build.motor`
 on a powered pin with `on`/`speed`/`max_torque`, a throttle on a self-powered pin and a
 `build.axle` that would take a powered pin's drive are refused with the way to do it.
 
@@ -284,31 +312,40 @@ wires, switches, pulls out, plugs again, throttles, presses and deletes gives th
 and signals after a restore at every tick, and `power.nets` the same right after it). Order is
 entity order everywhere; sums run in that order in f64.
 
-What the solve keeps between ticks (runtime, never state): the nets it derived, the versions of
-the ten columns it reads (`power.*`, `dock.Plug`, `dock.Socket`, `build.Anchor`,
-`physics.Joint`, read after its own writes) and whether its last pass was **quiet**: nothing
-flowed, no flip pending, no motor turning. While the versions are the same it keeps its nets;
-while they are the same and it was quiet and no motor's part turns, it does nothing. A restore
-touches every version: the first tick after it derives the nets again.
+What the two passes keep between ticks (runtime, never state): the nets, with the versions of
+the ten columns they were derived from (`power.*`, `dock.Plug`, `dock.Socket`, `build.Anchor`,
+`physics.Joint`; a pass's own writes join or part no net, so they are kept across them), and
+for each pass the versions as it left them and whether it was **quiet**. `power.solve` is quiet
+when no flip is pending, no motor turned and no plug sparked; `power.book` when nothing flowed
+and no motor turned. A pass does nothing while the versions are those it left, it was quiet and
+no motor's part turns now: then running would write nothing (the speeds are the one thing
+it reads outside the columns), so a world restored at any tick runs the same. A battery that
+drains writes its charge every tick, so both run while current flows. A restore touches every
+version: the first tick after it derives the nets again.
 
 ## Cost
 
 By the per-system clock, the test profile (gravivarg at opt-level 0), lowest of three runs of
-60 frames (`what_power_costs_a_tick`), native / wasm under node:
+60 frames (`what_power_costs_a_tick`), the two passes together, native / wasm under node:
 
-| World | `power.solve` |
+| World | `power.solve` + `power.book` |
 |---|---|
-| no power component (100 blocks) | 0.0007 / 0.0013 to 0.0017 ms |
-| 100 nets of a battery wired to a hub, a switch to a lamp, open (at rest) | 0.0051 / 0.0059 ms |
-| the same, closed (lit: solved every tick, the nets kept) | 0.22 / 0.27 ms |
-| one net of 1000 devices (a battery, 999 lamps, 999 closed switches in a chain) | 0.69 / 0.78 ms |
-| the same, its last switch flipped every tick (the big net derived anew) | 1.44 / 1.42 ms |
-| 100 lit nets, every switch flipped every tick (the nets derived anew, signals, clicks) | 0.72 / 0.83 ms |
+| no power component (100 blocks) | 0.0016 / 0.0024 ms |
+| 100 nets of a battery wired to a hub, a switch to a lamp, open (at rest) | 0.011 / 0.010 ms |
+| the same, closed (lit: solved twice every tick, the nets kept) | 0.35 / 0.41 ms |
+| one net of 1000 devices (a battery, 999 lamps, 999 closed switches in a chain) | 1.09 / 1.21 ms |
+| the same, its last switch flipped every tick (the big net derived anew) | 1.87 / 1.89 ms |
+| 100 lit nets, every switch flipped every tick (the nets derived anew, signals, clicks) | 0.87 / 1.02 ms |
+
+Before the stage 6 review the one pass cost about half of the lit rows (0.22 / 0.27 ms for 100
+lit nets): `power.book` solves the nets a second time, after the step (energy not created).
+At rest each pass reads the columns' versions and stops there (0.006 ms each with 100 nets;
+`tests/circuit_cost.rs` measures them at rest while a machine runs elsewhere).
 
 At rest nothing is written (`power_at_rest_writes_nothing`: open switches, motors held at
 throttle 0, motors on dead nets, a free motor stopped: 600 ticks write none of the power, dock,
-pin or joint columns, and nothing is said). The bounds the test asserts are about ten times
-these.
+pin or joint columns, and nothing is said). The bounds the tests assert are about ten times
+these (`tests/powers/mod.rs`).
 
 ## Tests
 
@@ -330,6 +367,18 @@ these.
   the devices' session the same with frames and without, after a restore at every tick and
   through a project.
 - `tests/api_results.rs`: every `power.*` reply fits its declared result.
+- From the stage 6 review: `tests/power_wire.rs` (`power.wire` with the shipped `wire`, as a
+  kind and as a free wire's plugs; its refusals; principle 5 for both); `tests/power_numbers.rs`
+  (nets as Millman says, extreme nets, energy not created by a generator spun and let go or a
+  motor flicked past its speed); `tests/power_hostile.rs` (counts at their largest, huge
+  numbers, hostile docks, watches, kind files and references); `tests/circuit_state.rs`
+  (every dock, watch and power method between ticks in the snapshot; at rest nothing written,
+  a steady current only what it changes); `tests/circuit_cost.rs` (the systems at rest while a
+  machine runs elsewhere, while currents change, in the rover and rope scenes; worlds without
+  docks, watches or power hash the same with the stage and without); `tests/power_golden.rs`
+  (a workshop session's golden hashes, with frames and without, natively and in wasm, after a
+  restore at every tick and through a project); `tests/device_looks.rs` (a docked plug touches
+  what is drawn of its socket); `tests/machine_riders.rs` (machine.md).
 
 ## Known limits
 
@@ -340,11 +389,18 @@ these.
 - **Several motors on one net** see each other's back-EMF one tick late (each motor's own is
   in its implicit drive). Exact for one motor a net; two motors and nothing else couple a tick
   late, which can make them ring a little when one is jerked.
+- **What a rotor gives up within one step beyond its end speed is lost**, never created: a
+  generator's drive is implicit, so a light rotor flicked fast stops in a step and its lamp
+  gets what the end speed makes (about nothing), not the flick's energy. Booking the energy
+  the step took from the rotor would need the impulse the drive gave (rapier's, not read).
 - **The workshop's drum winds without being pulled back by its rope** (workshop.md, "A drum
-  winds"): a winch runs at its no-load speed whatever it lifts; a load on a motor is a torque
-  on its part (a brake, gears, a lever).
-- A motor's speed is its part's against the pin's host, read when the solve runs (before the
-  step): the step's speed is the implicit drive's.
+  winds"): a winch runs at its no-load speed whatever it lifts and draws what it draws unloaded
+  (the stage 6 review: an electric winch lifting a load draws no more than one lifting
+  nothing); a load on a motor is a torque on its part (a brake, gears, a lever). Open: the
+  rope's tension as a torque T·r on the drum, which changes the stage 1 winch of a self-powered
+  motor too (its goldens).
+- A motor's `speed` is its part's against the pin's host as the step ended (booked); the
+  drive of the next step is decided with it.
 - A switch's watch reads the current of the tick before; a fuse is self-resetting.
 - **A wire's cable is a rope**: it limits how far its plugs part and is drawn as a straight
   line between them, slack or taut; it does not sag or lie on things.

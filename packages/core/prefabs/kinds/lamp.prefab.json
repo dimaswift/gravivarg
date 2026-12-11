@@ -22,7 +22,7 @@
         "core.Transform2D": {"pos": [0.0, 0.0], "rot": 0.0},
         "dock.Socket": {"host": "@lamp", "local": [-0.012, -0.009], "dir": [-1.0, 0.0], "accepts": "power"},
         "power.Port": {"node": "@lamp"},
-        "render.Visual": {"mesh": "builtin:/prim/box?w=0.012&h=0.012&d=0.008&bevel=0.001", "material": "pm/brass", "offset": [-0.012, 0.0]}
+        "render.Visual": {"mesh": "builtin:/prim/box?w=0.021&h=0.012&d=0.008&bevel=0.001", "material": "pm/brass", "offset": [-0.0105, 0.0]}
       }
     }
   ]

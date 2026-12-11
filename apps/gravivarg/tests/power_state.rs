@@ -2,7 +2,7 @@
 //! method callable between ticks under principle 5; a session that wires, switches, pulls out,
 //! throttles, presses and deletes gives the same hashes and signals after a restore at every
 //! tick, through `project.save` / `project.open`, and with frames; machines with power copied
-//! and saved; a world at rest with power writes nothing; what `power.solve` costs by the
+//! and saved; a world at rest with power writes nothing; what `power.solve` and `power.book` cost by the
 //! per-system clock. Natively and as wasm under node.
 use gravivarg::dock::{Plug, Socket};
 use gravivarg::power::{Load, Motor, Port, Source, Switch, Wire};
@@ -438,7 +438,7 @@ fn cost(e: &mut Engine, frames: usize, between: &mut dyn FnMut(&mut App)) -> f64
     for _ in 0..frames {
         between(&mut e.app);
         assert_eq!(e.frame(DT), gv_engine::Step::Continue);
-        own += e.app.perf.systems.get("power.solve").map_or(0.0, |p| p.last_ms);
+        own += ["power.solve", "power.book"].iter().map(|n| e.app.perf.systems.get(*n).map_or(0.0, |p| p.last_ms)).sum::<f64>();
     }
     own / frames as f64
 }
@@ -456,7 +456,7 @@ fn one_big_net(app: &mut App, n: usize) -> Vec<Entity> {
     switches
 }
 
-/// What `power.solve` (210) costs a tick (the test profile, the per-system clock): with no power
+/// What `power.solve` (210) and `power.book` (515) cost a tick together (the test profile, the per-system clock): with no power
 /// component; 100 nets of a battery wired to a hub and a switch to a lamp at rest (open); the
 /// same lit (closed: current flows, solved every tick, the nets kept); one net of 1000 devices
 /// (a battery, 999 lamps, 999 closed switches in a chain); the same with its last switch flipped
@@ -500,7 +500,7 @@ fn what_power_costs_a_tick() {
             let nets = call(&mut e.app, "power.nets", json!({}));
             assert_eq!(nets["count"], 1, "one net");
         }
-        lines.push(format!("{scenario}: power.solve {best:.4} ms"));
+        lines.push(format!("{scenario}: power.solve + power.book {best:.4} ms"));
         got.push((scenario, best));
     }
     eprintln!("COST power: {}", lines.join("; "));
@@ -512,16 +512,3 @@ fn what_power_costs_a_tick() {
     assert!(g("one net of 1000 changing") < BOUND_BIG_CHANGING, "one net of 1000 changing: {got:?}");
     assert!(g("100 changing") < BOUND_CHANGING, "changing: {got:?}");
 }
-
-/// The bounds of `what_power_costs_a_tick`, ms: about ten times the larger of what was measured
-/// natively and in wasm (docs/systems/power.md, "Cost"). Measured, native / wasm: no power
-/// component 0.0007 / 0.0013 to 0.0017; 100 nets at rest 0.0051 / 0.0059 (the skip: one look
-/// at the columns' versions); 100 lit 0.22 / 0.27; one net of 1000 devices 0.69 / 0.78; the
-/// same with its last switch flipped every tick (the big net derived anew) 1.44 / 1.42; 100
-/// changing (every switch flipped every tick: the nets derived anew) 0.72 / 0.83.
-const BOUND_NONE: f64 = 0.015;
-const BOUND_REST: f64 = 0.06;
-const BOUND_LIT: f64 = 2.7;
-const BOUND_BIG: f64 = 8.0;
-const BOUND_BIG_CHANGING: f64 = 15.0;
-const BOUND_CHANGING: f64 = 8.5;

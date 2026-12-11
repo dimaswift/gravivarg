@@ -47,15 +47,19 @@ struct WireParams {
     a: Entity,
     /// The other socket, free and on.
     b: Entity,
-    /// Two free plug bodies to make the wire of ([a's, b's]): each is put at its seat, at
-    /// rest. Give `plugs` or `kind`.
+    /// Two free plug bodies ([a's, b's]), each put at its seat, at rest: two loose plugs (a rope
+    /// is made between them) or the two plugs of one wire that is plugged in nowhere (its own
+    /// cable, which must reach). Give `plugs` or `kind`.
     #[serde(default)]
     plugs: Option<[Entity; 2]>,
-    /// A part kind of one body with a dock.Plug of the sockets' tag (build.catalog): two are
-    /// spawned at the seats.
+    /// A kind of the catalog (build.catalog) whose plugs have the sockets' tag: a part of one
+    /// body with dock.Plug (two are spawned at the seats and a rope made between them), or a
+    /// whole wire (two plug bodies and a cable with power.Wire: one is spawned, its plugs put at
+    /// the seats; its cable must reach).
     #[serde(default)]
     kind: Option<String>,
-    /// Rope beyond taut, m (0..=1, default 0.01).
+    /// Rope beyond taut, m (0..=1, default 0.01), for a rope this call makes; a wire that has a
+    /// cable keeps its own length.
     #[serde(default)]
     slack: Option<f32>,
 }
@@ -229,16 +233,21 @@ fn socket_refusal(world: &World, s: Entity) -> Option<(String, String)> {
     None
 }
 
-/// Why plug `p` cannot be a new wire's end at socket `s`: None when it can.
-fn plug_refusal(world: &World, p: Entity, s: Entity) -> Option<(String, String)> {
+/// Why plug `p` cannot be a wire's end at socket `s`: None when it can. `own`: the wire whose
+/// two plugs were given (its ends may be).
+fn plug_refusal(world: &World, p: Entity, s: Entity, own: Option<Entity>) -> Option<(String, String)> {
     let Some(x) = world.get::<Plug>(p).map(|x| x.clone()) else {
         return Some((format!("{p} is no plug"), "a plug is a body with dock.Plug: dock.list lists them".into()));
     };
     if let Some(other) = x.socket {
         return Some((format!("plug {p} is docked in {other}"), format!("dock.unplug {{\"plug\": \"{p}\"}} first")));
     }
-    if let Some(w) = wire_of_plug(world, p) {
-        return Some((format!("plug {p} is an end of wire {w}"), "use another plug, or build.delete that wire's rope first".into()));
+    if let Some(w) = wire_of_plug(world, p).filter(|w| Some(*w) != own) {
+        return Some((
+            format!("plug {p} is an end of wire {w}, and the other plug given is not"),
+            "give both plugs of that wire (its own cable joins them), or two loose plugs; build.delete the wire's rope to free its plugs"
+                .into(),
+        ));
     }
     let accepts = world.get::<Socket>(s).map(|x| x.accepts.clone()).unwrap_or_default();
     if x.tag != accepts {
@@ -256,23 +265,98 @@ fn plug_refusal(world: &World, p: Entity, s: Entity) -> Option<(String, String)>
     None
 }
 
-/// The tag of the plugs a kind of one body makes, from its file.
-fn kind_tag(app: &App, method: &str, kind: &str) -> Result<String, ApiError> {
-    let k = build::kind(app, method, kind)?;
-    let tag = match (&k.source, &k.machine) {
-        (crate::catalog::Source::Prefab { prefab, .. }, None) => prefab
-            .entities
-            .first()
-            .and_then(|e| e.components.get(Plug::NAME))
-            .and_then(|p| p.get("tag"))
-            .and_then(|t| t.as_str())
-            .map(String::from),
-        _ => None,
+/// What a kind of the catalog makes for a wire, read from its file (by what it is, never by
+/// its name).
+#[derive(Clone, Debug, PartialEq)]
+enum Makes {
+    /// A part of one body with dock.Plug of this tag: two are spawned and a rope made between.
+    Plugs(String),
+    /// A whole wire: a kind of two bodies, both plugs of this tag, and a cable of `length` m
+    /// between them with power.Wire (no socket, no root): one is spawned.
+    Wire { tag: String, length: f32 },
+}
+
+impl Makes {
+    fn tag(&self) -> &str {
+        match self {
+            Makes::Plugs(t) | Makes::Wire { tag: t, .. } => t,
+        }
+    }
+}
+
+fn makes(k: &crate::catalog::KindDef) -> Option<Makes> {
+    let crate::catalog::Source::Prefab { prefab, .. } = &k.source else { return None };
+    let tag = |e: &gv_assets::scene::ResolvedEntity| {
+        e.components.get(Plug::NAME).and_then(|p| p.get("tag")).and_then(|t| t.as_str()).map(String::from)
     };
-    tag.ok_or_else(|| {
-        ApiError::bad_state(format!("{method}: kind {kind} makes no plug (a part of one body with dock.Plug)"))
-            .hint("build.catalog lists the kinds; give two free plug bodies as `plugs` instead")
-    })
+    let Some(m) = &k.machine else { return prefab.entities.first().and_then(tag).map(Makes::Plugs) };
+    let tags: Vec<String> = m.bodies.iter().filter_map(|i| prefab.entities.get(*i)).filter_map(tag).collect();
+    let wires: Vec<&gv_assets::scene::ResolvedEntity> = prefab.entities.iter().filter(|e| e.components.contains_key(Wire::NAME)).collect();
+    let sockets = prefab.entities.iter().any(|e| e.components.contains_key(Socket::NAME));
+    if m.bodies.len() != 2 || tags.len() != 2 || tags[0] != tags[1] || wires.len() != 1 || sockets || m.root.is_some() {
+        return None;
+    }
+    let length = wires[0].components.get("build.Cable").and_then(|c| c.get("length")).and_then(|l| l.as_f64())?;
+    (length.is_finite() && length > 0.0).then(|| Makes::Wire { tag: tags[0].clone(), length: length as f32 })
+}
+
+/// The hint of a kind refused: the kinds of the catalog that make plugs a socket accepting
+/// `tag` takes.
+fn kinds_for(app: &App, tag: &str) -> String {
+    let fit: Vec<String> = crate::catalog::catalog(app, "power.wire")
+        .map(|cat| {
+            cat.kinds()
+                .iter()
+                .filter_map(|k| match makes(k)? {
+                    Makes::Plugs(t) if t == tag => Some(format!("{} (a plug: two are spawned)", k.name)),
+                    Makes::Wire { tag: t, length } if t == tag => Some(format!("{} (a whole wire, {:.0} mm)", k.name, length * 1000.0)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if fit.is_empty() {
+        format!("no kind of the catalog makes \"{tag}\" plugs: give two free plugs as `plugs`")
+    } else {
+        format!("kinds that make \"{tag}\" plugs: {}; or give two free plugs (or a free wire's two plugs) as `plugs`", fit.join(", "))
+    }
+}
+
+/// The wire whose two plugs `pl` are (in either order), with its cable's length, m.
+fn one_wire(world: &World, pl: [Entity; 2]) -> Option<(Entity, f32)> {
+    let w = wire_of_plug(world, pl[0])?;
+    let x = world.get::<Wire>(w)?;
+    if !((x.a == pl[0] && x.b == pl[1]) || (x.a == pl[1] && x.b == pl[0])) {
+        return None;
+    }
+    let length = world.get::<connect::Cable>(w).map(|c| c.length)?;
+    Some((w, length))
+}
+
+/// Plug `pe` put at a seat (point, angle, layer), at rest, drawn on that layer.
+fn put_at(app: &mut App, pe: Entity, (at, rot, layer): ([f32; 2], f32, i32)) -> Result<(), ApiError> {
+    app.world.insert(pe, Transform2D { pos: at, rot });
+    if build::layer_of(&app.world, pe) != Some(layer) {
+        app.world.insert(pe, gv_physics::DepthLayer { index: layer });
+        if let Some(mut v) = app.world.get_mut::<gv_render::Visual>(pe) {
+            v.z = build::layer_z(layer);
+        }
+    }
+    sync_world(&mut app.world);
+    app.call("physics.set_velocity", json!({"entity": pe, "linvel": [0.0, 0.0], "angvel": 0.0}))?;
+    Ok(())
+}
+
+/// How `power.wire` makes its wire.
+enum Way {
+    /// Two loose plugs given: a rope is made.
+    Loose([Entity; 2]),
+    /// The two plugs of a wire given: its cable (entity, length m) joins them.
+    Own([Entity; 2], Entity, f32),
+    /// Two plugs of a kind of one body spawned: a rope is made.
+    Spawn(String),
+    /// A whole wire of a kind spawned: its cable of this length, m.
+    Whole(String, f32),
 }
 
 /// `power.wire`: two plugs at the seats of sockets `a` and `b`, a rope between them with a
@@ -314,51 +398,107 @@ fn wire(app: &mut App, p: WireParams) -> Result<results::PowerWire, ApiError> {
             .hint("sockets nearer each other, or less slack"));
     }
     let (have_c, have_p) = (build::connectors(w), w.store::<build::Part>().len());
-    // The rope and the two docks.
-    if have_c + 3 > build::MAX_CONNECTORS {
-        return Err(ApiError::bad_state(format!("{M}: the workshop has {have_c} connectors of {}: a wire takes 3", build::MAX_CONNECTORS))
-            .hint("delete connectors first (build.delete)"));
-    }
-    let plugs = match (p.plugs, &p.kind) {
+    let tag_of = |x: &Socket| x.accepts.clone();
+    let way = match (p.plugs, &p.kind) {
         (Some(pl), None) => {
             if pl[0] == pl[1] {
                 return Err(ApiError::invalid(format!("{M}: plugs are both {}", pl[0])).hint("a wire has two plugs"));
             }
-            for (pe, s) in [(pl[0], p.a), (pl[1], p.b)] {
+            for pe in pl {
                 if !w.is_alive(pe) {
                     return Err(ApiError::not_found("plug", pe).hint("dock.list lists the plugs"));
                 }
-                if let Some((why, hint)) = plug_refusal(w, pe, s) {
+            }
+            let own = one_wire(w, pl);
+            for (pe, s) in [(pl[0], p.a), (pl[1], p.b)] {
+                if let Some((why, hint)) = plug_refusal(w, pe, s, own.map(|o| o.0)) {
                     return Err(ApiError::bad_state(format!("{M}: {why}")).hint(hint));
                 }
             }
-            None
+            match own {
+                Some((cable, length)) => Way::Own(pl, cable, length),
+                None => Way::Loose(pl),
+            }
         }
         (None, Some(kind)) => {
-            let tag = kind_tag(app, M, kind)?;
+            let k = build::kind(app, M, kind)?;
+            let Some(made) = makes(&k) else {
+                return Err(ApiError::bad_state(format!(
+                    "{M}: kind {kind} makes no plug (a part of one body with dock.Plug, or a whole wire: two plugs and a cable with power.Wire)"
+                ))
+                .hint(kinds_for(app, &tag_of(&sa))));
+            };
             for (s, x) in [(p.a, &sa), (p.b, &sb)] {
-                if x.accepts != tag {
+                if x.accepts != made.tag() {
                     return Err(ApiError::bad_state(format!(
-                        "{M}: socket {s} accepts \"{}\" and kind {kind} makes \"{tag}\" plugs",
-                        x.accepts
+                        "{M}: socket {s} accepts \"{}\" and kind {kind} makes \"{}\" plugs",
+                        x.accepts,
+                        made.tag()
                     ))
-                    .hint("a kind whose plug has the sockets' tag (build.catalog)"));
+                    .hint(kinds_for(app, &x.accepts)));
                 }
             }
             if have_p + 2 > build::MAX_PARTS {
                 return Err(ApiError::bad_state(format!("{M}: the workshop is full ({have_p} of {} parts)", build::MAX_PARTS))
                     .hint("delete parts first, or give two free plugs as `plugs`"));
             }
-            Some(kind.clone())
+            match made {
+                Makes::Plugs(_) => Way::Spawn(kind.clone()),
+                Makes::Wire { length, .. } => Way::Whole(kind.clone(), length),
+            }
         }
         _ => {
-            return Err(ApiError::invalid(format!("{M}: give `plugs` (two free plug bodies) or `kind` (a plug kind to spawn two of)"))
-                .hint("e.g. {\"a\": \"20v0\", \"b\": \"23v0\", \"plugs\": [\"22v0\", \"24v0\"]}"));
+            return Err(ApiError::invalid(format!(
+                "{M}: give `plugs` (two free plugs, or the two plugs of a free wire) or `kind` (a plug kind to spawn two of, or a wire kind to spawn one of)"
+            ))
+            .hint(format!("e.g. {{\"a\": \"20v0\", \"b\": \"23v0\", \"plugs\": [\"22v0\", \"24v0\"]}}; {}", kinds_for(app, &tag_of(&sa)))));
         }
     };
+    // A wire that has its cable: it must reach between the seats, and keeps its length.
+    let cable_length = match &way {
+        Way::Own(_, _, l) | Way::Whole(_, l) => Some(*l),
+        _ => None,
+    };
+    if let Some(length) = cable_length {
+        if p.slack.is_some() {
+            return Err(ApiError::invalid(format!(
+                "{M}: slack is the length of a rope this call makes; this wire has its cable ({:.3} m)",
+                length
+            ))
+            .hint("leave slack out"));
+        }
+        let ties = match &way {
+            Way::Own(pl, cable, _) => {
+                let c = w.get_cloned::<connect::Cable>(*cable);
+                let local =
+                    |pe: Entity| c.as_ref().and_then(|c| c.ties.iter().find(|t| t.body == pe).map(|t| t.local)).unwrap_or([0.0, 0.0]);
+                [local(pl[0]), local(pl[1])]
+            }
+            Way::Whole(kind, _) => whole_ties(build::kind(app, M, kind)?.as_ref()),
+            _ => [[0.0, 0.0]; 2],
+        };
+        let at = |seat: ([f32; 2], f32, i32), l: [f32; 2]| build::to_world(&Transform2D { pos: seat.0, rot: seat.1 }, l);
+        let reach = build::dist(at(seat_a, ties[0]), at(seat_b, ties[1]));
+        if reach > length + 1e-4 {
+            return Err(ApiError::bad_state(format!(
+                "{M}: its cable is {:.3} m and its ends would be {:.3} m apart at the sockets' seats",
+                length, reach
+            ))
+            .hint("sockets nearer each other, or a plug kind or two loose plugs (a rope up to 1 m is made)"));
+        }
+    }
+    // A rope (made here or the whole wire's) and the two docks; a wire that is given has its rope.
+    let need = if matches!(way, Way::Own(..)) { 2 } else { 3 };
+    if have_c + need > build::MAX_CONNECTORS {
+        return Err(ApiError::bad_state(format!(
+            "{M}: the workshop has {have_c} connectors of {}: a wire takes {need}",
+            build::MAX_CONNECTORS
+        ))
+        .hint("delete connectors first (build.delete)"));
+    }
     // Made only now: nothing above changed the world.
-    let (pa, pb, spawned) = match (plugs, p.plugs) {
-        (Some(kind), _) => {
+    let (pa, pb, spawned, cable, length) = match way {
+        Way::Spawn(kind) => {
             let a = build::spawn(app, &kind, seat_a.0, seat_a.1, seat_a.2, None, Room::Authored)?[0];
             let b = match build::spawn(app, &kind, seat_b.0, seat_b.1, seat_b.2, None, Room::Authored) {
                 Ok(v) => v[0],
@@ -367,9 +507,10 @@ fn wire(app: &mut App, p: WireParams) -> Result<results::PowerWire, ApiError> {
                     return Err(e);
                 }
             };
-            (a, b, true)
+            let (cable, length) = rope_between(app, M, (a, seat_a.0), (b, seat_b.0), slack, true)?;
+            (a, b, true, cable, length)
         }
-        (None, Some(pl)) => {
+        Way::Loose(pl) => {
             for (pe, (at, rot, _)) in [(pl[0], seat_a), (pl[1], seat_b)] {
                 app.world.insert(pe, Transform2D { pos: at, rot });
             }
@@ -377,32 +518,40 @@ fn wire(app: &mut App, p: WireParams) -> Result<results::PowerWire, ApiError> {
             for pe in pl {
                 app.call("physics.set_velocity", json!({"entity": pe, "linvel": [0.0, 0.0], "angvel": 0.0}))?;
             }
-            (pl[0], pl[1], false)
+            let (cable, length) = rope_between(app, M, (pl[0], seat_a.0), (pl[1], seat_b.0), slack, false)?;
+            (pl[0], pl[1], false, cable, length)
         }
-        _ => unreachable!(),
-    };
-    let rope =
-        connect::rope(app, RopePoint::On { at: seat_a.0, body: Some(pa) }, RopePoint::On { at: seat_b.0, body: Some(pb) }, &[], slack);
-    let rope = match rope {
-        Ok(r) => r,
-        Err(e) => {
-            if spawned {
-                build::delete(app, pa);
-                build::delete(app, pb);
-            }
-            return Err(e);
+        Way::Own(pl, cable, length) => {
+            put_at(app, pl[0], seat_a)?;
+            put_at(app, pl[1], seat_b)?;
+            (pl[0], pl[1], false, cable, length)
+        }
+        Way::Whole(kind, length) => {
+            let mid = [(seat_a.0[0] + seat_b.0[0]) * 0.5, (seat_a.0[1] + seat_b.0[1]) * 0.5];
+            let made = build::spawn(app, &kind, mid, 0.0, seat_a.2, None, Room::Authored)?;
+            let found = made.iter().find_map(|e| app.world.get::<Wire>(*e).map(|x| (*e, x.a, x.b)));
+            let Some((cable, a, b)) = found else {
+                for e in made.iter().rev() {
+                    build::delete(app, *e);
+                }
+                return Err(ApiError::internal(format!("{M}: kind {kind} made no power.Wire")));
+            };
+            put_at(app, a, seat_a)?;
+            put_at(app, b, seat_b)?;
+            (a, b, true, cable, length)
         }
     };
-    let cable: Entity = serde_json::from_value(rope["cable"].clone()).map_err(|e| ApiError::internal(format!("{M}: {e}")))?;
-    app.world.insert(cable, Wire { a: pa, b: pb, current: 0.0 });
     for (pe, s) in [(pa, p.a), (pb, p.b)] {
         if let Some(mut x) = app.world.get_mut::<Plug>(pe) {
             x.to = Some(s);
             x.from = None;
         }
     }
+    if cable_length.is_some() {
+        // A cable that was there: drawn between its plugs where they are now.
+        connect::draw_cables(app);
+    }
     sync_world(&mut app.world);
-    let length = rope["length"].as_f64().unwrap_or(0.0) as f32;
     Ok(results::PowerWire {
         wire: cable,
         plugs: [pa, pb],
@@ -411,6 +560,50 @@ fn wire(app: &mut App, p: WireParams) -> Result<results::PowerWire, ApiError> {
         spawned,
         note: format!("wire {cable}: {:.0} mm between sockets {} and {}; its plugs dock in the next tick", length * 1000.0, p.a, p.b),
     })
+}
+
+/// The local points of a whole wire's cable on its plugs ([`Makes::Wire`]), [its `a`'s, its
+/// `b`'s], from the kind's file ([0, 0] where it says none).
+fn whole_ties(k: &crate::catalog::KindDef) -> [[f32; 2]; 2] {
+    let crate::catalog::Source::Prefab { prefab, .. } = &k.source else { return [[0.0, 0.0]; 2] };
+    let Some(c) = prefab.entities.iter().find(|e| e.components.contains_key(Wire::NAME)) else { return [[0.0, 0.0]; 2] };
+    let wire = c.components.get(Wire::NAME);
+    let end = |which: &str| wire.and_then(|x| x.get(which)).and_then(|v| v.as_str()).map(String::from);
+    let ties = c.components.get("build.Cable").and_then(|x| x.get("ties")).and_then(|t| t.as_array()).cloned().unwrap_or_default();
+    let local = |body: Option<String>| {
+        ties.iter()
+            .find(|t| body.is_some() && t.get("body").and_then(|b| b.as_str()) == body.as_deref())
+            .and_then(|t| t.get("local"))
+            .and_then(|l| Some([l.get(0)?.as_f64()? as f32, l.get(1)?.as_f64()? as f32]))
+            .unwrap_or([0.0, 0.0])
+    };
+    [local(end("a")), local(end("b"))]
+}
+
+/// A rope of `slack` beyond taut between plugs `a` and `b` (each at a point), power.Wire on it:
+/// the cable and its length, m. On failure the plugs are deleted when `spawned`.
+fn rope_between(
+    app: &mut App,
+    method: &str,
+    (a, at_a): (Entity, [f32; 2]),
+    (b, at_b): (Entity, [f32; 2]),
+    slack: f32,
+    spawned: bool,
+) -> Result<(Entity, f32), ApiError> {
+    let rope = connect::rope(app, RopePoint::On { at: at_a, body: Some(a) }, RopePoint::On { at: at_b, body: Some(b) }, &[], slack);
+    let rope = match rope {
+        Ok(r) => r,
+        Err(e) => {
+            if spawned {
+                build::delete(app, a);
+                build::delete(app, b);
+            }
+            return Err(e);
+        }
+    };
+    let cable: Entity = serde_json::from_value(rope["cable"].clone()).map_err(|e| ApiError::internal(format!("{method}: {e}")))?;
+    app.world.insert(cable, Wire { a, b, current: 0.0 });
+    Ok((cable, rope["length"].as_f64().unwrap_or(0.0) as f32))
 }
 
 // ------------------------------------------------------------------------------------ register

@@ -1858,8 +1858,9 @@ pub fn shift(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>) -> 
 /// [`shift`] of what `rule` joins to `root`: [`Rule::Carried`] (a part and what it carries:
 /// `build.snap`, the hop, the editor) or [`Rule::Bound`] (a whole machine: `machine.shift`, the
 /// hop of a machine's pivot body). With `bound` the pins of the board that hold a member change
-/// layer with it, and a machine held to the ground (a weld to the bench, a pin in it) is refused:
-/// the ground does not move. Any other rule is taken as `carried`.
+/// layer with it, its riders (`machine::whole::riders_of`) go with it, and a machine held to the
+/// ground (a weld to the bench, a pin in it) is refused: the ground does not move. Any other
+/// rule is taken as `carried`.
 pub fn shift_by(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>, rule: Rule) -> Result<Shift, Refused> {
     if app.world.has::<Anchor>(root) || app.world.has::<Fastener>(root) || app.world.has::<crate::connect::Cable>(root) {
         return Err(Refused::new(
@@ -1877,7 +1878,15 @@ pub fn shift_by(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>, 
     }
     // A machine's pins of the board go with it; what holds it to the ground refuses it.
     let world_pins = if bound { grounded(&app.world, &set)? } else { Vec::new() };
-    let group = set.bodies;
+    let mut group = set.bodies;
+    if bound {
+        // Its riders (a wire with both plugs in its sockets) go with it, as a move and a copy
+        // take them: a plug left behind stays docked across layers and catches on what is on
+        // the layer the machine left.
+        group.extend(crate::machine::whole::riders_of(&app.world, &group));
+        group.sort_unstable();
+        group.dedup();
+    }
     let mut to = Vec::with_capacity(group.len());
     for e in &group {
         if is_board_point(&app.world, *e) {

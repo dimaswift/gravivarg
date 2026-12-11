@@ -128,3 +128,18 @@ pub fn use_hand(app: &mut App) -> String {
     step(app, 1);
     call(app, "hand.state", json!({"player": 1}))["hands"][0]["note"].as_str().unwrap_or("").to_string()
 }
+
+/// The bounds of `power.solve` and `power.book` together, ms a tick, by the per-system clock in
+/// the test profile (power_state.rs's `what_power_costs_a_tick`, circuit_cost.rs): about ten
+/// times the larger of what was measured natively and in wasm under node (docs/systems/power.md,
+/// "Cost"). Measured after the stage 6 review split the pass in two (both read the columns'
+/// versions at rest, so the skip costs twice what one pass's did), native / wasm: no power
+/// component 0.0016 / 0.0024; 100 nets at rest 0.0109 / 0.0100; 100 lit 0.35 / 0.41; one net of
+/// 1000 devices 1.09 / 1.21; the same with its last switch flipped every tick (the big net
+/// derived anew) 1.87 / 1.89; 100 changing (every switch flipped every tick) 0.87 / 1.02.
+pub const BOUND_NONE: f64 = 0.025;
+pub const BOUND_REST: f64 = 0.12;
+pub const BOUND_LIT: f64 = 4.2;
+pub const BOUND_BIG: f64 = 12.0;
+pub const BOUND_BIG_CHANGING: f64 = 19.0;
+pub const BOUND_CHANGING: f64 = 10.5;

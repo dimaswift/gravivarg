@@ -9,12 +9,14 @@
 //!   that port's node.
 //! - [`Source`] (a battery, a generator's store), [`Load`] (a lamp, a heater), [`Motor`] (on a
 //!   motor pin: `build.Anchor`) and [`Switch`] (closed it joins nodes `a` and `b`).
-//! - [`solve`] (Tick 210): the nets (nodes joined by docked wires and closed switches, by
-//!   union in entity order), one bus voltage per net (Millman's theorem over the sources, the
-//!   loads and the motors' back-EMF), each device's volts and current, batteries drained (or
-//!   charged), every motor pin's drive written (the only writer of a powered pin's drive),
-//!   `power_on` / `power_off` at 10 % of rated, `switched`, the click of a switch and the spark
-//!   of a plug pulled out under current.
+//! - [`solve`] (Tick 210, before the step): the nets (nodes joined by docked wires and closed
+//!   switches, by union in entity order), one bus voltage per net (Millman's theorem over the
+//!   sources, the loads and the motors' back-EMF), every motor pin's drive written (the only
+//!   writer of a powered pin's drive), `power_on` / `power_off` at 10 % of rated, `switched`,
+//!   the click of a switch and the spark of a plug pulled out under current.
+//! - [`book`] (Tick 515, after the step): the same nets solved with the speeds the step ended
+//!   at: each device's volts and current, batteries drained (or charged), the currents of
+//!   switches and wires (the drive is implicit in the step: booked so, energy is not created).
 //! - API: `power.info / nets / set / wire` ([`register`]).
 //!
 //! The model: every device stands between its node and one common return (a two-pin plug
@@ -22,9 +24,9 @@
 //! resistance of wires and switches (zero), short circuits (a net of zero resistance draws what
 //! its sources' own resistance lets it), inductance and capacitance.
 //!
-//! Everything a circuit is lives in the components; what the system keeps between ticks (the
-//! nets it derived, the versions of the columns it read) only spares it work and is rebuilt
-//! after a restore.
+//! Everything a circuit is lives in the components; what the systems keep between ticks (the
+//! nets they derived, the versions of the columns they read) only spares them work and is
+//! rebuilt after a restore.
 use crate::build::{self, Anchor, PinMotor};
 use crate::dock::{Plug, Socket};
 use crate::effect::{self, Emit};
@@ -34,6 +36,9 @@ use gv_physics::{Joint, JointKind, Motor as JointMotor, MotorModel, PhysicsState
 
 /// Tick order of [`solve`]: after the docks (205) and the watches (207), before physics (490).
 pub const ORDER: i32 = 210;
+/// Tick order of [`book`]: after the step and its write-back (510), before `build.follow` (520)
+/// and the joints' stress (530: a dock pulled out in this step carried current in it).
+pub const BOOK_ORDER: i32 = 515;
 /// The least resistance a source, load or motor is taken to have, Ω: what a resistance of
 /// less (still above 0) is floored to before it is divided by.
 pub const R_MIN: f64 = 1.0e-3;
@@ -793,14 +798,70 @@ pub(crate) fn drive_of(world: &World, pin: Entity) -> Option<Drive> {
 
 // ------------------------------------------------------------------------------------ the system
 
-/// Runtime (never state): the nets derived from the components, the versions of the columns
-/// they were derived from (read after the pass's own writes), and whether that pass left
-/// nothing to do: no current anywhere, no flip pending, no motor turning.
+/// Runtime (never state): the nets derived from the components and the versions of the columns
+/// they were derived from (a pass's own writes join or part no net, so it keeps them across
+/// those), and each pass's memo: the versions as it left them and whether it left nothing to
+/// do. A pass skips only when running would write nothing: its memo matches, it was quiet and
+/// no motor turns now (the speeds are the one input outside the columns).
 #[derive(Default)]
 struct Cache {
-    key: Option<[u64; 10]>,
+    topo_key: Option<[u64; 10]>,
     topo: Topo,
-    quiet: bool,
+    solve: Option<([u64; 10], bool)>,
+    book: Option<([u64; 10], bool)>,
+}
+
+/// The two passes of a tick: [`solve`] before the step, [`book`] after it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    Solve,
+    Book,
+}
+
+/// The nets for `pass`, or None when it may skip (above).
+fn begin(app: &mut App, pass: Pass) -> Option<Topo> {
+    if empty(&app.world) {
+        return None;
+    }
+    let k = key(&app.world);
+    let valid = {
+        let c = app.world.runtime::<Cache>();
+        let memo = c.as_ref().and_then(|c| if pass == Pass::Solve { c.solve } else { c.book });
+        let valid = c.as_ref().is_some_and(|c| c.topo_key == Some(k));
+        if valid && memo == Some((k, true)) {
+            let st = app.world.resource::<PhysicsState>();
+            let turning = c.as_ref().is_some_and(|c| {
+                c.topo.nets.iter().flat_map(|n| &n.motors).any(|(m, _)| pin_speed(&app.world, &st, *m).is_some_and(|w| w != 0.0))
+            });
+            if !turning {
+                return None;
+            }
+        }
+        valid
+    };
+    let mut topo = app.world.runtime_mut::<Cache>().map(|mut c| std::mem::take(&mut c.topo)).unwrap_or_default();
+    if !valid {
+        repair(app);
+        topo = topology(&app.world);
+        let k = key(&app.world);
+        if let Some(mut c) = app.world.runtime_mut::<Cache>() {
+            c.topo_key = Some(k);
+        }
+    }
+    Some(topo)
+}
+
+/// What `pass` read, as it left it.
+fn end(app: &mut App, pass: Pass, topo: Topo, quiet: bool) {
+    let after = key(&app.world);
+    if let Some(mut c) = app.world.runtime_mut::<Cache>() {
+        c.topo_key = Some(after);
+        c.topo = topo;
+        match pass {
+            Pass::Solve => c.solve = Some((after, quiet)),
+            Pass::Book => c.book = Some((after, quiet)),
+        }
+    }
 }
 
 fn key(world: &World) -> [u64; 10] {
@@ -874,45 +935,115 @@ fn repair(app: &mut App) -> bool {
     !(bad_motors.is_empty() && bad_ports.is_empty())
 }
 
-/// A load's or motor's powered state after this tick: (on, count, flipped).
+/// A load's or motor's powered state after this tick: (on, count, flipped). `count` is state
+/// with no invariant (any u16 an agent writes): it saturates, so a count at its largest flips
+/// at once and never overflows.
 fn hold_on(on: bool, count: u16, want: bool) -> (bool, u16, bool) {
+    let next = count.saturating_add(1);
     if want == on {
         (on, 0, false)
-    } else if count + 1 >= HOLD {
+    } else if next >= HOLD {
         (want, 0, true)
     } else {
-        (on, count + 1, false)
+        (on, next, false)
     }
 }
 
-/// Tick 210: the nets solved, the devices' state written, batteries drained, the powered pins
-/// driven, the signals and effects. Skipped while the last pass left nothing to do and nothing
-/// it reads was written since (and no motor turns).
+/// Tick 210, before the step: the nets solved with the speeds the step starts at, for what the
+/// step needs: each powered pin's drive, each load's and motor's powered state (`on`, `count`,
+/// `power_on` / `power_off`), a switch's flip seen (`switched`, a click) and the spark of a plug
+/// pulled out under current. What flows is booked after the step ([`book`]). Skipped while
+/// running would write nothing ([`Cache`]).
 pub fn solve(app: &mut App) {
-    if empty(&app.world) {
-        return;
-    }
-    let k = key(&app.world);
-    let rebuild = {
-        let c = app.world.runtime::<Cache>();
-        let same = c.as_ref().is_some_and(|c| c.key == Some(k));
-        if same && c.as_ref().is_some_and(|c| c.quiet) {
-            // Nothing written, nothing flowing: unless a motor's part was turned.
-            let st = app.world.resource::<PhysicsState>();
-            let turning = c.as_ref().is_some_and(|c| {
-                c.topo.nets.iter().flat_map(|n| &n.motors).any(|(m, _)| pin_speed(&app.world, &st, *m).is_some_and(|w| w != 0.0))
-            });
-            if !turning {
-                return;
+    let Some(topo) = begin(app, Pass::Solve) else { return };
+    let solved: Vec<Solved> = {
+        let st = app.world.resource::<PhysicsState>();
+        topo.nets.iter().map(|n| solve_net(&app.world, &st, n)).collect()
+    };
+    let mut quiet = true;
+    let mut drives: Vec<(Entity, Drive)> = Vec::new();
+    let mut flips: Vec<(Entity, bool, f64)> = Vec::new();
+    for (net, s) in topo.nets.iter().zip(&solved) {
+        for (e, _) in &net.loads {
+            let Some(x) = app.world.get_cloned::<Load>(*e) else { continue };
+            let want = s.live && s.volts.abs() >= ON_FRACTION * x.rated;
+            let (on, count, flipped) = hold_on(x.on, x.count, want);
+            quiet &= count == 0;
+            if flipped {
+                flips.push((*e, on, s.volts));
+            }
+            if (x.on != on || x.count != count)
+                && let Some(mut y) = app.world.get_mut::<Load>(*e)
+            {
+                y.on = on;
+                y.count = count;
             }
         }
-        !same
-    };
-    let mut topo = app.world.runtime_mut::<Cache>().map(|mut c| std::mem::take(&mut c.topo)).unwrap_or_default();
-    if rebuild {
-        repair(app);
-        topo = topology(&app.world);
+        for ((e, _), (terms, _)) in net.motors.iter().zip(&s.motors) {
+            let Some(x) = app.world.get_cloned::<Motor>(*e) else { continue };
+            let want = s.live && supply(s.g, s.j, terms).abs() >= ON_FRACTION * x.rated;
+            let (on, count, flipped) = hold_on(x.on, x.count, want);
+            quiet &= count == 0 && terms.speed == 0.0;
+            if flipped {
+                flips.push((*e, on, s.volts));
+            }
+            drives.push((*e, drive_for(&x, terms, s.g, s.j, on, !net.sources.is_empty())));
+            if (x.on != on || x.count != count)
+                && let Some(mut y) = app.world.get_mut::<Motor>(*e)
+            {
+                y.on = on;
+                y.count = count;
+            }
+        }
     }
+    // Switches: a flip seen.
+    for (s, _) in &topo.switches {
+        let Some(x) = app.world.get_cloned::<Switch>(*s) else { continue };
+        if x.seen == Some(x.closed) {
+            continue;
+        }
+        let flipped = x.seen.is_some();
+        if let Some(mut y) = app.world.get_mut::<Switch>(*s) {
+            y.seen = Some(x.closed);
+        }
+        if flipped {
+            signal(app, *s, "switched", json!({"closed": x.closed}));
+            play(app, "switch", *s, if x.closed { 0.8 } else { 0.6 }, if x.closed { 1.0 } else { 0.85 });
+        }
+    }
+    // Wires: a spark for a plug pulled out under the current booked after the last step.
+    for (w, ends, _) in &topo.wires {
+        let Some(x) = app.world.get_cloned::<Wire>(*w) else { continue };
+        let joined = ends.iter().filter(|e| e.1).count();
+        if x.current > SPARK && joined < 2 {
+            quiet = false;
+            for (p, live) in ends {
+                if !live && app.world.is_alive(*p) {
+                    let strength = (x.current / 1.0).clamp(0.2, 1.0) as f32;
+                    play(app, "power_spark", *p, strength, 1.0);
+                }
+            }
+        }
+    }
+    for (e, on, volts) in flips {
+        signal(app, e, if on { "power_on" } else { "power_off" }, json!({"volts": volts}));
+    }
+    for (pin, d) in drives {
+        apply_drive(app, pin, d);
+    }
+    end(app, Pass::Solve, topo, quiet);
+}
+
+/// Tick [`BOOK_ORDER`], after the step: what flowed in it, booked with the speeds the step
+/// ended at: each net's volts, each device's current (a motor's speed), batteries drained or
+/// charged by current × dt, the currents of switches and wires. The motor drive is implicit in
+/// the step (its torque is the one for the speed the step ends at), so this is the current that
+/// torque was made of: a generator stopped within one step gives its lamp what it had, never
+/// more (booked with the speed the step started at, a rotor flicked to 10 rad/s that stopped in
+/// the step lit its lamp for the whole tick, 80 times the energy it had). Skipped while running
+/// would write nothing ([`Cache`]).
+pub fn book(app: &mut App) {
+    let Some(topo) = begin(app, Pass::Book) else { return };
     let dt = app.world.try_resource::<Time>().map(|t| t.dt as f64).filter(|d| d.is_finite() && *d > 0.0).unwrap_or(1.0 / 60.0);
     let solved: Vec<Solved> = {
         let st = app.world.resource::<PhysicsState>();
@@ -920,72 +1051,41 @@ pub fn solve(app: &mut App) {
     };
     let mut quiet = true;
     let mut inj = vec![0.0f64; topo.verts.len()];
-    let mut drives: Vec<(Entity, Drive)> = Vec::new();
-    let mut flips: Vec<(Entity, bool, f64)> = Vec::new();
     for (net, s) in topo.nets.iter().zip(&solved) {
         for ((e, v), (_, i)) in net.sources.iter().zip(&s.sources) {
             inj[*v] += *i;
-            let Some(mut x) = app.world.get_cloned::<Source>(*e) else { continue };
+            let Some(x) = app.world.get_cloned::<Source>(*e) else { continue };
             let charge = (x.charge - i * dt).clamp(0.0, x.capacity);
-            if *i != 0.0 {
-                quiet = false;
-            }
-            if x.volts.to_bits() != s.volts.to_bits() || x.current.to_bits() != i.to_bits() || x.charge.to_bits() != charge.to_bits() {
-                x.volts = s.volts;
-                x.current = *i;
-                x.charge = charge;
-                if let Some(mut y) = app.world.get_mut::<Source>(*e) {
-                    *y = x;
-                }
+            quiet &= *i == 0.0;
+            if (x.volts.to_bits() != s.volts.to_bits() || x.current.to_bits() != i.to_bits() || x.charge.to_bits() != charge.to_bits())
+                && let Some(mut y) = app.world.get_mut::<Source>(*e)
+            {
+                y.volts = s.volts;
+                y.current = *i;
+                y.charge = charge;
             }
         }
         for ((e, v), i) in net.loads.iter().zip(&s.loads) {
             inj[*v] -= *i;
-            let Some(mut x) = app.world.get_cloned::<Load>(*e) else { continue };
-            let want = s.live && s.volts.abs() >= ON_FRACTION * x.rated;
-            let (on, count, flipped) = hold_on(x.on, x.count, want);
-            if *i != 0.0 || count != 0 {
-                quiet = false;
-            }
-            if flipped {
-                flips.push((*e, on, s.volts));
-            }
-            if x.volts.to_bits() != s.volts.to_bits() || x.current.to_bits() != i.to_bits() || x.on != on || x.count != count {
-                x.volts = s.volts;
-                x.current = *i;
-                x.on = on;
-                x.count = count;
-                if let Some(mut y) = app.world.get_mut::<Load>(*e) {
-                    *y = x;
-                }
+            let Some(x) = app.world.get_cloned::<Load>(*e) else { continue };
+            quiet &= *i == 0.0;
+            if (x.volts.to_bits() != s.volts.to_bits() || x.current.to_bits() != i.to_bits())
+                && let Some(mut y) = app.world.get_mut::<Load>(*e)
+            {
+                y.volts = s.volts;
+                y.current = *i;
             }
         }
         for ((e, v), (terms, i)) in net.motors.iter().zip(&s.motors) {
             inj[*v] -= *i;
-            let Some(mut x) = app.world.get_cloned::<Motor>(*e) else { continue };
-            let want = s.live && supply(s.g, s.j, terms).abs() >= ON_FRACTION * x.rated;
-            let (on, count, flipped) = hold_on(x.on, x.count, want);
-            if *i != 0.0 || count != 0 || terms.speed != 0.0 {
-                quiet = false;
-            }
-            if flipped {
-                flips.push((*e, on, s.volts));
-            }
-            drives.push((*e, drive_for(&x, terms, s.g, s.j, on, !net.sources.is_empty())));
-            if x.volts.to_bits() != s.volts.to_bits()
-                || x.current.to_bits() != i.to_bits()
-                || x.speed.to_bits() != terms.speed.to_bits()
-                || x.on != on
-                || x.count != count
+            let Some(x) = app.world.get_cloned::<Motor>(*e) else { continue };
+            quiet &= *i == 0.0 && terms.speed == 0.0;
+            if (x.volts.to_bits() != s.volts.to_bits() || x.current.to_bits() != i.to_bits() || x.speed.to_bits() != terms.speed.to_bits())
+                && let Some(mut y) = app.world.get_mut::<Motor>(*e)
             {
-                x.volts = s.volts;
-                x.current = *i;
-                x.speed = terms.speed;
-                x.on = on;
-                x.count = count;
-                if let Some(mut y) = app.world.get_mut::<Motor>(*e) {
-                    *y = x;
-                }
+                y.volts = s.volts;
+                y.current = *i;
+                y.speed = terms.speed;
             }
         }
     }
@@ -999,56 +1099,25 @@ pub fn solve(app: &mut App) {
         }
     }
     let flow = |e: usize| topo.edges[e].child.map_or(0.0, |c| snap(inj[c].abs()));
-    // Switches: the current, and a flip seen.
     for (s, edge) in &topo.switches {
-        let Some(mut x) = app.world.get_cloned::<Switch>(*s) else { continue };
         let i = edge.map_or(0.0, flow);
-        let flipped = x.seen.is_some_and(|seen| seen != x.closed);
-        if x.current.to_bits() != i.to_bits() || x.seen != Some(x.closed) {
-            x.current = i;
-            x.seen = Some(x.closed);
-            let closed = x.closed;
-            if let Some(mut y) = app.world.get_mut::<Switch>(*s) {
-                *y = x;
-            }
-            if flipped {
-                signal(app, *s, "switched", json!({"closed": closed}));
-                play(app, "switch", *s, if closed { 0.8 } else { 0.6 }, if closed { 1.0 } else { 0.85 });
-            }
+        quiet &= i == 0.0;
+        if app.world.get::<Switch>(*s).is_some_and(|x| x.current.to_bits() != i.to_bits())
+            && let Some(mut y) = app.world.get_mut::<Switch>(*s)
+        {
+            y.current = i;
         }
     }
-    // Wires: the current, and a spark for a plug pulled out under current.
-    for (w, ends, edges) in &topo.wires {
-        let Some(x) = app.world.get_cloned::<Wire>(*w) else { continue };
+    for (w, _, edges) in &topo.wires {
         let i = edges.iter().map(|e| flow(*e)).fold(0.0f64, f64::max);
-        let joined = ends.iter().filter(|e| e.1).count();
-        if x.current > SPARK && joined < 2 {
-            for (p, live) in ends {
-                if !live && app.world.is_alive(*p) {
-                    let strength = (x.current / 1.0).clamp(0.2, 1.0) as f32;
-                    play(app, "power_spark", *p, strength, 1.0);
-                }
-            }
-        }
-        if x.current.to_bits() != i.to_bits()
+        quiet &= i == 0.0;
+        if app.world.get::<Wire>(*w).is_some_and(|x| x.current.to_bits() != i.to_bits())
             && let Some(mut y) = app.world.get_mut::<Wire>(*w)
         {
             y.current = i;
         }
     }
-    for (e, on, volts) in flips {
-        signal(app, e, if on { "power_on" } else { "power_off" }, json!({"volts": volts}));
-    }
-    for (pin, d) in drives {
-        apply_drive(app, pin, d);
-    }
-    // What it read, as it left it: its own writes (state, drives) join or part no net.
-    let after = key(&app.world);
-    if let Some(mut c) = app.world.runtime_mut::<Cache>() {
-        c.key = Some(after);
-        c.quiet = quiet;
-        c.topo = topo;
-    }
+    end(app, Pass::Book, topo, quiet);
 }
 
 // ------------------------------------------------------------------------------------ helpers
@@ -1251,6 +1320,7 @@ impl Plugin for PowerPlugin {
             .register::<Switch>("Joins nodes {a, b} while closed; {current, seen}: switched and a click when it flips.");
         app.world.insert_runtime(Cache::default());
         app.add_system(Stage::Tick, "power.solve", ORDER, solve);
+        app.add_system(Stage::Tick, "power.book", BOOK_ORDER, book);
         api::register(app);
     }
 }

@@ -135,8 +135,9 @@ state); `Startup` once; `PostRestore` after a snapshot restore (rebuild runtime 
 Within a stage systems run by `(order, registration)`. Conventional `Tick` orders: input 0,
 scripts 100, game logic 200, physics sync 490 / step 500 / write-back 510, post-physics 600.
 The game's systems around the step: the hand 200, `dock.update` 205 (plugs dock),
-`sense.update` 207 (watches flip), `power.solve` 210 (the nets solved, batteries drained,
-electric motor pins driven), then `build.follow` 520, `joint.stress` 530 (what is
+`sense.update` 207 (watches flip), `power.solve` 210 (the nets solved, electric motor pins
+driven, devices powered), then `power.book` 515 (what flowed in the step booked with the speeds
+it ended at, batteries drained), `build.follow` 520, `joint.stress` 530 (what is
 overloaded breaks), `dock.out` 531 (plugs that came out), `machine.track` 532,
 `machine.follow` 540 (docs/systems/dock.md, sense.md, power.md, joint.md, machine.md).
 A panicking system pauses the sim and records `last_panic` (agents see it in `sim.status`).

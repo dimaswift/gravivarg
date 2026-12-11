@@ -197,6 +197,14 @@ and their sockets' hosts; free armed plugs and the hosts of free sockets while b
 the drawing the poses of sockets and hosts. A restore touches every version: the first tick
 after it runs every pass once.
 
+`joint.Stress` is one of the columns the update reads (the sockets pass keeps each dock
+connector's limits at its socket's strength), and it is written in every tick any loaded joint
+with a Stress moves: a running machine anywhere, docks or none. When it is the only column
+that moved and the watched poses are the same, the update checks only that every docked pair's
+connector still has its socket's limits and skips (stage 6 review: without that check it ran
+every pass in every tick a machine ran elsewhere, 0.4 ms in the test profile, above the
+bound below).
+
 ## Cost
 
 By the per-system clock, the test profile (gravivarg at opt-level 0), lowest of three runs of

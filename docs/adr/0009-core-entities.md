@@ -878,6 +878,42 @@ the five names finds none in `apps/gravivarg/src` or `crates/` (the motor tool i
   A world at rest with devices writes nothing (the dock, sense and power systems of parts A and
   B, measured there).
 
+**Stage 6's review** (three reviewers: a player and a builder, the project's rules, state and
+cost) changed, each with a test that failed first:
+- **Energy is not created: the power is booked after the step.** `power.solve` (210) booked
+  the currents with the speeds the step started at while the motor's drive is implicit in the
+  step: a light rotor flicked to 10 rad/s and stopped by its generator's drive in one step lit
+  its lamp for the whole tick (80 times the energy it had); a motor flicked past its speed
+  charged its battery with 28 times what the flick gave. A second system, `power.book` (515,
+  after the step), now books volts, currents, charges, speeds and the currents of switches and
+  wires with the speeds the step ended at; `power.solve` keeps the drives, the powered states,
+  the signals and the effects. Each skips only when running would write nothing. The power
+  scenes' golden hashes changed (below); no other.
+- **`power.wire` works with what the core package ships**: its `wire` is a whole wire (two
+  plugs and a cable), which `kind` refused (a plug kind only) and `plugs` refused (a wire's
+  ends). `kind` takes a whole-wire kind (by what its file holds: two plug bodies of the tag and
+  one cable with `power.Wire`) and `plugs` the two plugs of a wire plugged in nowhere; the
+  cable must reach. The refusal's hint lists the kinds that work.
+- **A whole machine's shift takes its riders**: the hop of a wired cart (the editor's, the
+  hand's, `machine.shift`) left its wire's plugs docked across layers; the cart drove with its
+  plugs caught on what stood on the layer it left, and its copy and its saved kind had their
+  plugs on the wrong layer (the copy's battery did not run it, the catalog skipped the kind).
+  `build::shift_by` with `Rule::Bound` moves the riders with the group; a copy and a save put
+  a rider on its socket host's layer.
+- **A count at its largest no longer panics the tick** (`hold_on` saturates); **`dock.update`
+  skips again at rest while a machine runs elsewhere** (the `joint.Stress` column, written by
+  any loaded joint, made it run every pass: it now checks only the docks' limits then); **the
+  lamp's base reaches its socket** (a docked plug hung 3 mm off it).
+- **Rejected**: a stalled powered motor heard (the hum is the sound of turning; a second drive
+  input would change every driven stream's schema and hash). **Open**: an electric winch draws
+  no more lifting a load than lifting nothing (the drum winds kinematically, workshop.md; the
+  fix, the rope's tension as a torque on the drum, changes stage 1's winch).
+- Golden hashes changed on purpose: the power session's per-tick table the review recorded
+  (now `tests/power_golden.rs`, committed for the first time with the values after the
+  fixes: the power booked after the step and the lamp's base). No committed golden changed,
+  and none of a scene without docks, watches or power (`tests/circuit_cost.rs`: the rover and
+  rope scenes hash the same with the stage's plugins and without).
+
 ## 8. The use cases, composed
 
 | Use case | Is |

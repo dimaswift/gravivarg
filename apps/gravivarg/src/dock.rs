@@ -350,6 +350,12 @@ type Poses = Vec<(Entity, Option<[u32; 3]>)>;
 /// A free socket that may take a plug: (socket, host, accepts, reach, point, layer).
 type FreeSocket = (Entity, Entity, String, f32, [f32; 2], Option<i32>);
 
+/// Where `joint.Stress` is in [`update_key`]. That column is written in every tick any loaded
+/// joint with a Stress moves (a weld given a strength, every dock of a machine that runs), so
+/// when it is the only one that moved the update checks only what it reads of it
+/// ([`docks_hold`]) instead of running its passes.
+const STRESS_KEY: usize = 5;
+
 fn update_key(world: &World) -> [u64; 11] {
     [
         world.store_version::<Socket>(),
@@ -357,7 +363,7 @@ fn update_key(world: &World) -> [u64; 11] {
         world.store_version::<DepthLayer>(),
         world.store_version::<Fastener>(),
         world.store_version::<Joint>(),
-        world.store_version::<Stress>(),
+        world.store_version::<Stress>(), // STRESS_KEY
         world.store_version::<build::Anchor>(),
         world.store_version::<crate::connect::Cable>(),
         world.store_version::<Part>(),
@@ -762,18 +768,45 @@ fn watched_poses(world: &World) -> Poses {
     v.into_iter().map(|e| (e, pose_bits(world, e))).collect()
 }
 
+/// What an update reads of `joint.Stress`: whether every docked pair's connector has the
+/// limits of its socket's strength (the sockets pass writes them back when it has not). True:
+/// a pass would write nothing for the Stress column.
+fn docks_hold(world: &World) -> bool {
+    let stress = world.store::<Stress>();
+    world.store::<Socket>().iter().all(|(_, s)| match (s.plug, s.joint) {
+        (Some(_), Some(j)) => {
+            let want = stress_for(s.strength);
+            stress.get(j).is_some_and(|st| st.break_force == want.break_force && st.break_torque == want.break_torque)
+        }
+        _ => true,
+    })
+}
+
 /// Tick 205: the pairs kept true to their data, requests met, plugs in reach docked, docked
-/// plugs drawn home. Skipped while nothing it reads was written since it last ran.
+/// plugs drawn home. Skipped while nothing it reads was written since it last ran; when only
+/// `joint.Stress` was (a loaded joint anywhere in the world), while the docks' limits hold.
 pub fn update(app: &mut App) {
     if app.world.store::<Socket>().is_empty() && app.world.store::<Plug>().is_empty() {
         return;
     }
     let key = update_key(&app.world);
-    let same = app.world.runtime::<Seen>().is_some_and(|s| {
-        s.update.as_ref().is_some_and(|(k, poses)| *k == key && poses.iter().all(|(e, b)| pose_bits(&app.world, *e) == *b))
+    // Some(true): nothing it reads moved; Some(false): only the Stress column did.
+    let unmoved = app.world.runtime::<Seen>().and_then(|s| {
+        let (k, poses) = s.update.as_ref()?;
+        let rest = k.iter().zip(&key).enumerate().all(|(i, (a, b))| i == STRESS_KEY || a == b);
+        (rest && poses.iter().all(|(e, b)| pose_bits(&app.world, *e) == *b)).then_some(k[STRESS_KEY] == key[STRESS_KEY])
     });
-    if same {
-        return;
+    match unmoved {
+        Some(true) => return,
+        Some(false) if docks_hold(&app.world) => {
+            if let Some(mut seen) = app.world.runtime_mut::<Seen>()
+                && let Some((k, _)) = seen.update.as_mut()
+            {
+                k[STRESS_KEY] = key[STRESS_KEY];
+            }
+            return;
+        }
+        _ => {}
     }
     // To a fixed point: what a pass frees (a socket, a plug) the next one may dock.
     let mut changed = true;

@@ -259,6 +259,14 @@ pub(crate) fn riders_of(w: &World, bodies: &[Entity]) -> Vec<Entity> {
     }
 }
 
+/// The layer rider `p` belongs on: that of the host of the socket it is docked in (where a copy
+/// of it docks), else its own. A shift takes riders along; a plug docked across layers (by an
+/// edit, or a world saved before shifts did) is copied and saved where it docks.
+fn rider_layer(world: &World, p: Entity) -> Option<i32> {
+    let host = world.get::<crate::dock::Plug>(p).and_then(|x| x.socket).and_then(|s| world.get::<crate::dock::Socket>(s).map(|x| x.host));
+    host.and_then(|h| build::layer_of(world, h)).or_else(|| build::layer_of(world, p))
+}
+
 /// Refused while a hand holds one of its bodies or pins: a move or a shift would leave the
 /// hand's grip behind.
 fn no_hand(app: &App, method: &str, w: &Whole) -> Result<(), ApiError> {
@@ -783,13 +791,15 @@ pub(crate) fn copy_whole(
     // Room: every copied body at its place, against everything, the original included.
     let mut tried = Vec::new();
     let mut out_of_bounds = Vec::new();
+    // Each body's layer, a rider's that of the socket it docks in.
+    let layer_at = |b: Entity| if w.riders.binary_search(&b).is_ok() { rider_layer(world, b) } else { build::layer_of(world, b) };
     for b in w.bodies.iter().chain(&w.riders) {
         let Some(t) = build::pose(world, *b) else { continue };
         let at = place(&t);
         if !build::inside(at.pos) {
             out_of_bounds.push(*b);
         }
-        if let Some(l) = build::layer_of(world, *b) {
+        if let Some(l) = layer_at(*b) {
             tried.push((*b, at, l + delta));
         }
     }
@@ -878,11 +888,17 @@ pub(crate) fn copy_whole(
     let copy_of = |e: Entity| index.get(&e).map(|i| ids[*i]);
     let bodies: Vec<Entity> = w.bodies.iter().filter_map(|b| copy_of(*b)).collect();
     let riders: Vec<Entity> = w.riders.iter().filter_map(|b| copy_of(*b)).collect();
-    // On their layers, drawn there.
-    for c in bodies.iter().chain(&riders) {
-        if let Some(l) = app.world.get::<DepthLayer>(*c).map(|d| d.index) {
-            app.world.insert(*c, DepthLayer { index: l + delta });
-            if let Some(mut v) = app.world.get_mut::<Visual>(*c) {
+    // On their layers, drawn there: a rider on its socket's.
+    let from_layers: Vec<(Entity, Option<i32>)> = w
+        .bodies
+        .iter()
+        .filter_map(|b| copy_of(*b).map(|c| (c, None)))
+        .chain(w.riders.iter().filter_map(|r| copy_of(*r).map(|c| (c, rider_layer(&app.world, *r)))))
+        .collect();
+    for (c, rider) in from_layers {
+        if let Some(l) = rider.or_else(|| app.world.get::<DepthLayer>(c).map(|d| d.index)) {
+            app.world.insert(c, DepthLayer { index: l + delta });
+            if let Some(mut v) = app.world.get_mut::<Visual>(c) {
                 v.z = layer_z(l + delta);
             }
         }
@@ -1109,8 +1125,10 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
     let mut prefab = cap.prefab;
     for (e, ent) in list.iter().zip(prefab.entities.iter_mut()) {
         let c = &mut ent.components;
+        // A rider on the layer of the socket it docks in (the kind's plugs stand at its sockets).
+        let rider = if w.riders.binary_search(e).is_ok() { rider_layer(world, *e).map(i64::from) } else { None };
         if let Some(Value::Object(d)) = c.get_mut("physics.DepthLayer")
-            && let Some(l) = d.get("index").and_then(Value::as_i64)
+            && let Some(l) = rider.or_else(|| d.get("index").and_then(Value::as_i64))
         {
             d.insert("index".into(), json!(l - i64::from(lowest)));
             if let Some(Value::Object(v)) = c.get_mut("render.Visual") {
