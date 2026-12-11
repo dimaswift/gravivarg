@@ -200,7 +200,9 @@ impl Component for Load {
 #[serde(rename_all = "snake_case")]
 pub enum Idle {
     /// It holds its part still at the angle it is at (a parked lock, as a self-powered motor
-    /// at speed 0): a hoist does not let its load down when its wire is pulled out.
+    /// at speed 0): a hoist does not let its load down when its wire is pulled out, nor when
+    /// its battery is run down. On a net without a source (a lamp alone) it is not held: turned,
+    /// it is a generator braked by what it powers.
     #[default]
     Hold,
     /// Its part turns freely; turned with throttle not 0 and something on its net to drive, it
@@ -678,8 +680,13 @@ pub(crate) fn supply(g: f64, j: f64, own: &MotorTerms) -> f64 {
 }
 
 /// The drive of motor `m` on a net of conductance `g` and current sources `j` (its own terms
-/// `own` included), `on` its powered state now.
-pub(crate) fn drive_for(m: &Motor, own: &MotorTerms, g: f64, j: f64, on: bool) -> Drive {
+/// `own` included), `on` its powered state now, `sourced` its net has a `power.Source`.
+///
+/// Held (idle hold) it brakes when nothing else on its net conducts (its wire pulled out) and
+/// when its net has a source too weak to power it (a battery run down); on a net without a
+/// source (a lamp alone) it is driven towards 0 by what it powers: turned by hand, it is a
+/// generator braked by the lamp it lights.
+pub(crate) fn drive_for(m: &Motor, own: &MotorTerms, g: f64, j: f64, on: bool, sourced: bool) -> Drive {
     let idle = match m.idle {
         Idle::Hold => Drive::Brake,
         Idle::Free => Drive::Free,
@@ -688,7 +695,7 @@ pub(crate) fn drive_for(m: &Motor, own: &MotorTerms, g: f64, j: f64, on: bool) -
     if !own.part || m.throttle == 0.0 || g_o <= G_MIN || !g_o.is_finite() {
         return idle;
     }
-    if m.idle == Idle::Hold && !on {
+    if m.idle == Idle::Hold && !on && sourced {
         return Drive::Brake;
     }
     let t = m.throttle;
@@ -964,7 +971,7 @@ pub fn solve(app: &mut App) {
             if flipped {
                 flips.push((*e, on, s.volts));
             }
-            drives.push((*e, drive_for(&x, terms, s.g, s.j, on)));
+            drives.push((*e, drive_for(&x, terms, s.g, s.j, on, !net.sources.is_empty())));
             if x.volts.to_bits() != s.volts.to_bits()
                 || x.current.to_bits() != i.to_bits()
                 || x.speed.to_bits() != terms.speed.to_bits()
@@ -1318,16 +1325,46 @@ mod tests {
         let own = MotorTerms { part: true, speed: 0.0, g: 1.0 / 135.0, j: 0.0 };
         // A battery of 9 V behind 1 Ω.
         let (g, j) = (1.0 + own.g, 9.0);
-        match drive_for(&m, &own, g, j, true) {
+        match drive_for(&m, &own, g, j, true, true) {
             Drive::Run { target, gain } => {
                 assert!((target - 3.0).abs() < 1e-6, "{target}");
                 assert!((gain as f64 - 9.0 / 136.0).abs() < 1e-6, "{gain}");
             }
             d => panic!("{d:?}"),
         }
-        assert_eq!(drive_for(&m, &own, g, j, false), Drive::Brake, "hold: unpowered it brakes");
-        assert_eq!(drive_for(&Motor { throttle: 0.0, ..m.clone() }, &own, g, j, true), Drive::Brake);
-        assert_eq!(drive_for(&Motor { idle: Idle::Free, throttle: 0.0, ..m.clone() }, &own, g, j, true), Drive::Free);
-        assert_eq!(drive_for(&m, &own, own.g, 0.0, true), Drive::Brake, "nothing else on its net");
+        assert_eq!(drive_for(&m, &own, g, j, false, true), Drive::Brake, "hold: unpowered by its battery it brakes");
+        assert_eq!(drive_for(&Motor { throttle: 0.0, ..m.clone() }, &own, g, j, true, true), Drive::Brake);
+        assert_eq!(drive_for(&Motor { idle: Idle::Free, throttle: 0.0, ..m.clone() }, &own, g, j, true, true), Drive::Free);
+        assert_eq!(drive_for(&m, &own, own.g, 0.0, true, false), Drive::Brake, "nothing else on its net");
+    }
+
+    /// Held (idle hold), on a net of a lamp only (no source): nothing powers it, but it is not
+    /// held: turned, it is a generator braked by what it lights (k² / (R + R_lamp) N·m·s
+    /// towards 0). A lamp of 90 Ω.
+    #[test]
+    fn a_held_motor_on_a_net_without_a_source_turns_as_a_generator() {
+        let n = Entity::from_bits(3);
+        let m = Motor {
+            k: 1.5,
+            resistance: 3374.0,
+            rated: 9.0,
+            throttle: 1.0,
+            idle: Idle::Hold,
+            node: n,
+            volts: 0.0,
+            current: 0.0,
+            speed: 0.0,
+            on: false,
+            count: 0,
+        };
+        let own = MotorTerms { part: true, speed: 2.0, g: 1.0 / 3374.0, j: 1.5 * 2.0 / 3374.0 };
+        let (g, j) = (own.g + 1.0 / 90.0, own.j);
+        match drive_for(&m, &own, g, j, false, false) {
+            Drive::Run { target, gain } => {
+                assert_eq!(target, 0.0);
+                assert!((gain as f64 - 2.25 / 3464.0).abs() < 1e-9, "{gain}");
+            }
+            d => panic!("a generator, not a brake: {d:?}"),
+        }
     }
 }

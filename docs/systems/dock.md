@@ -24,6 +24,24 @@ port while its wire carried current sparks (`power_spark`).
 No Rust names a device: a battery's socket, a lamp's plug and a wire's two plugs are kind files
 with these components (principle 1).
 
+**Worked examples: the devices of the core package** (stage 6 C, [power.md](power.md), "The
+devices, as files"). Every power socket is a `dock.Socket` that `accepts: "power"`, with a `power.Port`
+naming its device's node, at its body's edge, facing out:
+
+| Kind file | Socket(s) | Plugs |
+|---|---|---|
+| `packages/core/prefabs/kinds/battery.prefab.json` | `terminal` on top (`local [0, 0.019]`, `dir [0, 1]`) | |
+| `electric_motor.prefab.json` | `socket` at the housing's left end (`dir [-1, 0]`) | |
+| `button.prefab.json` | `in` left (node: the housing), `out` right (node: the cap) | |
+| `lamp.prefab.json` | `base` at the left of its brass base | |
+| `wire.prefab.json` | | `plug_a`, `plug_b` (tag `power`), a rope cable between them |
+
+A docked plug's +x points into its socket: carried by a hand, a plug goes into a socket that
+faces up (the battery's terminal) turned a quarter (`hand.turn` 6 steps of 15°), into one that
+faces left (the motor's, the lamp's, the button's `in`) as it lies, into one that faces right
+(the button's `out`) turned round. The wire is one kind of three tied entities (power.md says
+why); a wire with both plugs in one machine's sockets rides with it (machine.md, "Riders").
+
 ## Components
 
 | Component | On | Fields |
@@ -140,7 +158,11 @@ The machine relay brings them to the scripts of the host's machine (and of the p
   no request or memory of one (`dock::reset_copied`); a dock to a plug outside the machine is
   `left`. The tick docks what is in reach.
 - **`machine.move`** carries the plugs docked into it from outside (as a rope's load):
-  `connected_set` with `Rule::Tied` when docks leave the machine.
+  `connected_set` with `Rule::Tied` when docks leave the machine, or when it has riders.
+- **Riders** (stage 6 C): plugs docked in its sockets, bound to nothing, on a rope that ties
+  only it and such plugs (a wire with both ends in it) are copied and saved with the machine, cable and
+  all; their docks are not `left`. The copy's plugs are free at their seats and dock in the
+  next tick (machine.md, "Riders").
 - **`machine.save`** writes its sockets free (`plug`, `joint` null); a docked plug from outside is
   not of it. **Machine kinds** may carry sockets: each must name a body of the file as host and
   be free, else the kind is left out with the reason (`build.catalog` `skipped`).
@@ -201,6 +223,8 @@ these, natively and in wasm.
   session restored at every tick and through a project; machines with sockets copied, moved,
   saved, spawned and deleted; machine kinds with sockets; at rest writes nothing; cost.
 - `tests/api_results.rs`: every method's reply fits its declared result.
+- `tests/devices.rs`: the core package's devices plugged by the hand; a cart's wire copied,
+  saved and moved with it.
 
 ## Known limits
 

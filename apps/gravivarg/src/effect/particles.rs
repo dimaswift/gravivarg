@@ -420,11 +420,13 @@ fn held(app: &App, clock: &Clock) -> (Vec<Sprite>, usize) {
             continue;
         }
         let layer = layers.get(e).map_or(0, |l| l.index);
+        // Its drive's volume factor makes its glow as much brighter or dimmer.
+        let glow = super::stream::glow(world, e, s);
         for p in recipe.def.particles.iter().filter(|p| p.held) {
             let z = depth(layer, p);
             let half = 0.5 * p.size[0];
             let mut color = p.color[0];
-            color[3] = color[3].min(1.0);
+            color[3] = (color[3] * glow).min(1.0);
             if !(half > 0.0 && color[3] > 0.0) {
                 continue;
             }

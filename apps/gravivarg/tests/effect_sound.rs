@@ -303,9 +303,9 @@ fn every_effect_is_louder_with_strength_never_clips_and_matches_the_doc() {
     let list = call(&mut e.app, "effect.list", json!({}));
     let rows = list["effects"].as_array().unwrap().clone();
     // The effects with a sound of their own; the two that run (a loop, no sound) are measured
-    // in tests/effect_loops.rs.
+    // in tests/effect_loops.rs, and `lamp_glow` (stage 6 C) is silent: a held glow.
     let sounding = rows.iter().filter(|r| u(&r["variants"]) > 0).count();
-    assert_eq!((sounding, rows.len()), (DOC_LEVELS.len(), DOC_LEVELS.len() + 2), "the table has other effects than the doc: {rows:?}");
+    assert_eq!((sounding, rows.len()), (DOC_LEVELS.len(), DOC_LEVELS.len() + 3), "the table has other effects than the doc: {rows:?}");
     let mut wrong: Vec<String> = Vec::new();
     for (name, volume, doc_peaks, doc_peak, doc_rms, doc_len, doc_cent) in DOC_LEVELS {
         let row = rows.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("no effect {name}"));

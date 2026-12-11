@@ -695,7 +695,8 @@ fn a_saved_machine_is_a_kind_that_spawns_whole() {
         "{k}"
     );
     assert_eq!(k["machine"]["rooms"].as_array().unwrap().len(), 4);
-    assert_eq!(cat["machines"], 1);
+    // It and the five devices of the core package (stage 6 C).
+    assert_eq!(cat["machines"], 6);
     // Whole or nothing: its place is taken by the original.
     let err = refused(app, "build.spawn", json!({"kind": "cart", "pos": [0.0, 0.1], "layer": 1}), codes::BAD_STATE);
     assert!(!ents(&err.data["blocked_by"]).is_empty(), "{err}");

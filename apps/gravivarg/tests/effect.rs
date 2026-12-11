@@ -1148,7 +1148,7 @@ fn the_state_hash_does_not_depend_on_the_table_or_on_audio() {
     let scripts = scripted("session");
     let shipped = [packages(), scripts.clone()];
     let (hash, st, list) = session_hash(&shipped, Ears::Frames);
-    assert_eq!(list["effects"].as_array().unwrap().len(), 25);
+    assert_eq!(list["effects"].as_array().unwrap().len(), 26);
     let shipped_impact = list["impact"].clone();
     assert_eq!(u(&shipped_impact["refractory_ticks"]), 6, "{list}");
     assert!(u(&st["total"]["played"]) >= 8 && u(&st["total"]["unknown"]) == 0 && st["audio"] == "on", "{st}");
@@ -1533,6 +1533,7 @@ fn the_api_lists_describes_and_defines_effects() {
         ("impact_plastic", 3, 1),
         ("impact_rubber", 3, 1),
         ("impact_wood", 3, 1),
+        ("lamp_glow", 0, 3),
         ("motor_hum", 0, 0),
         ("power_spark", 3, 1),
         ("switch", 3, 0),
@@ -1544,7 +1545,8 @@ fn the_api_lists_describes_and_defines_effects() {
             ("core:/tables/effects.json", "core", variants, recipes),
             "{row}"
         );
-        assert_eq!(row["loop"].is_string(), variants == 0, "{name}: {row}");
+        // A loop where there is no sound of its own, but for `lamp_glow`: a silent held glow.
+        assert_eq!(row["loop"].is_string(), variants == 0 && name != "lamp_glow", "{name}: {row}");
         assert!(s(&row["doc"]).len() > 10, "{row}");
     }
     assert_eq!((u(&list["max_effects"]), list.get("skipped")), (1024, None));
@@ -1977,7 +1979,7 @@ fn table_files_add_replace_and_are_left_out_whole() {
     let app = &mut e.app;
     let list = call(app, "effect.list", json!({}));
     let names: Vec<&str> = list["effects"].as_array().unwrap().iter().map(|r| s(&r["name"])).collect();
-    assert_eq!(names.len(), 26, "the shipped twenty-five and one more: {names:?}");
+    assert_eq!(names.len(), 27, "the shipped twenty-six and one more: {names:?}");
     let row =
         |name: &str| list["effects"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("no {name}")).clone();
     assert_eq!(
@@ -2051,7 +2053,7 @@ fn table_files_add_replace_and_are_left_out_whole() {
     wait(&mut e, None);
     let app = &mut e.app;
     let list = call(app, "effect.list", json!({}));
-    assert_eq!(list["effects"].as_array().unwrap().len(), 26, "a bundle adds no effect");
+    assert_eq!(list["effects"].as_array().unwrap().len(), 27, "a bundle adds no effect");
     let rule: Vec<&Value> =
         list["skipped"].as_array().unwrap().iter().filter(|k| k["file"] == "soundbundle:/tables/effects.json").collect();
     assert_eq!(rule.len(), 1, "{list}");

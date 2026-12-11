@@ -229,6 +229,19 @@ is inside anything, and the hash (`227c7f0f567139a4`) is the same natively and i
 | `anchor` | tool item: leaves a pin on a body or on the bare board | |
 | `motor` | tool item: an anchor whose pin drives the locked part (3 rad/s, 0.2 N·m) | |
 | `welder` | tool item (not used up): welds two bodies of its own layer; an 8 mm square, whose room check is that square | |
+| `battery` | device (stage 6 C): 9 V, 1 Ω, 1800 C, aluminium, 20 × 32 mm, drains as it delivers | `terminal`, a power socket on top |
+| `electric_motor` | device: a yellow housing 52 × 24 mm and a motor pin (`power.Motor`) on the layer in front: 6 rad/s at 9 V unloaded, 0.2 N·m stalled, slower under load, holds unplugged; a wheel, gear or drum locks on its pin as on the motor item's | `socket`, at its left end |
+| `wire` | device: two brass plugs and a 150 mm cable (`power.Wire` on a rope): one kind of three tied entities | (two plugs) |
+| `button` | device: a red cap on a sprung slide in an iron housing 24 × 12 mm (`power.Switch` + a `sense.Watch`): pushed 1.5 mm by a hand, a marble or a lever it closes and says `pressed` | `in` (left), `out` (right) |
+| `lamp` | device: a glass bulb on a brass base, 90 Ω (0.1 A at 9 V); it glows as brightly as it is lit (`lamp_glow`) | `base`, at its side |
+
+The five devices are kind files of data only (no Rust names one: [power.md](power.md), "The
+devices, as files"): rootless machine kinds that the parts panel lists among the parts, after
+the rope (the tool items come last); `build.catalog` lists them after the welder. Spawned from the panel they come down in the middle of the view on the Layer slider's
+layer, selected whole (a wire with both its plugs); a drag moves them whole. The kit stands on
+layer 0, so the tests build on layer 2. Wired by a hand carrying a wire's plugs to their
+sockets; a device a pull must not drag along is welded down (the toolbar's Fix). A cart with a
+battery and a motor welded on and wired is one machine plus its wire (machine.md, "Riders").
 
 Gears, rods and the crank are the cooked SolidCraft parts (`core:/prefabs/parts/*`); a test checks
 the catalog's sockets against the cooked `*.part.json`, and another that the room `build.spawn`

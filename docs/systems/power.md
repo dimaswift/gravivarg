@@ -25,7 +25,7 @@ a circuit; a wire pulled out stops what it fed. This is stage 6 of
 motor a motor pin with `power.Motor`; a button a sprung slide with `power.Switch` and a
 `sense.Watch` that sets it; a fuse a switch whose watch reads its own current. The tests make
 every one of them from plain parts with components put on them (`tests/powers/mod.rs`); the
-kind files are the next stage's.
+core package has five of them as kind files (part C, below: "The devices, as files").
 
 **Looked at** (headless, the workshop scene at its own camera): a battery block and a lamp block
 on layer 1, each a socket with a port on its top edge, two marbles made plugs and wired by
@@ -126,9 +126,13 @@ and 3 mN·m 4.5000, 3.0000 and 1.5000 rad/s (6 − 1500 τ) drawing 0.667, 1.333
 
 **Idle.** With throttle 0, no part on the pin, or nothing else on its net that conducts, the
 motor idles: `hold` (the default) holds its part where it is (a parked lock: a winch keeps its
-load when its wire is pulled out), `free` lets it turn. A `hold` motor that is not powered holds
-too. A `free` motor turned by hand with throttle not 0 on a net with something on it is a
-generator: it gives current and brakes as it does.
+load when its wire is pulled out), `free` lets it turn. A `hold` motor on a net with a battery
+too weak to power it holds too. On a net with no battery but something that conducts (a lamp)
+either motor is a generator: turned by hand it gives current and brakes as it does (the drive
+towards 0 that its load makes). Part B held a `hold` motor there, so the electric motor of the
+kind files (idle `hold`) could not light a lamp; stage 6 C holds it only on a net with a source
+(`a_held_motor_on_a_net_without_a_source_turns_as_a_generator`, and the generator flow of
+`tests/devices.rs`, which fails without it: 0.018 rad/s).
 
 **The throttle.** `build.motor {anchor, throttle}` (−1..=1; the part stands for its pin), the
 Motors panel and the inspector (`<`, `Off`, `>`, a slider), a hand's `use` at the pin (forward
@@ -137,6 +141,70 @@ Motors panel and the inspector (`<`, `Off`, `>`, a slider), a hand's `use` at th
 **It hums by data**: an `effect.Stream` of `motor_hum` on the pin, driven by `power.Motor`
 `/speed` (`an_electric_motor_hums_by_its_speed`: scale 1/6, the level is 1 running, 0.5 at half
 throttle, 0 held).
+
+## The devices, as files
+
+Stage 6 C (ADR 0009 §7): five kinds in `packages/core/prefabs/kinds/`, all data, listed in the
+parts panel among the parts (after the rope, before the tool items: by their `meta.kind.order`, 180 to 220, after the welder's 170 in `build.catalog`), spawned whole by
+`build.spawn {kind}`, the catalog and the panel. Each is a rootless machine kind (several
+bodies, or sockets: machine.md, "Machine kinds"); no Rust names one.
+
+| Kind | Order | What it is (its file) |
+|---|---|---|
+| `battery` | 180 | an aluminium body 20 x 32 x 7 mm, `power.Source` 9 V, 1 Ω, 1800 C (half an ampere-hour), its node itself; ONE socket `terminal` on its top (faces up, a brass stud), `power.Port` on the battery |
+| `electric_motor` | 190 | a yellow POM housing 52 x 24 mm; its `pin` 14 mm right of the middle, one layer in front: a motor pin (`build.Anchor` with `motor`) with `power.Motor {k: 1.5, resistance: 66.5, rated: 9, node: housing}` and the `motor_hum` stream; ONE socket `socket` on its left end (faces left) |
+| `button` | 210 | an iron housing 24 x 12 mm and a POM cap 14 x 6 on a sprung `slide` (prismatic, −4..0 mm, sprung to +2 mm, 1.5 N/m stiff): the slide carries `power.Switch {a: housing, b: cap}` and a `sense.Watch` (`position < −1.5 mm`, hold 2) that closes it and says `pressed` / `released`; TWO sockets, `in` on the left (node housing) and `out` on the right (node cap) |
+| `lamp` | 220 | a glass bulb (a sphere drawn on an 18 x 30 mm body) with `power.Load {resistance: 90, rated: 9}` and the `lamp_glow` stream driven by its `/volts` (scale 1/9: full at 9 V, dimmer as they fall); ONE socket `base` on the left of its brass base |
+| `wire` | 200 | two plugs (`plug_a`, `plug_b`: brass, 6 x 3 mm) and a rope cable 150 mm long between them with `power.Wire {a, b}`, drawn by `cable_drawn` |
+
+**Why these numbers.** The motor's 66.5 Ω make its stall torque on a full battery 0.2 N·m
+(k·9/67.5), the motor item's; unloaded it runs at 6 rad/s (9/1.5). The lamp's 90 Ω draw 0.1 A
+at 9 V (8.9 V across it behind the battery's 1 Ω). One socket a device: the battery's terminal
+holds one plug, so one battery feeds one device; a button between battery and lamp has two.
+With single-wire nets and one socket a battery, a battery, a motor and a lamp cannot share one
+net: the "battery runs down" flow moves the battery's wire from the lamp to the motor.
+
+**How a kind holds a tied set (the wire).** A wire is three entities tied, not bound (a rope
+between two free plugs): no fastener, no pin. A kind file of several bodies used to have to be
+one bound machine; the catalog now takes a rootless kind whose bodies are one *tied* set (ropes
+and plugs standing at sockets join them: `catalog::load_machine`). Why not a root: a wire is
+no machine (it is not welded, the hand carries one plug, the other follows), and a root would
+make `machine.*` move both plugs as one. Why not two kinds and a `build.rope`: the cable's
+length and `power.Wire` would be code's, and the parts panel could not make a whole wire.
+
+**The lamp's look follows its power** through data: `lamp_glow` (effects.json) is a held glow
+whose volume factor (the `effect.Stream` drive, `volts` scaled 1/9) also scales its opacity
+(effect.md, "Streams"), so the bulb glows full at 9 V, dims as the battery runs down and glows
+faintly when a hand turns a motor as a generator. Light cast on other things is not modelled.
+
+**The player's flows** (`tests/devices.rs`, natively and in wasm, through the hand's input and
+`ui.act`):
+
+| Flow | What happens (measured) |
+|---|---|
+| a battery, a motor with a wheel and a wire from the parts panel, the plugs carried to the sockets | the wheel turns at 6.00 rad/s, 8.9+ V; the cable (slack, 150 mm) follows its plugs |
+| a plug pulled out by the hand (over 4 N: in one tick) | the motor holds its wheel (no turn in 60 ticks), `running` false |
+| battery → button → lamp, the cap pushed by the hand | closed in 5 ticks; the lamp at 8.90 V, glow 0.989; let up: dark |
+| a marble from the panel dropped on the cap | pressed in 17 ticks, lit; lifted off: dark |
+| a battery of 1.5 C on a lamp, then on the motor | glow 0.987 → 0.884 over 10 s, falling every second; the motor at EMF/k (5.34 rad/s on 8.01 V), slower when held (0.030 A) |
+| the motor's wheel turned by the hand, a lamp wired, no battery | 2.83 rad/s, the lamp at 2.44 V (k·ω·90/156.5 within 5 %), glow 0.27; let go: it stops, 0 V |
+| the Motors panel's `Off`, `<`, `>` on the wired motor | held (0), −6.00 and +6.00 rad/s |
+
+**Looked at** (headless, the workshop scene at its own camera, 1280 x 720, the devices on
+layer 2 in front of the kit). Alone: the battery a blue block with a silver terminal on top;
+the electric motor a yellow box with its orange motor pin towards its right end and a brass
+stub at its left end (the socket); the button a black housing with a red cap on top and a
+brass stub at each side; the lamp a clear glass bulb on a brass base; the wire a red cable
+lying on the bench between two brass plugs. Wired: a socket with a plug in it is drawn
+green (the battery's terminal, the motor's stub, the lamp's base), the cable a straight red
+line from plug to plug. A battery wired to the motor on two blocks: its wheel (a plain black
+disc, so its turn does not show) and, in its place, a crank, which stands up-left in one
+frame and down-left a sixth of a second later. Battery, button and lamp: off, the cap up and
+the bulb clear; a marble lying on the cap, the cap down in the housing and the bulb a
+cream-white core in a warm halo about twice its size. The cart: the yellow motor at its
+front with its wheel, the battery standing on the steel rod, the free wheel at the back, the
+wire from the terminal down to the motor; three quarters of a second later it is 90 mm
+further left, the wire with it.
 
 ## Switches, buttons, fuses
 
@@ -190,6 +258,13 @@ The machine relay brings them to the scripts of the device's machine.
 wire's current 0 (`power::reset_copied`); nodes inside the copy are remapped with it.
 `machine.save` writes the same (`power::free_json`). The saved kind spawns a device that works
 once wired (`machines_with_power_copy_and_save`).
+
+A machine's **riders** (machine.md, "Riders") are the plugs of a wire with both plugs in its
+sockets: the cart of `tests/devices.rs` (a chassis with a battery and an electric motor welded
+on, wired) is one machine of 5 bodies plus a wire (`machine.info` lists its two plugs under
+`riders`). `machine.copy` copies the wire with it (the copy's plugs dock in the copy's sockets
+in the next tick and it runs on its own battery); `machine.save` writes it, and the kind spawns
+wired, powered and running. A wire with one plug elsewhere stays.
 
 ## Hostile input
 
@@ -250,6 +325,10 @@ these.
   {throttle}` and `dock.unplug`; the session restored at every tick and through a project, with
   frames and without; machines copied and saved; at rest writes nothing; cost.
 - `tests/tools.rs`: the Motors panel and the inspector drive an electric motor by its throttle.
+- `tests/devices.rs`: the five kinds of the catalog; the player's flows above; the cart (one
+  machine plus a wire, copied with its wire, saved and spawned running, moved with its wire);
+  the devices' session the same with frames and without, after a restore at every tick and
+  through a project.
 - `tests/api_results.rs`: every `power.*` reply fits its declared result.
 
 ## Known limits
@@ -267,3 +346,5 @@ these.
 - A motor's speed is its part's against the pin's host, read when the solve runs (before the
   step): the step's speed is the implicit drive's.
 - A switch's watch reads the current of the tick before; a fuse is self-resetting.
+- **A wire's cable is a rope**: it limits how far its plugs part and is drawn as a straight
+  line between them, slack or taut; it does not sag or lie on things.

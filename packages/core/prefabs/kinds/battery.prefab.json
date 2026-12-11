@@ -1,0 +1,28 @@
+{
+  "doc": "Battery, 9 V, 20 x 32 mm: power.Source (1 ohm, 1800 C: half an ampere-hour) with its terminal, a power socket, on top: a wire's plug docks there",
+  "meta": {"kind": {"order": 180, "radius": 0.021}},
+  "entities": [
+    {
+      "name": "battery",
+      "components": {
+        "core.Transform2D": {"pos": [0.0, 0.0], "rot": 0.0},
+        "body.Body": {"material": "aluminium", "volume": 4.48e-06},
+        "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.01, 0.016]}}, "friction": 0.6, "layer": 1, "mask": 4294967295},
+        "physics.DepthLayer": {"index": 0},
+        "physics.MassProps": {"mass": 0.012096, "center": [0.0, 0.0]},
+        "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+        "render.Visual": {"mesh": "builtin:/prim/box?w=0.02&h=0.032&d=0.007&bevel=0.0015", "material": "pm/steel_painted?tint=#2d5fa6"},
+        "power.Source": {"voltage": 9.0, "resistance": 1.0, "capacity": 1800.0, "charge": 1800.0, "node": "@battery"}
+      }
+    },
+    {
+      "name": "terminal",
+      "components": {
+        "core.Transform2D": {"pos": [0.0, 0.0], "rot": 0.0},
+        "dock.Socket": {"host": "@battery", "local": [0.0, 0.019], "dir": [0.0, 1.0], "accepts": "power"},
+        "power.Port": {"node": "@battery"},
+        "render.Visual": {"mesh": "builtin:/prim/box?w=0.003&h=0.012&d=0.005&bevel=0.0006", "material": "pm/steel_brushed", "offset": [-0.0015, 0.0]}
+      }
+    }
+  ]
+}

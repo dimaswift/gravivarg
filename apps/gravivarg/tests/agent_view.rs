@@ -155,6 +155,15 @@ const KINDS_BEFORE: [&str; 17] = [
     "anchor", "motor", "welder",
 ];
 
+/// The devices of stage 6 C (rootless machine kinds of the core package), after them by their
+/// order: the catalog is the toolbox of before and these.
+const DEVICES: [&str; 5] = ["battery", "electric_motor", "wire", "button", "lamp"];
+
+/// The catalog's kinds in order: the toolbox of before, then the devices.
+fn kinds_now() -> Vec<&'static str> {
+    KINDS_BEFORE.iter().chain(&DEVICES).copied().collect()
+}
+
 // ------------------------------------------------------------------------------------ discover
 
 /// `rpc.discover {group}` of the two groups an agent builds with: every method has a one-line
@@ -200,7 +209,7 @@ fn an_agent_lists_the_catalog_spawns_every_kind_and_reads_its_body() {
     let mut e = space_over(&[]);
     let app = &mut e.app;
     let cat = call(app, "build.catalog", json!({}));
-    assert_eq!(kind_names(app), KINDS_BEFORE, "same kinds, same order as the Rust catalog");
+    assert_eq!(kind_names(app), kinds_now(), "the kinds of the Rust catalog in the same order, then the devices");
     assert!(cat.get("skipped").is_none_or(Value::is_null), "{}", cat["skipped"]);
     for k in cat["kinds"].as_array().unwrap() {
         let name = k["kind"].as_str().unwrap();
@@ -268,7 +277,7 @@ fn an_agent_lists_the_catalog_spawns_every_kind_and_reads_its_body() {
     let bad = err(app, "build.spawn", json!({"kind": "gear_21", "pos": [0.0, 0.25], "layer": 7}));
     assert_eq!(bad.code, codes::INVALID_PARAMS, "{bad}");
     assert!(bad.data["similar"].as_array().is_some_and(|s| s.contains(&json!("gear_20"))) && bad.hint_text().is_some(), "{bad:?}");
-    assert_eq!(bad.data["kinds"].as_array().map(Vec::len), Some(17), "{bad:?}");
+    assert_eq!(bad.data["kinds"].as_array().map(Vec::len), Some(kinds_now().len()), "{bad:?}");
     let bad = err(app, "body.set", json!({"entity": rod, "material": "coper"}));
     assert_eq!((bad.code, bad.data["similar"].clone()), (codes::INVALID_PARAMS, json!(["copper"])), "{bad:?}");
     assert!(bad.data["materials"].as_array().is_some_and(|m| m.len() == 9) && bad.hint_text().is_some(), "{bad:?}");
@@ -413,7 +422,10 @@ fn the_kit_the_panel_the_editor_and_the_hand_use_the_catalog() {
     // The parts panel.
     let ids = view_ids(app);
     let shown: Vec<&str> = ids.iter().filter_map(|i| i.strip_prefix("parts.kind.")).collect();
-    assert_eq!(shown, KINDS_BEFORE, "the parts panel: same kinds, same order");
+    // The parts (the devices among them, after the rope), then the tool items.
+    let (parts, items) = KINDS_BEFORE.split_at(13);
+    let panel: Vec<&str> = parts.iter().chain(&DEVICES).chain(items).copied().collect();
+    assert_eq!(shown, panel, "the parts panel: the same kinds in the same order, the devices among the parts");
     // The editor.
     let g = ent(&call(app, "editor.spawn", json!({"kind": "gear_20", "layer": 3}))["entity"]);
     assert_eq!(component(app, g, "build.Part")["kind"], "gear_20");
@@ -425,7 +437,8 @@ fn the_kit_the_panel_the_editor_and_the_hand_use_the_catalog() {
     );
     let bad = err(app, "editor.spawn", json!({"kind": "gear"}));
     assert!(
-        bad.data["similar"].as_array().is_some_and(|s| s.len() == 3) && bad.data["kinds"].as_array().is_some_and(|k| k.len() == 17),
+        bad.data["similar"].as_array().is_some_and(|s| s.len() == 3)
+            && bad.data["kinds"].as_array().is_some_and(|k| k.len() == kinds_now().len()),
         "{bad:?}"
     );
     // The hand.
@@ -520,7 +533,7 @@ fn the_catalog_is_not_state_and_the_materials_table_is() {
     let at = names.iter().position(|k| k == "puck").unwrap_or_else(|| panic!("no puck in {names:?}"));
     assert_eq!(
         (names.len(), names[at - 1].as_str(), names[at + 1].as_str()),
-        (18, "wheel", "marble"),
+        (KINDS_BEFORE.len() + DEVICES.len() + 1, "wheel", "marble"),
         "order 85 is between 80 and 90: {names:?}"
     );
     let cat = call(app, "build.catalog", json!({}));
@@ -541,7 +554,7 @@ fn the_catalog_is_not_state_and_the_materials_table_is() {
     call(app, "build.delete", json!({"entity": p}));
     call(app, "snapshot.load", json!({"slot": "kept"}));
     assert_eq!(app.state_hash_hex(), h);
-    assert_eq!(kind_names(app).len(), 18);
+    assert_eq!(kind_names(app).len(), kinds_now().len() + 1);
 
     let tables = tmp("mod_tables");
     package(&tables, "modtables", &[("tables/materials.json", JELLY_TABLE.into())]);

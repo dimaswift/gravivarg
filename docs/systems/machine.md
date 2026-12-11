@@ -185,7 +185,7 @@ machine are refused with what to give instead.
 
 | Method | Params | Answer |
 |---|---|---|
-| `machine.info` | `entity` | `{root, name, kind, pivot {body, local, at}, rot, listen, bodies, scripts, connectors, bound, roots, cut}` (`root` null and only the bound set for a machine without one; `bound`: bodies bound to it, other machines' included; `roots`: every root among them) |
+| `machine.info` | `entity` | `{root, name, kind, pivot {body, local, at}, rot, listen, bodies, scripts, connectors, riders, bound, roots, cut}` (`root` null and only the bound set for a machine without one; `riders`: plugs riding in its sockets, below; `bound`: bodies bound to it, other machines' included; `roots`: every root among them) |
 | `machine.list` | `rooted?`, `name?`, `limit?` (1..=2048, default 256) | `{machines: [{root, name, kind, body, bodies, scripts}], count, truncated}`: the rooted ones by root, then the bound sets of two or more bodies that have none (`root` null, `body` its lowest) |
 | `machine.members` | `entity`, `name?` (`core.Name`), `with?` (component names, all of them) | `{root, members: [{entity, name, kind, body, script}], count}`: bodies and script entities, sorted; unknown component names are refused with the names meant |
 | `machine.bounds` | `entity` | `{root, min, max, bodies, without, layers [lowest, highest]}`: the union of the bodies' tight collider boxes (`without`: bodies whose shape has no box yet) |
@@ -281,6 +281,21 @@ else the first body's origin. The editor calls the same functions (`machine::who
   (no dock, no request: the tick docks what is in reach); a dock to a plug that is not of it
   is listed in `left`. `machine.move` carries the plugs docked into it, and `machine.save`
   writes its sockets free ([dock.md](dock.md#machines)).
+- **Riders** (stage 6 C, `whole::riders_of`): plugs docked in its sockets that are bound to
+  nothing (a body alone: no fastener, no pin), are on a rope, and whose ropes tie only its
+  bodies and such plugs, none the board: **a wire with both plugs in its sockets** (a cart's
+  battery wired to its motor). A plug on no rope (a device of its own plugged in) is no rider:
+  its dock is `left`, as part A decided. They are no members (`machine.Member`), bind nothing and are not counted in
+  `bodies`; `machine.info` lists them (`riders`). **Decided**: a copy takes its riders with
+  their ropes (the copy's wire: its plugs free at their seats, docked in the copy's sockets in
+  the next tick: the copy runs on its own battery), and `machine.save` writes them (the plugs
+  standing at the sockets: the kind is one tied thing, and spawns wired, powered and running).
+  A wire with one plug elsewhere (in another machine's or a free battery's socket) rides with
+  neither: its dock in the machine's socket is `left`, as before. `machine.move` carries riders
+  (the tied set); `machine.shift` and `machine.delete` leave them (a plug docked across layers
+  stays docked; a deleted socket's plug comes out in the next tick, `deleted`).
+  `tests/devices.rs`: `a_copy_of_the_cart_takes_its_wire_when_both_plugs_are_in_its_sockets`,
+  `a_saved_cart_spawns_wired_powered_and_running` (both fail without riders).
 - **Scripts' vars are copied as they are** (agent-friction #132): a string in them that looks
   like a name stays the same string, and an entity id in them still names the original's
   entity. The example scripts keep no ids (they find members by name).
@@ -332,9 +347,14 @@ and `joint` null, [dock.md](dock.md#machines)), fasteners (`build.Fastener` + `p
 (`build.Cable` of two ties or more with its `physics.Joint` between the last two, and the
 stretches of its drawing, one per two ties, a pose and a look each), at most one root
 (`machine.Machine`) and its script entities (`machine.Member` naming the root +
-`script.Script`). Every entity is checked when the catalog is built, as a part kind's are, and
-the file is skipped with a warning when a body is not bound to the others ("entities[1] 'b' is
-not bound to entities[0] 'a'"), a reference names no entity of the file, a pin is a pin of the
+`script.Script`). Its bodies are **joined**: bound by fasteners and pins, or tied by its ropes
+and by plugs (`dock.Plug`, free, armed) that stand within reach of a free socket of the file
+that takes them, on its host's layer (the first tick docks them). A rootless kind whose bodies
+are only tied is a **tied set**: the core `wire` (two plugs and a rope between them,
+[power.md](power.md), "The devices, as files"); a cart saved with its wire docked holds the
+wire by its plugs at its sockets. Every entity is checked when the catalog is built, as a part
+kind's are, and the file is skipped with a warning when a body is not joined to the others
+("entities[1] 'b' is not joined to entities[0] 'a'"), a reference names no entity of the file, a pin is a pin of the
 board, a rope is tied to the board or to no body of the file, an entity is a kit or a point of
 the board, or it reaches farther than a kind may.
 

@@ -775,14 +775,60 @@ fn refers(v: Option<&Value>, by_name: &BTreeMap<String, Vec<usize>>) -> Result<O
     }
 }
 
+/// The plugs of a kind file that stand at its sockets: (plug body, socket host) for each free,
+/// armed plug body whose origin is within reach of a free socket that is on and takes its tag,
+/// on the host's layer, in the file's own poses. The first tick docks each (the dock plugin's
+/// rule), so such a plug is tied to the host as a docked one is.
+fn plugs_at_sockets(
+    prefab: &ResolvedPrefab,
+    bodies: &[usize],
+    docks: &[usize],
+    by_name: &BTreeMap<String, Vec<usize>>,
+) -> Vec<(usize, usize)> {
+    let comp = |i: usize, c: &str| prefab.entities[i].components.get(c);
+    let pose =
+        |i: usize| -> Transform2D { comp(i, "core.Transform2D").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default() };
+    let layer = |i: usize| comp(i, "physics.DepthLayer").and_then(|d| d.get("index")).and_then(Value::as_i64).unwrap_or(0);
+    let pair = |v: Option<&Value>, or: [f32; 2]| -> [f32; 2] { v.cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(or) };
+    let mut out = Vec::new();
+    for &b in bodies {
+        let Some(plug) = comp(b, "dock.Plug") else { continue };
+        if plug.get("armed").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let tag = plug.get("tag").and_then(Value::as_str);
+        let at = pose(b).pos;
+        for &d in docks {
+            let Some(s) = comp(d, "dock.Socket") else { continue };
+            let Ok(Some(host)) = refers(s.get("host"), by_name) else { continue };
+            if s.get("on").and_then(Value::as_bool) == Some(false)
+                || s.get("accepts").and_then(Value::as_str) != tag
+                || layer(host) != layer(b)
+            {
+                continue;
+            }
+            let reach = s.get("reach").and_then(Value::as_f64).map_or(crate::dock::DEFAULT_REACH, |r| r as f32);
+            let h = pose(host);
+            let local = rotate(pair(s.get("local"), [0.0, 0.0]), h.rot);
+            let seat = [h.pos[0] + local[0], h.pos[1] + local[1]];
+            let (dx, dy) = (at[0] - seat[0], at[1] - seat[1]);
+            if (dx * dx + dy * dy).sqrt() <= reach {
+                out.push((b, host));
+            }
+        }
+    }
+    out
+}
+
 /// A machine kind (docs/systems/workshop.md, "Machine kinds"): a file of several entities, each
 /// a body (a dynamic body with a collider: a part of the machine), a fastener between two of
 /// them, a pin one of them hosts, the joint that holds a part on a pin, a rope tied to its
 /// bodies only (`build.Cable`) or a stretch of a rope's drawing, a socket one of them hosts
 /// (`dock.Socket`, free), the machine's root or a script entity of it. Its bodies are all
-/// bound together (a rope binds nothing, nor does a dock); nothing refers outside the file;
-/// nothing holds it to the board. Each body needs the room of its collider's box on its layer
-/// (relative to the one the kind is spawned on).
+/// joined: bound (fasteners and pins) or tied (ropes, and plugs that stand at its sockets: a
+/// wire, a machine saved with its wire docked); nothing refers outside the file; nothing holds
+/// it to the board. Each body needs the room of its collider's box on its layer (relative to
+/// the one the kind is spawned on).
 fn load_machine(
     app: &App,
     name: &str,
@@ -965,9 +1011,23 @@ fn load_machine(
     if bodies.is_empty() {
         return Err("it has no body: a machine kind is bodies and the connectors between them".into());
     }
+    // Tied, beside bound: a rope joins the bodies it is tied to, and a free plug that stands
+    // within reach of a free socket of the file that takes it, on its host's layer, joins that
+    // host (the first tick docks it). A kind is one thing the panel puts down: a wire is two
+    // plugs and the cable between them; a cart saved with its wire docked has the wire.
+    for &r in &ropes {
+        let ties = comp(r, "build.Cable").and_then(|c| c.get("ties")).and_then(Value::as_array).cloned().unwrap_or_default();
+        let tied: Vec<usize> = ties.iter().filter_map(|t| refers(t.get("body"), &by_name).ok().flatten()).collect();
+        for w in tied.windows(2) {
+            join(&mut parent, w[0], w[1]);
+        }
+    }
+    for (plug, host) in plugs_at_sockets(&prefab, &bodies, &docks, &by_name) {
+        join(&mut parent, plug, host);
+    }
     if let Some(b) = bodies.iter().find(|b| find(&mut parent, **b) != find(&mut parent, bodies[0])) {
         return Err(format!(
-            "{} is not bound to {}: a machine kind is one machine, its bodies joined by fasteners and pins",
+            "{} is not joined to {}: a machine kind is one thing, its bodies bound by fasteners and pins or tied by ropes and by plugs standing at its sockets",
             label(&prefab, *b),
             label(&prefab, bodies[0])
         ));

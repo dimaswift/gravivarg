@@ -89,10 +89,21 @@ fn step(app: &mut App, ticks: u64) {
 
 // ------------------------------------------------------------------------------------ the capture
 
-/// The catalog's kinds by name, in toolbox order.
+/// The catalog's part kinds by name, in toolbox order: the kinds the fixture holds. The machine
+/// kinds of the core package (the devices of stage 6 C: battery, electric motor, wire, button,
+/// lamp) came after it and are left out here (tests/devices.rs holds them).
 fn kind_names(app: &mut App) -> Vec<String> {
-    call(app, "build.catalog", json!({}))["kinds"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap().to_string()).collect()
+    call(app, "build.catalog", json!({}))["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|k| k.get("machine").is_none())
+        .map(|k| k["kind"].as_str().unwrap().to_string())
+        .collect()
 }
+
+/// The devices of stage 6 C: the core package's machine kinds, in toolbox order.
+const DEVICES: [&str; 5] = ["battery", "electric_motor", "wire", "button", "lamp"];
 
 /// What is in the way of a new `kind` there (`build::spawn_blockers`).
 fn blockers(app: &mut App, kind: &str, pos: [f32; 2], rot: f32, layer: i32) -> Vec<Entity> {
@@ -411,13 +422,21 @@ fn every_kind_spawns_what_it_did_before() {
 }
 
 /// `build.catalog` answers what it did before the catalog was data, to the last digit and in the
-/// same order, plus the two fields that say where each kind comes from.
+/// same order, plus the two fields that say where each kind comes from, and after them the five
+/// devices of stage 6 C (machine kinds, counted in `machines`).
 #[test]
 fn the_catalog_reply_is_what_it_was_plus_where_each_kind_comes_from() {
     let fx = fixture();
     let mut e = engine(Some("none"));
     let mut got = call(&mut e.app, "build.catalog", json!({}));
     let mut want = fx["catalog"].clone();
+    // The devices: the last five rows, machine kinds; taken out with their count.
+    let rows = got["kinds"].as_array_mut().unwrap();
+    let devices: Vec<Value> = rows.split_off(rows.len() - DEVICES.len());
+    let names: Vec<&str> = devices.iter().map(|k| k["kind"].as_str().unwrap()).collect();
+    assert_eq!(names, DEVICES, "the devices come last, by their order");
+    assert!(devices.iter().all(|k| k["machine"]["root"] == json!(false)), "{devices:?}");
+    assert_eq!(got.as_object_mut().unwrap().remove("machines"), Some(json!(DEVICES.len())), "the machine kinds are counted");
     // The new fields, taken out of the reply (and of a fixture recorded after they were added).
     let mut from = Vec::new();
     for (reply, keep) in [(&mut got, true), (&mut want, false)] {

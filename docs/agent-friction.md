@@ -775,3 +775,36 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     test's comment and joint.md say why. A regression of 25 % (the 2.99 ms of stage 5's first
     bends in series) no longer fails the absolute bound: a load-free measure of it (a count of
     the work, or a ratio to a reference load measured alongside) is still to be found.
+143. **Turning a wheel by hand needs `hand.turn` as well as the cursor** (hand, stage 6 C):
+    the solid hand's wrist holds the angle of its grip (0.08 N·m, slips past 2.5 rad), so a
+    hand that grips a wheel's rim and only moves round the hub drags the wheel against its own
+    wrist and the wheel barely turns. The generator flow of `tests/devices.rs` moves the cursor
+    round the rim and turns the grip one 15° step every three ticks with it. The physics
+    angular velocity it gives (2.8 rad/s) is less than the turn it shows, as the hand moves
+    partly by position correction. Proposal: a `hand.crank {center}` (or a wrist that follows
+    the grip's angle when the hand circles a pin) for the obvious "turn this wheel" intent.
+144. **`editor.move` of a wire moves its first plug, not its middle** (editor, stage 6 C): a
+    rootless machine kind's pivot is its first body, so a wire placed with `editor.move {to}`
+    puts `plug_a` there and `plug_b` 80 mm right of it, and the cable drags whatever plug is
+    not carried. The tests lay their wires out with that in mind. Proposal: a `meta.kind.pivot`
+    in kind files (the wire's middle), used by `editor.move` and `build.spawn`.
+145. **`build.motor` named a kind file's motor pin "motor"** (build, stage 6 C): `set_drive`
+    renamed a pin to "motor" or "anchor" by its drive, so the electric motor's `pin` lost its
+    name (a test that found it by role failed: "no entity named pin"). **Fixed**: only the
+    names it gives itself ("motor", "anchor") follow the drive; a regression test holds it.
+146. **A held motor did not turn as a generator** (power, stage 6 C): part B braked a
+    `hold` motor whenever it was not powered, so the electric motor (idle `hold`, as a kit
+    motor should hold its load unplugged) wired to a lamp alone could not be turned by hand.
+    **Fixed**: a held motor brakes when nothing else conducts on its net or when its net has
+    a battery too weak to power it; on a net with a lamp and no battery it is a generator
+    (power.md, "Idle").
+147. **One socket a battery means one device a battery** (power, stage 6 C): nets are single
+    wires and a socket holds one plug, so a battery, a motor and a lamp cannot share a net
+    without a device with two sockets (only the button has them). The "battery runs down"
+    flow moves the wire from the lamp to the motor. Proposal: a splitter kind (one plug in,
+    two sockets out, one node) or a second terminal on the battery: data only.
+148. **A wire's cable does not sag** (connect, stage 6 C): a rope is a distance limit drawn
+    as a straight line between its ties, so a slack 150 mm cable between plugs 100 mm apart is
+    drawn as a straight 100 mm line. It reads as a wire, but not as a hanging one. Proposal: a
+    drawn sag (a catenary of the rope's length between the ties, a few stretches) for ropes
+    of the `power.Wire` kind or for any slack rope.

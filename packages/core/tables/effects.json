@@ -765,6 +765,44 @@
         "fade_in": 0.08,
         "fade_out": 0.25
       }
+    },
+    "lamp_glow": {
+      "doc": "A lamp lit: a warm glow a running effect.Stream holds on the bulb, silent. Made to be driven: a stream whose drive reads the lamp's volts (volume [0, 1]) glows as brightly as it is lit, and not at all when it is dark.",
+      "particles": [
+        {
+          "count": 1,
+          "life": 0.03,
+          "speed": 0.0,
+          "spread": 0.0,
+          "size": [0.05, 0.05],
+          "color": [[1.0, 0.78, 0.4, 0.22], [1.0, 0.78, 0.4, 0.22]],
+          "blend": "alpha",
+          "shape": "puff",
+          "held": true
+        },
+        {
+          "count": 1,
+          "life": 0.03,
+          "speed": 0.0,
+          "spread": 0.0,
+          "size": [0.034, 0.034],
+          "color": [[1.0, 0.7, 0.3, 0.45], [1.0, 0.7, 0.3, 0.45]],
+          "blend": "add",
+          "shape": "puff",
+          "held": true
+        },
+        {
+          "count": 1,
+          "life": 0.03,
+          "speed": 0.0,
+          "spread": 0.0,
+          "size": [0.012, 0.012],
+          "color": [[3.0, 2.5, 1.4, 1.0], [3.0, 2.5, 1.4, 1.0]],
+          "blend": "add",
+          "shape": "puff",
+          "held": true
+        }
+      ]
     }
   }
 }

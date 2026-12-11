@@ -784,8 +784,11 @@ const GOLDEN_COUNTED: ([u64; 7], u64, u64, usize, u64) =
     ([512, 374, 1515, 402, 0, 374, 9], 7_656_771_612_523_353_635, 10_004_814_943_500_249_773, 224, 7_397_013_418_448_083_325);
 /// Pinned, the same natively and in wasm: the digest of `effect.stats` and `effect.streams`
 /// (every field) after the session with a frame per tick; the sprite list of its last frame
-/// with a renderer, sorted as it is drawn (how many, the digest of every bit).
-const GOLDEN_TOLD: (u64, usize, u64) = (14_983_889_240_736_229_022, 225, 14_198_807_454_458_639_861);
+/// with a renderer, sorted as it is drawn (how many, the digest of every bit). The first was
+/// 14_983_889_240_736_229_022 before stage 6 C added `glow` to a stream's `drive` in
+/// `effect.streams` (a new field of the reply) and `lamp_glow` to the table; the state, what
+/// was counted and the sprites are as they were.
+const GOLDEN_TOLD: (u64, usize, u64) = (13_109_884_920_511_990_356, 225, 14_198_807_454_458_639_861);
 
 /// Presentation is never state, and what is counted is counted the same: the state after
 /// every leg of the session, what its script kept and what the ticks counted are the same

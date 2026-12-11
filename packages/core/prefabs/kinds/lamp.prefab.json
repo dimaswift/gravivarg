@@ -1,0 +1,29 @@
+{
+  "doc": "Lamp, 9 V, 90 ohm (0.1 A lit): power.Load, a power socket at the side of its brass base; it glows as brightly as it is lit (an effect.Stream driven by its volts)",
+  "meta": {"kind": {"order": 220, "radius": 0.017}},
+  "entities": [
+    {
+      "name": "lamp",
+      "components": {
+        "core.Transform2D": {"pos": [0.0, 0.0], "rot": 0.0},
+        "body.Body": {"material": "glass", "volume": 3.78e-06},
+        "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.009, 0.015]}}, "friction": 0.6, "layer": 1, "mask": 4294967295},
+        "physics.DepthLayer": {"index": 0},
+        "physics.MassProps": {"mass": 0.00945, "center": [0.0, 0.0]},
+        "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+        "render.Visual": {"mesh": "builtin:/prim/sphere?r=0.009&seg=24", "material": "pm/glass", "offset": [0.0, 0.006]},
+        "power.Load": {"resistance": 90.0, "rated": 9.0, "node": "@lamp"},
+        "effect.Stream": {"effect": "lamp_glow", "on": true, "offset": [0.0, 0.006], "drive": {"component": "power.Load", "pointer": "/volts", "scale": 0.1111111, "volume": [0.0, 1.0]}}
+      }
+    },
+    {
+      "name": "base",
+      "components": {
+        "core.Transform2D": {"pos": [0.0, 0.0], "rot": 0.0},
+        "dock.Socket": {"host": "@lamp", "local": [-0.012, -0.009], "dir": [-1.0, 0.0], "accepts": "power"},
+        "power.Port": {"node": "@lamp"},
+        "render.Visual": {"mesh": "builtin:/prim/box?w=0.012&h=0.012&d=0.008&bevel=0.001", "material": "pm/brass", "offset": [-0.012, 0.0]}
+      }
+    }
+  ]
+}

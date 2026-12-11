@@ -1,0 +1,58 @@
+{
+  "doc": "Push button: a red cap on a sprung slide in an iron housing 24 x 12 mm; pressed 1.5 mm (a hand, a marble, a lever) it closes its switch between its two power sockets and says pressed, let go released",
+  "meta": {"kind": {"order": 210, "radius": 0.016}},
+  "entities": [
+    {
+      "name": "housing",
+      "components": {
+        "core.Transform2D": {"pos": [0.0, 0.0], "rot": 0.0},
+        "body.Body": {"material": "iron", "volume": 2.016e-06},
+        "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.012, 0.006]}}, "friction": 0.6, "layer": 1, "mask": 4294967295},
+        "physics.DepthLayer": {"index": 0},
+        "physics.MassProps": {"mass": 0.01586592, "center": [0.0, 0.0]},
+        "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+        "render.Visual": {"mesh": "builtin:/prim/box?w=0.024&h=0.012&d=0.008&bevel=0.001", "material": "pm/steel_painted?tint=#2b2f36"}
+      }
+    },
+    {
+      "name": "cap",
+      "components": {
+        "core.Transform2D": {"pos": [0.0, 0.009], "rot": 0.0},
+        "body.Body": {"material": "pom", "volume": 5.88e-07},
+        "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.007, 0.003]}}, "friction": 0.8, "layer": 1, "mask": 4294967295},
+        "physics.DepthLayer": {"index": 0},
+        "physics.MassProps": {"mass": 0.00082908, "center": [0.0, 0.0]},
+        "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+        "render.Visual": {"mesh": "builtin:/prim/box?w=0.014&h=0.006&d=0.006&bevel=0.0012", "material": "pm/steel_painted?tint=#c8322a"}
+      }
+    },
+    {
+      "name": "slide",
+      "components": {
+        "core.Transform2D": {"pos": [0.0, 0.009], "rot": 0.0},
+        "build.Fastener": {"kind": "slide"},
+        "physics.Joint": {"a": "@housing", "b": "@cap", "kind": {"prismatic": {"axis": [0.0, 1.0], "anchor_a": [0.0, 0.009], "anchor_b": [0.0, 0.0], "limits": [-0.004, 0.0], "motor": {"target_vel": 0.0, "target_pos": 0.002, "stiffness": 1.5, "damping": 0.05, "model": "force"}}}, "contacts_enabled": false},
+        "power.Switch": {"a": "@housing", "b": "@cap"},
+        "sense.Watch": {"source": {"joint": "position"}, "op": "<", "value": -0.0015, "hold": 2, "signal": ["pressed", "released"], "sets": {"component": "power.Switch", "pointer": "/closed"}}
+      }
+    },
+    {
+      "name": "in",
+      "components": {
+        "core.Transform2D": {"pos": [0.0, 0.0], "rot": 0.0},
+        "dock.Socket": {"host": "@housing", "local": [-0.015, 0.0], "dir": [-1.0, 0.0], "accepts": "power"},
+        "power.Port": {"node": "@housing"},
+        "render.Visual": {"mesh": "builtin:/prim/box?w=0.003&h=0.008&d=0.005&bevel=0.0006", "material": "pm/brass", "offset": [-0.0015, 0.0]}
+      }
+    },
+    {
+      "name": "out",
+      "components": {
+        "core.Transform2D": {"pos": [0.0, 0.0], "rot": 0.0},
+        "dock.Socket": {"host": "@housing", "local": [0.015, 0.0], "dir": [1.0, 0.0], "accepts": "power"},
+        "power.Port": {"node": "@cap"},
+        "render.Visual": {"mesh": "builtin:/prim/box?w=0.003&h=0.008&d=0.005&bevel=0.0006", "material": "pm/brass", "offset": [-0.0015, 0.0]}
+      }
+    }
+  ]
+}

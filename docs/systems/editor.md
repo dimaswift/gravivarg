@@ -132,6 +132,16 @@ machine `what: "machine"`, `kind` (its name, else its kind, else "machine"), `ma
 name, kind, bodies, scripts, members, connectors, pivot_body}`. A machine kind picked in the
 parts panel's "Machines" is spawned whole and selected as a machine.
 
+**Devices** (stage 6 C): the battery, electric motor, wire, button and lamp are rootless
+machine kinds; the parts panel lists them among the parts (after the rope, before the tool items), and a double click
+spawns one whole in the middle of the view on the Layer slider's layer, selected as a machine
+(so `editor.move` and a drag move it whole: a wire's pivot is `plug_a`, and the cable and
+`plug_b` come along as what is tied to it). The inspector's layer buttons put a wheel, gear or
+drum spun from the panel onto the electric motor's pin (one layer behind it: it locks there).
+The Motors panel lists a powered pin with its net's volts and speed (`< Off >  pin 46v0 9.0 V
+6.0`): `>` runs it (throttle 1), `<` the other way, `Off` holds it (throttle 0)
+(`the_motors_panel_sets_a_powered_motors_throttle` in `tests/devices.rs`).
+
 ## Tools
 
 What a click on the scene does in stasis (`editor.tool {tool}`, the toolbar, the Tools menu, a

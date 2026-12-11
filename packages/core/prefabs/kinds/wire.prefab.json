@@ -1,0 +1,48 @@
+{
+  "doc": "Wire, 150 mm: two brass plugs and a cable between them (power.Wire on a rope); a plug carried to a power socket docks in it, and a wire docked at both ends joins the two devices",
+  "meta": {"kind": {"order": 200, "radius": 0.045}},
+  "entities": [
+    {
+      "name": "plug_a",
+      "components": {
+        "core.Transform2D": {"pos": [-0.04, 0.0], "rot": 3.1415927},
+        "body.Body": {"material": "brass", "volume": 1.26e-07},
+        "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.003, 0.0015]}}, "friction": 0.5, "layer": 1, "mask": 4294967295},
+        "physics.DepthLayer": {"index": 0},
+        "physics.MassProps": {"mass": 0.001071, "center": [0.0, 0.0]},
+        "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+        "render.Visual": {"mesh": "builtin:/prim/box?w=0.006&h=0.003&d=0.004&bevel=0.0004", "material": "pm/brass"},
+        "dock.Plug": {"tag": "power"}
+      }
+    },
+    {
+      "name": "plug_b",
+      "components": {
+        "core.Transform2D": {"pos": [0.04, 0.0], "rot": 0.0},
+        "body.Body": {"material": "brass", "volume": 1.26e-07},
+        "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.003, 0.0015]}}, "friction": 0.5, "layer": 1, "mask": 4294967295},
+        "physics.DepthLayer": {"index": 0},
+        "physics.MassProps": {"mass": 0.001071, "center": [0.0, 0.0]},
+        "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+        "render.Visual": {"mesh": "builtin:/prim/box?w=0.006&h=0.003&d=0.004&bevel=0.0004", "material": "pm/brass"},
+        "dock.Plug": {"tag": "power"}
+      }
+    },
+    {
+      "name": "cable",
+      "components": {
+        "core.Transform2D": {"pos": [-0.037, 0.0], "rot": 0.0},
+        "build.Cable": {"ties": [{"body": "@plug_a", "local": [-0.003, 0.0]}, {"body": "@plug_b", "local": [-0.003, 0.0]}], "length": 0.15, "segments": ["@cable_drawn"]},
+        "physics.Joint": {"a": "@plug_a", "b": "@plug_b", "kind": {"rope": {"anchor_a": [-0.003, 0.0], "anchor_b": [-0.003, 0.0], "length": 0.15}}, "contacts_enabled": true},
+        "power.Wire": {"a": "@plug_a", "b": "@plug_b"}
+      }
+    },
+    {
+      "name": "cable_drawn",
+      "components": {
+        "core.Transform2D": {"pos": [0.0, 0.0], "rot": 0.0},
+        "render.Visual": {"mesh": "builtin:/prim/box?w=1&h=0.0014&d=0.0014&bevel=0", "material": "pm/plastic?tint=#b8312a", "scale": [0.074, 1.0, 1.0]}
+      }
+    }
+  ]
+}

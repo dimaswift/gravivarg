@@ -15,6 +15,21 @@ its limit it opens, `blown`). A hand's `use` leaves such a switch alone; `power.
 and says the watch will write it again when it next flips. The watch runs before the solve
 (207 < 210): it reads the current of the tick before.
 
+**Worked example: the button** (`packages/core/prefabs/kinds/button.prefab.json`, stage 6 C).
+Its `slide` (a prismatic joint between housing and cap, limits −4..0 mm, a spring towards
++2 mm) carries `power.Switch {a: "@housing", b: "@cap"}` and
+
+```json
+"sense.Watch": {"source": {"joint": "position"}, "op": "<", "value": -0.0015, "hold": 2,
+                "signal": ["pressed", "released"],
+                "sets": {"component": "power.Switch", "pointer": "/closed"}}
+```
+
+so the cap pushed 1.5 mm in for 2 ticks closes the switch between its two sockets and says
+`pressed`; let up, `released`. A hand pushing it, a marble dropped on it, a lever resting on it:
+anything that pushes the cap (`tests/devices.rs`: the hand closes it in 5 ticks, a dropped
+marble in 17).
+
 - `apps/gravivarg/src/sense.rs`: the `sense` plugin: `sense.Watch`, the system `sense.update`
   (Tick 207) and the API group `sense` (4 methods).
 - `apps/gravivarg/src/results.rs`: what the methods answer (`SenseWatch`, `SenseWatched`,

@@ -35,7 +35,7 @@ read as what it is ("Content" says what each looks like).
 ## Quick start (what an agent sends)
 
 ```
-call effect.list {}                                   # 25 effects (variants, particles, loop), the impact settings
+call effect.list {}                                   # 26 effects (variants, particles, loop), the impact settings
 call effect.info {name: "impact_glass"}               # 3 clink variants, volume 0.37, 1 particle recipe (from 0.25), used_by ["glass.impact"]
 call effect.emit {effect: "impact_metal", pos: [0, 0.05], strength: 0.6, dir: [0, 1]}   # {emitted: true}, whatever the name
 call build.spawn {kind: "marble", pos: [0, 0.2], layer: 1}
@@ -418,6 +418,13 @@ pitch  = loop pitch × the stream's pitch × the drive's pitch
   nowhere or to something that is not a number: level 0, counted (`drive_faults`), **one
   warning** per (component, pointer) in the log, and the reason in `effect.streams`
   (`drive.fault`).
+- **The glow follows the drive** (stage 6 C): the opacity of a stream's held sprites (its
+  effect's `held` recipes) is multiplied by the drive's volume factor at its level (0..4, 1
+  without a drive; `drive.glow` in `effect.streams`), read in the frame that draws them. A lamp
+  (`lamp_glow`, silent, driven by its `power.Load /volts`, scale 1/9, volume [0, 1]) glows full
+  at 9 V, dims as its battery runs down, faintly as a hand-turned generator lights it, and not at
+  all dark: the same number that makes a loop louder makes a glow brighter. Streams without a
+  drive, and drives with volume [1, 1], draw as before.
 
 ## Impacts
 
@@ -612,6 +619,7 @@ renders them at 3, 10 and 24 ticks at strength 0.7 and 1, as a break emits them.
 | `destroy_rubber` | 2 / 7 / 14 | 14 black crumbs (round dots, 3 mm, 0.9 s, 0.3 m/s, falling) | black round crumbs that spread and fall |
 | `arc` (a stream at 60 a second) | held: 3 sprites; an emission: 2 / 2 / 3 (emitted once: 5 / 5 / 6) | `held`: a halo in two layers (a blue alpha puff of 28 mm at 0.35 under a blue additive one at 0.3) and a core (additive puff, 8 mm, white-blue 2, 2.6, 4). An emission: 2 sparks (additive, cream to orange, 1.4 mm, 0.25 s, 0.4 m/s, within 1.3 rad of the stream's direction, falling); 1 smoke puff (grey, alpha 0.12, 8 to 35 mm, 1.3 s, rising) | a white core with a soft edge, about 8 mm across, in a round blue halo of nearly 3 cm that stays blue over wood and over the light board and is whole on the face of the part it burns on; the same in every frame and at the same place on a part that moves; thin cream-to-orange sparks spraying along the direction to about 3 cm and arcing down; a pale column of smoke that rises above it and thins |
 | `motor_hum` | 0 | none | nothing: a hum is heard, not seen |
+| `lamp_glow` (a stream, silent, driven) | held: 3 sprites | a warm halo (an alpha puff of 50 mm at 0.22, an additive one of 34 mm at 0.45) and a hot core (additive, 12 mm, 3, 2.5, 1.4), each times the drive's glow | on the lamp's bulb, a cream-white core in a soft orange halo about two bulbs across; at a third of its volts a faint warm blush; dark, nothing |
 | `break_weld` | 3 / 9 / 18 (a break plays at 0.7 to 1: 13 to 18) | 14 sparks (additive, as an impact's: orange-white cooling, 1.8 mm, 0.32 s, 0.6 m/s all round, drag 5, stretched 2.5); 4 flakes of the bead (near-black alpha dots, 2.4 mm, 0.7 s, 0.18 m/s, falling) | yellow-white to orange streaks radiating from the seam, each under a centimetre, for a third of a second; a few small dark flakes that stay near the seam and fall with the part |
 | `break_screw` | 1 / 4 / 7 | 7 chips (dark grey alpha dots, 2 mm, 0.7 s, 0.22 m/s, falling) | five to seven small dark specks that spread a centimetre round the head and fall |
 | `break_bolt` | 1 / 5 / 9 | 9 larger chips (3 mm, 0.8 s) | the same, larger: dark round chips between the two rods, two or three of them falling under the lower one after a sixth of a second |
@@ -866,7 +874,7 @@ Typed params and results (`rpc.discover {group: "effect"}`); results are declare
 - **There is no method that switches a stream.** `effect.Stream` is a component:
   `entity.set` / `entity.patch` (scriptable) switch it, `entity.get` reads it.
 - A stream of `effect.streams`: `{entity, effect, known, on, strength, pitch, rate, pos (null:
-  no `core.Transform2D`), dir, layer, emissions, drive?: {component, pointer, level, fault?},
+  no `core.Transform2D`), dir, layer, emissions, drive?: {component, pointer, level, glow, fault?},
   loop?: {sound, state, would, volume, pitch, gain, voice?}}`. `loop.state`: `off` |
   `paused` | `unplaced` | `out_of_earshot` | `silent` (volume 0) | `capped` | `waiting` (held,
   the next frame starts it or its sound is loading) | `held` (a voice sounds for it) |

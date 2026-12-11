@@ -834,6 +834,9 @@ pub struct DriveRow {
     pub pointer: String,
     /// |the number| × scale, kept within 0..1 (0 when there is no number).
     pub level: f32,
+    /// What the opacity of its glow (its effect's `held` recipes) is multiplied by now: the
+    /// drive's volume factor at `level`, 0..4 (a lamp driven by its volts: 0 dark, 1 at 9 V).
+    pub glow: f32,
     /// Why there is no number, when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fault: Option<String>,
@@ -1138,6 +1141,11 @@ pub struct MachineInfo {
     /// The connectors that belong to it, sorted (a pin: its host's machine, else its part's; a
     /// fastener: the lower root of its two bodies).
     pub connectors: Vec<Entity>,
+    /// Plugs riding in its sockets, sorted: bodies docked in a socket of its bodies, bound to
+    /// nothing, on a rope, whose ropes tie only it and such plugs (a wire with both plugs in its
+    /// sockets).
+    /// Not members; `machine.copy` and `machine.save` take them along with their cables.
+    pub riders: Vec<Entity>,
     /// How many bodies are bound to it, with those of the machines joined to it.
     pub bound: usize,
     /// The roots of the machines among those bodies (two machines welded together: both).

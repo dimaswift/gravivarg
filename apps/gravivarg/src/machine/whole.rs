@@ -52,8 +52,13 @@ pub(crate) struct Whole {
     pub ropes_out: Vec<Entity>,
     /// The sockets its bodies host (`dock.Socket`), sorted: copied and saved free.
     pub sockets: Vec<Entity>,
-    /// Dock connectors between one of its bodies and a body that is not one (a plug of another
-    /// machine in its socket, its plug in another's socket), sorted: not copied, not saved.
+    /// Plugs riding in its sockets ([`riders_of`]: a wire with both plugs in its sockets),
+    /// sorted: no members, but copied and saved with it, with their ropes (in `ropes`), and
+    /// carried by a move.
+    pub riders: Vec<Entity>,
+    /// Dock connectors between one of its bodies (or riders) and a body that is neither (a plug
+    /// of another machine in its socket, its plug in another's socket), sorted: not copied, not
+    /// saved.
     pub docks_out: Vec<Entity>,
     /// Where it is: its pivot's world point and the pivot body's angle (no root: its lowest
     /// body's origin and angle).
@@ -143,14 +148,17 @@ pub(crate) fn whole(app: &App, method: &str, e: Entity) -> Result<Whole, ApiErro
     let mut scripts: Vec<Entity> = roots.iter().flat_map(|r| members(w, *r).1).collect();
     scripts.sort_unstable();
     scripts.dedup();
-    // Its ropes: those whose every tie is on one of its bodies come with it; those tied to it
-    // and to something else stay.
+    // The plugs riding in its sockets.
+    let riders = riders_of(w, &set.bodies);
+    let tied = |x: Entity| member(x) || riders.binary_search(&x).is_ok();
+    // Its ropes: those whose every tie is on one of its bodies (or riders) come with it; those
+    // tied to it and to something else stay.
     let (mut ropes, mut rope_parts, mut ropes_out) = (Vec::new(), Vec::new(), Vec::new());
     for (r, c) in w.store::<crate::connect::Cable>().iter() {
-        if !c.ties.iter().any(|t| member(t.body)) {
+        if !c.ties.iter().any(|t| tied(t.body)) {
             continue;
         }
-        if c.ties.len() >= 2 && c.ties.iter().all(|t| !t.board && member(t.body)) {
+        if c.ties.len() >= 2 && c.ties.iter().all(|t| !t.board && tied(t.body)) {
             ropes.push(r);
             rope_parts.extend(c.segments.iter().copied().filter(|s| w.is_alive(*s)));
         } else {
@@ -163,7 +171,9 @@ pub(crate) fn whole(app: &App, method: &str, e: Entity) -> Result<Whole, ApiErro
     ropes_out.sort_unstable();
     let mut sockets: Vec<Entity> = set.bodies.iter().flat_map(|b| crate::dock::hosted_by(w, *b)).collect();
     sockets.sort_unstable();
-    let docks_out = crate::dock::docks_out(w, &set.bodies);
+    let mut with_riders: Vec<Entity> = set.bodies.iter().chain(&riders).copied().collect();
+    with_riders.sort_unstable();
+    let docks_out = crate::dock::docks_out(w, &with_riders);
     let pivot_of_root = root.and_then(|r| w.get::<Machine>(r).map(|m| m.pivot)).filter(|p| member(p.body));
     let (pivot, pivot_body) = match pivot_of_root {
         Some(p) => (root_pose(w, &p), p.body),
@@ -187,10 +197,66 @@ pub(crate) fn whole(app: &App, method: &str, e: Entity) -> Result<Whole, ApiErro
         rope_parts,
         ropes_out,
         sockets,
+        riders,
         docks_out,
         pivot,
         pivot_body,
     })
+}
+
+/// The plugs riding in the sockets of `bodies` (sorted): bodies docked (`dock.Plug`) in a
+/// socket one of them hosts, bound to nothing (no fastener, no pin: a body alone), on a rope,
+/// whose every rope ties only `bodies` and such plugs, none the board. A wire with both its
+/// plugs in the machine's sockets rides with it: copied and saved with it, cable and all, and
+/// carried by a move; a wire with a plug elsewhere does not (its dock there is left, as any
+/// dock out), nor does a plug on no rope (a device of its own plugged in: part A's rule). They
+/// are no members (`machine.Member`) and bind nothing.
+pub(crate) fn riders_of(w: &World, bodies: &[Entity]) -> Vec<Entity> {
+    if !w.is_registered::<crate::dock::Socket>() {
+        return Vec::new();
+    }
+    let member = |b: Entity| bodies.binary_search(&b).is_ok();
+    let mut riders: Vec<Entity> = w
+        .store::<crate::dock::Socket>()
+        .iter()
+        .filter(|(_, s)| member(s.host))
+        .filter_map(|(_, s)| s.plug)
+        .filter(|p| !member(*p) && w.get::<crate::dock::Plug>(*p).is_some_and(|x| x.socket.is_some()))
+        .filter(|p| {
+            let alone = build::connected_set(w, *p, Rule::Bound);
+            alone.bodies == [*p] && alone.connectors.is_empty() && !alone.cut
+        })
+        .collect();
+    riders.sort_unstable();
+    riders.dedup();
+    if riders.is_empty() {
+        return riders;
+    }
+    let ropes: Vec<Vec<(Entity, bool)>> = w
+        .store::<crate::connect::Cable>()
+        .iter()
+        .map(|(_, c)| c.ties.iter().map(|t| (t.body, t.board)).collect())
+        .filter(|ties: &Vec<(Entity, bool)>| ties.iter().any(|t| riders.binary_search(&t.0).is_ok()))
+        .collect();
+    // A plug on no rope is a device of its own: no rider.
+    riders.retain(|p| ropes.iter().any(|ties| ties.iter().any(|t| t.0 == *p)));
+    // A plug whose rope goes elsewhere is no rider, nor then a plug tied to it: to a fixed point.
+    loop {
+        let keep: Vec<Entity> = riders
+            .iter()
+            .copied()
+            .filter(|p| {
+                ropes
+                    .iter()
+                    .filter(|ties| ties.iter().any(|t| t.0 == *p))
+                    .all(|ties| ties.iter().all(|(b, board)| !*board && (member(*b) || riders.binary_search(b).is_ok())))
+            })
+            .collect();
+        if keep.len() == riders.len() {
+            return riders;
+        }
+        riders = keep;
+    }
 }
 
 /// Refused while a hand holds one of its bodies or pins: a move or a shift would leave the
@@ -358,13 +424,13 @@ fn movers(app: &App, w: &Whole, along: &[Entity]) -> Vec<Mover> {
 }
 
 /// What a move of the whole carries besides it: what hangs on its ropes (the load on a
-/// crane's rope) with what that is bound to, as a drag of one of its parts carries it (the
+/// crane's rope) with what that is bound to, and its riders, as a drag of one of its parts carries it (the
 /// `tied` rule, `editor::moving_set`). A rope to the board carries nothing (it pays out). Pins
 /// hosted by those bodies go with their hosts and are not listed. Refused when a hand holds one
 /// of them or one is held to something that cannot move: a part drag refuses those too.
 fn carried_along(app: &App, method: &str, w: &Whole) -> Result<Vec<Entity>, ApiError> {
     let world = &app.world;
-    if w.ropes_out.is_empty() && w.docks_out.is_empty() {
+    if w.ropes_out.is_empty() && w.docks_out.is_empty() && w.riders.is_empty() {
         return Ok(Vec::new());
     }
     let set = build::connected_set(world, w.pivot_body, Rule::Tied);
@@ -696,7 +762,7 @@ pub(crate) fn copy_whole(
     // Both within the layers now: the difference is small.
     let delta = layer - lowest;
     // Limits, before anything is made.
-    let (parts, more) = (world.store::<Part>().len(), w.bodies.iter().filter(|b| world.has::<Part>(**b)).count());
+    let (parts, more) = (world.store::<Part>().len(), w.bodies.iter().chain(&w.riders).filter(|b| world.has::<Part>(**b)).count());
     if parts + more > MAX_PARTS {
         return Err(ApiError::bad_state(format!(
             "{method}: the workshop is full: {parts} parts and a copy of {more} more, {MAX_PARTS} at most"
@@ -717,7 +783,7 @@ pub(crate) fn copy_whole(
     // Room: every copied body at its place, against everything, the original included.
     let mut tried = Vec::new();
     let mut out_of_bounds = Vec::new();
-    for b in &w.bodies {
+    for b in w.bodies.iter().chain(&w.riders) {
         let Some(t) = build::pose(world, *b) else { continue };
         let at = place(&t);
         if !build::inside(at.pos) {
@@ -746,12 +812,13 @@ pub(crate) fn copy_whole(
         .with("blocked_by", json!(blocked)));
     }
     // What is copied: bodies, fasteners (between them, then to the ground), pins, the joints
-    // that hold parts on them, the ropes between its bodies with their drawing, roots, scripts.
+    // that hold parts on them, the ropes between its bodies with their drawing, roots, scripts,
+    // sockets and riders (free: they dock again in the next tick, at their seats).
     // In the order of their ids: the copy's entities are made, and go to the solver, in the
     // original's order (Gauss-Seidel solves joints in order: the same order solves the copy as
     // it solves the original).
     let mut list: Vec<Entity> =
-        [&w.bodies, &w.fasteners, &w.grounded, &w.pins, &w.locks, &w.ropes, &w.rope_parts, &w.roots, &w.scripts, &w.sockets]
+        [&w.bodies, &w.fasteners, &w.grounded, &w.pins, &w.locks, &w.ropes, &w.rope_parts, &w.roots, &w.scripts, &w.sockets, &w.riders]
             .into_iter()
             .flatten()
             .copied()
@@ -810,8 +877,9 @@ pub(crate) fn copy_whole(
     crate::power::reset_copied(app, &ids);
     let copy_of = |e: Entity| index.get(&e).map(|i| ids[*i]);
     let bodies: Vec<Entity> = w.bodies.iter().filter_map(|b| copy_of(*b)).collect();
+    let riders: Vec<Entity> = w.riders.iter().filter_map(|b| copy_of(*b)).collect();
     // On their layers, drawn there.
-    for c in &bodies {
+    for c in bodies.iter().chain(&riders) {
         if let Some(l) = app.world.get::<DepthLayer>(*c).map(|d| d.index) {
             app.world.insert(*c, DepthLayer { index: l + delta });
             if let Some(mut v) = app.world.get_mut::<Visual>(*c) {
@@ -869,7 +937,7 @@ pub(crate) fn copy_whole(
             }
         }
     }
-    for c in &bodies {
+    for c in bodies.iter().chain(&riders) {
         crate::body::apply(app, *c);
     }
     if !w.ropes.is_empty() {
@@ -1004,12 +1072,13 @@ pub(crate) fn kind_file(app: &App, method: &str, w: &Whole, name: &str, doc: Opt
     // The pivot body first: a kind's first body is the part build.spawn answers with. The rest
     // in the order of their ids, as a copy's (`copy_whole`): what build.spawn makes of the file
     // is made in the original's order.
-    let mut rest: Vec<Entity> = [&w.bodies, &w.fasteners, &w.pins, &w.locks, &w.ropes, &w.rope_parts, &w.roots, &w.scripts, &w.sockets]
-        .into_iter()
-        .flatten()
-        .copied()
-        .filter(|e| *e != w.pivot_body)
-        .collect();
+    let mut rest: Vec<Entity> =
+        [&w.bodies, &w.fasteners, &w.pins, &w.locks, &w.ropes, &w.rope_parts, &w.roots, &w.scripts, &w.sockets, &w.riders]
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|e| *e != w.pivot_body)
+            .collect();
     rest.sort_unstable();
     let list: Vec<Entity> = std::iter::once(w.pivot_body).chain(rest).collect();
     let is_body = |e: Entity| w.member(e);

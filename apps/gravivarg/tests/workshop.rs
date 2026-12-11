@@ -797,8 +797,11 @@ fn the_room_a_spawn_keeps_clear_covers_the_collider() {
     // Every kind, straight and turned: each point of its collider is in the room checked.
     let at = [0.3f32, 0.2f32];
     let catalog = gravivarg::build::catalog(app, "test").unwrap();
-    assert_eq!(catalog.kinds().len(), 17);
-    for k in catalog.kinds().iter().filter(|k| k.name != "rope") {
+    assert_eq!(catalog.kinds().len(), 22);
+    // The part kinds (the devices of stage 6 C are machine kinds: their room is each body's,
+    // held by tests/machine_whole.rs and tests/devices.rs).
+    assert_eq!(catalog.kinds().iter().filter(|k| k.machine.is_some()).count(), 5);
+    for k in catalog.kinds().iter().filter(|k| k.name != "rope" && k.machine.is_none()) {
         for rot in [0.0f32, 0.7] {
             let before = app.snapshot().unwrap();
             let part = ent(&call(app, "build.spawn", json!({"kind": k.name, "pos": at, "rot": rot, "layer": 6}))["entity"]);
@@ -1251,8 +1254,28 @@ fn the_workshop_scene_boots_with_a_starter_kit() {
     assert_eq!(
         kinds,
         [
-            "gear_12", "gear_20", "gear_32", "rod_5", "rod_7", "rod_11", "crank", "wheel", "marble", "drum", "block", "weight", "rope",
-            "screw", "anchor", "motor", "welder"
+            "gear_12",
+            "gear_20",
+            "gear_32",
+            "rod_5",
+            "rod_7",
+            "rod_11",
+            "crank",
+            "wheel",
+            "marble",
+            "drum",
+            "block",
+            "weight",
+            "rope",
+            "screw",
+            "anchor",
+            "motor",
+            "welder",
+            "battery",
+            "electric_motor",
+            "wire",
+            "button",
+            "lamp"
         ]
     );
 }

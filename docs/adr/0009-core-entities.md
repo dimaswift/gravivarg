@@ -835,6 +835,49 @@ table has 25). No gv_physics primitive was needed. No golden hash changed.
   winch runs at its no-load speed whatever it lifts; a load on a motor is a torque on its part
   (the DC test brakes the drums with self-powered motors held against them).
 
+**As built in stage 6, part C** (the devices, as files; docs/systems/power.md, "The devices,
+as files", is the reference). Five kind files in `packages/core/prefabs/kinds/` (`battery`,
+`electric_motor`, `wire`, `button`, `lamp`, orders 180 to 220), one effect (`lamp_glow`: the
+table has 26), no plugin, component, system or method; one field each in two replies
+(`machine.info` `riders`, `effect.streams` `drive.glow`). No Rust names a device: a grep for
+the five names finds none in `apps/gravivarg/src` or `crates/` (the motor tool item's
+`"motor"`, `build::MOTOR_TORQUE` and the like are the stage 1 kit's).
+
+- **Each is a rootless machine kind**: several bodies or sockets, no root (a device is no
+  machine of its own; welded into a cart it is a member of the cart's). The catalog lists them
+  with `machine.root: false`; the parts panel shows them among the parts (rooted kinds under
+  Machines), spawns them whole and selects them as a machine.
+- **A kind may be a tied set** (the general mechanism the wire lacked): a machine kind's bodies
+  must be joined, now bound *or tied* (its ropes, and plugs that stand at its free sockets,
+  which the first tick docks). The wire is two plugs and a rope with `power.Wire`; a cart
+  saved with its wire docked holds the wire by its plugs at its sockets. The catalog's error
+  for bodies that are not joined says so (`is not joined to`).
+- **Riders** (the mechanism `machine.copy` and `machine.save` lacked): plugs docked in a
+  machine's sockets, bound to nothing, on a rope that ties only the machine and such plugs (a
+  wire with both plugs in it) are copied, saved and moved with it, cable and all; a wire with
+  a plug elsewhere stays and its dock is `left`; a plug on no rope stays (part A's rule).
+  The cart (`tests/devices.rs`): `machine.info` says five bodies (chassis, motor housing,
+  battery, two wheels), `riders` the wire's two plugs; its copy runs on its own battery after
+  one tick; its saved kind spawns wired, powered and running.
+- **A lamp's look follows its power by data**: a stream's drive scales the opacity of its
+  held glow by the drive's volume factor (as it scales a loop's volume); `lamp_glow` driven by
+  `power.Load /volts` (scale 1/9) glows full at 9 V, dims as the battery drains (0.987 to 0.884
+  over 10 s on a battery of 1.5 C), faintly as a generator's lamp (0.27). Light cast on other
+  things is not modelled.
+- **Found and fixed** (each with a test that failed first): part B's `hold` motor braked on
+  a net with no source, so the electric motor (idle `hold`) could not be turned by hand as a
+  generator (it turned at 0.018 rad/s; now 2.83 rad/s lights the lamp at 2.44 V); `build`'s
+  `set_drive` renamed a kind file's motor pin "motor" (its role `pin` lost); riders, above.
+- **Stated limits**: one socket a battery, so one battery feeds one device (a battery, a
+  motor and a lamp cannot share a net: the run-down flow moves the wire from the lamp to the
+  motor); the cable is a rope drawn straight between its plugs (it does not sag); a hand turns
+  a wheel by circling it with `hand.turn` steps (the wrist holds the grip's angle).
+- **Cost**: no new system. The riders are found when a machine method or an editor drag takes
+  a whole (a pass over the sockets and the ropes, not every tick); the glow is read in the
+  frame for held streams with a drive (one `World::get_json_at`, 0.27 µs, as a loop's drive).
+  A world at rest with devices writes nothing (the dock, sense and power systems of parts A and
+  B, measured there).
+
 ## 8. The use cases, composed
 
 | Use case | Is |
@@ -896,8 +939,15 @@ None of them is a line of Rust of its own.
    and changed no golden; the tests that count the methods (213 to 222) and the effects (21 to
    23) count them. Part B (power; §7, "As built in stage 6, part B") added one plugin, six
    components, one system, four methods and two effects, and changed no golden; the counts
-   (222 to 226 methods, 23 to 25 effects) and effect.md's Levels table follow. The devices as
-   kind files (battery, electric motor, button, lamp, wire) are the next part.
+   (222 to 226 methods, 23 to 25 effects) and effect.md's Levels table follow. Part C (the
+   devices as kind files; §7, "As built in stage 6, part C") added five core kinds, one effect,
+   riders, tied kinds and two reply fields, and no component, system or method. No state
+   hash changed; two goldens changed on purpose: `tests/data/registry_v1.txt` (the catalog
+   of the repository's packages lists the five devices and counts `machines`; every other
+   kind and the materials are as they were) and the first digest of `effect_bounds.rs`'s
+   `GOLDEN_TOLD` (`effect.streams` rows gained `drive.glow`, the table `lamp_glow`; the
+   state, the counts and the sprites are as they were). The tests that list the catalog or
+   count the effects (26) follow. **Stage 6 done, in three commits** (one a part).
 7. `tool`: the kit, verbs, torch + rods, screwdriver + screws, bolts, nuts; the hand's
    `work`; the old welder and screw items go; editor modes.
 8. Inspector read-outs, an agent session through gv-mcp over the five use cases, the system

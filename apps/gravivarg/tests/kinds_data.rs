@@ -638,13 +638,20 @@ fn the_fixture_is_what_the_old_code_made() {
 }
 
 /// `build.catalog` answers what the old code answered, to the last bit and in the same order;
-/// what is new is where each kind comes from, and nothing is skipped.
+/// what is new is where each kind comes from, nothing is skipped, and after the old kinds come
+/// the five devices of stage 6 C (machine kinds, counted in `machines`).
 #[test]
 fn the_catalog_reply_is_the_old_one_and_says_where_kinds_come_from() {
     let mut e = engine(&[], Some("none"));
     let mut now = call(&mut e.app, "build.catalog", json!({}));
     assert!(skipped_of(&now).is_empty());
     now.as_object_mut().unwrap().remove("skipped");
+    let devices = &CORE_ORDER[17..];
+    let rows = now["kinds"].as_array_mut().unwrap();
+    let added: Vec<Value> = rows.split_off(rows.len() - devices.len());
+    assert_eq!(added.iter().map(|k| k["kind"].as_str().unwrap()).collect::<Vec<_>>(), devices);
+    assert!(added.iter().all(|k| k["machine"]["root"] == json!(false)), "the devices are rootless machine kinds: {added:?}");
+    assert_eq!(now.as_object_mut().unwrap().remove("machines"), Some(json!(devices.len())));
     for k in now["kinds"].as_array_mut().unwrap() {
         let k = k.as_object_mut().unwrap();
         let (source, package) = (k.remove("source").unwrap(), k.remove("package").unwrap_or(Value::Null));
@@ -1013,9 +1020,29 @@ fn skipped_of(reply: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-const CORE_ORDER: [&str; 17] = [
-    "gear_12", "gear_20", "gear_32", "rod_5", "rod_7", "rod_11", "crank", "wheel", "marble", "drum", "block", "weight", "rope", "screw",
-    "anchor", "motor", "welder",
+const CORE_ORDER: [&str; 22] = [
+    "gear_12",
+    "gear_20",
+    "gear_32",
+    "rod_5",
+    "rod_7",
+    "rod_11",
+    "crank",
+    "wheel",
+    "marble",
+    "drum",
+    "block",
+    "weight",
+    "rope",
+    "screw",
+    "anchor",
+    "motor",
+    "welder",
+    "battery",
+    "electric_motor",
+    "wire",
+    "button",
+    "lamp",
 ];
 
 /// What a plain engine (the repository's packages alone) answers: the catalog's core kinds and
@@ -1102,7 +1129,12 @@ fn a_modder_adds_kinds_and_a_material_without_rust() {
         "anchor",
         "motor",
         "welder",
+        "battery",
+        "electric_motor",
         "pick",
+        "wire",
+        "button",
+        "lamp",
         "ell",
         "mithril_bar",
         "offset_disc",
@@ -1436,7 +1468,7 @@ fn hostile_kind_files_are_skipped_one_by_one() {
     for k in CORE_ORDER {
         assert_eq!(canon(kind_entry(&cat, k)), canon(kind_entry(&plain, k)), "{k}");
     }
-    assert_eq!(kinds.len(), 17 + ODD_BUT_KINDS.len());
+    assert_eq!(kinds.len(), CORE_ORDER.len() + ODD_BUT_KINDS.len());
     let mine: BTreeSet<&str> = of(true).into_iter().collect();
     assert_eq!(mine, ODD_BUT_KINDS.iter().copied().collect::<BTreeSet<_>>(), "the files that became kinds");
     assert_eq!(kind_entry(&cat, "good_one")["doc"], "good");
@@ -1463,8 +1495,8 @@ fn hostile_kind_files_are_skipped_one_by_one() {
     );
     let two = skipped.iter().find(|(f, _)| f.ends_with("/two_bodies.prefab.json")).map(|(_, r)| r.as_str()).unwrap_or_default();
     // Two bodies are a machine kind (docs/systems/machine.md, "Machine kinds"): these two are
-    // not joined, so they are no machine either.
-    assert!(two.contains("is not bound to") && two.contains("a machine kind is one machine"), "{two}");
+    // not joined (bound or tied), so they are no machine either.
+    assert!(two.contains("is not joined to") && two.contains("a machine kind is one thing"), "{two}");
     // Names no file can have: an error that says so, each time.
     let long = "x".repeat(300);
     for name in [long.as_str(), "../../etc/passwd", "gear_20/../gear_12", "with.dot", "", "gear_20 ", "GEAR_20", "sub/in_a_folder", "NaN"] {
@@ -1674,14 +1706,14 @@ fn five_hundred_kind_files_load() {
     assert!(took.as_secs() < 60, "{took:?}");
     let cat = call(&mut e.app, "build.catalog", json!({}));
     let kinds = kind_names(&cat);
-    assert_eq!(kinds.len(), 517);
-    assert_eq!(kinds[..17], CORE_ORDER);
+    assert_eq!(kinds.len(), 522);
+    assert_eq!(kinds[..22], CORE_ORDER);
     for k in CORE_ORDER {
         assert_eq!(canon(kind_entry(&cat, k)), canon(kind_entry(&plain, k)), "{k}");
     }
     // By order (1000 - i for the even ones: k498 first), then the ones without, by name.
     assert_eq!(
-        (kinds[17].as_str(), kinds[18].as_str(), kinds[266].as_str(), kinds[267].as_str(), kinds[516].as_str()),
+        (kinds[22].as_str(), kinds[23].as_str(), kinds[271].as_str(), kinds[272].as_str(), kinds[521].as_str()),
         ("k498", "k496", "k000", "k001", "k499")
     );
     assert_eq!(skipped_of(&cat).len(), 200);
@@ -1691,7 +1723,7 @@ fn five_hundred_kind_files_load() {
     step(&mut e.app, 20);
     assert_eq!(canon(&call(&mut e.app, "build.catalog", json!({}))), canon(&cat));
     assert_eq!(logs(&mut e.app, cursor, "warn", "build", "many:/").len(), 200, "one warning per broken file");
-    let built = logs(&mut e.app, cursor, "info", "build", "part catalog: 517 kind(s)").len();
+    let built = logs(&mut e.app, cursor, "info", "build", "part catalog: 522 kind(s)").len();
     assert_eq!(built, 1, "the catalog is built once");
     for i in 0..50 {
         call(&mut e.app, "build.spawn", json!({"kind": format!("k{:03}", i * 7), "pos": [-3.0 + 0.1 * i as f32, 2.0], "layer": 3}));
@@ -1929,7 +1961,7 @@ fn the_registry_is_one_natively_in_wasm_and_after_a_remount() {
     let mut e = space(&[&root]);
     let first = registry_text(&mut e.app);
     let cat = call(&mut e.app, "build.catalog", json!({}));
-    assert_eq!(kind_names(&cat).len(), 17 + 6);
+    assert_eq!(kind_names(&cat).len(), CORE_ORDER.len() + 6);
     assert_eq!(skipped_of(&cat).len(), 3);
     for k in ["tilted", "capsule_k", "ell_k", "crank2", "spun"] {
         assert!(kind_entry(&cat, k)["box"].is_array(), "{k} has a derived room");

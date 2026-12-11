@@ -145,7 +145,8 @@ fn up() -> [f32; 2] {
 
 /// What drives the loop of a stream: a number of one of the entity's own components. The
 /// level is |the number| × `scale`, kept within 0..1; the loop's pitch and volume are
-/// multiplied by the mix of their two ends at that level. Read by frames only, never by a tick.
+/// multiplied by the mix of their two ends at that level, and the opacity of its glow (its
+/// effect's `held` recipes) by the volume's. Read by frames only, never by a tick.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Drive {
@@ -164,7 +165,8 @@ pub struct Drive {
     /// The pitch factor [at level 0, at level 1], each 0.05..8 (default [1, 1]).
     #[serde(default = "ones", deserialize_with = "check::de_pitches")]
     pub pitch: [f32; 2],
-    /// The volume factor [at level 0, at level 1], each 0..4 (default [1, 1]).
+    /// The volume factor [at level 0, at level 1], each 0..4 (default [1, 1]); its glow's
+    /// opacity is multiplied by it too (a lamp's glow follows its volts).
     #[serde(default = "ones", deserialize_with = "check::de_volumes")]
     pub volume: [f32; 2],
 }
@@ -364,6 +366,17 @@ fn read_drive(world: &World, e: Entity, d: &Drive) -> (f32, Option<String>) {
 
 fn mix_ends(ends: [f32; 2], level: f32) -> f32 {
     ends[0] + (ends[1] - ends[0]) * level
+}
+
+/// What a stream's glow (the sprites of its effect's `held` recipes) is drawn at: its drive's
+/// volume factor at the level now (1 without a drive), 0..4. A lamp whose stream is driven by
+/// its volts glows as brightly as it is lit: the same number that makes a loop louder makes a
+/// glow brighter. Read by frames only.
+pub(super) fn glow(world: &World, e: Entity, s: &Stream) -> f32 {
+    match &s.drive {
+        Some(d) => mix_ends(d.volume, read_drive(world, e, d).0).clamp(0.0, 4.0),
+        None => 1.0,
+    }
 }
 
 /// A stream that is on, has a loop and is in earshot: what a frame may hold.
@@ -574,7 +587,8 @@ fn streams_api(app: &mut App, p: StreamsParams) -> Result<results::EffectStreams
         let dir = pose.map_or([0.0, 0.0], |t| super::unit(rotate(s.dir, t.rot)));
         let drive = s.drive.as_ref().map(|d| {
             let (level, fault) = read_drive(world, e, d);
-            DriveRow { component: d.component.clone(), pointer: d.pointer.clone(), level, fault }
+            let glow = mix_ends(d.volume, level).clamp(0.0, 4.0);
+            DriveRow { component: d.component.clone(), pointer: d.pointer.clone(), level, glow, fault }
         });
         let looped = recipe.and_then(|r| r.def.looped.as_ref()).map(|l| {
             let level = drive.as_ref().map_or(0.0, |d| d.level);

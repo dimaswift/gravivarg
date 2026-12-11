@@ -2328,7 +2328,8 @@ fn parked(m: &Option<PinMotor>) -> bool {
     m.is_some_and(|m| m.on && m.speed == 0.0)
 }
 
-/// Give pin `pin_e` a drive, or take it away (`None`: a free axle), with its look and name.
+/// Give pin `pin_e` a drive, or take it away (`None`: a free axle), with its look and name (a
+/// name other than "motor" or "anchor", given by a kind file, is kept).
 /// A motor that is parked and stays parked keeps the angle it holds (a read through
 /// `build.motor`, a new torque limit or another park would otherwise move the hold to wherever
 /// the load has pulled the part, and done every tick that lets the part creep round); one that
@@ -2359,8 +2360,10 @@ pub fn set_drive(app: &mut App, pin_e: Entity, m: Option<PinMotor>) {
     {
         v.material = material.into();
     }
+    // The name follows the drive only where it is one this gives (a pin a kind file names, the
+    // electric motor's "motor", keeps its name).
     let name = if m.is_some() { "motor" } else { "anchor" };
-    if app.world.get::<gv_core::Name>(pin_e).is_some_and(|n| n.0 != name) {
+    if app.world.get::<gv_core::Name>(pin_e).is_some_and(|n| n.0 != name && (n.0 == "motor" || n.0 == "anchor")) {
         app.world.insert(pin_e, gv_core::Name(name.into()));
     }
 }

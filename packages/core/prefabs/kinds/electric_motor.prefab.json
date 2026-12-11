@@ -1,0 +1,37 @@
+{
+  "doc": "Electric motor, 9 V: a gearmotor 52 x 24 mm with a motor pin (power.Motor: k 1.5 V s/rad, 66.5 ohm: 6 rad/s unloaded at 9 V, 0.2 N m stalled on a battery of 1 ohm, as the motor item's torque) on the layer in front and a power socket at its left end; it hums as it turns and holds still unplugged",
+  "meta": {"kind": {"order": 190, "radius": 0.027}},
+  "entities": [
+    {
+      "name": "housing",
+      "components": {
+        "core.Transform2D": {"pos": [0.0, 0.0], "rot": 0.0},
+        "body.Body": {"material": "pom", "volume": 8.736e-06},
+        "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.026, 0.012]}}, "friction": 0.6, "layer": 1, "mask": 4294967295},
+        "physics.DepthLayer": {"index": 0},
+        "physics.MassProps": {"mass": 0.01231776, "center": [0.0, 0.0]},
+        "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+        "render.Visual": {"mesh": "builtin:/prim/box?w=0.052&h=0.024&d=0.007&bevel=0.003", "material": "pm/plastic?tint=#f0b81c"}
+      }
+    },
+    {
+      "name": "pin",
+      "components": {
+        "core.Transform2D": {"pos": [0.014, 0.0], "rot": 0.0},
+        "build.Anchor": {"host": "@housing", "local": [0.014, 0.0], "layer": 1, "motor": {"on": true, "speed": 0.0, "max_torque": 0.2}, "lock": null},
+        "power.Motor": {"k": 1.5, "resistance": 66.5, "rated": 9.0, "node": "@housing"},
+        "effect.Stream": {"effect": "motor_hum", "on": true, "drive": {"component": "power.Motor", "pointer": "/speed", "scale": 0.1666667, "pitch": [0.6, 1.4], "volume": [0.0, 1.0]}},
+        "render.Visual": {"mesh": "builtin:/prim/cylinder?r=0.0035&h=0.012&seg=24&bevel=0.0004", "material": "pm/steel_painted?tint=#d0731a"}
+      }
+    },
+    {
+      "name": "socket",
+      "components": {
+        "core.Transform2D": {"pos": [0.0, 0.0], "rot": 0.0},
+        "dock.Socket": {"host": "@housing", "local": [-0.029, 0.0], "dir": [-1.0, 0.0], "accepts": "power"},
+        "power.Port": {"node": "@housing"},
+        "render.Visual": {"mesh": "builtin:/prim/box?w=0.003&h=0.008&d=0.005&bevel=0.0006", "material": "pm/brass", "offset": [-0.0015, 0.0]}
+      }
+    }
+  ]
+}

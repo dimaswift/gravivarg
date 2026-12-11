@@ -168,9 +168,29 @@ fn kind<'a>(catalog: &'a Value, name: &str) -> &'a Value {
 }
 
 /// The kinds of the core package and the rope, in toolbox order.
-const CORE_KINDS: [&str; 17] = [
-    "gear_12", "gear_20", "gear_32", "rod_5", "rod_7", "rod_11", "crank", "wheel", "marble", "drum", "block", "weight", "rope", "screw",
-    "anchor", "motor", "welder",
+const CORE_KINDS: [&str; 22] = [
+    "gear_12",
+    "gear_20",
+    "gear_32",
+    "rod_5",
+    "rod_7",
+    "rod_11",
+    "crank",
+    "wheel",
+    "marble",
+    "drum",
+    "block",
+    "weight",
+    "rope",
+    "screw",
+    "anchor",
+    "motor",
+    "welder",
+    "battery",
+    "electric_motor",
+    "wire",
+    "button",
+    "lamp",
 ];
 
 /// Warnings of the catalog about files of package `id` since `cursor`.
@@ -383,7 +403,7 @@ fn a_later_package_replaces_a_kind_of_the_same_name() {
     assert_eq!(r["package"]["state"], "loaded", "{r}");
     let cat = catalog(app);
     assert_eq!(names(&cat)[0], "bead", "order 5: first in the toolbox");
-    assert_eq!(names(&cat).len(), 18);
+    assert_eq!(names(&cat).len(), CORE_KINDS.len() + 1);
     assert_eq!(kind(&cat, "bead")["package"], "late_mod");
     assert_eq!(kind(&cat, "bead")["box"], json!([0.003f32, 0.003f32]), "no room stated: its collider's box");
     call(app, "build.spawn", json!({"kind": "bead", "pos": [0.1, 0.1]}));
@@ -429,7 +449,7 @@ fn files_that_are_not_kinds_are_skipped_and_logged() {
         ("broken", "{\"components\": {".into(), "EOF"),
         ("not_json", "this is not JSON".into(), "expected"),
         ("empty", "{\"entities\": []}".into(), "it has no body"),
-        ("machine", two.to_string(), "entities[1] 'b' is not bound to entities[0] 'a'"),
+        ("machine", two.to_string(), "entities[1] 'b' is not joined to entities[0] 'a'"),
         ("machine_outside", json!({"entities": [
             {"name": "a", "components": {"physics.RigidBody": {"kind": "dynamic"}, "physics.Collider": circle()}},
             {"name": "w", "components": {"build.Fastener": {"kind": "weld"},
@@ -618,7 +638,7 @@ fn the_catalog_follows_its_files() {
     write(&root.join("pegs/prefabs/kinds/peg.prefab.json"), "{");
     call(app, "assets.reload", json!({"path": "pegs:/prefabs/kinds/peg.prefab.json"}));
     let cat = catalog(app);
-    assert_eq!(names(&cat).len(), 19, "{:?}", names(&cat));
+    assert_eq!(names(&cat).len(), CORE_KINDS.len() + 2, "{:?}", names(&cat));
     assert!(!names(&cat).contains(&"peg"), "{:?}", names(&cat));
     assert!(reason(&cat, "pegs:/prefabs/kinds/peg.prefab.json").contains("EOF"), "{}", cat["skipped"]);
     // The peg made before is still a part.
@@ -672,7 +692,7 @@ fn the_catalog_follows_its_files() {
     let cam = ent(&call(app, "build.spawn", json!({"kind": "cam", "pos": [0.0, 0.2]}))["entity"]);
     step(app, 3);
     assert!(app.world.is_alive(cam));
-    assert_eq!(names(&catalog(app)).len(), 22, "the 17 of core, peg, knob, cam, latch, cog");
+    assert_eq!(names(&catalog(app)).len(), CORE_KINDS.len() + 5, "the 22 of core, peg, knob, cam, latch, cog");
     assert_eq!(catalog(app).get("skipped"), None, "nothing is skipped any more");
 }
 
