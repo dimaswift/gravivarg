@@ -188,8 +188,9 @@ than the text above, it is what the code does). Part A, the vocabulary and the r
   brass band of rings stretched between its ends (not a coil; a plain line was tried and
   could not be told from a rope). `build.follow` places them; they are not state beyond their
   entity's transform and visual.
-- **The editor has no mode for bolts, slides and springs** until stage 7; `joint.make` is the
-  way. It selects, describes, moves and deletes them.
+- **The editor has no mode for bolts, slides and springs** until stage 7 (it has since: §6,
+  "As built in stage 7, part B"); `joint.make` is the way. It selects, describes, moves and
+  deletes them.
 
 Part B, stress and breaking:
 
@@ -811,6 +812,27 @@ component, system or method was added for them.
   a nut against a screw, broken under load (a rod_7 hung by one hole, pulled at its other
   end: the screw let go at 0.735 N, the bolt at 2.230 N); one hand holding a part while the
   other welds.
+- **The editor's modes**: Select, Axle, Motor, Fix and Rope were the editor's *tools*; they
+  are **edit modes** now (`apps/gravivarg/src/modes.rs`), so a tool is only what a hand holds.
+  `editor.tool` became `editor.mode {mode?, strength?, click? | at? + layer?, shift}` in a clean
+  rename (no alias: an old call answers METHOD_NOT_FOUND with `editor.mode` in `similar`, and
+  `editor.state` says `edit_mode`, `edit_mode_help` and `points`; `mode` is still stasis or
+  hand). Three modes are new, so every kind of joint has an editor action (principle 3):
+  **Bolt** (B: where a part lies over one on the layer right behind it), **Slide** (S: the part,
+  then where it slides to: a slide on what is behind its first point or on the board, travel
+  from 0 to the second click) and **Spring** (G: the part, then the other end on a part or the
+  board; relaxed, 2 N/m, 0.1 N·s/m). Each goes through `joint.make` with its checks; a refused
+  click changes nothing and keeps the first point. A **strength** (`editor.mode {strength}`,
+  the toolbar's field in Fix, Bolt, Slide and Spring; 0: never breaks) goes into what those
+  modes make, as `joint.make {strength}` gives it, and `build.fix` took a `strength` too.
+  The toolbar, the Modes menu, the status line and the help follow; the frame system is
+  `editor.scene`. Undo takes each back. Tests: `tests/modes.rs` (the old `tests/tools.rs`),
+  natively and in wasm; the method count stays 232. The toolbar has three rows now (the
+  modes on one of their own): with eight modes beside the scale and the check it ran into the
+  Inspector at the game's 1280 x 720 (`the_toolbar_keeps_clear_of_the_panels_in_every_edit_mode`
+  in effect_look.rs). The toolbar is in one golden image, effect_look's `effects_seen`, which
+  changed on purpose, and the rope's catalog doc ("made in the Rope mode") is in
+  `tests/data/registry_v1.txt`; no state hash changed.
 
 ## 7. Docks, senses and power (`dock`, `sense`, `power` plugins)
 
@@ -1089,7 +1111,11 @@ None of them is a line of Rust of its own.
    B") added the core `tables/tools.json`, the torch, the screwdriver and four consumable
    kind files, took out the old welder and screw items, and laid the kit on a shelf in the
    start scene: the game's hash and every golden of a session in the start scene changed on
-   purpose (listed there); no component, system or method was added for it.
+   purpose (listed there); no component, system or method was added for it. The editor's
+   modes (§6, the same part) renamed `editor.tool` to `editor.mode` and added Bolt, Slide,
+   Spring and a strength: no state hash changed; one golden image (the toolbar) and the
+   registry fixture (the rope's doc) did.
+   **Stage 7 done, in three commits** (part A; the kit; the modes).
 8. Inspector read-outs, an agent session through gv-mcp over the five use cases, the system
    docs.
 

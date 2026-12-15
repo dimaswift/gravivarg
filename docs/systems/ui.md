@@ -143,13 +143,13 @@ The engine hands every platform event to the UI first (`gv_engine::ui_input`):
 
 | File | What |
 |---|---|
-| `menu.ui.json` | Menu bar: Project (New, Open, Save, Save as, Rename, Delete), Simulation (Start/Pause, Step, Reset, Speed, World scale), Edit (Undo, Redo, Duplicate, Delete, Deselect, moves check), Tools, View (panels, themes), Help |
-| `toolbar.ui.json` | Mode badge, Start/Pause, Step, Reset, Undo/Redo, the time, then the time speed slider; the tools (Select, Axle, Motor, Fix, Rope), the world scale, moves check |
+| `menu.ui.json` | Menu bar: Project (New, Open, Save, Save as, Rename, Delete), Simulation (Start/Pause, Step, Reset, Speed, World scale), Edit (Undo, Redo, Duplicate, Delete, Deselect, moves check), Modes (the editor's edit modes), View (panels, themes), Help |
+| `toolbar.ui.json` | Three rows: the mode badge, Start/Pause, Step, Reset, Undo/Redo, the time, then the time speed slider; the edit modes (Select, Axle, Motor, Fix, Bolt, Slide, Spring, Rope); the world scale, moves check and the strength field (in Fix, Bolt, Slide and Spring). At the game's 1280 x 720 it keeps clear of the Parts panel and the Inspector in every mode (`the_toolbar_keeps_clear_of_the_panels_in_every_edit_mode`, effect_look.rs) |
 | `parts.ui.json` | Parts browser: search, parts and the hands' tool items from `build.catalog`, spawn layer, Spawn (double-click spawns too) |
 | `inspector.ui.json` | The selection: position and angle fields, turn, layer; its axles (motor on/off, `<` / Stop / `>` / Free, speed, strength; an electric motor's volts, current and speed, `<` / Off / `>` and a throttle slider, its Motor toggle disabled: [power.md](power.md)), what it is fixed to (remove), a rope's length (shorter / longer); duplicate, delete, deselect |
 | `motors.ui.json` | Every motor (`build.motors`), one compact row each, in both modes (the remote control of a running machine): `<` runs it back, Stop parks it (on, speed 0: it holds still, a brake), `>` runs it forward (3 rad/s from parked, else its speed's size), Free lets it turn (off); the item names the part, says winch for a drum's motor and shows the speed while it runs, and selects it. An electric motor's row has `<` / Off / `>` instead (throttle -1 / 0 / 1) and shows its volts and speed. With no motors it says how to make one |
-| `status.ui.json` | Project name, the editor's last note (gone 180 ticks into a run) or the error of the last refused action, how to use the tool on, key hints |
-| `overlay.ui.json` | `shapes` behind the windows: the selection's outlines, the tool's target and the rope being laid (`editor.state {viewport}`) |
+| `status.ui.json` | Project name, the editor's last note (gone 180 ticks into a run) or the error of the last refused action, how to use the edit mode on, key hints |
+| `overlay.ui.json` | `shapes` behind the windows: the selection's outlines, the edit mode's target and the rope (or a slide's or a spring's first point) being laid (`editor.state {viewport}`) |
 | `dialogs.ui.json` | One modal for Open / Save as / New / Rename / Delete project and Help (`state.dialog.kind`) |
 
 They are ordinary panels: an agent restyles them with `ui.theme`, replaces one with

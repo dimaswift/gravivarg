@@ -460,7 +460,8 @@ fn every_kind_spawns_what_it_did_before() {
 /// `build.catalog` answers what it did before the catalog was data, to the last digit and in the
 /// same order, plus the two fields that say where each kind comes from, and after them the five
 /// devices of stage 6 C (machine kinds, counted in `machines`) and the kit of stage 7; the
-/// two kinds stage 7 retired are left out of what it answered then.
+/// two kinds stage 7 retired are left out of what it answered then, and the rope's doc names
+/// the Rope mode since.
 #[test]
 fn the_catalog_reply_is_what_it_was_plus_where_each_kind_comes_from() {
     let fx = fixture();
@@ -478,6 +479,10 @@ fn the_catalog_reply_is_what_it_was_plus_where_each_kind_comes_from() {
         assert!(k["key"].as_str().is_some_and(|key| key.len() == 1) && k["tool"] == false && k["machine"].is_null(), "{k}");
     }
     want["kinds"].as_array_mut().unwrap().retain(|k| !RETIRED.contains(&k["kind"].as_str().unwrap()));
+    // Stage 7: the editor's tools became edit modes, and the rope's doc says so.
+    let rope = want["kinds"].as_array_mut().unwrap().iter_mut().find(|k| k["kind"] == "rope").unwrap();
+    let doc = rope["doc"].as_str().unwrap().replace("made with the Rope tool", "made in the Rope mode");
+    rope["doc"] = json!(doc);
     // The devices: the five rows before, machine kinds; taken out with their count.
     let devices: Vec<Value> = rows.split_off(rows.len() - DEVICES.len());
     let names: Vec<&str> = devices.iter().map(|k| k["kind"].as_str().unwrap()).collect();

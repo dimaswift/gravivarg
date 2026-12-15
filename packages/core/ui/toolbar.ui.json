@@ -8,7 +8,7 @@
   "root": { "type": "window", "anchor": "top", "offset": [0, 30], "children": [
     { "type": "row", "children": [
       { "type": "text", "id": "toolbar.mode", "text": "{ed.mode == 'stasis' ? 'STASIS' : 'HAND'}", "color": "{ed.mode == 'stasis' ? 'accent' : 'ok'}",
-        "tooltip": "{ed.mode == 'stasis' ? 'Physics stopped: drag parts anywhere free, connect them with the tools' : 'Physics running: the hands build, the Motors panel drives'}" },
+        "tooltip": "{ed.mode == 'stasis' ? 'Physics stopped: drag parts anywhere free, join them in the edit modes' : 'Physics running: the hands build, the Motors panel drives'}" },
       { "type": "button", "id": "toolbar.run", "label": "{ed.mode == 'stasis' ? 'Start' : 'Pause'}", "style": "primary", "width": 64,
         "tooltip": "Space",
         "on_click": { "call": "{ed.mode == 'stasis' ? 'editor.start' : 'editor.pause'}", "else": { "set": "state.error", "value": "{error.message}" } } },
@@ -27,15 +27,20 @@
         "on_change": { "call": "sim.set", "params": { "timescale": "{value}" } } }
     ] },
     { "type": "row", "children": [
-      { "type": "button", "id": "toolbar.tool.{t.tool}", "each": [
-          { "tool": "select", "label": "Select", "key": "V", "tip": "Pick, drag, turn and delete things" },
-          { "tool": "axle", "label": "Axle", "key": "A", "tip": "Click a part where it should turn: it turns on what is right behind it, or on the board" },
-          { "tool": "motor", "label": "Motor", "key": "M", "tip": "Click a part to drive it: an axle that turns by itself" },
-          { "tool": "fix", "label": "Fix", "key": "F", "tip": "Click where a part lies over another (a screw) or touches one (a weld): they hold together" },
-          { "tool": "rope", "label": "Rope", "key": "C", "tip": "Click where it starts (on a drum it winds), Shift+click points it runs over, click where it ends" } ],
-        "as": "t", "key": "{t.tool}", "label": "{t.label}", "active": "{ed.tool == t.tool}", "enabled": "{ed.mode == 'stasis'}",
-        "tooltip": "{t.key}: {t.tip}",
-        "on_click": { "call": "editor.tool", "params": { "tool": "{t.tool}" }, "then": { "set": "state.error", "value": "" } } },
+      { "type": "button", "id": "toolbar.mode.{m.mode}", "each": [
+          { "mode": "select", "label": "Select", "key": "V", "tip": "Pick, drag, turn and delete things" },
+          { "mode": "axle", "label": "Axle", "key": "A", "tip": "Click a part where it should turn: it turns on what is right behind it, or on the board" },
+          { "mode": "motor", "label": "Motor", "key": "M", "tip": "Click a part to drive it: an axle that turns by itself" },
+          { "mode": "fix", "label": "Fix", "key": "F", "tip": "Click where a part lies over another (a screw) or touches one (a weld): they hold together" },
+          { "mode": "bolt", "label": "Bolt", "key": "B", "tip": "Click where a part lies over another on the layer right behind it: a bolt holds them" },
+          { "mode": "slide", "label": "Slide", "key": "S", "tip": "Click the part that slides, then where it slides to: a rail on what is behind it, or on the board" },
+          { "mode": "spring", "label": "Spring", "key": "G", "tip": "Click the part a spring holds, then its other end: another part, or the board" },
+          { "mode": "rope", "label": "Rope", "key": "C", "tip": "Click where it starts (on a drum it winds), Shift+click points it runs over, click where it ends" } ],
+        "as": "m", "key": "{m.mode}", "label": "{m.label}", "active": "{ed.edit_mode == m.mode}", "enabled": "{ed.mode == 'stasis'}",
+        "tooltip": "{m.key}: {m.tip}",
+        "on_click": { "call": "editor.mode", "params": { "mode": "{m.mode}" }, "then": { "set": "state.error", "value": "" } } }
+    ] },
+    { "type": "row", "children": [
       { "type": "combo", "id": "toolbar.scale", "label": "Scale", "value": "{default(ed.scale, 1.0)}", "width": 70,
         "options": [ { "value": 1.0, "label": "1x" }, { "value": 2.0, "label": "2x" }, { "value": 5.0, "label": "5x" },
                      { "value": 10.0, "label": "10x" }, { "value": 20.0, "label": "20x" }, { "value": 50.0, "label": "50x" } ],
@@ -44,7 +49,12 @@
       { "type": "combo", "id": "toolbar.check", "label": "Check", "value": "{ed.check}", "width": 80,
         "options": [ { "value": "boxes", "label": "boxes" }, { "value": "shapes", "label": "shapes" }, { "value": "none", "label": "none" } ],
         "tooltip": "What a part stops at when you move it in stasis",
-        "on_change": { "call": "editor.settings", "params": { "check": "{value}" } } }
+        "on_change": { "call": "editor.settings", "params": { "check": "{value}" } } },
+      { "type": "number", "id": "toolbar.strength", "label": "strength", "value": "{default(ed.strength, 0)}", "format": "%.1f N", "width": 80,
+        "if": "{contains(['fix', 'bolt', 'slide', 'spring'], ed.edit_mode)}", "enabled": "{ed.mode == 'stasis'}",
+        "tooltip": "The force what this mode makes breaks at, N (0: it never breaks). A weld of 10 N holds a 14 g rod level by its end",
+        "on_commit": { "call": "editor.mode", "params": { "strength": "{value}" },
+          "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } }
     ] }
   ] }
 }

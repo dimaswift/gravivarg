@@ -12,12 +12,13 @@
 //!   checkpoint unless something was edited in between.
 //!
 //! In stasis the editor has the scene's mouse and keys ([`gv_engine::ui_input::claim_scene`]):
-//! with the Select tool the left button picks and drags, the wheel and R / T turn, Q / E change
-//! layer, D duplicates, Delete deletes, Escape lets go, Space starts. V / A / M / F / C pick the
-//! tools (select, axle, motor, fix, rope: [`crate::tools`]); Ctrl/Cmd+Z undoes an edit and
-//! Ctrl/Cmd+Shift+Z (or Ctrl+Y) redoes it. In hand mode Space pauses and the game has the rest.
+//! in the Select edit mode the left button picks and drags, the wheel and R / T turn, Q / E
+//! change layer, D duplicates, Delete deletes, Escape lets go, Space starts. V / A / M / F / B /
+//! S / G / C pick the edit modes (select, axle, motor, fix, bolt, slide, spring, rope:
+//! [`crate::modes`]); Ctrl/Cmd+Z undoes an edit and Ctrl/Cmd+Shift+Z (or Ctrl+Y) redoes it. In
+//! hand mode Space pauses and the game has the rest.
 //!
-//! The editor is host state (selection, tool, checkpoint, drag, undo history): never saved or
+//! The editor is host state (selection, edit mode, checkpoint, drag, undo history): never saved or
 //! hashed. It edits the world as API calls do, between ticks, with the same component writes
 //! every time.
 use crate::build::{
@@ -26,7 +27,7 @@ use crate::build::{
 use crate::connect::{self, Cable, RopePoint};
 use crate::hand::TURN_STEP;
 use crate::machine::whole;
-use crate::tools::{self, Aim, Tool};
+use crate::modes::{self, Aim, Mode};
 use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, Plugin, Serialize, Stage, Transform2D, Value, World, json, spec};
 use gv_engine::input::InputView;
 use gv_engine::ui_input::{claim_scene, take_scene_events};
@@ -129,11 +130,14 @@ pub struct Editor {
     pointer: Option<[f32; 2]>,
     /// A new project's scene placeholders are made into parts while in stasis.
     pub(crate) expand_kits: bool,
-    /// What a click on the scene does in stasis.
-    pub tool: Tool,
-    /// The points of the rope being laid with the Rope tool.
-    rope: Vec<RopePoint>,
-    /// What the pointer is over, for the tool.
+    /// The edit mode: what a click on the scene does in stasis.
+    pub mode: Mode,
+    /// The force (N) what Fix, Bolt, Slide and Spring make breaks at (`editor.mode
+    /// {strength}`); None: it never breaks.
+    pub strength: Option<f32>,
+    /// The points laid so far by a mode of two clicks or more (Slide, Spring, Rope).
+    points: Vec<RopePoint>,
+    /// What the pointer is over, for the edit mode.
     hover: Option<Aim>,
     history: History,
 }
@@ -142,24 +146,24 @@ fn editor(app: &App) -> std::cell::RefMut<'_, Editor> {
     app.world.runtime_mut::<Editor>().expect("the editor plugin inserts its state")
 }
 
-/// The points of the rope being laid.
-pub(crate) fn rope_points(app: &App) -> Vec<RopePoint> {
-    editor(app).rope.clone()
+/// The points laid so far (a slide's or a spring's first click, a rope's points).
+pub(crate) fn laid_points(app: &App) -> Vec<RopePoint> {
+    editor(app).points.clone()
 }
-pub(crate) fn push_rope_point(app: &App, p: RopePoint) {
-    editor(app).rope.push(p);
+pub(crate) fn lay_point(app: &App, p: RopePoint) {
+    editor(app).points.push(p);
 }
-pub(crate) fn clear_rope_points(app: &App) {
-    editor(app).rope.clear();
+pub(crate) fn clear_laid_points(app: &App) {
+    editor(app).points.clear();
 }
 
-/// Pick a tool (the rope being laid is dropped).
-fn set_tool(app: &App, t: Tool) {
+/// Pick an edit mode (the points laid are dropped).
+fn set_mode(app: &App, m: Mode) {
     let mut ed = editor(app);
-    ed.tool = t;
-    ed.rope.clear();
+    ed.mode = m;
+    ed.points.clear();
     ed.drag = None;
-    ed.note = t.how().to_string();
+    ed.note = m.how().to_string();
 }
 
 pub fn stasis(app: &App) -> bool {
@@ -906,7 +910,7 @@ fn start(app: &mut App) -> Result<Value, ApiError> {
     app.last_panic = None;
     let mut ed = editor(app);
     ed.drag = None;
-    ed.rope.clear();
+    ed.points.clear();
     ed.hover = None;
     ed.was_paused = Some(false);
     ed.note = if keep { "running (from the same checkpoint)".into() } else { "running".into() };
@@ -946,7 +950,7 @@ fn reset(app: &mut App) -> Result<Value, ApiError> {
     ed.was_paused = Some(true);
     ed.drag = None;
     ed.blocked.clear();
-    ed.rope.clear();
+    ed.points.clear();
     ed.history.base = None;
     ed.note = format!("reset to tick {tick}");
     Ok(json!({"mode": "stasis", "tick": tick}))
@@ -1048,9 +1052,8 @@ fn duplicate(app: &mut App, e: Entity) -> Result<Value, ApiError> {
         return duplicate_machine(app, e);
     }
     let Some(kind) = app.world.get::<Part>(e).map(|p| p.kind.clone()) else {
-        return Err(
-            ApiError::bad_state(format!("editor.duplicate: {e} is not a part or tool")).hint("pins and fasteners are made with tool items")
-        );
+        return Err(ApiError::bad_state(format!("editor.duplicate: {e} is not a part or tool"))
+            .hint("pins and fasteners are made in the edit modes (editor.mode), with build.axle / build.fix or joint.make"));
     };
     let t = build::pose(&app.world, e).unwrap_or_default();
     let layer = layer_of(&app.world, e).unwrap_or(0);
@@ -1102,7 +1105,7 @@ pub(crate) fn forget(app: &App) {
     ed.blocked.clear();
     ed.was_paused = Some(true);
     ed.note.clear();
-    ed.rope.clear();
+    ed.points.clear();
     ed.hover = None;
     ed.history = History::default();
 }
@@ -1197,7 +1200,7 @@ fn undo(app: &mut App, redo: bool) -> Result<Value, ApiError> {
     ed.selected = selected;
     ed.drag = None;
     ed.blocked.clear();
-    ed.rope.clear();
+    ed.points.clear();
     ed.note = if redo { "redone".into() } else { "undone".into() };
     Ok(json!({"undo": ed.history.undo.len(), "redo": ed.history.redo.len(), "tick": app.world.tick}))
 }
@@ -1207,7 +1210,7 @@ pub(crate) fn expand_kits_in_stasis(app: &App) {
     editor(app).expand_kits = true;
 }
 
-// ------------------------------------------------------------------------------------ the scene tool
+// ------------------------------------------------------------------------------------ the scene
 
 /// Frame system: the editor's mouse and keys on the scene (stasis), mode changes, scene kits.
 /// A note goes away once the simulation has run this many ticks past it (3 s at 60 Hz).
@@ -1224,7 +1227,7 @@ fn age_note(ed: &mut Editor, tick: u64) {
     }
 }
 
-fn tool(app: &mut App) {
+fn scene(app: &mut App) {
     let paused = stasis(app);
     let was = editor(app).was_paused;
     if paused && was == Some(false) {
@@ -1249,7 +1252,7 @@ fn tool(app: &mut App) {
         }
         if !paused {
             ed.drag = None;
-            ed.rope.clear();
+            ed.points.clear();
             ed.hover = None;
         }
     }
@@ -1318,29 +1321,29 @@ fn tool(app: &mut App) {
     if let Some(n) = dragged_to {
         drag_to(app, n);
     }
-    let (tool, pointer) = {
+    let (mode, pointer) = {
         let ed = editor(app);
-        (ed.tool, ed.pointer)
+        (ed.mode, ed.pointer)
     };
-    let hover = match (paused, tool, pointer) {
-        (true, t, Some(s)) if t != Tool::Select => tools::aim(app, s, t),
+    let hover = match (paused, mode, pointer) {
+        (true, m, Some(s)) if m != Mode::Select => modes::aim(app, s, m),
         _ => None,
     };
     editor(app).hover = hover;
     track_history(app, paused);
 }
 
-/// Escape / right click: drop the rope being laid, else go back to the Select tool, else let go
-/// of the selection.
+/// Escape / right click: drop the points laid (a rope, a slide or a spring begun), else go
+/// back to the Select edit mode, else let go of the selection.
 fn cancel(app: &App) -> String {
     let mut ed = editor(app);
     ed.drag = None;
-    if !ed.rope.is_empty() {
-        ed.rope.clear();
-        return "rope dropped".into();
+    if !ed.points.is_empty() {
+        ed.points.clear();
+        return format!("{} dropped", ed.mode.name());
     }
-    if ed.tool != Tool::Select {
-        ed.tool = Tool::Select;
+    if ed.mode != Mode::Select {
+        ed.mode = Mode::Select;
         return "select".into();
     }
     // From a machine back to its part, then to nothing.
@@ -1380,10 +1383,13 @@ where
 
 fn press(app: &mut App, screen: [f32; 2], shift: bool) {
     editor(app).pointer = Some(screen);
-    let tool = editor(app).tool;
-    if tool != Tool::Select {
+    let (mode, strength) = {
+        let ed = editor(app);
+        (ed.mode, ed.strength)
+    };
+    if mode != Mode::Select {
         editor(app).blocked.clear();
-        match tools::click(app, tool, screen, shift) {
+        match modes::click(app, mode, screen, shift, strength) {
             Ok(done) => {
                 sync_world(&mut app.world);
                 let mut ed = editor(app);
@@ -1486,8 +1492,8 @@ fn key_down(app: &mut App, key: &str, repeat: bool, paused: bool) {
         return;
     }
     let sel = editor(app).selected;
-    if !repeat && let Some(t) = Tool::from_key(key) {
-        set_tool(app, t);
+    if !repeat && let Some(m) = Mode::from_key(key) {
+        set_mode(app, m);
         return;
     }
     let r: Result<String, ApiError> = match (key, sel) {
@@ -1578,28 +1584,34 @@ pub fn overlay(app: &App, viewport: [f32; 2]) -> Vec<Value> {
     for e in ed.blocked.iter().filter(|e| app.world.is_alive(**e)).take(64) {
         outline(*e, "danger", 2.0, &mut out);
     }
-    // The tool: what it would act on, where, and the rope being laid.
+    // The edit mode: what it would act on, where, and the points laid.
     if let Some(h) = ed.hover {
         let z = layer_z(h.layer);
         if let Some(p) = h.part {
             outline(p, "ok", 1.5, &mut out);
         }
-        let ps: Vec<[f32; 2]> = ed.rope.iter().map(|p| p.at()).chain([h.snap]).collect();
+        let ps: Vec<[f32; 2]> = ed.points.iter().map(|p| p.at()).chain([h.snap]).collect();
         polyline(&ps, z, "ok", 2.0, &mut out);
         ring(h.snap, z, PIN_RADIUS * 1.2, "ok", 2.0, &mut out);
-        let label = match ed.tool {
-            Tool::Axle => "axle",
-            Tool::Motor => "motor",
-            Tool::Fix => "fix",
-            Tool::Rope if ed.rope.is_empty() => "rope from here",
-            Tool::Rope => "rope to here (Shift: over)",
-            Tool::Select => "",
+        let first = ed.points.is_empty();
+        let label = match ed.mode {
+            Mode::Axle => "axle",
+            Mode::Motor => "motor",
+            Mode::Fix => "fix",
+            Mode::Bolt => "bolt",
+            Mode::Slide if first => "slide this",
+            Mode::Slide => "slides to here",
+            Mode::Spring if first => "spring from here",
+            Mode::Spring => "spring to here",
+            Mode::Rope if first => "rope from here",
+            Mode::Rope => "rope to here (Shift: over)",
+            Mode::Select => "",
         };
         if let Some(c) = pt(h.snap, z) {
             out.push(json!({"text": label, "at": [c[0] + 12.0, c[1] - 18.0], "color": "ok"}));
         }
     }
-    for p in &ed.rope {
+    for p in &ed.points {
         let layer = match p {
             RopePoint::On { body: Some(b), .. } => layer_of(&app.world, *b).unwrap_or(MIN_LAYER),
             _ => MIN_LAYER,
@@ -1727,13 +1739,13 @@ fn pick(app: &mut App, p: PickParams) -> Result<Value, ApiError> {
                 return Err(ApiError::invalid("editor.pick: screen must be finite").hint("a normalized screen position [0..1, 0..1]"));
             }
             let hit = pick_screen(app, s);
-            let tool = editor(app).tool;
-            let aim = if tool == Tool::Select { None } else { tools::aim(app, s, tool) };
+            let mode = editor(app).mode;
+            let aim = if mode == Mode::Select { None } else { modes::aim(app, s, mode) };
             let at = hit.map(|(_, l, p)| (p, l)).or_else(|| screen_to_layer(&app.world, s, aspect, MIN_LAYER).map(|p| (p, MIN_LAYER)));
             Ok(json!({
                 "hit": hit.map(|(e, l, _)| picked(app, e, l)),
                 "at": at.map(|(p, l)| json!({"pos": p, "layer": l})),
-                "tool": tool,
+                "mode": mode,
                 "aim": aim,
             }))
         }
@@ -1750,11 +1762,16 @@ fn picked(app: &App, e: Entity, layer: i32) -> Value {
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
-struct ToolParams {
-    /// The tool to pick (omit to keep it).
+struct ModeParams {
+    /// The edit mode to pick (omit to keep it).
     #[serde(default)]
-    tool: Option<Tool>,
-    /// Click with the tool at a normalized screen position [0..1, 0..1] (top-left origin), as the
+    mode: Option<Mode>,
+    /// The force (N) what Fix, Bolt, Slide and Spring make from now on breaks at, as
+    /// `joint.make {strength}` takes it (1e-6..=1e6); 0: none, it never breaks (the default).
+    /// Omit to keep it.
+    #[serde(default)]
+    strength: Option<f32>,
+    /// Click in the mode at a normalized screen position [0..1, 0..1] (top-left origin), as the
     /// mouse does.
     #[serde(default)]
     click: Option<[f32; 2]>,
@@ -1768,6 +1785,12 @@ struct ToolParams {
     /// The click is a Shift+click (a point a rope runs over).
     #[serde(default)]
     shift: bool,
+}
+
+/// The reply of `editor.mode`.
+fn mode_reply(ed: &Editor, clicked: Option<[f32; 2]>) -> Value {
+    json!({"mode": ed.mode, "how": ed.mode.how(), "strength": ed.strength, "points": modes::points_json(&ed.points),
+        "note": ed.note, "selected": ed.selected, "clicked": clicked})
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
@@ -1811,9 +1834,10 @@ fn state(app: &mut App, p: StateParams) -> Result<Value, ApiError> {
         "blocked_by": ed.blocked,
         "dragging": ed.drag.as_ref().map(|d| d.root),
         "pointer": ed.pointer,
-        "tool": ed.tool,
-        "tool_help": ed.tool.how(),
-        "rope": tools::rope_json(&ed.rope),
+        "edit_mode": ed.mode,
+        "edit_mode_help": ed.mode.how(),
+        "strength": ed.strength,
+        "points": modes::points_json(&ed.points),
         "hover": ed.hover,
         "undo": ed.history.undo.len(),
         "redo": ed.history.redo.len(),
@@ -1896,7 +1920,7 @@ fn register_api(app: &mut App) {
         "editor.pick",
         spec(
             "editor",
-            "What is at a world point of a layer (and where it is on screen), or under a screen position (the point there, and what the current tool would act on)",
+            "What is at a world point of a layer (and where it is on screen), or under a screen position (the point there, and what the current edit mode would act on)",
         )
         .host()
         .example(json!({"pos": [0.15, 0.02], "layer": 1})),
@@ -1972,45 +1996,71 @@ fn register_api(app: &mut App) {
         },
     );
     api.add(
-        "editor.tool",
-        spec("editor", "Read or pick what a click does in stasis: select, axle, motor, fix or rope (keys V A M F C)")
-            .mutates()
-            .no_rollback()
-            .host()
-            .example(json!({"tool": "motor"})),
-        |app, mut p: ToolParams| {
+        "editor.mode",
+        spec(
+            "editor",
+            "Read or pick the edit mode (what a click does in stasis: select, axle, motor, fix, bolt, slide, spring, rope) and the strength it gives",
+        )
+        .mutates()
+        .no_rollback()
+        .host()
+        .example(json!({"mode": "fix", "strength": 10.0})),
+        |app, mut p: ModeParams| {
+            const M: &str = "editor.mode";
             match (p.click, p.at, p.layer) {
                 (Some(_), None, None) | (None, None, None) => {}
                 (None, Some(at), Some(layer)) => {
                     if !(at[0].is_finite() && at[1].is_finite()) {
-                        return Err(ApiError::invalid("editor.tool: at must be finite").hint("[x, y] in metres, with layer"));
+                        return Err(ApiError::invalid(format!("{M}: at must be finite")).hint("[x, y] in metres, with layer"));
                     }
                     let aspect = aspect(app);
-                    let s = layer_to_screen(&app.world, at, aspect, layer)
-                        .ok_or_else(|| ApiError::bad_state(format!("editor.tool: {at:?} on layer {layer} is not in view")).hint("move the camera, or click a point in view"))?;
+                    let s = layer_to_screen(&app.world, at, aspect, layer).ok_or_else(|| {
+                        ApiError::bad_state(format!("{M}: {at:?} on layer {layer} is not in view")).hint("move the camera, or click a point in view")
+                    })?;
                     p.click = Some(s);
                 }
                 _ => {
-                    return Err(ApiError::invalid("editor.tool: click at a screen position, or at a world point with its layer")
-                        .hint("{\"tool\": \"fix\", \"click\": [0.5, 0.5]} or {\"tool\": \"fix\", \"at\": [0.0, 0.12], \"layer\": 1}"));
+                    return Err(ApiError::invalid(format!("{M}: click at a screen position, or at a world point with its layer"))
+                        .hint("{\"mode\": \"fix\", \"click\": [0.5, 0.5]} or {\"mode\": \"fix\", \"at\": [0.0, 0.12], \"layer\": 1}"));
                 }
             }
-            if let Some(t) = p.tool {
-                set_tool(app, t);
-            }
-            if p.click.is_some() && editor(app).tool == Tool::Select {
-                return Err(ApiError::invalid("editor.tool: click needs a tool other than select")
-                    .hint("pick one first: {\"tool\": \"axle\", \"click\": [0.5, 0.5]}; build.axle / build.fix / build.rope take world points"));
+            // The strength is checked as joint.make checks it, before anything changes.
+            let strength = match p.strength {
+                Some(0.0) => Some(None),
+                Some(s) => {
+                    crate::joint::strength_ok(M, "weld", s).map_err(|e| {
+                        let hint = "the force it breaks at, N (as joint.make {strength}): 10 holds a 14 g rod level by its end with a weld; 0 makes it never break";
+                        e.hint(hint)
+                    })?;
+                    Some(Some(s))
+                }
+                None => None,
+            };
+            let mode = p.mode.unwrap_or(editor(app).mode);
+            if p.click.is_some() && mode == Mode::Select {
+                return Err(ApiError::invalid(format!("{M}: click needs a mode other than select")).hint(
+                    "pick one first: {\"mode\": \"axle\", \"click\": [0.5, 0.5]}; build.axle / build.fix / joint.make / build.rope take world points",
+                ));
             }
             if let Some(s) = p.click {
                 if !stasis(app) {
-                    return Err(ApiError::bad_state("editor.tool: tools work in stasis").hint("editor.pause first"));
+                    return Err(ApiError::bad_state(format!("{M}: the edit modes work in stasis")).hint("editor.pause first"));
                 }
                 if !(s[0].is_finite() && s[1].is_finite()) {
-                    return Err(ApiError::invalid("editor.tool: click must be finite").hint("a normalized screen position [0..1, 0..1]"));
+                    return Err(ApiError::invalid(format!("{M}: click must be finite")).hint("a normalized screen position [0..1, 0..1]"));
                 }
-                let tool = editor(app).tool;
-                let done = tools::click(app, tool, s, p.shift)?;
+            }
+            if let Some(m) = p.mode
+                && m != editor(app).mode
+            {
+                set_mode(app, m);
+            }
+            if let Some(s) = strength {
+                editor(app).strength = s;
+            }
+            if let Some(s) = p.click {
+                let strength = editor(app).strength;
+                let done = modes::click(app, mode, s, p.shift, strength)?;
                 sync_world(&mut app.world);
                 let mut ed = editor(app);
                 if done.select.is_some() {
@@ -2019,8 +2069,7 @@ fn register_api(app: &mut App) {
                 }
                 ed.note = done.note;
             }
-            let ed = editor(app);
-            Ok(json!({"tool": ed.tool, "how": ed.tool.how(), "rope": tools::rope_json(&ed.rope), "note": ed.note, "selected": ed.selected, "clicked": p.click}))
+            Ok(mode_reply(&editor(app), p.click))
         },
     );
     api.add(
@@ -2063,8 +2112,8 @@ fn register_api(app: &mut App) {
 /// The editor plugin: modes, selection, moves, spawning, start / reset ([`crate::editor`]).
 pub struct EditorPlugin;
 
-/// The editor's scene tool runs in the `Frame` stage before the UI (gv_ui draws at 800).
-pub const TOOL_ORDER: i32 = 700;
+/// The editor's scene system runs in the `Frame` stage before the UI (gv_ui draws at 800).
+pub const SCENE_ORDER: i32 = 700;
 
 impl Plugin for EditorPlugin {
     fn name(&self) -> &'static str {
@@ -2073,6 +2122,6 @@ impl Plugin for EditorPlugin {
     fn build(&self, app: &mut App) {
         app.world.insert_runtime(Editor::default());
         register_api(app);
-        app.add_system(Stage::Frame, "editor.tool", TOOL_ORDER, tool);
+        app.add_system(Stage::Frame, "editor.scene", SCENE_ORDER, scene);
     }
 }

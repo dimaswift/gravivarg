@@ -70,13 +70,14 @@
           "on_click": { "call": "editor.settings", "params": { "check": "{c.value}" } } }
       ] }
     ] },
-    { "type": "menu", "label": "Tools", "children": [
-      { "type": "menu_item", "id": "menu.tool.{t.tool}", "each": [
-          { "tool": "select", "label": "Select", "key": "V" }, { "tool": "axle", "label": "Axle", "key": "A" },
-          { "tool": "motor", "label": "Motor", "key": "M" }, { "tool": "fix", "label": "Fix (screw / weld)", "key": "F" },
-          { "tool": "rope", "label": "Rope", "key": "C" } ],
-        "as": "t", "key": "{t.tool}", "label": "{t.label}", "shortcut": "{t.key}", "checked": "{ed.tool == t.tool}", "enabled": "{ed.mode == 'stasis'}",
-        "on_click": { "call": "editor.tool", "params": { "tool": "{t.tool}" } } }
+    { "type": "menu", "label": "Modes", "children": [
+      { "type": "menu_item", "id": "menu.mode.{m.mode}", "each": [
+          { "mode": "select", "label": "Select", "key": "V" }, { "mode": "axle", "label": "Axle", "key": "A" },
+          { "mode": "motor", "label": "Motor", "key": "M" }, { "mode": "fix", "label": "Fix (screw / weld)", "key": "F" },
+          { "mode": "bolt", "label": "Bolt", "key": "B" }, { "mode": "slide", "label": "Slide", "key": "S" },
+          { "mode": "spring", "label": "Spring", "key": "G" }, { "mode": "rope", "label": "Rope", "key": "C" } ],
+        "as": "m", "key": "{m.mode}", "label": "{m.label}", "shortcut": "{m.key}", "checked": "{ed.edit_mode == m.mode}", "enabled": "{ed.mode == 'stasis'}",
+        "on_click": { "call": "editor.mode", "params": { "mode": "{m.mode}" } } }
     ] },
     { "type": "menu", "label": "View", "children": [
       { "type": "menu_item", "id": "menu.show_parts", "label": "Parts", "checked": "{state.show.parts}", "on_click": { "toggle": "state.show.parts" } },

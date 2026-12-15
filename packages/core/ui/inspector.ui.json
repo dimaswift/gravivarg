@@ -7,7 +7,7 @@
   "root": { "type": "window", "id": "inspector", "if": "{state.show.inspector}", "title": "Inspector", "title_bar": true,
     "anchor": "top_right", "offset": [8, 30], "size": [300, 0], "children": [
     { "type": "text", "id": "inspector.none", "if": "{ed.selected == null}", "style": "wrap",
-      "text": "{ed.mode == 'stasis' ? 'Nothing selected: click a part, or spawn one from Parts. Connect parts with the tools on the toolbar: Axle, Motor, Fix, Rope.' : 'Nothing selected. Pause (Space) to pick and move parts; the Motors panel drives motors while it runs.'}" },
+      "text": "{ed.mode == 'stasis' ? 'Nothing selected: click a part, or spawn one from Parts. Join parts in the edit modes on the toolbar: Axle, Motor, Fix, Bolt, Slide, Spring, Rope.' : 'Nothing selected. Pause (Space) to pick and move parts; the Motors panel drives motors while it runs.'}" },
     { "type": "group", "if": "{ed.selected != null}", "children": [
       { "type": "heading", "label": "{default(ed.selected.kind, ed.selected.what)} {ed.selected.entity}" },
       { "type": "group", "id": "inspector.machine", "if": "{ed.selected.what == 'machine'}", "children": [

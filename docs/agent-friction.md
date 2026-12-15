@@ -845,3 +845,18 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     bounds with the lightest tool item left (a 4 g anchor) and the consumables with bounds of
     their own; the limit is in workshop.md. Proposal: a hand that presses with at most a few
     times the weight of the lightest thing it touches, or consumables of 2 g and more.
+155. **"Tool" meant two things** (editor, stage 7 B; fixed): the editor's Select / Axle /
+    Motor / Fix / Rope were its *tools* (`editor.tool`) while a tool became a body a hand works
+    (`tool.Tool`). They are edit modes now, `editor.mode`, a clean rename with no alias: an old
+    `editor.tool` call answers METHOD_NOT_FOUND with `editor.mode` in `data.similar`, and
+    `editor.state` says `edit_mode` (its `mode` is still stasis or hand).
+156. **`build.catalog`'s `tool` still means "tool item"** (catalog, stage 7 B; open): it marks
+    the anchor and motor items (what `build.use` applies), not the torch and the screwdriver
+    (those have `kit`), and the parts panel's "Hand tools" heading lists both. Proposal: rename
+    the flag `item` (a catalog format change: the registry fixture and the panels follow).
+157. **A test run reads the packages of the working tree** (tests, stage 7 B): panels, scenes
+    and tables are read at run time, so a long background run of one commit's tests, while the
+    next commit was being written, pressed the next commit's toolbar and compared its pictures
+    (two golden images failed for nothing). Proposal: `cargo xtask check
+    --commit <rev>` that tests a commit from a clean export of it (one target directory), or a
+    note in tooling.md to keep `packages/` still while tests run.

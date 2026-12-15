@@ -298,7 +298,7 @@ impl Catalog {
 fn builtin_kinds() -> Vec<KindDef> {
     vec![KindDef {
         name: "rope".into(),
-        doc: "Chain rope: 12 linked segments (each a part), 96 mm along X; sockets: the outer end of the first and of the last segment. A rope that winds on a drum is made with the Rope tool (build.rope)".into(),
+        doc: "Chain rope: 12 linked segments (each a part), 96 mm along X; sockets: the outer end of the first and of the last segment. A rope that winds on a drum is made in the Rope mode (build.rope)".into(),
         source: Source::BuiltIn,
         // A rope's sockets are on its end segments (segment-local), not on one origin.
         sockets: Vec::new(),

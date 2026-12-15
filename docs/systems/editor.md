@@ -7,14 +7,15 @@ API by an agent:
 
 - **Hand mode**: the simulation runs; the ghost hands build ([workshop.md](workshop.md)).
 - **Stasis mode**: the simulation is stopped; any part can be picked and moved freely, checked
-  only against other parts' bounding boxes (or shapes, or nothing), and connected with the
-  **tools**: Axle, Motor, Fix, Rope. Edits can be undone.
+  only against other parts' bounding boxes (or shapes, or nothing), and connected in the
+  **edit modes**: Axle, Motor, Fix, Bolt, Slide, Spring, Rope (every kind of joint). Edits can
+  be undone.
 - **Start / Pause / Reset / Step / Speed**, and **projects** (create, save, open, rename,
   delete).
 
-`apps/gravivarg/src/editor.rs` (`editor` plugin), `apps/gravivarg/src/tools.rs` (the tools) and
-`apps/gravivarg/src/project.rs` (`project` plugin). The editor is host code: its own state
-(selection, tool, checkpoint, undo history, settings) is
+`apps/gravivarg/src/editor.rs` (`editor` plugin), `apps/gravivarg/src/modes.rs` (the edit
+modes) and `apps/gravivarg/src/project.rs` (`project` plugin). The editor is host code: its own
+state (selection, edit mode, strength, checkpoint, undo history, settings) is
 never saved or hashed; it changes the world only by editing components between ticks, like an
 agent's `entity.set`, so everything it does is deterministic simulation state afterwards.
 
@@ -142,52 +143,72 @@ The Motors panel lists a powered pin with its net's volts and speed (`< Off >  p
 6.0`): `>` runs it (throttle 1), `<` the other way, `Off` holds it (throttle 0)
 (`the_motors_panel_sets_a_powered_motors_throttle` in `tests/devices.rs`).
 
-## Tools
+## Edit modes
 
-What a click on the scene does in stasis (`editor.tool {tool}`, the toolbar, the Tools menu, a
-key). Each tool makes what the matching `build.*` call makes ([workshop.md](workshop.md#building-by-pointing-axles-motors-fixings-ropes)),
-at the point under the pointer on the plane of the topmost part there.
+What a click on the scene does in stasis (`editor.mode {mode}`, the toolbar, the Modes menu, a
+key). Each mode makes what the matching call makes (`build.axle`, `build.fix`, `joint.make`,
+`build.rope`: [workshop.md](workshop.md#building-by-pointing-axles-motors-fixings-ropes),
+[joint.md](joint.md#making-jointmake-kind-a-b-at-)), with that call's checks, at the point
+under the pointer on the plane of the topmost part there. Every kind of joint has a mode (and a
+hand action, [tool.md](tool.md)). Until stage 7 these were called the editor's *tools*
+(`editor.tool`); a tool is now what a hand holds and works (the torch, the screwdriver).
 
-| Tool | Key | A click |
+| Mode | Key | A click |
 |---|---|---|
 | Select | V | picks and drags (below) |
 | Axle | A | on a part: it turns on an axle there (through its hub or the nearest hole), on what is right behind it or on the board (`build.axle`); on a motor: it becomes a free axle |
 | Motor | M | the same, with a motor (0.2 N·m) that is **parked**: it holds the part still until it is run (`<` / `>` in the Motors panel or the inspector); on a motor that is there it keeps its speed and direction |
 | Fix | F | where a part lies over another, a screw (put where it goes through both when the click is just off the edge of the one behind); where it touches one, a weld (`build.fix`). Not on two parts that turn on each other: delete the axle first, or park its motor |
+| Bolt | B | where a part lies over a part on the layer right behind it: a bolt through both there (`joint.make {kind: "bolt"}`); nothing right behind: refused ("bolt: nothing behind ...") |
+| Slide | S | two clicks: the part that slides, then where it slides to on its layer's plane: a slide along that line, from where it is (0) to there, on what is right behind its first point, or on the board (`joint.make {kind: "slide", axis, travel: [0, length]}`) |
+| Spring | G | two clicks: the part where the spring holds it, then its other end: on a part (any layer within reach of `joint.make`'s checks) or a point of the board; relaxed as laid, 2 N/m, 0.1 N·s/m (`SPRING_STIFFNESS`, `SPRING_DAMPING`; `joint.make {kind: "spring"}`) |
 | Rope | C | the first click is where it starts (on a drum: the drum's middle, it winds there); Shift+click adds a point it runs over; a click ends it (`build.rope`, taut) |
 
-- While a tool is on, the overlay shows what it would act on: the part under the pointer
-  (green outline; round for wheels, marbles and drums), where the axle, fixing or rope point goes
-  (a ring, snapped to the hub or the hole), a label, and the rope being laid up to the pointer,
+- **Strength** (`editor.mode {strength}`; the toolbar's number field, shown in Fix, Bolt, Slide
+  and Spring): the force in N (1e-6..=1e6) that what those modes make from then on breaks at, as
+  `joint.make {strength}` gives it (a weld at strength x 5.5 mm of torque, a screw x 2.8 mm, a
+  bolt x 3.4 mm, a slide x 6 mm; a spring counts force only: [joint.md](joint.md)). 0 (the
+  default) makes them never break; a bad value (below 0, NaN, over 1e6) is refused with a hint
+  and the strength stays. It is host state of the editor, like the mode; the connector made
+  carries it as its `joint.Stress` (simulation state). `build.fix {strength}` does the same for
+  an agent.
+- While a mode is on, the overlay shows what it would act on: the part under the pointer
+  (green outline; round for wheels, marbles and drums), where the axle, fixing, bolt or point
+  goes (a ring, snapped to the hub or the hole), a label ("bolt", "slide this" / "slides to
+  here", "spring from here" / "spring to here"), and the rope being laid up to the pointer,
   with each point it runs over drawn on its part's layer. A selected rope is outlined as it is
-  drawn (from the rim of its drum). The status line says how to use it.
+  drawn (from the rim of its drum). The status line says how to use the mode.
 - The status line's note (what the last edit did or why it was refused) goes once the
   simulation has run 180 ticks past it (`NOTE_TICKS`; 3 s); in stasis it stays.
-- After a click the editor selects what it made (the part on a new axle, the screw or weld, the
-  rope), so the inspector shows its controls at once; the tool stays on for the next click.
-- **There is no tool for bolts, slides and springs yet** (stage 7 of ADR 0009 brings them):
-  make them with `joint.make` ([joint.md](joint.md#making-jointmake-kind-a-b-at-)). Once
-  made, the editor treats them as it treats a screw: `editor.select {entity}` selects one
-  (a click picks pins, ropes and parts, not a fastener's mark: that is so for screws and welds
-  too), the inspector of a part says how it is held and to what ("Bolted to 9v0", "On a slide
-  to the board", "On a spring to 12v0") with a Remove button for each row, `editor.delete`
-  removes them, undo brings them back, and their parts move with them.
+- After a click the editor selects what it made (the part on a new axle, the screw, weld, bolt,
+  slide or spring, the rope), so the inspector shows its controls at once; the mode stays on
+  for the next click.
 - A refused click changes nothing and the status line says why ("nothing there", "it is fixed
-  to 9v0 (screw 12v0): it could not turn"...).
-- Escape or a right click drops the rope being laid; with none, it goes back to Select; then it
-  deselects.
-- Agents can click too: `editor.tool {tool?, click: [sx, sy], shift}` (normalized screen
-  position), or `editor.tool {tool?, at: [x, y], layer, shift}`: a click where that world point
+  to 9v0 (screw 12v0): it could not turn", joint.make's own refusals...); the first point of a
+  slide or a spring stays laid for another try.
+- Once made, the editor treats bolts, slides and springs as it treats a screw: a click picks
+  pins, ropes and parts, not a fastener's mark (that is so for screws and welds too), so
+  `editor.select {entity}` selects one; the inspector of a part says how it is held and to what
+  ("Bolted to 9v0", "On a slide to the board", "On a spring to 12v0") with a Remove button for
+  each row, `editor.delete` removes them, undo brings them back, and their parts move with them.
+- Escape or a right click drops what was begun (the rope being laid, a slide's or a spring's
+  first point: "slide dropped"); with nothing begun, it goes back to Select; then it deselects.
+- Agents can click too: `editor.mode {mode?, click: [sx, sy], shift}` (normalized screen
+  position), or `editor.mode {mode?, at: [x, y], layer, shift}`: a click where that world point
   of that layer's plane is drawn, landing on whatever is drawn there nearest the camera, as the
   mouse's would. The reply says where it `clicked` (screen). `editor.pick {screen}` says what a
-  click there would hit, the world point (`at`) and, with a tool on, what the tool would do
+  click there would hit, the world point (`at`) and, with a mode on, what the mode would do
   there (`aim`); `editor.pick {pos, layer}` says what is at a world point and where it is on
-  screen. Or call the `build.*` methods with world points.
+  screen. Or call `build.*` and `joint.make` with world points.
+- `editor.tool` is gone (a clean rename, stage 7): calling it answers METHOD_NOT_FOUND with
+  `editor.mode` in `data.similar`, and `editor.state`'s `tool`, `tool_help` and `rope` are
+  `edit_mode`, `edit_mode_help` and `points`.
 
 ## Undo and redo (stasis)
 
 `editor.undo` / `editor.redo` (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z or Ctrl+Y, the toolbar, the Edit
-menu) go back and forth over edits made in stasis: moves, spawns, deletes, layers, tools, motor
+menu) go back and forth over edits made in stasis: moves, spawns, deletes, layers, what the
+edit modes made, motor
 and rope settings, API calls. The editor looks at the world every 6 frames in stasis
 (`HISTORY_EVERY`, and at once before an undo or a Start) and keeps the world as it was before each
 change it sees: a drag is one edit. 64 are kept (`HISTORY_MAX`). Starting remembers the world as
@@ -203,15 +224,15 @@ Windows of the UI keep their own clicks.
 
 | Input | Stasis | Hand mode |
 |---|---|---|
-| Left press | Select: the topmost pin, rope or part under the pointer (nearest layer first), and drag it on its layer's plane (a rope is not dragged); nothing there: deselect. Another tool: use it there (Shift: a point a rope runs over) | the hand grabs |
-| Right press | drop the rope being laid, else back to Select | the hand materializes |
-| V / A / M / F / C | tools: select, axle, motor, fix, rope | — (M spawns a motor item) |
+| Left press | Select: the topmost pin, rope or part under the pointer (nearest layer first), and drag it on its layer's plane (a rope is not dragged); nothing there: deselect. Another mode: click with it there (Shift: a point a rope runs over) | the hand grabs |
+| Right press | drop what was begun (a rope, a slide's or a spring's first point), else back to Select | the hand materializes |
+| V / A / M / F / B / S / G / C | edit modes: select, axle, motor, fix, bolt, slide, spring, rope | — (the keys the kind files state make parts at the hand: M a motor, B an anchor, S a screwdriver, N a torch...) |
 | Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl+Y | undo, redo | — |
 | Wheel, R / T | turn the selection 15° (sliding) | the hand turns |
 | Q / E | selection one layer back / forward | the hand hops |
 | D | duplicate | — |
 | Delete, Backspace | delete the selection | the hand deletes what it holds |
-| Escape | drop the rope being laid, else back to Select, else deselect | — |
+| Escape | drop what was begun, else back to Select, else deselect | — |
 | Space | start | pause |
 
 Other keys with Ctrl or Cmd are left alone.
@@ -237,14 +258,14 @@ Saves live in `.gravivarg/saves/` natively (or `$GV_DATA_DIR`), IndexedDB on the
 
 | Method | Flags | What |
 |---|---|---|
-| `editor.state {viewport?}` | host | Mode, paused, tick, time, timescale, the selection (kind, what, layer, pos, rot, deg, `set`: how many move with it, `set_cut`: more than the cap are joined to it; `axles` `[{pin, part, host, pos, motor}]` for a part or pin, `fixed` `[{entity, kind, how, to}]` for a part (its fasteners by entity; `how`: "Screwed", "Welded", "Bolted", "On a slide", "On a spring", "Docked"; `to`: the other body, or "the board") and `ropes`; `kind`, `bodies` and `travel` + `sprung`, or `rest_length` + `stiffness` + `damping`, for a selected fastener; `ties`, `length`, `hang`, `drum` for a rope), checkpoint, check, spawn layer, note, blocked_by, dragging, pointer, `tool`, `tool_help`, `rope` (points laid), `hover` `{part, pin, layer, at, snap}`, `undo` / `redo` counts, `scale`; with `viewport: [w, h]` (points) the overlay shapes |
+| `editor.state {viewport?}` | host | Mode, paused, tick, time, timescale, the selection (kind, what, layer, pos, rot, deg, `set`: how many move with it, `set_cut`: more than the cap are joined to it; `axles` `[{pin, part, host, pos, motor}]` for a part or pin, `fixed` `[{entity, kind, how, to}]` for a part (its fasteners by entity; `how`: "Screwed", "Welded", "Bolted", "On a slide", "On a spring", "Docked"; `to`: the other body, or "the board") and `ropes`; `kind`, `bodies` and `travel` + `sprung`, or `rest_length` + `stiffness` + `damping`, for a selected fastener; `ties`, `length`, `hang`, `drum` for a rope), checkpoint, check, spawn layer, note, blocked_by, dragging, pointer, `edit_mode`, `edit_mode_help`, `strength` (N, or null: never breaks), `points` (laid: a rope's, a slide's or a spring's first), `hover` `{part, pin, layer, at, snap}`, `undo` / `redo` counts, `scale`; with `viewport: [w, h]` (points) the overlay shapes |
 | `editor.start` / `editor.pause` / `editor.reset` | mutates, no_rollback, control_only | Modes (above) |
 | `editor.select {entity \| null}` | mutates, no_rollback, host | Select a part, a pin, a rope or a fastener of any kind but a rope's own links (or nothing) |
-| `editor.pick {pos, layer} \| {screen}` | host | What is under a world point on a layer (`{hit, screen}`), or under a normalized screen point, topmost (`{hit, at: {pos, layer}, tool, aim}`) |
+| `editor.pick {pos, layer} \| {screen}` | host | What is under a world point on a layer (`{hit, screen}`), or under a normalized screen point, topmost (`{hit, at: {pos, layer}, mode, aim}`) |
 | `editor.move {entity?, to? \| by?, rot? \| turn?, check?, slide}` | mutates, control_only | Move (stasis only); default entity: the selection |
 | `editor.layer`, `editor.spawn`, `editor.duplicate`, `editor.delete` | mutates, control_only | Above |
 | `editor.settings {check?, layer?}` | mutates, no_rollback, host | The default check and the spawn layer |
-| `editor.tool {tool?, click? \| at? + layer?, shift}` | mutates, no_rollback, host | Read or pick the tool; `click: [sx, sy]` clicks with it at a normalized screen position, `at` + `layer` where that world point is drawn (stasis) → `{tool, how, rope, note, selected, clicked}` |
+| `editor.mode {mode?, strength?, click? \| at? + layer?, shift}` | mutates, no_rollback, host | Read or pick the edit mode and the strength (N; 0: never breaks); `click: [sx, sy]` clicks with it at a normalized screen position, `at` + `layer` where that world point is drawn (stasis) → `{mode, how, strength, points, note, selected, clicked}` |
 | `editor.undo` / `editor.redo` | mutates, no_rollback, control_only | Undo and redo (above) |
 | `project.*` | see above | Projects |
 
@@ -262,20 +283,28 @@ second click selects the machine, the inspector's text and buttons, the overlay 
 member, a drag, a turn about the pivot, a layer, `editor.move`, Duplicate and Delete of the
 whole, Escape and a click on nothing, all without a tick.
 
-`cargo test -p gravivarg --test tools`: every tool with the mouse and keys (the hover target
+`cargo test -p gravivarg --test modes` (natively and in wasm): every edit mode with the mouse
+and keys (the hover target
 and its snap, an axle through a wheel's hub, a new motor parked, a motor that keeps its speed,
 back to a free axle,
 a refused click on nothing that changes nothing, a screw, a part fixed to its host refused an
 axle with the reason, a rope from a drum over a board point to a block with Shift+click,
-Escape and right click, a rope picked and deleted, not dragged or moved), undo and redo
+Escape and right click, a rope picked and deleted, not dragged or moved; a bolt through a rod
+and the rod behind it, refused with nothing behind and where one is, a slide on the board
+40 mm along the second click's line, Escape dropping its first point, a spring to the board and
+one between two parts, a spring to itself refused with the first point kept, each undone and
+redone; `editor.tool` answered with `editor.mode` as the similar method), the strength field
+(shown on the toolbar in Fix, a weld of 0.01 N that snaps under a hanging rod while one made at
+0 holds, bad strengths refused with the field unchanged, `build.fix {strength}`), what the
+modes make restoring to the same hashes (principle 5), undo and redo
 (through the API, Ctrl+Z and Cmd+Shift+Z, after a run, refused while running and after a new
 project), a move that takes rope-tied parts along and pays rope out to the board, and the
-panels: tools, world scale, the Motors panel (back, stop, forward, free) and the inspector's
+panels: modes, world scale, the Motors panel (back, stop, forward, free) and the inspector's
 motor and rope controls, a fixing removed from the inspector. `cargo test -p gravivarg --test
 joint`: every kind of fastener selected, described and deleted, the inspector's rows in an
 order that a delete does not change, undo after deletes, and a part moved and turned in stasis
-with its slide and its spring. Also: tool clicks aimed with world
-points (`editor.tool {at, layer}`, `editor.pick`), the overlay's round outlines and the rope
+with its slide and its spring. Also: mode clicks aimed with world
+points (`editor.mode {at, layer}`, `editor.pick`), the overlay's round outlines and the rope
 outline as drawn, a note going 180 ticks into a run, and a parked motor's part turned by a move
 in stasis holding its new angle when the run starts.
 
@@ -288,8 +317,10 @@ in stasis holding its new angle when the run starts.
   last Start.
 - Undo costs a state hash every 6 frames in stasis and a snapshot per edit (both a fraction of
   a millisecond for the workshop; more for worlds of thousands of bodies).
-- **No mode for bolts, slides and springs** until stage 7: `joint.make` makes them (Tools,
-  above). Their numbers (a slide's travel and spring, a spring's stiffness) are shown for a
-  selected one and cannot be edited: delete it and make it again.
+- A slide's or a spring's numbers (a slide's travel and spring, a spring's stiffness and
+  damping) are those the mode gives (travel from 0 to the second click, 2 N/m and 0.1 N·s/m) and
+  are shown for a selected one, not edited: delete it and make it again, or use `joint.make`.
+- The strength is one number for every mode that takes it; a joint's strength is not edited
+  after it is made (`joint.make` again, or `editor.mode {strength}` before the click).
 - A fastener's mark is not picked by a click (a screw's head, a slide's rail, a spring's band):
   select it by entity or remove it from its part's inspector.

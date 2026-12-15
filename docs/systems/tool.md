@@ -266,6 +266,11 @@ A tool and what it shows are not buildable: `joint.make` refuses them (with a hi
 `tool.Tool` and `tool.use`), `build.fix` and the rest pass them by, and a tool's verbs never
 take a tool, a pin, a connector or the board as a part.
 
+A tool is not the editor's **edit mode** either: Select, Axle, Motor, Fix, Bolt, Slide,
+Spring and Rope (`editor.mode`, editor.md) are what a click does in stasis, and make what they
+make at once through the same `joint.make`; before stage 7 they were called the editor's
+tools (`editor.tool`).
+
 ## API
 
 | Method | Flags | Params | |

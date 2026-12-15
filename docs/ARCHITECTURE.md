@@ -54,7 +54,7 @@ apps/gravivarg          the game binary (native + web): `body` (what things are 
                         motor's drive on a motor pin), `tool` (tools as data: the kit
                         from the packages' `tables/tools.json`, a tool's verbs worked at
                         its tip by a hand holding F or by `tool.use`), `editor` +
-                        `project` (stasis mode, moving parts, projects) and `sandbox`
+                        `project` (stasis mode, the edit modes that make every kind of joint, moving parts, projects) and `sandbox`
                         (showcase extras)
 apps/gv-mcp             MCP server for agents (stdio) + engine launcher/bridge
 tools/xtask             `cargo xtask …`: bootstrap check fmt test web serve cook golden mcp ci

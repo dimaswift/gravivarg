@@ -31,13 +31,13 @@ A connector is the entity a player or an agent addresses: the one `joint.info`, 
 
 | Kind | What it is | The connector entity | Physics joint | Made by |
 |---|---|---|---|---|
-| `weld` | two bodies on one layer, fixed where they touch | the joint, `build.Fastener {kind: weld}` | fixed | `joint.make`, `build.fix`, the torch (tool.md), the editor's Fix tool |
-| `screw` | two bodies on layers in front of each other, fixed at a point inside both | the joint, `build.Fastener {kind: screw}` | fixed | `joint.make`, `build.fix`, the screwdriver (tool.md), the Fix tool |
-| `bolt` | as a screw, with a hexagonal head (a longer arm for its `strength`, a break effect of its own) | the joint, `build.Fastener {kind: bolt}` | fixed | `joint.make`, the screwdriver with a bolt and a nut |
-| `hinge` | a part turning on a pin: today's axle, free or driven | the pin, `build.Anchor` (its lock joint comes and goes) | revolute, or fixed while its motor is parked | `joint.make`, `build.axle`, the anchor and motor items, a part seated on a pin (`build.snap`), the Axle and Motor tools |
-| `slide` | a body sliding along an axis of another, or of the board, within a travel; **sprung** when it has a spring | the joint, `build.Fastener {kind: slide}` | prismatic with limits (and a position motor) | `joint.make` |
-| `spring` | a spring between a point on each of two bodies, or a body and the board | the joint, `build.Fastener {kind: spring}` | spring | `joint.make` |
-| `rope` | a rope of a fixed length between two points, over the points between | the rope joint, `build.Cable` | rope | `joint.make`, `build.rope`, the Rope tool |
+| `weld` | two bodies on one layer, fixed where they touch | the joint, `build.Fastener {kind: weld}` | fixed | `joint.make`, `build.fix`, the torch (tool.md), the editor's Fix mode |
+| `screw` | two bodies on layers in front of each other, fixed at a point inside both | the joint, `build.Fastener {kind: screw}` | fixed | `joint.make`, `build.fix`, the screwdriver (tool.md), the Fix mode |
+| `bolt` | as a screw, with a hexagonal head (a longer arm for its `strength`, a break effect of its own) | the joint, `build.Fastener {kind: bolt}` | fixed | `joint.make`, the screwdriver with a bolt and a nut, the editor's Bolt mode |
+| `hinge` | a part turning on a pin: today's axle, free or driven | the pin, `build.Anchor` (its lock joint comes and goes) | revolute, or fixed while its motor is parked | `joint.make`, `build.axle`, the anchor and motor items, a part seated on a pin (`build.snap`), the Axle and Motor modes |
+| `slide` | a body sliding along an axis of another, or of the board, within a travel; **sprung** when it has a spring | the joint, `build.Fastener {kind: slide}` | prismatic with limits (and a position motor) | `joint.make`, the editor's Slide mode |
+| `spring` | a spring between a point on each of two bodies, or a body and the board | the joint, `build.Fastener {kind: spring}` | spring | `joint.make`, the editor's Spring mode |
+| `rope` | a rope of a fixed length between two points, over the points between | the rope joint, `build.Cable` | rope | `joint.make`, `build.rope`, the Rope mode |
 | `dock` | a plug in a socket: made by the `dock` plugin ([dock.md](dock.md)) when a plug comes within reach, with a `joint.Stress` of the socket's strength; `joint.make` refuses it with "sockets make docks" | the joint, `build.Fastener {kind: dock}` | fixed | the dock plugin (stage 6) |
 | `link` | a rope part's own joints between its segments: internal, never addressed | the joint, `build.Fastener {kind: link}` | revolute | `build.spawn {kind: "rope"}` |
 
@@ -147,7 +147,7 @@ call joint.make {kind: "rope", a: "3v0", at: [0.10, 0.106], at_b: [0.10, 0.30], 
   `a_spring_carries_a_weight_as_its_stiffness_says`).
 - **The short forms** go the same way: `build.fix` finds the two bodies by pointing and then
   makes the weld or the screw through the function `joint.make` uses (`connect::fasten`), as
-  does the editor's Fix tool, and a tool's join is `joint.make` itself; `build.axle` and the hinge share
+  does the editor's Fix mode, and a tool's join is `joint.make` itself; `build.axle` and the hinge share
   `connect::axle_as`; `build.rope` and the rope share `connect::rope_as`. One difference is
   kept on purpose: `build.fix` screws a part to what lies behind it on **any** layer behind
   (through the layers between); `joint.make {kind: "screw"}` joins adjacent layers only and

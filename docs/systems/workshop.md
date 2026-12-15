@@ -8,7 +8,7 @@ of **depth layers**, each with a **ghost hand**, out of parts and connection too
 - `apps/gravivarg/src/build.rs` (`build` plugin): parts, anchor pins, fasteners, tool items,
   layer shifts.
 - `apps/gravivarg/src/connect.rs` (part of `build`): **building by pointing** (axles, motors,
-  fixings, ropes where you point; the editor's tools use it) and the workshop's **scale**.
+  fixings, ropes where you point; the editor's edit modes use it) and the workshop's **scale**.
 - `apps/gravivarg/src/joint.rs` (`joint` plugin): **one vocabulary of connectors** (weld,
   screw, bolt, hinge, slide, spring, rope; dock reserved), made by `joint.make`, read by
   `joint.info`, and **one rule for what is joined to what** (`build::connected_set`); a
@@ -81,7 +81,7 @@ it as `result`, `help("build")` in a program as Luau return types (the shapes af
 | Method | Params | What it does |
 |---|---|---|
 | `build.axle` | `at`, `part?`, `motor` false, `speed?` 0, `max_torque?` 0.2 | The part at `at` (the topmost there, or `part`) turns on an axle through it, on the body **right behind it** (layer − 1), or on the board when nothing is behind it. The axle goes through the part's only socket (a gear's bore, a wheel's or a drum's hub), else its socket nearest `at` within 12 mm (a rod's hole), else right at `at`. `motor: true` drives it; a new motor is **parked** (speed 0: it holds the part still until `build.motor` runs it). On a pin the part already turns on it only gives or takes the drive. → `{made: "axle" \| "motor", pin, part, host, pos, layer, note}` |
-| `build.fix` | `at`, `part?` | Fixes the part at `at` to what it **touches** there on its own layer (a weld), else to what lies **behind** it there on any layer behind (a screw through the layers between, put where it goes through both when `at` is just off the one behind), else to what it touches within 12 mm on its layer (a weld; the bench too). Two parts that turn on each other (an axle) are refused with the `pin`: a fixing would stop it. → `{made: "screw" \| "weld", joint, bodies, pos, note}` |
+| `build.fix` | `at`, `part?`, `strength?` (N, as `joint.make`'s: it breaks over it) | Fixes the part at `at` to what it **touches** there on its own layer (a weld), else to what lies **behind** it there on any layer behind (a screw through the layers between, put where it goes through both when `at` is just off the one behind), else to what it touches within 12 mm on its layer (a weld; the bench too). Two parts that turn on each other (an axle) are refused with the `pin`: a fixing would stop it. → `{made: "screw" \| "weld", joint, bodies, pos, note, stress?}` |
 | `build.rope` | `from`, `to`, `via` [], `slack` 0 | A rope tied at `from` and `to`, running over the `via` points between (a pulley at a boom's tip), taut plus `slack` m. A point is `[x, y]` (the topmost part there, else the bench or a side board, else a point of the board) or `{at, body}` (any other field is refused, and a point that fits neither form is named with the form it came closest to and where it fails). A rope that starts or ends on a **drum** winds on it. → `{cable, ties, length, hang, drum, note}` |
 | `build.cable` | `cable`, `length?` \| `by?` | Reads a rope, or winds it in or out by hand (5 mm hanging at least, 1 m at most) |
 | `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?`, `throttle?` | Reads or sets a motor; `anchor` may be the pin or the part it drives. An electric one (`power.Motor` on the pin, [power.md](power.md)) takes only `throttle` (−1..=1); a self-powered one refuses it |
@@ -105,7 +105,7 @@ springs are made by `joint.make` only.
   the angle where it stopped (its lock becomes a fixed joint), so a hanging load does not creep
   a winch round and a parked wheel does not turn, whatever the load: `max_torque` limits only a
   running motor. Off, the part turns freely. New motors made by pointing (`build.axle`, the
-  Motor tool) start parked.
+  Motor mode) start parked.
 - **How to park** a motor: `build.motor {anchor, speed: 0}` once (or the Motors panel's Stop).
   It holds the angle its part was at when it became parked (from running, or from free with
   `on: true`). While it stays parked nothing moves that angle: reading it
@@ -1038,13 +1038,15 @@ loading gate is closed until the tools tables were read ([tool.md](tool.md)).
   played over a network.
 - A part cannot span two layers (one collider per body); build it from two bodies and a screw.
 - **A connector breaks only when it was given limits** (`joint.make {strength}`,
-  `joint.set`): nothing the anchor and motor items, `build.*` or the editor make has a
-  `joint.Stress`, so it holds whatever it carries, as before; what the torch and the
-  screwdriver make has one (a weld of strength 10, a screw of 16, a bolt of 40: tool.md). A weld with a `yield_torque`
+  `joint.set`, `build.fix {strength}`, the editor's strength): nothing the anchor and motor
+  items, `build.*` or the editor make has a `joint.Stress` unless it is given a strength, so it
+  holds whatever it carries, as before; what the torch and the screwdriver make has one (a
+  weld of strength 10, a screw of 16, a bolt of 40: tool.md). A weld with a `yield_torque`
   bends before it breaks, and a weld made with `strength` has one (joint.md, "Bending").
-  **Slides and springs are made by `joint.make` only**: no hand action and no editor tool
-  makes them yet (a bolt: `joint.make` and the screwdriver with a bolt and a nut, tool.md). A
-  slide's or a spring's numbers cannot be changed after making: delete it and make it again.
+  **Slides and springs are made by `joint.make` and the editor's Slide and Spring modes**
+  (editor.md); no hand action makes them (a bolt: also the screwdriver with a bolt and a nut,
+  tool.md, and the Bolt mode). A slide's or a spring's numbers cannot be changed after making:
+  delete it and make it again.
 - **`joint.make {kind: "screw"}` joins adjacent layers; `build.fix` screws through several**
   (the layers between): the one difference between the short form and the maker, kept so that
   nothing built by pointing changed.

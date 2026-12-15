@@ -361,6 +361,22 @@ pub(crate) fn limits_ok(kind: &str, strength: Option<f32>, stress: Option<&Value
     stress::asked(M, kind, strength, limits.as_ref()).map(|_| ()).map_err(|e| e.message.trim_start_matches("joint.make: ").to_string())
 }
 
+/// Would joint.make take `strength` (N) for a connector of `kind`? For the methods that make
+/// connectors their own way and take a strength too (`build.fix`, `editor.mode`): the same
+/// check and the same words, said by `m`, before anything is made.
+pub(crate) fn strength_ok(m: &str, kind: &str, strength: f32) -> Result<(), ApiError> {
+    stress::asked(m, kind, Some(strength), None).map(|_| ())
+}
+
+/// Give connector `e` of `kind` the `joint.Stress` joint.make gives it for `strength` (N,
+/// checked first with [`strength_ok`]) and put it in `reply` as joint.make's reply has it.
+pub(crate) fn give_strength(app: &mut App, e: Entity, kind: &str, strength: f32, reply: &mut Value) {
+    if let Ok(Some(want)) = stress::asked(M, kind, Some(strength), None) {
+        stress::give(app, e, kind, &want);
+    }
+    with_stress(&app.world, e, reply);
+}
+
 /// `stress` of a reply or a row: there when the connector has a Stress, left out when it has
 /// none (a world without one answers as it did before there were any).
 fn with_stress(w: &World, connector: Entity, reply: &mut Value) {

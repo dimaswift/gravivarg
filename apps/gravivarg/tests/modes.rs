@@ -1,6 +1,7 @@
-//! The editor's tools (axle, motor, fix, rope) driven the way the mouse and keys drive them, undo
-//! and redo, ropes in stasis edits, and the panels that drive motors, ropes and the world scale
-//! (docs/systems/editor.md, "Tools"). Natively and as wasm under node (`cargo wtest -p gravivarg`).
+//! The editor's edit modes (axle, motor, fix, bolt, slide, spring, rope) driven the way the
+//! mouse and keys drive them, the strength they give, undo and redo, ropes in stasis edits, and
+//! the panels that drive motors, ropes and the world scale (docs/systems/editor.md, "Edit
+//! modes"). Natively and as wasm under node (`cargo wtest -p gravivarg`).
 use gv_core::{App, Entity, Value, codes, json};
 use gv_engine::{Engine, EngineConfig, Step};
 use gv_platform::{InputEvent, Key, Modifiers, MouseButton};
@@ -131,20 +132,20 @@ fn axles_of(app: &mut App, part: Entity) -> Vec<Value> {
     state(app)["selected"]["axles"].as_array().cloned().unwrap_or_default()
 }
 
-// ------------------------------------------------------------------------------------ tools
+// ------------------------------------------------------------------------------------ edit modes
 
 #[test]
-fn the_tools_connect_parts_where_the_mouse_clicks() {
+fn the_edit_modes_connect_parts_where_the_mouse_clicks() {
     let mut e = engine(None);
     call(&mut e.app, "sim.step", json!({"ticks": 1}));
     let rod = spawn(&mut e.app, "rod_11", [0.0, 0.15], 1);
     let wheel = spawn(&mut e.app, "wheel", [0.05, 0.15], 2);
     frame(&mut e);
 
-    // A picks the axle tool; the status line says how to use it
+    // A picks the axle mode; the status line says how to use it
     key(&mut e, Key::A);
     let st = state(&mut e.app);
-    assert_eq!(st["tool"], "axle");
+    assert_eq!(st["edit_mode"], "axle");
     assert!(st["note"].as_str().unwrap().starts_with("Axle:"), "{st}");
     // the pointer over the wheel: it is the target, the axle snaps to its hub, the overlay says so
     let s = screen_of(&e.app, [0.052, 0.153], 2);
@@ -198,7 +199,7 @@ fn the_tools_connect_parts_where_the_mouse_clicks() {
 
     // a gear screwed to the rod cannot get an axle there: refused with the reason
     let gear = spawn(&mut e.app, "gear_12", [-0.04, 0.15], 2);
-    call(&mut e.app, "editor.tool", json!({"tool": "fix"}));
+    call(&mut e.app, "editor.mode", json!({"mode": "fix"}));
     click(&mut e, [-0.04, 0.15], 2);
     assert!(axles_and_fixings(&mut e.app, gear).iter().any(|f| f["kind"] == "screw" && ent(&f["to"]) == rod));
     key(&mut e, Key::A);
@@ -215,33 +216,33 @@ fn the_tools_connect_parts_where_the_mouse_clicks() {
     key(&mut e, Key::C);
     click(&mut e, [0.003, 0.102], 2);
     let st = state(&mut e.app);
-    let start: Vec<[f32; 2]> = serde_json::from_value(st["rope"].clone()).unwrap();
+    let start: Vec<[f32; 2]> = serde_json::from_value(st["points"].clone()).unwrap();
     assert!(start.len() == 1 && start[0][0].abs() < 1e-6 && (start[0][1] - 0.1).abs() < 1e-6, "a rope starts in a drum's middle: {st}");
     let s = screen_of(&e.app, [0.1, 0.2], 0);
     click_at(&mut e, s, true);
-    assert_eq!(state(&mut e.app)["rope"].as_array().unwrap().len(), 2, "Shift+click: a point it runs over");
+    assert_eq!(state(&mut e.app)["points"].as_array().unwrap().len(), 2, "Shift+click: a point it runs over");
     click(&mut e, [0.1, 0.06], 2);
     let st = state(&mut e.app);
-    assert_eq!(st["rope"], json!([]), "{st}");
+    assert_eq!(st["points"], json!([]), "{st}");
     let sel = st["selected"].clone();
     assert_eq!((sel["what"].as_str(), sel["drum"].as_f64().is_some()), (Some("rope"), true), "{sel}");
     let ties = sel["ties"].as_array().unwrap().clone();
     assert_eq!(ties.len(), 3, "{sel}");
     assert_eq!((ent(&ties[0]["body"]), ties[1]["board"].clone(), ent(&ties[2]["body"])), (drum, json!(true), block), "{sel}");
     let rope = ent(&sel["entity"]);
-    assert_eq!(st["tool"], "rope", "the tool stays on for the next rope");
+    assert_eq!(st["edit_mode"], "rope", "the mode stays on for the next rope");
 
     // Escape drops a rope being laid, then goes back to Select, then lets go of the selection
     click(&mut e, [0.1, 0.06], 2);
-    assert_eq!(state(&mut e.app)["rope"].as_array().unwrap().len(), 1);
+    assert_eq!(state(&mut e.app)["points"].as_array().unwrap().len(), 1);
     key(&mut e, Key::Escape);
     let st = state(&mut e.app);
-    assert_eq!((st["rope"].clone(), st["tool"].clone()), (json!([]), json!("rope")), "{st}");
+    assert_eq!((st["points"].clone(), st["edit_mode"].clone()), (json!([]), json!("rope")), "{st}");
     // a right click does the same
     let s = screen_of(&e.app, [0.0, 0.2], 0);
     button(&mut e, MouseButton::Right, true, s, Modifiers::default());
     frame(&mut e);
-    assert_eq!(state(&mut e.app)["tool"], "select");
+    assert_eq!(state(&mut e.app)["edit_mode"], "select");
     key(&mut e, Key::Escape);
     assert!(state(&mut e.app)["selected"].is_null());
 
@@ -258,21 +259,241 @@ fn the_tools_connect_parts_where_the_mouse_clicks() {
     assert!(!e.app.world.is_alive(rope) && !e.app.world.is_alive(board_tie));
     assert!(e.app.world.is_alive(drum) && e.app.world.is_alive(block));
 
-    // tools work in stasis only; an agent can click with them too
-    call(&mut e.app, "editor.tool", json!({"tool": "fix"}));
+    // the edit modes work in stasis only; an agent can click in them too
+    call(&mut e.app, "editor.mode", json!({"mode": "fix"}));
     let s = screen_of(&e.app, [0.0, 0.2], 0);
-    let r = e.app.call("editor.tool", json!({"click": s}));
+    let r = e.app.call("editor.mode", json!({"click": s}));
     assert!(r.is_err(), "nothing to fix there: {r:?}");
-    fails(&mut e.app, "editor.tool", json!({"tool": "select", "click": [0.5, 0.5]}), codes::INVALID_PARAMS);
-    fails(&mut e.app, "editor.tool", json!({"tool": "hammer"}), codes::INVALID_PARAMS);
+    fails(&mut e.app, "editor.mode", json!({"mode": "select", "click": [0.5, 0.5]}), codes::INVALID_PARAMS);
+    fails(&mut e.app, "editor.mode", json!({"mode": "hammer"}), codes::INVALID_PARAMS);
+    // the old name is gone (a clean rename): it says what is there instead
+    let err = fails(&mut e.app, "editor.tool", json!({"tool": "fix"}), codes::METHOD_NOT_FOUND);
+    assert!(err.data["similar"].as_array().unwrap().contains(&json!("editor.mode")), "{err}");
     call(&mut e.app, "editor.start", json!({}));
-    fails(&mut e.app, "editor.tool", json!({"tool": "fix", "click": [0.5, 0.5]}), codes::BAD_STATE);
+    fails(&mut e.app, "editor.mode", json!({"mode": "fix", "click": [0.5, 0.5]}), codes::BAD_STATE);
 }
 
 /// What a part is fixed to (editor.state reports it for the selection).
 fn axles_and_fixings(app: &mut App, part: Entity) -> Vec<Value> {
     call(app, "editor.select", json!({"entity": part}));
     state(app)["selected"]["fixed"].as_array().cloned().unwrap_or_default()
+}
+
+/// The selection as editor.state describes it.
+fn selected(app: &mut App) -> Value {
+    state(app)["selected"].clone()
+}
+
+/// The force a connector breaks at (its `joint.Stress`), None: it has none, it never breaks.
+fn break_force(app: &App, connector: Entity) -> Option<f32> {
+    app.world.get_cloned::<gravivarg::joint::Stress>(connector).and_then(|s| s.break_force)
+}
+
+/// Undo takes the connector the last click made back, redo brings it again (the same world).
+fn undo_and_redo(e: &mut Engine, connector: Entity) {
+    frames(e, 8);
+    let made = e.app.state_hash_hex();
+    call(&mut e.app, "editor.undo", json!({}));
+    assert!(!e.app.world.is_alive(connector), "undone: {connector}");
+    call(&mut e.app, "editor.redo", json!({}));
+    assert!(e.app.world.is_alive(connector), "redone: {connector}");
+    assert_eq!(e.app.state_hash_hex(), made, "redone as it was");
+    frames(e, 8);
+}
+
+/// Bolt (B), Slide (S) and Spring (G) join parts where the mouse clicks, each through
+/// joint.make with its own checks (a refusal changes nothing and keeps what was begun); the
+/// overlay says what a click would do; undo takes each back and redo brings it again.
+#[test]
+fn bolt_slide_and_spring_join_parts_where_the_mouse_clicks() {
+    let mut e = engine(None);
+    call(&mut e.app, "sim.step", json!({"ticks": 1}));
+    let rod = spawn(&mut e.app, "rod_11", [0.0, 0.15], 1);
+    let bar = spawn(&mut e.app, "rod_7", [0.08, 0.15], 2);
+    let sled = spawn(&mut e.app, "block", [-0.1, 0.22], 3);
+    let bob = spawn(&mut e.app, "block", [0.1, 0.22], 3);
+    let other = spawn(&mut e.app, "block", [0.16, 0.22], 3);
+    frames(&mut e, 8);
+
+    // B: the bar lies over the rod (the layer right behind it): a bolt there, selected
+    key(&mut e, Key::B);
+    let st = state(&mut e.app);
+    assert_eq!(st["edit_mode"], "bolt");
+    assert!(st["note"].as_str().unwrap().starts_with("Bolt:"), "{st}");
+    let s = screen_of(&e.app, [0.05, 0.15], 2);
+    let vp = e.app.world.runtime::<gv_engine::input::InputView>().unwrap().viewport;
+    send(&mut e, InputEvent::MouseMove { pos: [s[0] * vp[0], s[1] * vp[1]], norm: s, delta: [1.0, 0.0] });
+    frame(&mut e);
+    let o = call(&mut e.app, "editor.state", json!({"viewport": [1280, 720]}))["overlay"].clone();
+    assert!(o.as_array().unwrap().iter().any(|i| i["text"] == "bolt"), "{o}");
+    click(&mut e, [0.05, 0.15], 2);
+    let sel = selected(&mut e.app);
+    assert_eq!((sel["what"].as_str(), sel["kind"].as_str()), (Some("bolt"), Some("bolt")), "{sel}");
+    assert_eq!(sel["bodies"], json!([rod, bar]), "the one behind first, as joint.make has it: {sel}");
+    let bolt = ent(&sel["entity"]);
+    assert_eq!(break_force(&e.app, bolt), None, "no strength: it never breaks");
+    assert!(axles_and_fixings(&mut e.app, bar).iter().any(|f| f["how"] == "Bolted" && ent(&f["to"]) == rod));
+    // nothing on the layer right behind: refused, nothing changes
+    let h = e.app.state_hash_hex();
+    click(&mut e, [0.1, 0.15], 2);
+    assert!(state(&mut e.app)["note"].as_str().unwrap().contains("nothing behind"), "{}", state(&mut e.app));
+    assert_eq!(e.app.state_hash_hex(), h);
+    // joint.make's own checks: the bolt is there already
+    click(&mut e, [0.05, 0.15], 2);
+    assert!(state(&mut e.app)["note"].as_str().unwrap().contains("already fixed together"), "{}", state(&mut e.app));
+    assert_eq!(e.app.state_hash_hex(), h);
+    undo_and_redo(&mut e, bolt);
+
+    // S: the sled, then where it slides to: a slide on the board along that line
+    key(&mut e, Key::S);
+    assert_eq!(state(&mut e.app)["edit_mode"], "slide");
+    click(&mut e, [-0.1, 0.22], 3);
+    let st = state(&mut e.app);
+    assert_eq!(st["points"].as_array().unwrap().len(), 1, "{st}");
+    assert!(st["note"].as_str().unwrap().contains("now click where it slides to"), "{st}");
+    // Escape drops what was begun, the mode stays
+    key(&mut e, Key::Escape);
+    let st = state(&mut e.app);
+    assert_eq!((st["points"].clone(), st["edit_mode"].clone(), st["note"].clone()), (json!([]), json!("slide"), json!("slide dropped")));
+    click(&mut e, [-0.1, 0.22], 3);
+    click(&mut e, [-0.06, 0.22], 3);
+    let sel = selected(&mut e.app);
+    assert_eq!(sel["what"], "slide", "{sel}");
+    assert!(sel["bodies"].as_array().unwrap().contains(&json!(sled)), "{sel}");
+    let travel: [f32; 2] = serde_json::from_value(sel["travel"].clone()).unwrap();
+    assert!(travel[0] == 0.0 && (travel[1] - 0.04).abs() < 1e-4, "40 mm to where the second click was: {sel}");
+    assert!(axles_and_fixings(&mut e.app, sled).iter().any(|f| f["how"] == "On a slide" && f["to"] == "the board"));
+    assert_eq!(state(&mut e.app)["points"], json!([]));
+    let slide = ent(&sel["entity"]);
+    undo_and_redo(&mut e, slide);
+
+    // G: the bob, then a point of the board above it: a spring (2 N/m, 0.1 N·s/m)
+    key(&mut e, Key::G);
+    click(&mut e, [0.1, 0.22], 3);
+    click(&mut e, [0.1, 0.26], 3);
+    let sel = selected(&mut e.app);
+    assert_eq!(sel["what"], "spring", "{sel}");
+    assert_eq!((sel["stiffness"].as_f64(), sel["damping"].as_f64()), (Some(2.0), Some(f64::from(0.1f32))), "{sel}");
+    assert!((sel["rest_length"].as_f64().unwrap() - 0.04).abs() < 1e-4, "relaxed as it is: {sel}");
+    assert!(axles_and_fixings(&mut e.app, bob).iter().any(|f| f["how"] == "On a spring" && f["to"] == "the board"));
+    let spring = ent(&sel["entity"]);
+    undo_and_redo(&mut e, spring);
+    // and from one part to another
+    click(&mut e, [0.1, 0.22], 3);
+    click(&mut e, [0.16, 0.22], 3);
+    let sel = selected(&mut e.app);
+    assert_eq!(sel["what"], "spring", "{sel}");
+    assert!([bob, other].iter().all(|b| sel["bodies"].as_array().unwrap().contains(&json!(b))), "{sel}");
+    // a spring to itself is refused by joint.make: the first click stays for another try
+    let h = e.app.state_hash_hex();
+    click(&mut e, [0.1, 0.22], 3);
+    click(&mut e, [0.1, 0.221], 3);
+    let st = state(&mut e.app);
+    assert_eq!(st["points"].as_array().unwrap().len(), 1, "{st}");
+    assert_eq!(e.app.state_hash_hex(), h, "{st}");
+    key(&mut e, Key::Escape);
+}
+
+/// The strength field: what Fix (and Bolt, Slide, Spring) make from then on breaks at that
+/// force, as joint.make {strength} has it; 0 makes it never break again. The toolbar shows the
+/// field in those modes. A weld of 0.01 N under a hanging rod snaps; one without holds.
+#[test]
+fn the_strength_field_makes_a_weld_that_breaks() {
+    let mut e = engine(None);
+    call(&mut e.app, "sim.step", json!({"ticks": 1}));
+    // Two rods end to end, each pair hanging from a parked motor at the left rod's first hole.
+    let pair = |e: &mut Engine, x: f32| {
+        let a = spawn(&mut e.app, "rod_7", [x, 0.2], 1);
+        let b = spawn(&mut e.app, "rod_5", [x + 0.0355 + 0.0255, 0.2], 1);
+        (a, b)
+    };
+    let (a1, b1) = pair(&mut e, -0.1);
+    let (a2, b2) = pair(&mut e, 0.06);
+    key(&mut e, Key::M);
+    click(&mut e, [-0.13, 0.2], 1);
+    click(&mut e, [0.03, 0.2], 1);
+    assert_eq!((axles_of(&mut e.app, a1).len(), axles_of(&mut e.app, a2).len()), (1, 1));
+
+    // the field is on the toolbar in Fix
+    let app = &mut e.app;
+    call(app, "editor.mode", json!({"mode": "select"}));
+    assert!(view(app, "toolbar.strength").is_none(), "no strength in Select");
+    act(app, "toolbar.mode.fix", json!({}));
+    assert_eq!(view(app, "toolbar.strength").unwrap()["value"].as_f64(), Some(0.0));
+    act(app, "toolbar.strength", json!({"event": "commit", "value": 0.01}));
+    assert_eq!(state(app)["strength"].as_f64(), Some(f64::from(0.01f32)));
+    // a bad strength is refused with a hint, and the one there stays
+    let err = fails(app, "editor.mode", json!({"strength": -1.0}), codes::INVALID_PARAMS);
+    assert!(err.message.contains("strength"), "{err}");
+    fails(app, "editor.mode", json!({"strength": 1.0e7}), codes::INVALID_PARAMS);
+    assert_eq!(state(app)["strength"].as_f64(), Some(f64::from(0.01f32)));
+    // a click on the rod 2 mm before its end welds it to the one it touches there
+    click(&mut e, [-0.1 + 0.0335, 0.2], 1);
+    let sel = selected(&mut e.app);
+    assert_eq!(sel["what"], "weld", "{sel}");
+    let weak = ent(&sel["entity"]);
+    assert_eq!(break_force(&e.app, weak), Some(0.01));
+    // 0: the next one never breaks
+    let r = call(&mut e.app, "editor.mode", json!({"strength": 0.0}));
+    assert_eq!(r["strength"], Value::Null, "{r}");
+    click(&mut e, [0.06 + 0.0335, 0.2], 1);
+    let strong = ent(&selected(&mut e.app)["entity"]);
+    assert_eq!(break_force(&e.app, strong), None);
+    // the same through build.fix, an agent's call (two more rods end to end, on layer 4)
+    let c = spawn(&mut e.app, "rod_5", [-0.1, 0.12], 4);
+    let d = spawn(&mut e.app, "rod_5", [-0.1 + 0.051, 0.12], 4);
+    let seam = [-0.1 + 0.0255, 0.12];
+    fails(&mut e.app, "build.fix", json!({"at": seam, "part": d, "strength": 0.0}), codes::INVALID_PARAMS);
+    let r = call(&mut e.app, "build.fix", json!({"at": seam, "part": d, "strength": 2.0}));
+    assert_eq!((r["made"].as_str(), r["stress"]["break_force"].as_f64()), (Some("weld"), Some(2.0)), "{r}");
+    assert_eq!(break_force(&e.app, ent(&r["joint"])), Some(2.0));
+    call(&mut e.app, "build.delete", json!({"entity": c}));
+    call(&mut e.app, "build.delete", json!({"entity": d}));
+
+    // run: the weak weld snaps under the rod it holds, the other holds
+    let y = (pos(&e.app, b1)[1], pos(&e.app, b2)[1]);
+    call(&mut e.app, "editor.start", json!({}));
+    call(&mut e.app, "sim.step", json!({"ticks": 120}));
+    call(&mut e.app, "editor.pause", json!({}));
+    assert!(!e.app.world.is_alive(weak), "the 0.01 N weld broke");
+    assert!(e.app.world.is_alive(strong), "the weld without a strength holds");
+    assert!(pos(&e.app, b1)[1] < y.0 - 0.02, "its rod fell: {:?}", pos(&e.app, b1));
+    assert!((pos(&e.app, b2)[1] - y.1).abs() < 0.005, "the other hangs where it was: {:?}", pos(&e.app, b2));
+}
+
+/// What a click in an edit mode makes (and `build.fix {strength}`) is simulation state like any
+/// other: saved in a snapshot, it steps to the same hashes after a restore (principle 5), the
+/// strength's `joint.Stress` included.
+#[test]
+fn what_the_modes_make_restores_to_the_same_hashes() {
+    let mut e = engine(None);
+    call(&mut e.app, "sim.step", json!({"ticks": 1}));
+    let app = &mut e.app;
+    call(app, "editor.pause", json!({}));
+    spawn(app, "rod_11", [0.0, 0.15], 1);
+    spawn(app, "rod_7", [0.08, 0.15], 2);
+    spawn(app, "block", [-0.1, 0.22], 3);
+    spawn(app, "block", [0.1, 0.22], 3);
+    call(app, "editor.mode", json!({"mode": "bolt", "strength": 0.5, "at": [0.05, 0.15], "layer": 2}));
+    call(app, "editor.mode", json!({"mode": "slide", "at": [-0.1, 0.22], "layer": 3}));
+    call(app, "editor.mode", json!({"at": [-0.07, 0.24], "layer": 3}));
+    call(app, "editor.mode", json!({"mode": "spring", "strength": 0.2, "at": [0.1, 0.22], "layer": 3}));
+    let r = call(app, "editor.mode", json!({"at": [0.1, 0.26], "layer": 3}));
+    assert!(r["note"].as_str().unwrap().contains("spring"), "{r}");
+    // and an agent's weld with a strength
+    spawn(app, "rod_5", [-0.1, 0.12], 4);
+    let d = spawn(app, "rod_5", [-0.1 + 0.051, 0.12], 4);
+    let r = call(app, "build.fix", json!({"at": [-0.1 + 0.0255, 0.12], "part": d, "strength": 0.05}));
+    assert_eq!((r["made"].as_str(), r["stress"]["break_force"].as_f64()), (Some("weld"), Some(f64::from(0.05f32))), "{r}");
+    let made = call(app, "joint.list", json!({}))["connectors"].as_array().unwrap().clone();
+    let kinds: Vec<&str> = made.iter().filter_map(|c| c["kind"].as_str()).filter(|k| ["bolt", "slide", "spring"].contains(k)).collect();
+    assert_eq!(kinds.len(), 3, "{made:?}");
+    call(app, "snapshot.save", json!({"slot": "made"}));
+    call(app, "sim.step", json!({"ticks": 90}));
+    let once = app.state_hash_hex();
+    call(app, "snapshot.load", json!({"slot": "made"}));
+    call(app, "sim.step", json!({"ticks": 90}));
+    assert_eq!(app.state_hash_hex(), once);
 }
 
 /// Agent friction: a paused engine kept the starter kit as placeholders without colliders until
@@ -372,11 +593,11 @@ fn a_move_takes_along_what_ropes_tie_and_pays_rope_out_to_the_board() {
     assert!((l2 - l).abs() < 1e-6, "{l2} vs {l}");
 }
 
-/// An agent aims tool clicks by world points: editor.pick says where a point of a layer is on
-/// screen and what a screen position is over (the point, and what the tool would act on), and
-/// editor.tool clicks at a world point of a layer as the mouse would there.
+/// An agent aims clicks in an edit mode by world points: editor.pick says where a point of a
+/// layer is on screen and what a screen position is over (the point, and what the mode would
+/// act on), and editor.mode clicks at a world point of a layer as the mouse would there.
 #[test]
-fn an_agent_aims_tool_clicks_with_world_points() {
+fn an_agent_aims_mode_clicks_with_world_points() {
     let mut e = engine(None);
     frames(&mut e, 2);
     let app = &mut e.app;
@@ -388,26 +609,26 @@ fn an_agent_aims_tool_clicks_with_world_points() {
     let s: [f32; 2] = serde_json::from_value(p["screen"].clone()).unwrap();
     let want = screen_of(app, [0.052, 0.153], 2);
     assert!((s[0] - want[0]).abs() < 1e-5 && (s[1] - want[1]).abs() < 1e-5, "{s:?} vs {want:?}");
-    call(app, "editor.tool", json!({"tool": "axle"}));
+    call(app, "editor.mode", json!({"mode": "axle"}));
     let p = call(app, "editor.pick", json!({"screen": s}));
-    assert_eq!((ent(&p["hit"]["entity"]), p["at"]["layer"].as_i64(), p["tool"].clone()), (wheel, Some(2), json!("axle")), "{p}");
+    assert_eq!((ent(&p["hit"]["entity"]), p["at"]["layer"].as_i64(), p["mode"].clone()), (wheel, Some(2), json!("axle")), "{p}");
     let at: [f32; 2] = serde_json::from_value(p["at"]["pos"].clone()).unwrap();
     assert!((at[0] - 0.052).abs() < 1e-4 && (at[1] - 0.153).abs() < 1e-4, "{p}");
     assert_eq!(ent(&p["aim"]["part"]), wheel, "{p}");
     let snap: [f32; 2] = serde_json::from_value(p["aim"]["snap"].clone()).unwrap();
     assert!((snap[0] - 0.05).abs() < 1e-4 && (snap[1] - 0.15).abs() < 1e-4, "the axle would go through the hub: {p}");
     // the click at that world point puts the axle there
-    let r = call(app, "editor.tool", json!({"at": [0.052, 0.153], "layer": 2}));
+    let r = call(app, "editor.mode", json!({"at": [0.052, 0.153], "layer": 2}));
     assert!(r["note"].as_str().unwrap().contains("axle"), "{r}");
     assert_eq!(ent(&axles_of(app, wheel)[0]["host"]), rod);
     // a point drawn behind something nearer the camera: the click lands on what is drawn there,
     // the wheel, which turns on the rod: a screw would stop it, so it is refused
-    let err = fails(app, "editor.tool", json!({"tool": "fix", "at": [0.05, 0.15], "layer": 1}), gv_core::codes::BAD_STATE);
+    let err = fails(app, "editor.mode", json!({"mode": "fix", "at": [0.05, 0.15], "layer": 1}), gv_core::codes::BAD_STATE);
     assert!(err.message.contains("turn on each other"), "{err}");
     // bad aims are refused with a hint
     let code = gv_core::codes::INVALID_PARAMS;
-    fails(app, "editor.tool", json!({"at": [0.0, 0.1]}), code);
-    fails(app, "editor.tool", json!({"click": [0.5, 0.5], "at": [0.0, 0.1], "layer": 1}), code);
+    fails(app, "editor.mode", json!({"at": [0.0, 0.1]}), code);
+    fails(app, "editor.mode", json!({"click": [0.5, 0.5], "at": [0.0, 0.1], "layer": 1}), code);
     fails(app, "editor.pick", json!({"screen": [0.5, 0.5], "layer": 1}), code);
 }
 
@@ -518,7 +739,7 @@ fn view(app: &mut App, id: &str) -> Option<Value> {
 }
 
 #[test]
-fn the_panels_pick_tools_drive_motors_wind_ropes_and_set_the_scale() {
+fn the_panels_pick_modes_drive_motors_wind_ropes_and_set_the_scale() {
     let mut e = engine(None);
     call(&mut e.app, "ui.tree", json!({}));
     frames(&mut e, 3);
@@ -528,12 +749,12 @@ fn the_panels_pick_tools_drive_motors_wind_ropes_and_set_the_scale() {
     assert_eq!(l["problems"], json!([]), "{l}");
     assert!(view(app, "motors.none").is_some(), "the Motors panel says how to make one");
 
-    // the toolbar picks tools and the world scale
-    act(app, "toolbar.tool.rope", json!({}));
-    assert_eq!(state(app)["tool"], "rope");
-    assert_eq!(view(app, "toolbar.tool.rope").unwrap()["active"], true);
-    act(app, "menu.tool.select", json!({}));
-    assert_eq!(state(app)["tool"], "select");
+    // the toolbar picks edit modes and the world scale
+    act(app, "toolbar.mode.rope", json!({}));
+    assert_eq!(state(app)["edit_mode"], "rope");
+    assert_eq!(view(app, "toolbar.mode.rope").unwrap()["active"], true);
+    act(app, "menu.mode.select", json!({}));
+    assert_eq!(state(app)["edit_mode"], "select");
     assert_eq!(state(app)["scale"], 10.0, "the workshop runs at 10");
     act(app, "toolbar.scale", json!({"value": 20.0}));
     assert_eq!(call(app, "build.workshop", json!({}))["scale"], 20.0);

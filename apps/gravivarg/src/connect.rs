@@ -1,5 +1,5 @@
-//! Building by pointing (docs/systems/workshop.md, "Building by pointing"): the editor's tools
-//! and agents connect parts where they point, with no tool items to carry.
+//! Building by pointing (docs/systems/workshop.md, "Building by pointing"): the editor's edit
+//! modes and agents connect parts where they point, with no tool items to carry.
 //!
 //! - `build.axle {at, motor}`: the part at the point turns on an axle there, on what is right
 //!   behind it (or on the board); `motor: true` drives it.
@@ -591,8 +591,10 @@ pub fn axle_as(
 
 /// Fix the part at `at` (or `part`) to what it touches right there on its own layer (a weld),
 /// else to what is behind it there (a screw, through any number of layers), else to what it
-/// touches within reach on its layer (a weld; the bench too).
-pub fn fix(app: &mut App, at: [f32; 2], part: Option<Entity>) -> Result<Value, ApiError> {
+/// touches within reach on its layer (a weld; the bench too). With `strength` (N) it gets the
+/// `joint.Stress` joint.make gives a weld or a screw of that strength (checked before anything
+/// is made); without, it never breaks.
+pub fn fix(app: &mut App, at: [f32; 2], part: Option<Entity>, strength: Option<f32>) -> Result<Value, ApiError> {
     const M: &str = "build.fix";
     finite(M, at)?;
     let (part, layer) = the_part(app, M, at, part, false)?;
@@ -624,11 +626,18 @@ pub fn fix(app: &mut App, at: [f32; 2], part: Option<Entity>) -> Result<Value, A
             "point where the part lies over another (any layer behind) or touches one on its own layer",
         ));
     };
+    if let Some(s) = strength {
+        crate::joint::strength_ok(M, kind.name(), s)?;
+    }
     // The body behind is `a` (a screw's head sits on the one nearest the camera, `b`).
     let (ja, jb) = if kind == FastenerKind::Screw { (b, part) } else { (part, b) };
     let j = fasten(app, M, kind, ja, jb, at)?;
     let made = kind.name();
-    Ok(json!({"made": made, "joint": j, "bodies": [part, b], "pos": at, "note": format!("{made}: {part} fixed to {b}")}))
+    let mut reply = json!({"made": made, "joint": j, "bodies": [part, b], "pos": at, "note": format!("{made}: {part} fixed to {b}")});
+    if let Some(s) = strength {
+        crate::joint::give_strength(app, j, made, s, &mut reply);
+    }
+    Ok(reply)
 }
 
 /// The one way a weld, a screw or a bolt gets between two bodies, for the method `m`
@@ -940,6 +949,11 @@ struct FixParams {
     /// The part (default: the topmost part at `at`).
     #[serde(default)]
     part: Option<Entity>,
+    /// The force it breaks at, N (1e-6..=1e6), as `joint.make {strength}` gives it: a weld
+    /// breaks at a torque of strength x 5.5 mm (and bends from half of it), a screw at
+    /// strength x 2.8 mm. Omit: it never breaks.
+    #[serde(default)]
+    strength: Option<f32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1046,7 +1060,7 @@ pub(crate) fn register(app: &mut App) {
             .mutates()
             .returns::<crate::results::Fixed>()
             .example(json!({"at": [0.1, 0.05]})),
-        settled(|app, p: FixParams| fix(app, p.at, p.part)),
+        settled(|app, p: FixParams| fix(app, p.at, p.part, p.strength)),
     );
     api.add(
         "build.rope",

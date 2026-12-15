@@ -316,6 +316,9 @@ pub struct Fixed {
     pub pos: [f32; 2],
     /// What was done.
     pub note: String,
+    /// The `joint.Stress` it was given (`strength`); left out: none, it never breaks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stress: Option<StressShown>,
 }
 
 /// `build.rope`: the rope, as `build.cable` reads it.

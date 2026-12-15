@@ -656,9 +656,10 @@ fn the_fixture_is_what_the_old_code_made() {
 }
 
 /// `build.catalog` answers what the old code answered, to the last bit and in the same order
-/// (but the two kinds stage 7 retired); what is new is where each kind comes from and the spawn
-/// key it states, nothing is skipped, and after the old kinds come the five devices of stage
-/// 6 C (machine kinds, counted in `machines`) and the kit of stage 7.
+/// (but the two kinds stage 7 retired, and the rope's doc, which names the Rope mode since);
+/// what is new is where each kind comes from and the spawn key it states, nothing is skipped,
+/// and after the old kinds come the five devices of stage 6 C (machine kinds, counted in
+/// `machines`) and the kit of stage 7.
 #[test]
 fn the_catalog_reply_is_the_old_one_and_says_where_kinds_come_from() {
     let mut e = engine(&[], Some("none"));
@@ -693,6 +694,10 @@ fn the_catalog_reply_is_the_old_one_and_says_where_kinds_come_from() {
     }
     let mut was = old::catalog_reply();
     was["kinds"].as_array_mut().unwrap().retain(|k| !RETIRED.contains(&k["kind"].as_str().unwrap()));
+    // Stage 7: the editor's tools became edit modes, and the rope's doc says so.
+    let rope = was["kinds"].as_array_mut().unwrap().iter_mut().find(|k| k["kind"] == "rope").unwrap();
+    let doc = rope["doc"].as_str().unwrap().replace("made with the Rope tool", "made in the Rope mode");
+    rope["doc"] = json!(doc);
     assert_eq!(canon(&now), canon(&was));
 }
 

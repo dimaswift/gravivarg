@@ -12,7 +12,7 @@
       { "type": "text", "id": "status.error", "if": "{state.error != ''}", "text": "{state.error}", "color": "danger" },
       { "type": "text", "id": "status.note", "if": "{state.error == ''}", "text": "{ed.note}", "style": "dim" },
       { "type": "text", "id": "status.keys", "if": "{state.error == '' && ed.note == ''}", "style": "dim",
-        "text": "{ed.mode == 'stasis' ? ed.tool_help + '  ·  tools: V A M F C' : 'Space pauses · Q/E hop · R/T turn · F use / work · right click makes, left click grabs'}" }
+        "text": "{ed.mode == 'stasis' ? ed.edit_mode_help + '  ·  modes: V A M F B S G C' : 'Space pauses · Q/E hop · R/T turn · F use / work · right click makes, left click grabs'}" }
     ] }
   ] }
 }

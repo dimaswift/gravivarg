@@ -10,6 +10,8 @@
 //!   by the rules of the gv_gfx goldens (per channel 8, at most 1 % of the pixels). A mismatch
 //!   writes `target/golden-out/<name>.actual.png` and `.diff.png`; `GV_UPDATE_GOLDEN=1`
 //!   rewrites the goldens (look at them before committing).
+//! - `the_toolbar_keeps_clear_of_the_panels_in_every_edit_mode`: the toolbar's window and the
+//!   Parts and Inspector windows beside it do not meet, in every edit mode.
 //! - `look_at_hits` (ignored: a tool) throws six kinds of parts at the bench and writes what
 //!   their hits look like at the workshop's camera and close up.
 //! - `look_at_every_effect` (ignored: a tool, not a test) writes a sheet for every shipped
@@ -267,6 +269,32 @@ fn golden_what_effects_look_like() {
     assert_eq!(p["held"], 3, "the glow of the arc: what its stream holds: {p}");
     check_golden("effects_seen", &first);
     check_golden("effects_seen_workshop", &first_shop);
+}
+
+/// The toolbar keeps clear of the Parts panel and the Inspector beside it, in every edit mode
+/// (the strength field shown in Fix, Bolt, Slide and Spring), at the game's size: the UI of the
+/// golden pictures above is laid out at it. With the eight modes, the scale and the check on one
+/// row it ran into the Inspector and hid its title (stage 7).
+#[test]
+fn the_toolbar_keeps_clear_of_the_panels_in_every_edit_mode() {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = workshop();
+    let rect = |app: &mut App, panel: &str| -> [f64; 4] {
+        let t = call(app, "ui.tree", json!({"panel": panel}));
+        let r = &t["views"][0]["rect"];
+        serde_json::from_value(r.clone()).unwrap_or_else(|_| panic!("{panel} has no rect: {t}"))
+    };
+    for mode in ["select", "axle", "motor", "fix", "bolt", "slide", "spring", "rope"] {
+        call(&mut e.app, "editor.mode", json!({"mode": mode}));
+        let _ = picture(&mut e, 640, 360);
+        let size = call(&mut e.app, "ui.tree", json!({"panel": "toolbar"}))["viewport"].clone();
+        let bar = rect(&mut e.app, "toolbar");
+        for panel in ["parts", "inspector"] {
+            let r = rect(&mut e.app, panel);
+            let apart = bar[2] <= r[0] || r[2] <= bar[0] || bar[3] <= r[1] || r[3] <= bar[1];
+            assert!(apart, "{mode}: the toolbar {bar:?} runs into {panel} {r:?} (viewport {size})");
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------ the tool

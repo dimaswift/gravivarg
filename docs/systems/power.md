@@ -361,7 +361,7 @@ these (`tests/powers/mod.rs`).
 - `tests/power_state.rs`: principle 5 for `power.set`, `power.wire` (both forms), `build.motor
   {throttle}` and `dock.unplug`; the session restored at every tick and through a project, with
   frames and without; machines copied and saved; at rest writes nothing; cost.
-- `tests/tools.rs`: the Motors panel and the inspector drive an electric motor by its throttle.
+- `tests/modes.rs` (`tests/tools.rs` until stage 7): the Motors panel and the inspector drive an electric motor by its throttle.
 - `tests/devices.rs`: the five kinds of the catalog; the player's flows above; the cart (one
   machine plus a wire, copied with its wire, saved and spawned running, moved with its wire);
   the devices' session the same with frames and without, after a restore at every tick and

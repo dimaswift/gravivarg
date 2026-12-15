@@ -8,7 +8,7 @@
   "root": { "type": "window", "id": "motors", "if": "{state.show.motors}", "title": "Motors", "title_bar": true,
     "anchor": "bottom_left", "offset": [8, 34], "size": [330, 0], "children": [
     { "type": "text", "id": "motors.none", "if": "{len(m.motors) == 0}", "style": "wrap",
-      "text": "No motors yet. In stasis pick the Motor tool (M) and click a part: a wheel, a gear, a drum. A new motor holds still until you run it here." },
+      "text": "No motors yet. In stasis pick the Motor mode (M) and click a part: a wheel, a gear, a drum. A new motor holds still until you run it here." },
     { "type": "row", "id": "motors.{d.pin}", "each": "{m.motors}", "as": "d", "key": "{d.pin}", "children": [
       { "type": "button", "id": "motors.{d.pin}.rev", "if": "{d.power != null}", "label": "<", "small": true, "active": "{d.power.throttle < 0}",
         "tooltip": "{len(d.winds) > 0 ? 'Let the rope out' : 'Run clockwise'} (throttle -1: the net's volts the other way)",
