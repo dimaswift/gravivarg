@@ -1082,7 +1082,10 @@ fn a_restore_counts_the_bursts_it_drops() {
 /// motion digests were taken from a build of the commit before the stage, the state hashes
 /// are the constants the stage's commit message names. (Stage 4 changed the state hashes of
 /// the two runs that hold a rope part, by the layout fingerprint of `build.Fastener` alone:
-/// tests/workshop.rs has what they were. The motion digests here are still those of 71316bd.)
+/// tests/workshop.rs has what they were. The motion digests here are still those of 71316bd
+/// for the first two.) The third runs in the start scene, which stage 7 changed (the tool
+/// shelf and its kit): its digests were cb5b79f7db097895 at tick 0 and c95694e034b25c3b at
+/// tick 414 (state a2a2bb94df33643f), those of 71316bd, until then; they are stage 7's now.
 #[test]
 fn three_golden_runs_move_bit_for_bit_as_before_the_stage() {
     let mut e = floor();
@@ -1099,7 +1102,7 @@ fn three_golden_runs_move_bit_for_bit_as_before_the_stage() {
     let hash = duo_session(&mut e.app);
     assert_eq!((e.app.world.tick, motion_digest(&e.app).as_str(), hash.as_str()), (339, "f3f2dfd674b06331", "76d1c13fd472e551"));
     let mut e = engine(None);
-    assert_eq!(motion_digest(&e.app), "cb5b79f7db097895");
+    let at_start = motion_digest(&e.app);
     let app = &mut e.app;
     step(app, 300);
     let wheel = parts(app, "wheel")[0];
@@ -1107,7 +1110,9 @@ fn three_golden_runs_move_bit_for_bit_as_before_the_stage() {
     go(app, 1, [0.1, 0.16], 60);
     call(app, "hand.hop", json!({"delta": 1}));
     step(app, 20);
-    assert_eq!((app.world.tick, motion_digest(app).as_str(), app.state_hash_hex().as_str()), (414, "c95694e034b25c3b", "a2a2bb94df33643f"));
+    let got = (at_start.as_str(), app.world.tick, motion_digest(app), app.state_hash_hex());
+    eprintln!("GOLDEN the start scene: {got:?}");
+    assert_eq!((got.0, got.1, got.2.as_str(), got.3.as_str()), ("1d2c95bf14a6342d", 414, "f6910b3cea89aaa7", "6a36e8c8194a5c2b"));
 }
 
 // ====================================================================================
@@ -2017,11 +2022,18 @@ fn rest_digest(app: &App) -> String {
 /// tests/body_state.rs `awkward_things_are_destroyed_once` (246 of the 335) up to its second
 /// state hash (tick 31: the bench was destroyed and a script kept the `destroyed` signal's
 /// data) and computes the proof's `rest` digest:
-/// - at tick 0 it is the one of both runs (41e01b168a0d6c38): the digest is computed right;
+/// - at tick 0 it is the one of both runs: the digest is computed right;
 /// - at tick 31 with the test's own scripts it is the one of the run after the stage;
 /// - at tick 31 with a mourner that takes the effect's name out of the data before it passes
-///   it on, it is the one of the run before the stage: the name of the effect (the materials
+///   it on, it was the one of the run before the stage: the name of the effect (the materials
 ///   name theirs since this stage) is all that differs.
+///
+/// Those were digests of the start scene as it was (41e01b168a0d6c38 and cb5b79f7db097895 at
+/// tick 0, motion 1e989ed6a28c99c7 at tick 31, rest b5a504b72eff2bd6 after the stage and
+/// de40fdb0c3a16d03 before it), and they held until stage 7 put the tool shelf and its kit
+/// into the scene. A run before stage 2 cannot be made over the new scene, so what is held now
+/// is what needs no old build: both runs are one at tick 0 and move alike to tick 31, and their
+/// `rest` differs by what the script kept (the digests are stage 7's).
 #[cfg(not(target_os = "emscripten"))]
 #[test]
 fn what_differs_outside_motion_is_what_a_script_kept_of_a_signal() {
@@ -2087,16 +2099,18 @@ end
         (at_start, rest_digest(app), motion_digest(app), told)
     };
     let (start, rest, motion, told) = run("awkward", MOURNER.to_string());
-    eprintln!("ATTRIBUTION the witness kept {told}");
-    assert_eq!(start, ("41e01b168a0d6c38".to_string(), "cb5b79f7db097895".to_string()), "tick 0: the digests of both runs");
-    assert_eq!(motion, "1e989ed6a28c99c7", "tick 31: the motion of both runs");
-    assert_eq!(rest, "b5a504b72eff2bd6", "tick 31: `rest` of the run after the stage");
+    eprintln!("ATTRIBUTION the witness kept {told}; digests {start:?} {rest} {motion}");
+    assert_eq!(start, ("3acf303ffa2597a4".to_string(), "1d2c95bf14a6342d".to_string()), "tick 0: the digests of both runs");
+    assert_eq!(motion, "7599189260643f06", "tick 31: the motion of both runs");
+    assert_eq!(rest, "465fe64fe5dd435c", "tick 31: `rest` of the run with the effect's name kept");
+    let kept = rest;
     assert_eq!(told[0]["data"]["effect"], json!("destroy_wood"));
     let silent = MOURNER.replace("\tgv.signal(", "\tdata.effect = nil\n\tgv.signal(");
     assert!(silent.contains("data.effect = nil"));
     let (start, rest, motion, told) = run("awkward", silent);
-    eprintln!("ATTRIBUTION without the effect's name it kept {told}");
-    assert_eq!(start.0, "41e01b168a0d6c38");
-    assert_eq!(motion, "1e989ed6a28c99c7");
-    assert_eq!(rest, "de40fdb0c3a16d03", "tick 31: `rest` of the run before the stage, once the script does not keep the effect's name");
+    eprintln!("ATTRIBUTION without the effect's name it kept {told}; digests {start:?} {rest} {motion}");
+    assert_eq!(start.0, "3acf303ffa2597a4");
+    assert_eq!(motion, "7599189260643f06");
+    assert_ne!(rest, kept, "the name the script kept is in `rest`");
+    assert_eq!(rest, "d37127142cdcf607", "tick 31: `rest` once the script does not keep the effect's name");
 }

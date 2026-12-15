@@ -155,8 +155,8 @@ fn a_move_takes_what_is_joined_along_and_stops_at_boxes() {
     let app = &mut e.app;
     let a = spawn(app, "rod_7", [0.0, 0.1], 1);
     let b = spawn(app, "rod_7", [0.0, 0.1], 2);
-    let screw = spawn(app, "screw", [0.005, 0.1], 3);
-    call(app, "build.use", json!({"item": screw}));
+    // Screwed together (by a screw item on layer 3 until stage 7: the same screw).
+    call(app, "joint.make", json!({"kind": "screw", "a": a, "b": b, "at": [0.005, 0.1]}));
     let st = call(app, "build.state", json!({}));
     let fastener = ent(&st["fasteners"][0]["entity"]);
     let gear = spawn(app, "gear_32", [0.15, 0.1], 1);

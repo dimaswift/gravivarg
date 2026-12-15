@@ -31,9 +31,9 @@ A connector is the entity a player or an agent addresses: the one `joint.info`, 
 
 | Kind | What it is | The connector entity | Physics joint | Made by |
 |---|---|---|---|---|
-| `weld` | two bodies on one layer, fixed where they touch | the joint, `build.Fastener {kind: weld}` | fixed | `joint.make`, `build.fix`, the welder item, the editor's Fix tool |
-| `screw` | two bodies on layers in front of each other, fixed at a point inside both | the joint, `build.Fastener {kind: screw}` | fixed | `joint.make`, `build.fix`, the screw item, the Fix tool |
-| `bolt` | as a screw, with a hexagonal head (a longer arm for its `strength`, a break effect of its own) | the joint, `build.Fastener {kind: bolt}` | fixed | `joint.make` |
+| `weld` | two bodies on one layer, fixed where they touch | the joint, `build.Fastener {kind: weld}` | fixed | `joint.make`, `build.fix`, the torch (tool.md), the editor's Fix tool |
+| `screw` | two bodies on layers in front of each other, fixed at a point inside both | the joint, `build.Fastener {kind: screw}` | fixed | `joint.make`, `build.fix`, the screwdriver (tool.md), the Fix tool |
+| `bolt` | as a screw, with a hexagonal head (a longer arm for its `strength`, a break effect of its own) | the joint, `build.Fastener {kind: bolt}` | fixed | `joint.make`, the screwdriver with a bolt and a nut |
 | `hinge` | a part turning on a pin: today's axle, free or driven | the pin, `build.Anchor` (its lock joint comes and goes) | revolute, or fixed while its motor is parked | `joint.make`, `build.axle`, the anchor and motor items, a part seated on a pin (`build.snap`), the Axle and Motor tools |
 | `slide` | a body sliding along an axis of another, or of the board, within a travel; **sprung** when it has a spring | the joint, `build.Fastener {kind: slide}` | prismatic with limits (and a position motor) | `joint.make` |
 | `spring` | a spring between a point on each of two bodies, or a body and the board | the joint, `build.Fastener {kind: spring}` | spring | `joint.make` |
@@ -146,15 +146,16 @@ call joint.make {kind: "rope", a: "3v0", at: [0.10, 0.106], at_b: [0.10, 0.30], 
   the spring reports m·g as its load (both within 3 %,
   `a_spring_carries_a_weight_as_its_stiffness_says`).
 - **The short forms** go the same way: `build.fix` finds the two bodies by pointing and then
-  makes the weld or the screw through the function `joint.make` uses (`connect::fasten`), as do
-  the welder and screw items and the editor's Fix tool; `build.axle` and the hinge share
+  makes the weld or the screw through the function `joint.make` uses (`connect::fasten`), as
+  does the editor's Fix tool, and a tool's join is `joint.make` itself; `build.axle` and the hinge share
   `connect::axle_as`; `build.rope` and the rope share `connect::rope_as`. One difference is
   kept on purpose: `build.fix` screws a part to what lies behind it on **any** layer behind
   (through the layers between); `joint.make {kind: "screw"}` joins adjacent layers only and
-  says so. The screw item did not until stage 4's review (it screwed a part to the body it
-  turns on, added a screw where a bolt or a weld already held, and put its bodies the other
-  way round); it refuses what `joint.make` refuses now, with the item left where it was, and
-  its screw is `joint.make`'s, `a` behind (tests/fixing_items.rs).
+  says so. The screw item of before stage 7 did not until stage 4's review (it screwed a part
+  to the body it turns on, added a screw where a bolt or a weld already held, and put its
+  bodies the other way round); the screwdriver that took its place refuses what `joint.make`
+  refuses, its screw kept, and its screw is `joint.make`'s, `a` behind
+  (tests/fixing_tools.rs).
 
 ## Reading
 
@@ -577,7 +578,7 @@ analytic gate, `tests/joint_stress_rules.rs` the rest):
 | A hand pulls a part off (workshop settings) | a hand pulls with 5 N at most. It grips a rod welded with a strength of 2 N (gripping breaks nothing) and pulls along it: the weld breaks and the hand takes the rod away; a weld of 100 N keeps the rod where it is and reads the pull | pulled off in the tick the pull came on (tick 45), the signal carrying 5.00 N: 2.5 times the limit breaks at once; the strong one reads 5.00 N, its peak 5.00 N |
 | A motor turns against a weld | a rod on a motor (0.02 N·m) with its far end welded to a post: a gauge reads what the weld carries, and it is what the moments about the pin say (the weld's force × 105.5 mm − its torque = the motor's torque − the moment of the rod's weight, within 1 %); half of it as limits breaks and the rod turns, twice the peak holds and the motor stalls | the weld carries 0.2724 N and 0.00981 N·m (workshop), 0.1339 N and 0.00482 N·m (defaults) |
 | A weight dropped on a welded beam | below | |
-| A weld made with a weak welder | the welder's kind file states a Stress whose torque limit is 10 % under the rod's moment: the weld `build.use` makes with it breaks under the rod, with the effect the file names | within ticks 6 to 9 |
+| A weld made with a weak torch | the torch's row of `tables/tools.json` states a Stress whose torque limit is 10 % under the rod's moment (until stage 7 the welder item's kind file did): the weld the torch makes breaks under the rod, with the effect the row names | within ticks 6 to 9 |
 | A spring; a slide | a spring whose strength is half the weight on it breaks (by force); a slide by force and torque, with the effect `break` | spring: tick 6 at 0.97 of the weight (workshop), tick 5 at 1.24 (defaults); the swing of a spring that holds peaks at 1.43 and 1.35 of the weight |
 
 **What `hold: 2` does to blows.** A blow is over in one tick. A weight of 40 g dropped 5 cm on
@@ -948,11 +949,12 @@ call joint.set  {joint: "12v0", bent: 0}             # straighten it
   leaves a state that a snapshot holds whole (`what_the_methods_write_between_ticks_is_state`
   in tests/joint_stress_rules.rs and, for a yield torque and `bent`, in tests/joint_bend.rs:
   call, snapshot, step, hash; restore, step, the same hash and the same signals).
-- **A tool item hands its limits down**: a welder, a screw, an anchor or a motor item whose
-  kind file states a `joint.Stress` gives it to the connector `build.use` makes with it
-  (`stress::hand_down`; the limits, `hold`, `effect`, `quiet` and the three bending limits
-  of the file, nothing of what the item's own Stress read or bent). No shipped kind states one yet: tools get their strengths in
-  stage 7.
+- **A tool item hands its limits down**: an anchor or a motor item whose kind file states a
+  `joint.Stress` gives it to the connector `build.use` makes with it (`stress::hand_down`; the
+  limits, `hold`, `effect`, `quiet` and the three bending limits of the file, nothing of what
+  the item's own Stress read or bent). No shipped item states one. **A tool's join** makes its
+  connector with the `strength` or the `stress` of its row (`makes`, tool.md): the core's torch
+  welds at 10 N, the screwdriver screws at 16 N and bolts at 40 N, and those break.
 
 ### What the system costs
 
@@ -1274,13 +1276,14 @@ connected`), a chain of welded blocks:
   nothing; old images refused or read; hostile parameters, data, kind and scene files; a
   board point written on a part; 1 024 breaks in a tick; `connected_set` against the old
   functions on 200 random assemblies (golden digest) and on every scene; the cost.
-- `apps/gravivarg/tests/fixing_items.rs` (4, native and wasm): the screw item refuses what
-  `joint.make` refuses (a part on the body it turns on, a second fixing where one holds)
-  and makes its screw with the bodies in `joint.make`'s order; `build.catalog`'s
-  `max_connectors` names what it counts.
+- `apps/gravivarg/tests/fixing_tools.rs` (4, native and wasm; `fixing_items.rs` until stage
+  7, when the screw item went): the screwdriver refuses what `joint.make` refuses (a part on
+  the body it turns on, a second fixing where one holds), its screw kept, and makes its screw
+  with the bodies in `joint.make`'s order; `build.catalog`'s `max_connectors` names what it
+  counts.
 - `apps/gravivarg/tests/joint_stress_rules.rs` (18, native and wasm): the table of "No false
   breaks"; a long chain made in one go reads up to twice its load, and how long a chain the
-  quiet ticks cover; a weak welder's weld; a hand pulls a part off; a motor against a weld; what `hold`
+  quiet ticks cover; a weak torch's weld; a hand pulls a part off; a motor against a weld; what `hold`
   does to a blow; a break throws nothing; a connector at rest writes nothing; the most
   overloaded first and loudest; a hinge keeps its pin and its limits; a spring and a slide;
   a rope takes no limits and shows its tension; principle 5 for every method; a Stress out
@@ -1308,8 +1311,6 @@ connected`), a chain of welded blocks:
 
 ## What is left (later stages)
 
-- **Tools give their strength** (stage 7): no shipped kind file states a `joint.Stress`, so
-  what the welder and the screw items make never breaks unless `joint.set` says so.
 - **Machines** (stage 5) are the `bound` sets: part B built them ([machine.md](machine.md));
   part C moves, copies, deletes and saves them as a whole.
 - **Docks** (stage 6, [dock.md](dock.md)): sockets and plugs make `dock` connectors, which

@@ -26,6 +26,10 @@ pub struct CatalogKind {
     pub doc: String,
     /// A tool item (`build.use` applies it).
     pub tool: bool,
+    /// The key (a-z, 0-9) that spawns one at the local player's hand (`meta.kind.key`).
+    pub key: Option<String>,
+    /// A tool kind: the `tool.Kit` def its body works as (`tool.kit` lists the defs).
+    pub kit: Option<String>,
     /// Its sockets (holes, a bore, a hub), part-local [x, y] m.
     pub sockets: Vec<[f32; 2]>,
     /// Bounding radius about its origin, m.
@@ -1719,8 +1723,11 @@ pub struct ToolList {
 /// `tool.kit`.
 #[derive(Serialize, JsonSchema)]
 pub struct ToolKit {
-    /// This world's tools by name (`tool.Kit`).
+    /// This world's tools by name (`tool.Kit`); a world without a kit yet (no tool came) lists
+    /// the packages' ones, which it takes with its first tool.
     pub tools: BTreeMap<String, crate::tool::ToolDef>,
+    /// The world has a kit of its own (false: `tools` are the packages', not yet in its state).
+    pub taken: bool,
     /// The names the packages' tables give (what a world without a kit gets).
     pub packaged: Vec<String>,
     /// Which table file each of the packages' tools came from.

@@ -1,0 +1,18 @@
+{
+  "doc": "Welding torch, an electrode holder 50 mm long (tool.Kit 'torch'): F at a weld rod clamps it in the jaw, where it shows; F held at the seam of two weldable parts that touch on its layer burns the rod into a weld (strength 10 N) in 40 ticks, the arc lit. Steel and iron weld; wood, brass and copper do not",
+  "meta": {"kind": {"order": 230, "key": "n", "radius": 0.0255, "box": [0.025, 0.005]}},
+  "components": {
+    "body.Body": {"material": "pom", "volume": 3.92699e-06},
+    "build.Part": {"sockets": []},
+    "tool.Tool": {"def": "torch"},
+    "effect.Stream": {"effect": "arc", "on": false, "rate": 60.0, "offset": [0.055, 0.0], "dir": [1.0, 0.0]},
+    "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.025, 0.005]}}, "friction": 0.6, "layer": 1, "mask": 4294967295},
+    "physics.MassProps": {"mass": 0.00553706, "center": [0.0, 0.0]},
+    "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+    "render.Visual": {
+      "mesh": "builtin:/prim/cylinder?r=0.005&h=0.05&seg=24&bevel=0.0015",
+      "material": "pm/plastic?tint=#b8322a",
+      "euler": [0.0, 1.5708, 0.0]
+    }
+  }
+}

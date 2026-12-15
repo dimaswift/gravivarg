@@ -1756,8 +1756,8 @@ fn decided(app: &mut App, from: u64) -> Vec<(String, Entity, f32, f32, String, f
         .collect()
 }
 
-/// A 2 g screw falls on a resting 40 g weight, both steel. Each emits `impact_metal` at its
-/// own pitch (1.14 and 0.90), and a frame plays one sound for one effect: of two equally loud
+/// A screw (0.44 g; a 2 g screw item until stage 7, both at the band's top pitch) falls on a
+/// resting 40 g weight, both steel. Each emits `impact_metal` at its own pitch (1.14 and 0.90), and a frame plays one sound for one effect: of two equally loud
 /// bursts the higher, the lighter part's, whichever of the two was spawned first (it was the
 /// one with the lower entity id). The same rule lets a wooden block on the wooden bench be
 /// heard at its own pitch (1.04 for 6 g) and not as the bench's knock (0.88).
@@ -1781,7 +1781,8 @@ fn the_same_hit_sounds_the_same_whichever_part_was_spawned_first() {
         let hit: Vec<_> = all.iter().filter(|b| b.0 == "impact_metal" && (b.1 == weight || b.1 == screw)).collect();
         println!("{order}: {hit:?}");
         assert_eq!(hit.len(), 2, "the screw hits the weight once, each sounds: {all:?}");
-        assert!((hit[0].2 - hit[1].2).abs() < 1e-6 && hit[0].2 > 0.15, "one hit, one strength: {hit:?}");
+        // (Over 0.15 with the 2 g screw item; 0.095 with the screw of stage 7.)
+        assert!((hit[0].2 - hit[1].2).abs() < 1e-6 && hit[0].2 > 0.05, "one hit, one strength: {hit:?}");
         let heard: Vec<_> = hit.iter().filter(|b| b.4 == "played").collect();
         assert_eq!(heard.len(), 1, "one sound for the pair: {hit:?}");
         played.push((order, heard[0].2, heard[0].5, if heard[0].1 == weight { "the weight's" } else { "the screw's" }));
@@ -1805,7 +1806,7 @@ fn the_same_hit_sounds_the_same_whichever_part_was_spawned_first() {
     // the jitter of impact_metal is 6 % either way: two takes of one hit differ by 1.13 at most
     assert!(
         ratio < 1.15,
-        "one hit of a 2 g screw on a 40 g weight (strength {:.3}) is played at pitch {:.3} ({}) with {} and at {:.3} ({}) with {}: {ratio:.2} apart",
+        "one hit of a 0.44 g screw on a 40 g weight (strength {:.3}) is played at pitch {:.3} ({}) with {} and at {:.3} ({}) with {}: {ratio:.2} apart",
         played[0].1,
         played[0].2,
         played[0].3,

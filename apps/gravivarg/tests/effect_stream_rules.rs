@@ -158,9 +158,11 @@ end
 /// effect with particles and a loop from `effect.define` and from a package file, an emit, a
 /// stream spawned on and one switched with `entity.patch` and from Luau, `effect.streams`, a
 /// material with a new impact effect and a part dropped. Its counts and its state hash are
-/// pinned: the hash is the one the native headless engine, the wasm build under node and the
-/// wasm build in headless Chrome gave for this session through gv-mcp; the counts are those
-/// of the shipped table as it is tuned now (what a stream holds is no particle of a burst).
+/// pinned: the hash is the one the native headless engine gave for this session through gv-mcp
+/// (and, until stage 7 put the tool shelf and its kit into the start scene, the wasm build under
+/// node and in headless Chrome too; since then this test holds it in wasm); the counts are
+/// those of the shipped table as it is tuned now (what a stream holds is no particle of a
+/// burst).
 #[test]
 fn an_agent_session_counts_what_the_real_engines_counted() {
     let root = tmp("session");
@@ -278,7 +280,8 @@ fn an_agent_session_counts_what_the_real_engines_counted() {
         app.world.tick, st["total"], st["particles"], st["streams"]
     );
     assert_eq!(app.world.tick, 97);
-    assert_eq!(rows, [("arc".to_string(), 92), ("rev_flare".to_string(), 9)]);
+    // The torch of the start scene's kit has an arc of its own, off (stage 7): listed first.
+    assert_eq!(rows, [("arc".to_string(), 0), ("arc".to_string(), 92), ("rev_flare".to_string(), 9)]);
     let n = |v: &Value| v.as_u64().unwrap();
     assert_eq!(
         (
@@ -288,8 +291,8 @@ fn an_agent_session_counts_what_the_real_engines_counted() {
             n(&st["total"]["dropped"]),
             n(&st["total"]["unknown"])
         ),
-        (145, 101, 464, 0, 0),
-        "92 emissions of the arc make a puff of smoke and two sparks each (its glow is held, not made): {}",
+        (141, 101, 464, 0, 0),
+        "92 emissions of the arc make a puff of smoke and two sparks each (its glow is held, not made); 34 bursts of the kit settling (38 before stage 7): {}",
         st["total"]
     );
     assert_eq!(
@@ -303,17 +306,23 @@ fn an_agent_session_counts_what_the_real_engines_counted() {
         "{}",
         st["particles"]
     );
-    assert_eq!((n(&st["streams"]["emissions"]), n(&st["streams"]["started"]), n(&st["streams"]["on"])), (101, 3, 2), "{}", st["streams"]);
+    assert_eq!(
+        (n(&st["streams"]["emissions"]), n(&st["streams"]["started"]), n(&st["streams"]["on"]), n(&st["streams"]["streams"])),
+        (101, 3, 2, 3),
+        "{}",
+        st["streams"]
+    );
     assert_eq!(
         (hit["effect"].as_str(), hit["tick"].as_u64(), hit["particles"].as_u64()),
         (Some("rev_fountain"), Some(77), Some(22)),
         "{hit}"
     );
-    assert_eq!(h, "7549450a9b09202c", "the state hash of the same session on the native headless engine (gv-mcp)");
+    assert_eq!(h, "90774172fdd649b2", "the state hash of the same session on the native headless engine (gv-mcp, stage 7)");
     // It was e318e8e934afa325 when gv-mcp ran the session, before stage 4 of ADR 0009 gave
-    // `build.Fastener` four more kinds: the layout fingerprint stored next to the column
-    // changed and no other byte did.
-    assert_eq!(oracle::hash_before_stage_4(app), "e318e8e934afa325", "only the fingerprint of build.Fastener changed");
+    // `build.Fastener` four more kinds, and 7549450a9b09202c from then (the fingerprint stored
+    // next to that column changed and no other byte did: `oracle::hash_before_stage_4` held it
+    // until stage 7). Stage 7 changed the start scene, the tool shelf and its kit, so neither
+    // can be made again.
 }
 
 /// A stream is switched from a script's hook with `gv.patch` and with `gv.call("entity.patch")`

@@ -14,6 +14,12 @@
 //!
 //! When what a kind is made of changes on purpose, write the files again and say so in the commit:
 //! `cargo test -p gravivarg --test kinds -- --ignored record_kinds`.
+//!
+//! Stage 7 of ADR 0009 retired two of the recorded kinds, the `screw` and `welder` items (the
+//! screwdriver and the torch do their work, and `screw` names a consumable since), and added
+//! the hand tools and what they use up (`KIT`, kind files with nothing recorded before them):
+//! the other fifteen are compared as before. It also changed the start scene (the tool shelf
+//! and its kit), so the room was recorded again over it (`record_kinds_room`).
 use gv_core::{App, Entity, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
 
@@ -105,6 +111,21 @@ fn kind_names(app: &mut App) -> Vec<String> {
 /// The devices of stage 6 C: the core package's machine kinds, in toolbox order.
 const DEVICES: [&str; 5] = ["battery", "electric_motor", "wire", "button", "lamp"];
 
+/// The hand tools of stage 7 and what they use up, last in toolbox order: kind files of the
+/// core package that came after the fixture (tests/hand_tools.rs and tests/workshop.rs hold
+/// them).
+const KIT: [&str; 6] = ["torch", "weld_rod", "screwdriver", "screw", "bolt", "nut"];
+
+/// The recorded kinds that stage 7 retired: the `screw` item (the name is the consumable's
+/// now: another kind file) and the `welder` item.
+const RETIRED: [&str; 2] = ["screw", "welder"];
+
+/// The part kinds the fixture holds and the catalog still has as they were: [`kind_names`]
+/// without the kit.
+fn recorded_names(app: &mut App) -> Vec<String> {
+    kind_names(app).into_iter().filter(|k| !KIT.contains(&k.as_str())).collect()
+}
+
 /// What is in the way of a new `kind` there (`build::spawn_blockers`).
 fn blockers(app: &mut App, kind: &str, pos: [f32; 2], rot: f32, layer: i32) -> Vec<Entity> {
     let k = gravivarg::build::kind(app, "test", kind).unwrap_or_else(|e| panic!("{e}"));
@@ -151,9 +172,10 @@ const GRID_ROTS: [f32; 3] = [0.0, 0.6, std::f32::consts::FRAC_PI_2];
 /// (layer, every n-th grid point).
 const GRID_LAYERS: [(i32, usize); 2] = [(0, 1), (1, 2)];
 
-/// `build::spawn_blockers` of every kind over the grid in the workshop's start scene with its
-/// kit expanded (in stasis, tick 0). A cell is the set of entities in the way; a row of cells is
-/// written as indices into `sets`, runs as `index*count`.
+/// `build::spawn_blockers` of every kind the fixture holds ([`recorded_names`]: not the tools of
+/// stage 7 and what they use) over the grid in the workshop's start scene with its kit expanded
+/// (in stasis, tick 0). A cell is the set of entities in the way; a row of cells is written as
+/// indices into `sets`, runs as `index*count`.
 fn capture_room() -> Value {
     let mut e = engine(None);
     let app = &mut e.app;
@@ -164,7 +186,7 @@ fn capture_room() -> Value {
         state["parts"].as_array().unwrap().iter().map(|p| json!([p["entity"], p["kind"], p["layer"], p["pos"], p["rot"]])).collect();
     let mut sets: Vec<String> = vec![String::new()];
     let mut kinds = serde_json::Map::new();
-    for kind in kind_names(app) {
+    for kind in recorded_names(app) {
         let mut rows = Vec::new();
         for (layer, every) in GRID_LAYERS {
             for rot in GRID_ROTS {
@@ -209,7 +231,7 @@ fn run_length(cells: &[usize]) -> String {
 fn capture() -> Value {
     let mut e = engine(Some("none"));
     let catalog = call(&mut e.app, "build.catalog", json!({}));
-    let names = kind_names(&mut e.app);
+    let names = recorded_names(&mut e.app);
     drop(e);
     let kinds: serde_json::Map<String, Value> = names.iter().map(|k| (k.clone(), capture_kind(k))).collect();
     json!({
@@ -267,6 +289,20 @@ fn record_kinds_v0() {
     write("kinds_v0.json", &capture());
 }
 
+/// Writes the room of the fixture again, over the start scene as it is now, and keeps the rest
+/// of it (stage 7 changed that scene: the tool shelf and its kit). Only when the scene changes
+/// on purpose; then `record_kinds_v1_hashes` for its hash.
+#[test]
+#[ignore = "rewrites the room of tests/data/kinds_v0.json"]
+fn record_kinds_room() {
+    let mut fx = fixture();
+    fx["room"] = capture_room();
+    fx["about"] = json!(
+        "What the part catalog made before it became data (stage 1 of ADR 0009), written by tests/kinds.rs: do not edit by hand. The room was written again in stage 7, over the start scene with the tool shelf and its kit, for the kinds it held then but the screw and welder items, which stage 7 retired (not for the tools and consumables of stage 7)."
+    );
+    write("kinds_v0.json", &fx);
+}
+
 /// Writes the state hashes of what the code makes now. Only when state changes on purpose,
 /// and only after every other check here passes: they say that nothing but the hashes moved.
 #[test]
@@ -275,7 +311,7 @@ fn record_kinds_v1_hashes() {
     let made = capture();
     let kinds: serde_json::Map<String, Value> = made["kinds"].as_object().unwrap().iter().map(|(k, c)| (k.clone(), hashes_of(c))).collect();
     let hashes = json!({
-        "about": "State hashes of what tests/kinds.rs makes, with bodies and the materials table in the state (stage 1 of ADR 0009); written again in stage 2 (effects), when the materials came to name their effects and every part's collider got its impact threshold; and in stage 4 (joint), when build.Fastener got four more kinds: the layout fingerprint of that column changed the hashes of the rope kind (its links) and of the room (it holds a rope), and no other: do not edit by hand. kinds_v0.json holds everything else.",
+        "about": "State hashes of what tests/kinds.rs makes, with bodies and the materials table in the state (stage 1 of ADR 0009); written again in stage 2 (effects), when the materials came to name their effects and every part's collider got its impact threshold; in stage 4 (joint), when build.Fastener got four more kinds: the layout fingerprint of that column changed the hashes of the rope kind (its links) and of the room (it holds a rope), and no other; and in stage 7 (tools), when the start scene got its tool shelf (the tools on it fill tool.Kit, which is in the state once it is not empty: the room's hash) and the screw and welder items were retired (their hashes went; a world without a tool hashes as it did): do not edit by hand. kinds_v0.json holds everything else.",
         "kinds": kinds,
         "room": made["room"]["hash"],
     });
@@ -374,13 +410,13 @@ fn every_kind_spawns_what_it_did_before() {
     let fx = fixture();
     let hashes: Value = serde_json::from_str(HASHES).expect("tests/data/kinds_v1_hashes.json parses");
     let mut e = engine(Some("none"));
-    let names = kind_names(&mut e.app);
+    let names = recorded_names(&mut e.app);
     let table = call(&mut e.app, "body.materials", json!({}));
     drop(e);
-    let recorded: Vec<&String> = fx["kinds"].as_object().unwrap().keys().collect();
+    let recorded: Vec<&String> = fx["kinds"].as_object().unwrap().keys().filter(|k| !RETIRED.contains(&k.as_str())).collect();
     let mut sorted: Vec<&String> = names.iter().collect();
     sorted.sort();
-    assert_eq!(sorted, recorded, "the catalog's kinds");
+    assert_eq!(sorted, recorded, "the catalog's kinds (but the kit of stage 7), and those of the fixture but the two it retired");
     assert_eq!(hashes["kinds"].as_object().unwrap().keys().collect::<Vec<_>>(), recorded, "the kinds of kinds_v1_hashes.json");
     for k in &names {
         let got = capture_kind(k);
@@ -423,15 +459,26 @@ fn every_kind_spawns_what_it_did_before() {
 
 /// `build.catalog` answers what it did before the catalog was data, to the last digit and in the
 /// same order, plus the two fields that say where each kind comes from, and after them the five
-/// devices of stage 6 C (machine kinds, counted in `machines`).
+/// devices of stage 6 C (machine kinds, counted in `machines`) and the kit of stage 7; the
+/// two kinds stage 7 retired are left out of what it answered then.
 #[test]
 fn the_catalog_reply_is_what_it_was_plus_where_each_kind_comes_from() {
     let fx = fixture();
     let mut e = engine(Some("none"));
     let mut got = call(&mut e.app, "build.catalog", json!({}));
     let mut want = fx["catalog"].clone();
-    // The devices: the last five rows, machine kinds; taken out with their count.
+    // The kit: the last six rows, kind files of the core package with a key of their own.
     let rows = got["kinds"].as_array_mut().unwrap();
+    let kit: Vec<Value> = rows.split_off(rows.len() - KIT.len());
+    let names: Vec<&str> = kit.iter().map(|k| k["kind"].as_str().unwrap()).collect();
+    assert_eq!(names, KIT, "the kit comes last, by its order");
+    for k in &kit {
+        let kind = k["kind"].as_str().unwrap();
+        assert_eq!((&k["source"], &k["package"]), (&json!(format!("core:/prefabs/kinds/{kind}.prefab.json")), &json!("core")), "{k}");
+        assert!(k["key"].as_str().is_some_and(|key| key.len() == 1) && k["tool"] == false && k["machine"].is_null(), "{k}");
+    }
+    want["kinds"].as_array_mut().unwrap().retain(|k| !RETIRED.contains(&k["kind"].as_str().unwrap()));
+    // The devices: the five rows before, machine kinds; taken out with their count.
     let devices: Vec<Value> = rows.split_off(rows.len() - DEVICES.len());
     let names: Vec<&str> = devices.iter().map(|k| k["kind"].as_str().unwrap()).collect();
     assert_eq!(names, DEVICES, "the devices come last, by their order");
@@ -443,13 +490,25 @@ fn the_catalog_reply_is_what_it_was_plus_where_each_kind_comes_from() {
         for k in reply["kinds"].as_array_mut().unwrap() {
             let k = k.as_object_mut().unwrap();
             let (source, package) = (k.remove("source"), k.remove("package"));
+            // Stage 7: the spawn key a kind file states (until then a Rust table) and the tool
+            // def of a tool kind (none of these).
+            let (key, kit) = (k.remove("key"), k.remove("kit"));
             if keep {
-                from.push((k["kind"].as_str().unwrap().to_string(), source, package));
+                let kind = k["kind"].as_str().unwrap().to_string();
+                let keys = ["gear_12", "gear_20", "gear_32", "rod_5", "rod_7", "rod_11", "crank", "wheel", "rope"];
+                let want_key = match keys.iter().position(|n| *n == kind) {
+                    Some(i) => json!(((i + 1) % 10).to_string()),
+                    None if kind == "anchor" => json!("b"),
+                    None if kind == "motor" => json!("m"),
+                    None => Value::Null,
+                };
+                assert_eq!((key, kit), (Some(want_key), Some(Value::Null)), "{kind}");
+                from.push((kind, source, package));
             }
         }
     }
     same("build.catalog", &want, &got);
-    assert_eq!(from.len(), 17);
+    assert_eq!(from.len(), 15);
     for (kind, source, package) in from {
         let (want_source, want_package) = match kind.as_str() {
             "rope" => (json!("builtin"), Value::Null),

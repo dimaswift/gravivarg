@@ -678,7 +678,9 @@ fn the_rules_of_each_kind_are_refused_with_what_to_do() {
             "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.2, 0.038]}}},
         }}),
     )["entity"]);
-    let tool = spawn(app, "screw", [0.4, 0.4], 2);
+    // A tool item and a tool (the item was a screw until stage 7, when the screw became a
+    // consumable: a part like any other).
+    let (item, tool) = (spawn(app, "anchor", [0.4, 0.4], 2), spawn(app, "torch", [0.4, 0.3], 2));
     // A hand appears on the tick after its player's first input; what was put there as data
     // is in the physics state after a tick.
     call(app, "hand.move", json!({"player": 1, "to": [0.5, 0.5]}));
@@ -719,10 +721,10 @@ fn the_rules_of_each_kind_are_refused_with_what_to_do() {
         json!({"kind": "slide", "a": x, "b": x, "at": [0.1, 0.1], "axis": [1, 0], "travel": [0.0, 0.01]}),
         "cannot be joined to itself",
     );
-    // What is no body a connector can join: a hand, a tool item, a pin, a fastener.
+    // What is no body a connector can join: a hand, a tool item, a tool, a pin, a fastener.
     let weld = make(app, json!({"kind": "weld", "a": x, "b": y, "at": [0.115, 0.1]}));
     let pin = ent(&call(app, "joint.make", json!({"kind": "hinge", "a": far, "at": [0.3, 0.1]}))["connector"]);
-    for odd in [hand, tool, weld, pin] {
+    for odd in [hand, item, tool, weld, pin] {
         no(app, json!({"kind": "weld", "a": x, "b": odd, "at": [0.1, 0.1]}), "is not a body a connector can join");
         no(
             app,
@@ -935,7 +937,8 @@ fn the_1025th_connector_is_refused() {
     refused(app, "build.fix", json!({"at": [0.112, 0.1]}), codes::BAD_STATE);
     // A tool item is refused in the same words: the workshop is full of springs and slides,
     // not of "pins, screws and welds", and the hint says where connectors are listed.
-    let welder = spawn(app, "welder", [0.115, 0.118], 1);
+    // (A welder item until stage 7; the items left are the anchor and the motor.)
+    let welder = spawn(app, "anchor", [0.115, 0.118], 2);
     let err = refused(app, "build.use", json!({"item": welder}), codes::BAD_STATE);
     assert!(err.message.contains(&format!("full of connectors ({MAX_CONNECTORS} of {MAX_CONNECTORS})")), "{err:?}");
     let hint = err.hint_text().unwrap_or_default();

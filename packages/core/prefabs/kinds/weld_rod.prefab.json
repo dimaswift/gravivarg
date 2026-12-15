@@ -1,0 +1,16 @@
+{
+  "doc": "Weld rod, 30 mm, steel in its flux: a consumable; the torch clamps one (F at it) and burns it into a weld",
+  "meta": {"kind": {"order": 231, "key": "w", "radius": 0.0151, "box": [0.015, 0.0015]}},
+  "components": {
+    "body.Body": {"material": "steel", "volume": 2.12058e-07},
+    "build.Part": {"sockets": []},
+    "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.015, 0.0015]}}, "friction": 0.5, "layer": 1, "mask": 4294967295},
+    "physics.MassProps": {"mass": 0.00166465, "center": [0.0, 0.0]},
+    "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+    "render.Visual": {
+      "mesh": "builtin:/prim/cylinder?r=0.0015&h=0.03&seg=12&bevel=0.0004",
+      "material": "pm/steel_cast?tint=#b5aa92",
+      "euler": [0.0, 1.5708, 0.0]
+    }
+  }
+}

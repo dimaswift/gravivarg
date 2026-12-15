@@ -55,13 +55,13 @@ fn spawn(app: &mut App, kind: &str, at: [f32; 2], layer: i32, rot: f32) -> Entit
 /// The world the examples run in, and what their placeholder ids stand for: two rods crossed
 /// at the examples' point (0.1, 0.05) on layers 0 and 1, a wheel on a running motor (its pin and
 /// lock joint, a revolute joint with a motor: a parked motor's lock is a fixed joint), a weight
-/// on a rope, a gear alone on layer 2, a screw one layer in front of the rods, two blocks with
-/// a socket each on their top edge, one with a marble docked in it (a plug), the other with a
-/// free marble 2 cm above it, a watch on the first rod's height, power (the docked socket's
-/// block a battery, its socket a port; a switch from it to a lamp; two more free sockets with
-/// ports and two free marble plugs for power.wire), a tool (a rod with `tool.Tool` of a def put
-/// into the world's kit: the core packages ship no tools), a snapshot slot "before", and three
-/// looping voices (the audio examples' voice 3 is the third).
+/// on a rope, a gear alone on layer 2, an anchor item one layer in front of the rods, two
+/// blocks with a socket each on their top edge, one with a marble docked in it (a plug), the
+/// other with a free marble 2 cm above it, a watch on the first rod's height, power (the docked
+/// socket's block a battery, its socket a port; a switch from it to a lamp; two more free
+/// sockets with ports and two free marble plugs for power.wire), a tool (a rod with `tool.Tool`
+/// of a def put into the world's kit in place of the packages' torch and screwdriver), a
+/// snapshot slot "before", and three looping voices (the audio examples' voice 3 is the third).
 struct Fixture {
     ids: Vec<(&'static str, Entity)>,
     item: Entity,
@@ -77,7 +77,8 @@ fn fixture(app: &mut App) -> Fixture {
     let weight = spawn(app, "weight", [-0.25, 0.1], 1, 0.0);
     let rope = ent(&call(app, "build.rope", json!({"from": [-0.25, 0.2], "to": [-0.25, 0.106]}))["cable"]);
     let gear = spawn(app, "gear_20", [0.3, 0.3], 2, 0.0);
-    let item = spawn(app, "screw", [0.1, 0.05], 2, 0.0);
+    // A tool item that pins the rod of layer 1 (a screw item until stage 7).
+    let item = spawn(app, "anchor", [0.1, 0.05], 2, 0.0);
     // Docks: a socket with a plug in it, and a free socket with a free plug in reach of dock.plug.
     let socket_and_plug = |app: &mut App, x: f32| {
         let host = spawn(app, "block", [x, -0.2], 0, 0.0);

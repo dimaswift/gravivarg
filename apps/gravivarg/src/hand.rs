@@ -652,25 +652,18 @@ pub(crate) fn drop_lost_grips(app: &mut App) {
 
 // ------------------------------------------------------------------------------------ devices
 
-/// Keys that spawn a part at the hand, in toolbox order.
-pub const SPAWN_KEYS: [(&str, &str); 13] = [
-    ("1", "gear_12"),
-    ("2", "gear_20"),
-    ("3", "gear_32"),
-    ("4", "rod_5"),
-    ("5", "rod_7"),
-    ("6", "rod_11"),
-    ("7", "crank"),
-    ("8", "wheel"),
-    ("9", "rope"),
-    ("0", "screw"),
-    ("b", "anchor"),
-    ("m", "motor"),
-    ("n", "welder"),
-];
-
 /// The key of the held control `work` (also `use` when pressed).
 pub const WORK_KEY: &str = "f";
+
+/// The keys of the hand's own controls (and Space, which pauses): a kind file's spawn key
+/// (`meta.kind.key`) is none of them. The other letters and the digits spawn the kinds that
+/// state them (`build.catalog` lists each kind's `key`).
+pub const RESERVED_KEYS: [&str; 10] = ["e", "q", "x", "z", "f", "t", "r", "delete", "backspace", "space"];
+
+/// Is `key` one of the hand's own ([`RESERVED_KEYS`])?
+pub fn reserved_key(key: &str) -> bool {
+    RESERVED_KEYS.contains(&key)
+}
 
 /// Keys that send an action with a value.
 const ACTION_KEYS: [(&str, &str, f32); 9] = [
@@ -697,8 +690,9 @@ fn local_layer(world: &World, player: u32) -> i32 {
 /// Mouse and keyboard → the local player: the cursor is the point under the mouse on the plane
 /// of the hand's layer; right button = materialize, left = grab, wheel = scroll (one hop a
 /// gesture), Q E = hop, Z X = snap,
-/// F = use (pressed) and work (held), R T = turn, Delete = delete, 1..0 B M N = spawn. Emits only on device activity, so
-/// an idle device leaves the player to `input.player`.
+/// F = use (pressed) and work (held), R T = turn, Delete = delete, and the key a kind file
+/// states (`meta.kind.key`: 1..0, B, M, N, S...) spawns that kind. Emits only on device
+/// activity, so an idle device leaves the player to `input.player`.
 ///
 /// A function of the world and the devices and nothing else (the binder's contract): it keeps
 /// no memory of its own, so a restored snapshot behaves like the run it was taken from.
@@ -755,9 +749,15 @@ fn device_binder() -> impl Fn(&World, &InputState, u32) -> Vec<PlayerChange> {
         if device.released.iter().any(|k| k == WORK_KEY) {
             out.push(PlayerChange::Up("work".into()));
         }
-        for (key, kind) in SPAWN_KEYS {
-            if device.just_pressed(key) {
-                out.push(action("spawn", 0.0, kind));
+        // The catalog as it was last built (the packages' kind files: the same for a restored
+        // snapshot as for the run it was taken from).
+        if !device.pressed.is_empty() {
+            for k in crate::catalog::known(world).kinds() {
+                if let Some(key) = k.key.as_deref()
+                    && device.just_pressed(key)
+                {
+                    out.push(action("spawn", 0.0, &k.name));
+                }
             }
         }
         out
@@ -938,7 +938,7 @@ fn register_api(app: &mut App) {
     });
     api.add(
         "hand.use",
-        input("Apply the tool item the hand holds (screw, anchor, motor, welder), else flip the switch or switch the motor pin under the hand; a hand holding a tool ignores it (hand.work)")
+        input("Apply the tool item the hand holds (an anchor or a motor: it leaves a pin), else flip the switch or switch the motor pin under the hand; a hand holding a tool ignores it (hand.work)")
             .example(json!({})),
         |app, p: PlayerOnly| send_action(app, p.player, "use", 0.0, ""),
     );

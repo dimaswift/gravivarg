@@ -408,7 +408,8 @@ tick or two is stuck.
 Limits that remain: a hard hit still squeezes light parts for a tick or two (the corrective
 velocity is capped at 3 × `length_unit` per second); a heavy or strong body pressing on a stack
 of light ones squeezes them while it presses (keep what pushes within a few times the mass of
-what it pushes); a gear dropped from 30 cm still rolls a few centimetres.
+what it pushes: the screws, nuts, bolts and weld rods of the workshop's tools, 0.4 to 1.7 g,
+sink up to 3.4 mm under a 0.1 kg hand pushing with 5 N, workshop.md); a gear dropped from 30 cm still rolls a few centimetres.
 
 ## Resource and runtime state
 
@@ -921,7 +922,7 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 | ARGS | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
 | `--scene=core:/scenes/sandbox.scene.json --mode=nogpu --ticks=N --print-hash` (this showcase) | `35190131dc6c1745` | `1a82e2205b8ce71c` |
-| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `e088bc4fc1fcad92` | `10f10ee10536b841` |
+| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `0309e6f0a56ea230` | `f260422a4cbeaa87` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change, and
 when state is added: the game's `body` plugin (a `body.Body` on every part, the
@@ -932,7 +933,10 @@ after). The workshop's two changed once more when `build.Fastener` got four more
 (stage 4 of ADR 0009: its layout fingerprint is saved next to the column, and the start scene
 holds a rope part); with the old fingerprint put back into the saved bytes they are the
 `c332d937055045d3` and `9a383b3961539e48` of before, and the showcase, which holds no
-fastener, kept its two. The workshop's are asserted by
+fastener, kept its two. They changed again in stage 7 (from `e088bc4fc1fcad92` and
+`10f10ee10536b841`): the start scene's shelf holds the core kit (the torch, the screwdriver,
+three rods, four screws, two bolts and two nuts) and the world took the `tool.Kit`; the
+showcase holds no tool and kept its two. The workshop's are asserted by
 `the_start_scene_runs_to_the_hashes_the_documents_print` (apps/gravivarg/tests/workshop.rs,
 natively and in wasm); the showcase's are recorded here only; the engine e2e goldens use no
 packages.

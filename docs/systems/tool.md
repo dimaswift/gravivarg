@@ -56,17 +56,21 @@ carries its tip where the work is and holds F (`hand.work {on: true}`).
 | `verbs` | required | what it does, in order (16 at most): the verbs below |
 | `shows` | {} | how a loaded consumable is drawn on it, by kind it holds: `{mesh, material, at, angle}` |
 
-**The kit is state, the table is not.** Every world gets the packages' tools: a world whose
-kit is empty gets them before its next tick (the `tool` prefetcher; where files are read at
-once, natively and under node, at start), and keeps them: a save keeps its kit, a
-`world.set_resource {name: "tool.Kit"}` changes this world's tools only, `project.new` starts
-from the packages' kit again. Every write of the kit is checked whole (a table file, a
+**The kit is state, the table is not.** A world gets the packages' tools with its first
+tool: a world whose kit is empty and that holds a tool gets them at once when the tool is
+spawned (`build.spawn`, a scene's kit, the Parts panel), else before its next tick (the `tool`
+prefetcher: a tool made by `entity.spawn` or a script), and keeps them: a save keeps its kit,
+a `world.set_resource {name: "tool.Kit"}` changes this world's tools only, `project.new`
+empties the kit again (the next tool brings the packages' one). `tool.kit` shows a world
+without a kit the packages' tools it would take (`taken: false`). Every write of the kit is checked whole (a table file, a
 `world.set_resource`, a save): a bad def is refused with the field that is wrong.
 
 **The kit is left out of images while it is empty** (`Resource::SPARSE`, docs/ARCHITECTURE.md
-§8): the core packages ship no tools table yet, so a world without tools hashes as it did
-before there were tools (the game's `--print-hash` and every golden are unchanged). Restored
-from an image without a kit, a world gets the packages' one again.
+§8), and a world gets the packages' kit only with its first tool: a world that holds no tool
+hashes as it did before there were tools, although the core package ships two (every golden
+without a tool kept its hash in stage 7). The start scene holds both on its shelf, so its
+hashes changed then (engine.md, "the game hash"). Restored from an image without a kit, a
+world that holds a tool gets the packages' one again.
 
 ## The table: `tables/tools.json`
 
@@ -99,6 +103,84 @@ from an image without a kit, a world gets the packages' one again.
   say; a world's kit is its own).
 - The `tool` loading gate is closed until the tables were read, so no tick runs with a world
   that should have tools and has none.
+
+## The core kit: the torch and the screwdriver
+
+The core package ships two tools, `packages/core/tables/tools.json`, each with a kind file of
+its body and kind files of what it uses up. They are the worked examples of everything above:
+no Rust names either of them, a weld rod, a screw, a bolt or a nut.
+
+| Kind file | Key | What | Mass |
+|---|---|---|---|
+| `torch` | n | the welding torch: a 50 mm electrode holder (POM, red), `tool.Tool {def: "torch"}` and an `effect.Stream` of `arc` at its jaw, off | 5.5 g |
+| `weld_rod` | w | a 30 mm steel rod in its flux: what the torch burns | 1.7 g |
+| `screwdriver` | s | a 45 mm screwdriver (POM, yellow), `tool.Tool {def: "screwdriver"}` | 6.0 g |
+| `screw` | 0 | an 8 mm steel screw | 0.44 g |
+| `bolt` | o | a 10 mm steel bolt | 0.99 g |
+| `nut` | u | a nut, 6 mm across, steel | 0.37 g |
+
+The consumables are ordinary parts (`build.Part`, a body of steel, a box room): they lie on a
+shelf, fall, are carried, and are spawned with their key at the hand or from the Parts panel.
+The tools are not buildable (above, "What a tool is not"); neither tool is a machine.
+
+**The torch** (`tip` 55 mm along it, `reach` 5 mm, held 12 mm behind its back end):
+
+```json
+"holds": {"weld_rod": 1},
+"shows": {"weld_rod": {"mesh": "builtin:/prim/box?w=0.03&h=0.003&d=0.003&bevel=0.0008", "material": "pm/steel_cast?tint=#b5aa92", "at": [0.04, 0.0]}},
+"verbs": [
+  {"load": {"kinds": ["weld_rod"]}},
+  {"join": {"targets": "touching", "uses": {"weld_rod": 1}, "makes": {"kind": "weld", "strength": 10.0}, "ticks": 40, "needs": "weldable", "effect": "arc"}}
+]
+```
+
+- F pressed with the tip at a weld rod clamps it in the jaw (`load`), where it is drawn
+  (`tool.Shown`); one rod at a time, one rod a weld.
+- F held with the tip at the seam of two parts that touch on the torch's layer: the arc burns
+  (its stream on: a glow held at the tip, a puff of smoke and sparks at 60 emissions a second)
+  and at the 40th tick `joint.make {kind: weld, strength: 10}` welds them; the rod is burnt
+  (`tool.Spent {uses: {weld_rod: 1}}` on the weld), the arc goes out. The weld has the
+  `joint.Stress` that strength gives (joint.md, "Strength"): `break_force` 10 N, `max_bend`
+  0.5 rad; it sags under a load and snaps when it is over.
+- Only weldable parts weld (`needs: weldable`: steel and iron; not wood, brass or copper, nor
+  the POM gears): a seam of wood is refused with a note (`the parts are not weldable`), the rod
+  kept. An empty jaw says `no weld rod loaded`. One hand is enough: the other may hold a part
+  to the seam.
+- The torch is held by its back end and is turned to point down (`hand.turn`: a quarter turn
+  is six steps) to reach a seam from above.
+
+**The screwdriver** (`tip` 30 mm along it, `reach` 4 mm, held 10 mm behind its back end):
+
+```json
+"holds": {"screw": 4, "bolt": 2, "nut": 2},
+"verbs": [
+  {"load": {"kinds": ["screw", "bolt", "nut"]}},
+  {"unjoin": {"kinds": ["screw", "bolt"], "ticks": 20, "returns": "loaded"}},
+  {"join": {"targets": "stacked", "uses": {"bolt": 1, "nut": 1}, "makes": {"kind": "bolt", "strength": 40.0}, "ticks": 40}},
+  {"join": {"targets": "stacked", "uses": {"screw": 1}, "makes": {"kind": "screw", "strength": 16.0}, "ticks": 30}}
+]
+```
+
+- F pressed at a screw, a bolt or a nut loads it (4 screws, 2 bolts, 2 nuts at most); what it
+  holds is drawn at its tip, the bolt before the screw.
+- F held over two parts stacked on the two layers behind it (or in front: joint.md's
+  `stacked`): with a bolt and a nut loaded, a bolt in 40 ticks (strength 40 N), else a screw in
+  30 (16 N). The verbs are first-that-applies, so a loaded bolt and nut are always used first.
+- F held at a screw or a bolt (one a tool made) takes it out in 20 ticks: what its
+  `tool.Spent` says comes back into the screwdriver (a bolt gives back its bolt and its nut).
+  A screw made otherwise (`joint.make`, `build.fix`) comes out and gives nothing back.
+- A bolt holds more than a screw: its strength is 2.5 times a screw's and its arm (the torque
+  it takes, joint.md) is longer, so a rod hung from one lets go at about three times the load
+  (`a_bolt_and_a_nut_hold_more_than_a_screw`: a rod_7 hung by its first hole from a screw
+  lets go when its last hole, 61 mm out, is pulled with 0.735 N; from a bolt and a nut, with
+  2.230 N: 3.0 times. Each is its break torque, strength x arm, over the lever, within 0.1 N).
+
+**The starter kit**: the workshop's start scene has a fixed shelf on layer 0 above the bench
+(its top at 95 mm, from x 40 to 250 mm) with the torch, the screwdriver, three weld rods, four
+screws, two bolts and two nuts on it (`build.Kit` placeholders, made into parts in stasis).
+The old `welder` and `screw` items went in stage 7: a scene or a project that names a
+`welder` loads with a warning (the catalog's unknown kind) and the rest of it; a `screw` is
+the consumable now.
 
 ## Verbs
 
@@ -228,7 +310,11 @@ To the tool: its own script hears them (`on_<name>(self, data)`), and through th
   driver screws and unscrews; the wand, the maker (spawn, destroy), the cutter and a load;
   the welder dropped mid-work. The same hashes and signals with frames, after a restore at
   every one of its 140 ticks, and through `project.save` / `project.open` every 10th tick; its
-  last hash is the same natively and in wasm (`708000afab394b18`).
+  last hash is the same natively and in wasm (`a2721d95820cc8c9`; `708000afab394b18` until the
+  core package shipped its tools, which are in that world's kit too).
+- The start scene's kit at rest (`hand_tools.rs`, `the_starter_kit_at_rest_writes_nothing`):
+  once the tools and consumables sleep on the shelf, 600 ticks write no `tool.Tool`,
+  `tool.Shown`, `tool.Spent`, `tool.Kit`, `effect.Stream` or fastener.
 - At rest (`tools_at_rest_write_nothing`): 21 tools asleep on a floor, four with rods drawn
   on them, one weld a tool made: 600 ticks write no `tool.Tool`, `tool.Shown`, `tool.Spent`,
   `tool.Kit`, `effect.Stream`, `render.Visual`, fastener or joint, and say nothing; the same
@@ -279,13 +365,37 @@ destroys pellets, a wand whose script counts what it hears):
 - principle 5, the session (frames, restore at every tick, project save and open, the hash
   pinned natively and in wasm), at rest, cost.
 
+The core kit in a player's hands, `apps/gravivarg/tests/hand_tools.rs` (natively and as wasm
+under node), in the start scene with the hand driven as a player drives it and F pressed and
+held through `input.press`:
+
+- the torch from the shelf: taken by its grip, turned down, a rod loaded from the shelf's
+  stack, F held at the seam of two steel rods on one layer: the arc on and sparks emitted, the
+  weld at the 40th tick at the row's strength, the rod burnt; with the jaw empty, `no weld rod
+  loaded` and nothing made; a seam of wood and steel refused, the rod kept;
+- two hands: one holds a rod to the seam in the air, the other welds it; lifted, both come;
+- the screwdriver: two screws loaded from the shelf, two parts on adjacent layers fixed with
+  two presses of F held 30 ticks, one screw taken out again in 20 ticks, back in the tool;
+- a bolt and a nut against a screw: each fixes a hanging rod, pulled down harder every tick
+  until it lets go; each breaks where its strength says, the bolt at about three times the load;
+- old worlds that name the retired items (a scene with a `welder` kit, a project with a welder
+  and a screw item) load with a warning; the old screw is loaded as a consumable;
+- the kit at rest writes nothing.
+
+`fixing_tools.rs` holds what the screw item's tests pinned, through the screwdriver (no screw
+into the part an axle turns, no second fixing where one holds the two, the order of a screw's
+bodies); `workshop.rs` the torch and the screwdriver at the limits (connectors, layers far out
+of range) and in the refusals.
+
 ## Known limits
 
-- The core packages ship no tools yet: the torch with rods, the screwdriver with screws, bolts
-  and nuts, the retirement of the old `welder` and `screw` items and the editor's modes are
-  the next part of stage 7 (ADR 0009 §9). The old items work as before.
+- A tool is worked where it points: a player turns the torch down to weld from above, and the
+  hand's grip snap puts it by its back end; there is no aim assist for the tip.
 - `effect` is a stream while the verb is worked; there is no one-shot effect for a verb done
   (the connector's own effects, a weld's sparks when it breaks, are joint.md's).
 - A tool works only on parts (bodies with a shape that are buildable); it never works on a
   tool, a hand, a pin, a connector's own body or the board.
 - `tool.use` works a tool where it is: an agent moves it (or a hand) to the work first.
+- The consumables of the core kit are real steel parts of 0.4 to 1.7 g: a hand pushing one
+  at the bench or slamming onto it squeezes it up to a few millimetres until it lets go
+  (workshop.md, Known limits). The tools themselves (5.5 and 6 g) are held off like any part.

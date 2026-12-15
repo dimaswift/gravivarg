@@ -15,9 +15,10 @@ const A: [f32; 2] = [0.1, 0.1];
 
 // ------------------------------------------------------------------------------------ the kit
 
-/// Every world gets the packages' kit: a mod's row replaces a tool by name and adds its own; a
-/// table file with a bad row is left out whole, with the reason (`tool.kit` lists it, a warning
-/// names it). What a world's kit may hold is checked on every write: a bad def is refused.
+/// A world that holds a tool gets the packages' kit: a mod's row replaces a tool by name and
+/// adds its own; a table file with a bad row is left out whole, with the reason (`tool.kit`
+/// lists it, a warning names it). What a world's kit may hold is checked on every write: a bad
+/// def is refused.
 #[test]
 fn the_kit_comes_from_the_tables_and_bad_rows_are_left_out() {
     let root = tool_package("kit");
@@ -43,7 +44,9 @@ fn the_kit_comes_from_the_tables_and_bad_rows_are_left_out() {
     let app = &mut e.app;
     let k = call(app, "tool.kit", json!({}));
     let names: Vec<&str> = k["tools"].as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(names, ["mod_tool", "test_cutter", "test_driver", "test_maker", "test_wand", "test_welder"], "{k}");
+    assert_eq!(names, ["mod_tool", "screwdriver", "test_cutter", "test_driver", "test_maker", "test_wand", "test_welder", "torch"], "{k}");
+    assert_eq!(k["taken"], json!(false), "no tool yet: the packages' kit, not yet the world's: {k}");
+    assert_eq!(call(app, "world.resource", json!({"name": "tool.Kit"}))["tools"], json!({}));
     assert_eq!(f(&k["tools"]["test_cutter"]["reach"]), 0.008, "the mod's row replaces the tool: {k}");
     assert_eq!(k["files"]["test_cutter"], "tlmod:/tables/tools.json", "{k}");
     assert_eq!(k["files"]["test_welder"], "tl:/tables/tools.json", "{k}");
@@ -56,7 +59,9 @@ fn the_kit_comes_from_the_tables_and_bad_rows_are_left_out() {
         k["tools"]["test_welder"]["verbs"][1]["join"],
         json!({"targets": "touching", "uses": {"test_rod": 1}, "makes": {"kind": "weld", "strength": 5.0}, "ticks": 30, "needs": "weldable", "effect": "arc"})
     );
-    // Bad defs refused on write, the state left as it was.
+    // Bad defs refused on write, the state left as it was (the kit came with the first tool).
+    tool_at(app, "test_driver", [0.3, 0.3], 1, 0.0);
+    assert_eq!(call(app, "tool.kit", json!({}))["taken"], json!(true));
     for (bad, why) in [
         (json!({"targets": "touching", "makes": {"kind": "screw"}}), "touching bodies are welded"),
         (
@@ -116,15 +121,40 @@ fn verbs_are_self_describing_and_the_layouts_are_complete() {
     assert_eq!(loaded(app, w, "test_rod"), 2);
 }
 
-/// A world without tools hashes as it did before there were any: the kit is left out of images
-/// while it is empty (the core packages ship no tools yet).
+/// A world without tools hashes as it did before there were any: the core packages ship the
+/// torch and the screwdriver (`tool.kit` shows them, `taken` false), yet the world's kit stays
+/// empty and out of its image until a tool comes. A torch spawned brings it at once; a tool
+/// made another way (`entity.spawn` with `tool.Tool`) before the next tick. Deleting the tool
+/// keeps the kit (a save keeps its kit); a restore to before the tool has none again.
 #[test]
-fn a_world_without_a_kit_leaves_it_out_of_its_image() {
+fn a_world_without_a_tool_leaves_the_kit_out_of_its_image() {
     let mut e = engine(Rig::Workshop);
     let app = &mut e.app;
-    assert_eq!(call(app, "tool.kit", json!({}))["tools"], json!({}));
-    let j = call(app, "snapshot.export", json!({"format": "json"}));
-    assert!(j["data"]["resources"].get("tool.Kit").is_none() && j.to_string().contains("core.Time"), "{}", j["data"]["resources"]);
+    let k = call(app, "tool.kit", json!({}));
+    assert_eq!((k["taken"].clone(), k["packaged"].clone()), (json!(false), json!(["screwdriver", "torch"])), "{k}");
+    assert!(k["tools"]["torch"]["verbs"].is_array(), "the packages' kit it would take: {k}");
+    let image = |app: &mut gv_core::App| call(app, "snapshot.export", json!({"format": "json"}))["resources"].clone();
+    let r = image(app);
+    assert!(r.get("tool.Kit").is_none() && r.get("core.Time").is_some(), "{r}");
+    step(app, 30);
+    assert!(image(app).get("tool.Kit").is_none(), "30 ticks without a tool: still none");
+    let before = app.snapshot().unwrap();
+    let torch = spawn(app, "torch", [0.1, 0.1], 1);
+    assert_eq!(call(app, "tool.kit", json!({}))["taken"], json!(true), "the torch brought the kit at once");
+    assert_eq!(image(app)["tool.Kit"]["tools"].as_object().map(|t| t.len()), Some(2));
+    assert_eq!(tool_info(app, torch)["known"], json!(true), "{}", tool_info(app, torch));
+    call(app, "build.delete", json!({"entity": torch}));
+    step(app, 1);
+    assert!(image(app).get("tool.Kit").is_some(), "the kit stays when its tool goes");
+    app.restore(&before).unwrap();
+    assert!(image(app).get("tool.Kit").is_none(), "restored to before the torch: no kit");
+    // A tool made without build.spawn: the kit comes before the next tick.
+    let made =
+        call(app, "entity.spawn", json!({"components": {"core.Transform2D": {"pos": [0.2, 0.2]}, "tool.Tool": {"def": "screwdriver"}}}));
+    let e2 = ent(&made["entity"]);
+    assert_eq!(tool_info(app, e2)["known"], json!(false), "not yet: no tick since");
+    step(app, 1);
+    assert_eq!(tool_info(app, e2)["known"], json!(true));
 }
 
 // ------------------------------------------------------------------------------------ verbs
@@ -313,6 +343,40 @@ fn the_driver_joins_stacked_parts_with_a_screw_or_a_bolt_and_a_nut() {
     step(app, 1);
     work(app, d2, 1);
     assert_eq!(note(app, d2), "no test nut loaded");
+}
+
+/// Two parts as near the tip as each other are one target, whichever is the nearer in a tick: a
+/// tip that wavers across the seam (a hand's tremor, parts settling) keeps its progress and
+/// welds in 30 ticks. (It started again every time the nearer of the two changed.)
+#[test]
+fn a_tip_that_wavers_across_a_seam_keeps_its_progress() {
+    let mut e = tool_engine("waver");
+    let app = &mut e.app;
+    let (p, q) = plates(app, A, 1);
+    let w = tool_at(app, "test_welder", seam_tip(A), 1, 0.0);
+    call(app, "tool.load", json!({"tool": w, "kind": "test_rod"}));
+    step(app, 1);
+    call(app, "tool.use", json!({"tool": w}));
+    let mut targets = Vec::new();
+    for i in 0..29 {
+        // 0.1 mm above the seam, then below it: the upper plate is the nearer, then the lower.
+        let dy = if i % 2 == 0 { 1.0e-4 } else { -1.0e-4 };
+        move_tip(app, w, [seam_tip(A)[0], A[1] + dy]);
+        step(app, 1);
+        let i = tool_info(app, w);
+        assert_eq!(i["progress"], json!(targets.len() + 1), "the work goes on: {i}");
+        targets.push(i["target"].clone());
+    }
+    assert!(targets.windows(2).all(|t| t[0] == t[1]), "one target: {targets:?}");
+    step(app, 1);
+    let welds = connectors(app, "weld");
+    assert_eq!(welds.len(), 1, "welded at the 30th tick: {}", tool_info(app, w));
+    let ji = call(app, "joint.info", json!({"joint": welds[0]}));
+    let mut bodies = vec![ent(&ji["a"]), ent(&ji["b"])];
+    bodies.sort();
+    let mut pq = vec![p, q];
+    pq.sort();
+    assert_eq!(bodies, pq);
 }
 
 /// The cutter cuts a weld at its tip (made by joint.make, so nothing was spent on it: nothing
@@ -584,12 +648,13 @@ fn every_other_refusal_says_why() {
     let mut e = tool_engine("notes");
     let app = &mut e.app;
     let heard = ears(app, TOOL_SIGNALS);
-    // Two bolts needed, one loaded (the bolt join comes before the screw join, both short).
-    call(app, "world.set_resource", json!({"name": "tool.Kit", "pointer": "/tools/test_driver/verbs/2/join/uses/test_bolt", "value": 2}));
+    // Two bolts needed, one loaded (the bolt join comes before the screw join, both short; the
+    // kit came with the first tool).
     let at = [0.1, -0.1];
     spawn(app, "test_plate", at, 1);
     spawn(app, "test_plate", at, 0);
     let d = tool_at(app, "test_driver", at, 2, 0.0);
+    call(app, "world.set_resource", json!({"name": "tool.Kit", "pointer": "/tools/test_driver/verbs/2/join/uses/test_bolt", "value": 2}));
     call(app, "tool.load", json!({"tool": d, "kind": "test_bolt"}));
     call(app, "tool.load", json!({"tool": d, "kind": "test_nut"}));
     step(app, 1);
@@ -647,8 +712,9 @@ fn every_other_refusal_says_why() {
 fn a_grab_holds_a_tool_where_it_is_when_its_grip_pose_is_taken() {
     let mut e = tool_engine("grab");
     let app = &mut e.app;
-    call(app, "world.set_resource", json!({"name": "tool.Kit", "pointer": "/tools/test_welder/grip/at", "value": [-0.03, 0.0]}));
+    // The world takes the packages' kit with its first tool: the grip is changed after it.
     let w = tool_at(app, "test_welder", [0.08, 0.2], 0, 0.0);
+    call(app, "world.set_resource", json!({"name": "tool.Kit", "pointer": "/tools/test_welder/grip/at", "value": [-0.03, 0.0]}));
     spawn(app, "block", [0.09, 0.2], 0);
     step(app, 1);
     let before = pos(app, w);

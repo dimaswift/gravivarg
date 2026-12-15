@@ -759,6 +759,59 @@ existing world (the game's hash is still `e088bc4fc1fcad92`).
   0.43 ms, 55 % of that small world's tick; `tool.follow` 0.005 / 0.007 ms. At rest nothing is
   written.
 
+**As built in stage 7, part B** (the kit as files; tool.md, "The core kit"). The core package
+ships `tables/tools.json` with two rows and six kind files; no Rust names any of them, and no
+component, system or method was added for them.
+
+- **The torch** (`torch`, key N): a 50 mm electrode holder whose body has `tool.Tool {def:
+  torch}` and an `effect.Stream` of `arc` at its jaw. `load {weld_rod}` (one at a time, drawn
+  in the jaw), `join {touching, uses: {weld_rod: 1}, makes: {weld, strength: 10}, ticks: 40,
+  needs: weldable, effect: arc}`. The weld's `joint.Stress` is what strength 10 gives (10 N,
+  bends up to 0.5 rad): it sags and snaps under load. The rod (`weld_rod`, key W) is a part of
+  steel until it is loaded; loaded it is a count in the tool, not a body, so nothing can be
+  built from it.
+- **The screwdriver** (`screwdriver`, key S): `load {screw, bolt, nut}` (4, 2, 2), `unjoin
+  {screw, bolt; 20 ticks; returns: loaded}`, then `join {stacked}` with a bolt and a nut
+  (`bolt`, strength 40, 40 ticks) before a screw (`screw`, 16, 30 ticks). `screw` (key 0),
+  `bolt` (O) and `nut` (U) are kind files of steel parts.
+- **The old items went**: the `welder` and `screw` kind files and the code that used them
+  (`build.use` knows anchors and motors only; a `screw` is the consumable now). A scene or a
+  project that names a `welder` loads with the catalog's unknown-kind warning and the rest of
+  it (`old_worlds_that_name_the_items_that_went_load_with_a_warning`); the hand's spawn keys
+  moved from a Rust table into the kind files (`meta.kind.key`).
+- **The starter kit**: a fixed shelf on layer 0 over the bench holds the torch, the
+  screwdriver, three rods, four screws, two bolts and two nuts. That changed the start scene,
+  so its hashes changed on purpose: the game's `--print-hash` gives `0309e6f0a56ea230` at 600
+  ticks and `f260422a4cbeaa87` at 1200, natively and under node (`e088bc4fc1fcad92` and
+  `10f10ee10536b841` before), and every golden of a session in the start scene changed with
+  it: catalog's `WORKSHOP_HASH`, workshop's `GOLDEN_WORKSHOP_HASH` and `GOLDEN_ROVER_HASH`,
+  body_state's motion digests, effect's "workshop start" row, effect_bounds' `GOLDEN_STATE`,
+  `GOLDEN_COUNTED` and `GOLDEN_TOLD`, effect_seen's `GOLDEN_SESSION`, effect_state's digests,
+  effect_stream_rules' session hash, power_golden's `GOLDEN`, and tool_state's
+  `SESSION_HASH` (its world's kit holds the core tools next to the test ones). The checks
+  that pinned the stage-4 hashes of the start scene went with it (agent-friction #150). A
+  world without a tool keeps its kit empty and out of its image, so no golden of such a
+  world changed (the showcase keeps `35190131dc6c1745`). The kinds fixture's room was written
+  again over the new scene for the kinds it records (kinds_v0.json; kinds_v1_hashes.json lost
+  the two retired kinds, its room hash is the scene's `2bdf22e2b50e6475`), and the registry
+  text took the kind files' `key` and `kit` (registry_v1.txt). The shelf hangs over the right
+  half of the bench on the kit's layer, so the workshop tests that drop parts on the bench kit
+  or slam a hand onto it take it away first (`without_the_shelf`; with it there the same drops
+  squeezed a gear 0.6 mm for three ticks, a run the new scene's other bodies changed).
+- **What the hand showed**: a solid hand made a box-shaped kind (the tools and what they use,
+  a block, a weight) as far off as its box's corners reach, out of its grab reach; it puts it
+  2 mm off the box now (`Kind::reach`; `a_hand_makes_every_part_within_its_grab_reach`). The
+  consumables are real steel parts of 0.4 to 1.7 g, lighter than the physics holds apart from
+  a hand's 5 N: pushed at the bench they sink up to 3.4 mm, slammed up to 5.8 mm, and come
+  out when the hand lets go (workshop.md, Known limits; the old 2 g screw item's bounds are
+  held by the 4 g anchor now).
+- **Player tests** (`tests/hand_tools.rs`, natively and in wasm): the torch from the shelf,
+  loaded, welding two steel rods with F held (40 ticks, the arc on, sparks); wood refused with
+  a note, nothing used; an empty jaw refused; two screws driven and one taken back; a bolt and
+  a nut against a screw, broken under load (a rod_7 hung by one hole, pulled at its other
+  end: the screw let go at 0.735 N, the bolt at 2.230 N); one hand holding a part while the
+  other welds.
+
 ## 7. Docks, senses and power (`dock`, `sense`, `power` plugins)
 
 **Dock.** `dock.Socket { host, local, dir, accepts: tag, reach, strength, on, plug? }` is a
@@ -1032,7 +1085,11 @@ None of them is a line of Rust of its own.
    `work`; the old welder and screw items go; editor modes. Part A (the mechanisms; §6, "As
    built in stage 7, part A") added one plugin, three components, one resource, two systems,
    six methods (226 to 232: the tests that count them follow) and `Resource::SPARSE` in
-   gv_core, and changed no golden.
+   gv_core, and changed no golden. Part B (the kit as files; §6, "As built in stage 7, part
+   B") added the core `tables/tools.json`, the torch, the screwdriver and four consumable
+   kind files, took out the old welder and screw items, and laid the kit on a shelf in the
+   start scene: the game's hash and every golden of a session in the start scene changed on
+   purpose (listed there); no component, system or method was added for it.
 8. Inspector read-outs, an agent session through gv-mcp over the five use cases, the system
    docs.
 

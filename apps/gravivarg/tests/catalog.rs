@@ -12,8 +12,6 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-mod oracle;
-
 const DT: f64 = 1.0 / 60.0;
 /// State hash of the workshop's start scene with its `build.Kit` placeholders made into parts,
 /// in stasis at tick 0: `room` of tests/data/kinds_v1_hashes.json (tests/kinds.rs checks that
@@ -26,9 +24,12 @@ const DT: f64 = 1.0 / 60.0;
 /// and everything else in the state stayed bit for bit what they were.
 /// It was 362ff1c236ffb623 until `build.Fastener` got four more kinds (stage 4 of ADR 0009,
 /// docs/systems/joint.md): the layout fingerprint stored next to the column changed and no
-/// other byte did (`oracle::hash_before_stage_4` puts the old one back and gets that hash).
-const WORKSHOP_HASH: &str = "bb1cf0ccdd63a3ce";
-const WORKSHOP_BEFORE_STAGE_4: &str = "362ff1c236ffb623";
+/// other byte did (`oracle::hash_before_stage_4` put the old one back and got that hash, until
+/// stage 7). It was bb1cf0ccdd63a3ce until stage 7 put a tool shelf into the scene with the kit
+/// on it (the torch, the screwdriver and what they use up, in place of the welder and the
+/// screw items) and every world got the packages' `tool.Kit`: a scene of other entities, whose
+/// hash of before stage 4 cannot be made again.
+const WORKSHOP_HASH: &str = "2bdf22e2b50e6475";
 
 fn packages() -> PathBuf {
     PathBuf::from(format!("{}/../../packages", env!("CARGO_MANIFEST_DIR")))
@@ -168,7 +169,7 @@ fn kind<'a>(catalog: &'a Value, name: &str) -> &'a Value {
 }
 
 /// The kinds of the core package and the rope, in toolbox order.
-const CORE_KINDS: [&str; 22] = [
+const CORE_KINDS: [&str; 26] = [
     "gear_12",
     "gear_20",
     "gear_32",
@@ -182,15 +183,19 @@ const CORE_KINDS: [&str; 22] = [
     "block",
     "weight",
     "rope",
-    "screw",
     "anchor",
     "motor",
-    "welder",
     "battery",
     "electric_motor",
     "wire",
     "button",
     "lamp",
+    "torch",
+    "weld_rod",
+    "screwdriver",
+    "screw",
+    "bolt",
+    "nut",
 ];
 
 /// Warnings of the catalog about files of package `id` since `cursor`.
@@ -272,6 +277,8 @@ fn a_kind_file_added_to_a_package_is_a_kind() {
     let expect = json!({
         "kind": "paddle", "doc": "A paddle: a flat bar held at one end", "tool": false, "sockets": [], "bar": null, "rope": null,
         "source": "shop_mod:/prefabs/kinds/paddle.prefab.json", "package": "shop_mod",
+        // No spawn key and no tool def (stage 7: `meta.kind.key`, `tool.Tool.def`).
+        "key": null, "kit": null,
         // Its collider's box, from -5 to +25 mm of the origin (in f32: 15 mm less one bit), and
         // the distance of that box's far corners from the origin.
         "box": [0.014999999f32, 0.004f32], "box_center": [0.01f32, 0.0], "radius": 0.025317976f32,
@@ -518,7 +525,6 @@ fn files_that_are_not_kinds_are_skipped_and_logged() {
     // Nothing was held up: the workshop is loaded, its kit expanded to the world it always was.
     assert_eq!(app.loading(), Vec::<(&'static str, usize)>::new());
     assert_eq!(app.state_hash_hex(), WORKSHOP_HASH);
-    assert_eq!(oracle::hash_before_stage_4(app), WORKSHOP_BEFORE_STAGE_4, "only the fingerprint of build.Fastener changed");
     let cat = catalog(app);
     let mut want: Vec<&str> = CORE_KINDS.to_vec();
     want.push("good");
@@ -692,7 +698,7 @@ fn the_catalog_follows_its_files() {
     let cam = ent(&call(app, "build.spawn", json!({"kind": "cam", "pos": [0.0, 0.2]}))["entity"]);
     step(app, 3);
     assert!(app.world.is_alive(cam));
-    assert_eq!(names(&catalog(app)).len(), CORE_KINDS.len() + 5, "the 22 of core, peg, knob, cam, latch, cog");
+    assert_eq!(names(&catalog(app)).len(), CORE_KINDS.len() + 5, "the 26 of core, peg, knob, cam, latch, cog");
     assert_eq!(catalog(app).get("skipped"), None, "nothing is skipped any more");
 }
 

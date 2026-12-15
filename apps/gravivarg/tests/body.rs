@@ -852,9 +852,9 @@ fn with_async_io_no_tick_runs_before_the_world_has_its_table() {
         gravivarg::add_plugins_for(app, "test", boots.as_deref());
     });
     // Everything but the tables arrives: the scene with its placeholders, the kinds. What is
-    // waited for is two files (core's materials table and core's effects table: the next one
-    // of each is asked for when it is in), the world's table and the effects table.
-    let waiting = vec![("assets", 2), ("body", 1), ("effect", 1)];
+    // waited for is three files (core's materials, effects and tools tables: the next one of
+    // each is asked for when it is in), the world's table, the effects table and the kit.
+    let waiting = vec![("assets", 3), ("body", 1), ("effect", 1), ("tool", 1)];
     let mut kits = 0;
     for _ in 0..20_000 {
         assert_eq!(e.frame(DT), Step::Continue);
@@ -1702,8 +1702,8 @@ fn what_held_a_destroyed_body_lets_go() {
     // A part with a pin in it and a rod screwed to it: the pin and the screw go with it.
     let plate = spawn(app, "rod_11", [0.2, 0.2], 1);
     let rod = spawn(app, "rod_7", [0.2, 0.2], 2);
-    let screw = spawn(app, "screw", [0.2, 0.2], 3);
-    call(app, "build.use", json!({"item": screw}));
+    // (A screw item did it until stage 7: the screw is joint.make's.)
+    call(app, "joint.make", json!({"kind": "screw", "a": plate, "b": rod, "at": [0.2, 0.2]}));
     let st = call(app, "build.state", json!({}));
     assert_eq!(st["fasteners"].as_array().unwrap().len(), 1, "{st}");
     mourn(app, plate, witness, None);
@@ -2237,7 +2237,9 @@ fn apply_writes_the_impact_threshold() {
     let mut e = floor_over(&[]);
     let app = &mut e.app;
     let weight = spawn(app, "weight", [0.0, 0.009], 0);
-    let screw = spawn(app, "screw", [0.05, 0.02], 0);
+    // A light part heavier than the rule's floor: a weld rod of 1.7 g (a screw item of 2 g
+    // until stage 7; the screw is 0.44 g now, under the floor).
+    let screw = spawn(app, "weld_rod", [0.05, 0.02], 0);
     let floor = app.world.find_by_name("floor")[0];
     let light = {
         let c = json!({
@@ -2261,7 +2263,9 @@ fn apply_writes_the_impact_threshold() {
     step(app, 1);
     let weight_of = |mass: f32| 3.5 * 9.81 * mass;
     assert_eq!(threshold(app, weight), Some(weight_of(0.04)));
-    assert_eq!(threshold(app, screw), Some(weight_of(0.002)));
+    let rod_mass = f(&info(app, screw)["mass"]);
+    assert!((rod_mass - 0.001665).abs() < 1e-5, "{rod_mass}");
+    assert_eq!(threshold(app, screw), Some(weight_of(rod_mass)));
     assert_eq!(threshold(app, light), Some(0.05), "the floor of the rule");
     assert_eq!((threshold(app, floor), threshold(app, derived)), (None, None));
     // body.info says what it is, and `overrides` whether the body states it itself.
@@ -2298,7 +2302,7 @@ fn apply_writes_the_impact_threshold() {
     call(app, "body.set", json!({"entity": screw, "impact_threshold": 0.7}));
     call(app, "snapshot.save", json!({"slot": "t"}));
     call(app, "body.set", json!({"entity": screw, "clear": ["impact_threshold"]}));
-    assert_eq!(threshold(app, screw), Some(weight_of(0.002)));
+    assert_eq!(threshold(app, screw), Some(weight_of(rod_mass)));
     call(app, "snapshot.load", json!({"slot": "t"}));
     assert_eq!((threshold(app, screw), info(app, screw)["impact_threshold"].clone()), (Some(0.7), json!(0.7f32)));
     // What is no threshold.

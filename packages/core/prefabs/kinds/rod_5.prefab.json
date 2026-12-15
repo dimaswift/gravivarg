@@ -1,7 +1,7 @@
 {
   "doc": "Perforated rod, 5 holes at 10 mm pitch; sockets: the holes",
   "meta": {
-    "kind": {"order": 40, "radius": 0.026, "bar": [-0.02, 0.02, 0.0055]},
+    "kind": {"order": 40, "key": "4", "radius": 0.026, "bar": [-0.02, 0.02, 0.0055]},
     "note": "Steel strip (7850 kg/m3), not the cooked aluminium: mass and inertia are the cooked part's x 7850/2700."
   },
   "entities": [

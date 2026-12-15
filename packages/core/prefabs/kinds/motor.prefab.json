@@ -1,6 +1,6 @@
 {
   "doc": "Tool item. Like an anchor, but its pin drives the part locked on it",
-  "meta": {"kind": {"order": 160, "item": true, "radius": 0.006}},
+  "meta": {"kind": {"order": 160, "key": "m", "item": true, "radius": 0.006}},
   "components": {
     "body.Body": {"material": "steel", "volume": 2.5477707e-06},
     "build.Part": {"sockets": []},

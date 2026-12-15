@@ -28,7 +28,9 @@ of **depth layers**, each with a **ghost hand**, out of parts and connection too
   dust, shards: particles drawn as sprites), and an `effect.Stream` on an entity is an
   effect that runs (an arc that burns, a motor that hums): [effect.md](effect.md).
 - `packages/core/scenes/workshop.scene.json`: the scene the game boots (bench, pegboard, a
-  starter kit).
+  starter kit: gears, a rope, two anchors and a motor on the bench; on the shelf, layer 0,
+  the torch, three weld rods, the screwdriver, four screws, two bolts and two nuts, each
+  named: `torch`, `weld_rod_a`..`c`, `screwdriver`, `screw_a`..`d`, `bolt_a`/`b`, `nut_a`/`b`).
 - The editor on top (`editor` and `project` plugins): hand mode (running) and stasis mode
   (stopped: move anything freely), Start / Reset, projects, and the UI panels:
   [editor.md](editor.md), [ui.md](ui.md).
@@ -195,9 +197,10 @@ is inside anything, and the hash (`227c7f0f567139a4`) is the same natively and i
   spawned outside it, and a part that leaves it is removed with what hung on it (tick 180).
 - A workshop holds at most 1024 parts (`MAX_PARTS`; a rope is 12): `build.spawn`, a hand's
   `spawn` and scene kits are refused beyond it. It holds at most 1024 connectors
-  (`MAX_CONNECTORS`: pins, screws, bolts, welds, slides, springs and ropes; a used anchor,
-  motor or screw item frees its part and leaves a connector): beyond it a tool, `joint.make`
-  and the short forms are refused, and a tool's item stays.
+  (`MAX_CONNECTORS`: pins, screws, bolts, welds, slides, springs and ropes; a used anchor or
+  motor item frees its part and leaves a connector): beyond it an item, a tool's join,
+  `joint.make` and the short forms are refused; the item stays and the tool keeps what it
+  holds.
 - `build.spawn {force: true}` puts a part into what is in the way, into 8 bodies at most
   (`MAX_FORCED_OVERLAP`): the tenth part forced onto one spot is refused with the nine in its
   way (`blocked_by`). A hand's spawn never forces; a scene kit is put where its scene says.
@@ -230,19 +233,27 @@ is inside anything, and the hash (`227c7f0f567139a4`) is the same natively and i
 | `block` | wooden block, 24 × 24 mm, 6 g: a load, a spacer | none |
 | `weight` | steel weight, 20 × 16 mm, 40 g: a counterweight or a load | none |
 | `rope` | chain rope: 12 linked capsule segments, 96 mm, 8 g each (a rope that winds: `build.rope`) | the two ends |
-| `screw` | tool item: fixes two bodies on adjacent layers together, through `joint.make`'s maker (`connect::fasten`): the same screw as `joint.make {kind: "screw"}` (`a` behind, `b` in front), and refused where that is (a part on the body it turns on; two bodies a fixing already holds at that point, `data.fastener` naming it) with the item left where it was | |
 | `anchor` | tool item: leaves a pin on a body or on the bare board | |
 | `motor` | tool item: an anchor whose pin drives the locked part (3 rad/s, 0.2 N·m) | |
-| `welder` | tool item (not used up): welds two bodies of its own layer; an 8 mm square, whose room check is that square | |
 | `battery` | device (stage 6 C): 9 V, 1 Ω, 1800 C, aluminium, 20 × 32 mm, drains as it delivers | `terminal`, a power socket on top |
 | `electric_motor` | device: a yellow housing 52 × 24 mm and a motor pin (`power.Motor`) on the layer in front: 6 rad/s at 9 V unloaded, 0.2 N·m stalled, slower under load, holds unplugged; a wheel, gear or drum locks on its pin as on the motor item's | `socket`, at its left end |
 | `wire` | device: two brass plugs and a 150 mm cable (`power.Wire` on a rope): one kind of three tied entities | (two plugs) |
 | `button` | device: a red cap on a sprung slide in an iron housing 24 × 12 mm (`power.Switch` + a `sense.Watch`): pushed 1.5 mm by a hand, a marble or a lever it closes and says `pressed` | `in` (left), `out` (right) |
 | `lamp` | device: a glass bulb on a brass base, 90 Ω (0.1 A at 9 V); it glows as brightly as it is lit (`lamp_glow`) | `base`, at its side |
 
+| `torch` | hand tool (stage 7): a welding torch, an electrode holder 50 mm long, red; `tool.Tool {def: "torch"}` and an `effect.Stream` of the arc at its tip. F at a weld rod clamps it; F held at the seam of two weldable parts that touch on its layer burns it into a weld in 40 ticks ([tool.md](tool.md), "The core kit") | |
+| `weld_rod` | consumable: a 30 mm steel rod in its flux, 1.7 g; the torch holds one, drawn in its jaw | |
+| `screwdriver` | hand tool: 45 mm, yellow; `tool.Tool {def: "screwdriver"}`. F at a screw, a bolt or a nut loads it (4, 2, 2); F held over two parts stacked on the two layers behind it drives a bolt and a nut (40 ticks), else a screw (30); F held at a screw or a bolt takes it out, back into the screwdriver | |
+| `screw` | consumable: an 8 mm steel screw, 0.44 g | |
+| `bolt` | consumable: a 10 mm steel bolt, 1 g; driven with a nut it holds 2.5 times what a screw does | |
+| `nut` | consumable: a 6 mm steel nut, 0.37 g | |
+
 The five devices are kind files of data only (no Rust names one: [power.md](power.md), "The
 devices, as files"): rootless machine kinds that the parts panel lists among the parts, after
-the rope (the tool items come last); `build.catalog` lists them after the welder. Spawned from the panel they come down in the middle of the view on the Layer slider's
+the rope (the tool items come last); `build.catalog` lists them after the motor. The tools and
+their consumables (stage 7) are kind files too, and no Rust names one either: what a tool does
+is its row of `tables/tools.json`; `build.catalog` lists them last, the parts panel in its
+"Hand tools" section with the anchor and the motor. Spawned from the panel they come down in the middle of the view on the Layer slider's
 layer, selected whole (a wire with both its plugs); a drag moves them whole. The kit stands on
 layer 0, so the tests build on layer 2. Wired by a hand carrying a wire's plugs to their
 sockets; a device a pull must not drag along is welded down (the toolbar's Fix). A cart with a
@@ -316,7 +327,8 @@ files in `packages/core/prefabs/kinds/`. Adding a kind is adding a file: no Rust
   | Field | |
   |---|---|
   | `order` | place in the toolbox (`build.catalog`, the parts panel); kinds without one come last, by name. Core's are 10, 20, ... 170 (the rope, made in code, is 130), so a mod can put its kinds between them |
-  | `item` | `true`: a tool item (`tool` in `build.catalog`). What using one does is code, by name: `screw`, `anchor`, `motor`, `welder` |
+  | `item` | `true`: a tool item (`tool` in `build.catalog`). What using one does is code, by name: `anchor`, `motor` (the `screw` and `welder` items went in stage 7: the screwdriver and the torch are tools, [tool.md](tool.md)) |
+  | `key` | the local player's key that makes one at the hand (`hand.spawn`): one character, `0`..`9` or a letter no other binding takes (`hand::RESERVED_KEYS`); two kinds with one key: the first in order has it |
   | `radius` | bounding radius about the origin, m: the room a new one needs is this circle, unless `bar` or `box` |
   | `bar` | `[x0, x1, r]`: the room is a bar of half-width `r` along local X from `x0 - r` to `x1 + r` (a rod) |
   | `box` | `[hx, hy]`: the room is this box about the origin, and the part may rest on what it touches (0.2 mm) |
@@ -371,11 +383,12 @@ panel, `hand.spawn`, `editor.spawn`, `build.Kit` placeholders in scenes and
 - The checks of a spawn: bounds, layer range, the part limit, the room.
 - The rope: twelve bodies and their links are built by `spawn_rope`, registered as the built-in
   kind `rope` (`source: "builtin"`).
-- Behaviour that goes by a kind's name: tool items (`use_item`: `screw`, `anchor`, `motor`,
-  `welder`), gear meshing (`gear_12`, `gear_20`, `gear_32` and their pitch radii), the drum
-  (`drum` winds ropes at `DRUM_RADIUS`), the local player's spawn keys (`SPAWN_KEYS`). A mod
-  that replaces one of these kinds keeps that behaviour; a new kind is a plain part (or, with
-  `item`, something a hand carries as a tool without a use of its own).
+- Behaviour that goes by a kind's name: tool items (`use_item`: `anchor`, `motor`), gear
+  meshing (`gear_12`, `gear_20`, `gear_32` and their pitch radii), the drum (`drum` winds ropes
+  at `DRUM_RADIUS`). The local player's spawn keys are the kinds' `meta.kind.key` (until stage 7
+  a Rust table, `SPAWN_KEYS`). A mod that replaces one of these kinds keeps that behaviour; a
+  new kind is a plain part (or, with `item`, something a hand carries as a tool without a use
+  of its own, or, with `tool.Tool`, a tool whose row says what it does).
 
 **The registry** (`catalog::Catalog`, reached with `build::catalog(app, method)`; Rust) holds
 the kinds in toolbox order with a name index: name, doc, source (the resolved prefab or
@@ -440,7 +453,7 @@ than `min_depth`, measured on the shapes. What the tests assert, at `min_depth` 
 |---|---|---|
 | the starter kit landing on the bench | < 1 mm (0.08 mm) | –; then everything is asleep |
 | a pile of 86 marbles | < 0.3 mm (0.005 mm) | –; asleep |
-| parts dropped onto the kit | < 1.5 mm (0.44 mm) | one tick |
+| parts dropped onto the kit (the tool shelf over it taken away) | < 1.5 mm (0.44 mm) | one tick |
 | a heap of 18 parts | < 1 mm (0.08 mm) | –; asleep |
 | the same heap dropped onto the marbles | < 2.5 mm (0.09 mm) | –; asleep afterwards |
 | a marble thrown at 15 m/s (it goes 8) onto a rod | it stops on the rod | – |
@@ -452,8 +465,10 @@ than `min_depth`, measured on the shapes. What the tests assert, at `min_depth` 
 | a two-wheeled rover driving across the marbles and back | nothing above 0.3 mm at any of 16 checks | – |
 | a wheel (30 g) resting on a rod_11 (21.8 g) | < 0.3 mm (0.005 mm); it used to rest 1.4 mm deep and could then not change layer | –; asleep |
 | a hand pressing on the wheel or on a tool item, cursor far below the bench | < 3 mm at the hit (1 mm), < 1 mm while it presses (0.03 mm) | – |
-| a held screw pushed at the bench | < 3 mm at the hit (0.6 mm), < 1 mm while pushed (0.6 mm) | gone on release |
-| a hand slammed onto a tool item (2–20 g) from 15 cm | < 3 mm (1.4 mm); the item stays on the bench (it used to go through it and was lost) | at most two ticks |
+| a held anchor (4 g) pushed at the bench (the screw item of 2 g, retired in stage 7: 0.6 mm) | < 3 mm at the hit (0.29 mm), < 1 mm while pushed (0.26 mm) | gone on release |
+| a held screw, bolt, nut or weld rod (0.4–1.7 g) pushed at the bench | < 5 mm at the hit (up to 2.2 mm) and while pushed (up to 3.4 mm): lighter than a hand's 5 N can be held off (Known limits) | out within a tick of the release (< 2 mm: a weld rod 1 mm for one tick) |
+| a hand slammed onto a tool item (4–20 g) from 15 cm, the tool shelf over it taken away | < 3 mm (1.4 mm); the item stays on the bench (it used to go through it and was lost) | at most two ticks |
+| the same onto a screw, bolt, nut or weld rod (0.4–1.7 g) | none asserted (up to 5.8 mm, a nut); it stays on the bench and no part is lost | up to 36 ticks while the hand presses |
 | a wheel held by a pin and pulled against a side board | < 1 mm; the hand rests (it used to bounce 2 cm at 15 Hz) | – |
 
 ### A rover on marbles (what an agent sends)
@@ -615,7 +630,8 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
   `turn n` (the grip angle turns n × 15°, a quarter turn at most per action), `use` (apply the
   held tool item, else flip the switch or switch the motor pin under the hand; a hand that
   holds a tool, `tool.Tool`, ignores it), `spawn` (a catalog kind at a ghost
-  hand, or beside a solid one), `delete` (the held part, else the connector under the hand).
+  hand, or beside a solid one, 2 mm off it by its shape's extent, so a grab takes it: below,
+  above, right or left, the first with room), `delete` (the held part, else the connector under the hand).
 - **Work** (held, F): the tool the hand holds (`tool.Tool`) works at its tip while `work` is
   held. The press starts the work afresh; each tick the first verb of the tool's def that
   applies there does a tick of work, and a verb done ends the work (press again for the next
@@ -664,7 +680,7 @@ The chassis is on layer 2 and passes behind the marbles; the wheels share layer 
 | `T` / `R` | turn +15° / −15° |
 | `F` | pressed: use; held: work (the tool the hand holds works at its tip; letting go loses its progress) |
 | `Delete`, `Backspace` | delete |
-| `1 2 3` gears 12/20/32, `4 5 6` rods 5/7/11, `7` crank, `8` wheel, `9` rope, `0` screw, `B` anchor, `M` motor, `N` welder | spawn |
+| `1 2 3` gears 12/20/32, `4 5 6` rods 5/7/11, `7` crank, `8` wheel, `9` rope, `B` anchor, `M` motor, `N` torch, `W` weld rod, `S` screwdriver, `0` screw, `O` bolt, `U` nut: each kind's `meta.kind.key` | spawn |
 
 The binder (`hand::device_binder`) turns device state into `PlayerChange`s for the local player
 and emits only on device activity, so an idle device leaves the player to `input.player`. It is
@@ -791,7 +807,8 @@ loading gate is closed until the tools tables were read ([tool.md](tool.md)).
   two players carry one rod; collision only within a layer; hop with a held part, snap alone;
   locking on an anchor and coming off; seating of a snapped gear (regression); a seat or a lock
   that would put the part into the bench is not made (review regressions); grabbing a part
-  of the adjacent layer by its anchor; screw; welder; rope; wheel and motor; delete; a motor
+  of the adjacent layer by its anchor; the screwdriver's screw and the torch's weld (until stage
+  7 the screw and welder items'); rope; wheel and motor; delete; a motor
   driving a gear train built only with the hand; record/replay hash; hands and grips in
   snapshots; the four workshop `golden_*` hashes; the workshop scene's starter kit; catalog sockets
   against the cooked parts; regressions: a held part never stalls the hand, layers written far
@@ -831,7 +848,7 @@ loading gate is closed until the tools tables were read ([tool.md](tool.md)).
   binder keeps nothing outside the world (a hop after a restored snapshot moves the cursor along
   the mouse ray, three runs with one hash). Devices: one session with mouse and keys only, every
   binding of the table above (right and left button, wheel, `Q E`, `Z`, `X` with the wheel held,
-  `T R`, `F`, `Delete`, `Backspace`, all thirteen spawn keys), run twice from one snapshot and
+  `T R`, `F`, `Delete`, `Backspace`, every kind's spawn key, eighteen), run twice from one snapshot and
   replayed from its recording with one state hash; the wheel hops one layer a gesture (small
   movements, a long swipe, notches of every size and 8 or 9 ticks apart on either side of the
   idle limit, a snapshot in the middle of a gesture, a held part). Gears:
@@ -841,14 +858,17 @@ loading gate is closed until the tools tables were read ([tool.md](tool.md)).
   lock for a carried gear that would jam; the review's hand-built pair 31.5 mm apart. Limits:
   a forced spawn goes into 8 bodies at most (nine gears on one spot, the tenth refused, the
   pile comes apart in ordinary ticks: nothing inside anything within 1200 ticks); pins, screws
-  and welds up to 1024 (a weld counted among them, a snapshot taken at the limit and loaded
-  after a delete restores it), then every tool is refused (API and hand, an anchor and a
-  welder; with the connector count, the limit and the hint to delete some) until one is
-  deleted; no second screw through two bodies at one point (with the screw that is there and
-  its own hint). A refused spawn, a refused snap and a refused welder use leave the state as it
+  and welds up to 1024 (the screwdriver's screws and the torch's weld counted among them, a
+  snapshot taken at the limit and loaded after a delete restores it), then every item and tool
+  is refused (API and hand, an anchor, a motor, the screwdriver, the torch and a hand's torch;
+  with the connector count, the limit and the hint to delete some; the tools keep what they
+  hold) until one is deleted; no second screw through two bodies at one point (with the screw
+  that is there and its own hint). A refused spawn, a refused snap and a refused use of a part
+  that is no item (until stage 7: a welder with nothing to weld) leave the state as it
   was (the hash right after it, and hashes and poses 240 ticks later, against a run without it;
   the next body made by a forced spawn or by `entity.spawn` on a reused entity index); the room
-  `build.spawn` keeps clear covers every kind's collider (the welder's square); a part is in the
+  `build.spawn` keeps clear covers every kind's collider (the welder's square once, a bolt's
+  box now); a part is in the
   physics state when `build.spawn` returns.
 - `apps/gravivarg/tests/kinds.rs` (native and wasm): the catalog against what it made before
   it was data. `tests/data/kinds_v0.json` was recorded from the Rust catalog (`CATALOG` and its
@@ -932,6 +952,18 @@ loading gate is closed until the tools tables were read ([tool.md](tool.md)).
   wheel, 1.3 mm over a small tool item). The pull is one velocity change per tick, which the
   eight physics steps of the tick then take back; a force spread over the steps would need a
   force component in gv_physics.
+- **What the hand tools use is lighter than a hand's force.** A screw (0.44 g), a nut
+  (0.37 g), a bolt (0.99 g) and a weld rod (1.7 g) are real steel parts, under the masses the
+  solver holds apart from a 0.1 kg hand pushing with 5 N (physics.md, mass ratios): held and
+  pushed at the bench one sinks up to 3.4 mm into it while pushed, and a hand slammed down on
+  one holds it up to 5.8 mm deep for up to 36 ticks while it presses. Nothing is lost and it
+  comes out when the hand lets go. On the shelf, a hand slammed onto the stacks squeezes them
+  into each other the same way (a bolt and a nut 2.9 mm, 10 ticks). Heavier consumables, or a
+  hand that presses softer on what is light, would fix it.
+- **The tool shelf hangs over the right half of the bench, on the kit's layer** (layer 0, 3 cm
+  above the kit): a hand reaches the kit there from the side, under the shelf, or from another
+  layer, and a part dropped from above lands on the shelf. The tests that drop parts onto the
+  bench kit or slam a hand onto it take the shelf away first (`without_the_shelf`).
 - **Gears roll when dropped from high up.** From 5–10 cm a gear stays within 5 mm of where it
   lands and falls asleep; from 30 cm `gear_20` and `gear_32` still roll about 4 cm.
 - **No part goes faster than 8 m/s** (`MAX_PART_SPEED`). A part falls 3.3 m at scale 1 before
@@ -1006,12 +1038,13 @@ loading gate is closed until the tools tables were read ([tool.md](tool.md)).
   played over a network.
 - A part cannot span two layers (one collider per body); build it from two bodies and a screw.
 - **A connector breaks only when it was given limits** (`joint.make {strength}`,
-  `joint.set`): nothing the shipped tool items, the hand or the editor make has a
-  `joint.Stress`, so it holds whatever it carries, as before. A weld with a `yield_torque`
+  `joint.set`): nothing the anchor and motor items, `build.*` or the editor make has a
+  `joint.Stress`, so it holds whatever it carries, as before; what the torch and the
+  screwdriver make has one (a weld of strength 10, a screw of 16, a bolt of 40: tool.md). A weld with a `yield_torque`
   bends before it breaks, and a weld made with `strength` has one (joint.md, "Bending").
-  **Bolts, slides and springs are made by `joint.make` only**: no tool
-  item, no hand action and no editor tool makes them yet (stage 7). A slide's or a spring's
-  numbers cannot be changed after making: delete it and make it again.
+  **Slides and springs are made by `joint.make` only**: no hand action and no editor tool
+  makes them yet (a bolt: `joint.make` and the screwdriver with a bolt and a nut, tool.md). A
+  slide's or a spring's numbers cannot be changed after making: delete it and make it again.
 - **`joint.make {kind: "screw"}` joins adjacent layers; `build.fix` screws through several**
   (the layers between): the one difference between the short form and the maker, kept so that
   nothing built by pointing changed.

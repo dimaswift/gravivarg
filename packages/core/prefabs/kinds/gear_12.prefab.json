@@ -1,7 +1,7 @@
 {
   "doc": "Spur gear, 12 teeth, module 2 mm (pitch radius 12 mm); socket: bore",
   "meta": {
-    "kind": {"order": 10, "radius": 0.0145},
+    "kind": {"order": 10, "key": "1", "radius": 0.0145},
     "note": "POM (1410 kg/m3), not the design's steel: mass and inertia are the cooked part's x 1410/7850."
   },
   "entities": [

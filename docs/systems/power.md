@@ -164,7 +164,7 @@ a drive of two inputs, speed for the pitch and current for the volume, would cha
 ## The devices, as files
 
 Stage 6 C (ADR 0009 §7): five kinds in `packages/core/prefabs/kinds/`, all data, listed in the
-parts panel among the parts (after the rope, before the tool items: by their `meta.kind.order`, 180 to 220, after the welder's 170 in `build.catalog`), spawned whole by
+parts panel among the parts (after the rope: by their `meta.kind.order`, 180 to 220, after the motor item's 160 and before the torch's 230 in `build.catalog`; the hand tools come last in the panel), spawned whole by
 `build.spawn {kind}`, the catalog and the panel. Each is a rootless machine kind (several
 bodies, or sockets: machine.md, "Machine kinds"); no Rust names one.
 

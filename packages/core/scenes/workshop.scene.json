@@ -1,6 +1,6 @@
 {
   "format": "gv-scene/1",
-  "doc": "Workshop (start scene): an empty bench between two side boards, in front of a pegboard. The bench, the boards and the unseen ceiling have no physics.DepthLayer, so they are on every depth layer. A starter kit lies on layer 0: gears, rods, a crank, a wheel, a rope and the tools (anchors, a motor, screws, a welder). Players build with ghost hands (docs/systems/workshop.md): right button = materialize, left = grab, Q/E = hop a layer, Z/X = snap the held part a layer, F = use, R/T = turn, Delete = delete, 1..0 B M N = spawn.",
+  "doc": "Workshop (start scene): an empty bench between two side boards, in front of a pegboard. The bench, the boards and the unseen ceiling have no physics.DepthLayer, so they are on every depth layer; the tool shelf on the right is on layer 0 only. A starter kit lies on layer 0: gears, rods, a crank, a wheel, a rope, anchors and a motor on the bench, and on the shelf the tools: a welding torch with three weld rods, a screwdriver with screws, bolts and nuts. Players build with ghost hands (docs/systems/workshop.md): right button = materialize, left = grab, Q/E = hop a layer, Z/X = snap the held part a layer, F = use (pressed) and work a held tool (held), R/T = turn, Delete = delete, 1..0 B M N W S O U = spawn (each kind file's meta.kind.key).",
   "resources": {
     "physics.Settings": {
       "length_unit": 0.05,
@@ -163,6 +163,42 @@
         },
         "body.Body": {
           "material": "aluminium"
+        }
+      }
+    },
+    {
+      "name": "shelf",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.145,
+            0.092
+          ]
+        },
+        "physics.RigidBody": {
+          "kind": "fixed"
+        },
+        "physics.Collider": {
+          "shape": {
+            "cuboid": {
+              "half_extents": [
+                0.105,
+                0.003
+              ]
+            }
+          },
+          "friction": 0.8
+        },
+        "physics.DepthLayer": {
+          "index": 0
+        },
+        "render.Visual": {
+          "mesh": "builtin:/prim/box?w=0.21&h=0.006&d=0.014&bevel=0.001",
+          "material": "pm/wood"
+        },
+        "body.Body": {
+          "material": "wood",
+          "friction": 0.8
         }
       }
     },
@@ -375,12 +411,92 @@
       }
     },
     {
+      "name": "torch",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.07,
+            0.1002
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "torch",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "screwdriver",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.1255,
+            0.1007
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "screwdriver",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "weld_rod_a",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.172,
+            0.0967
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "weld_rod",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "weld_rod_b",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.172,
+            0.0999
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "weld_rod",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "weld_rod_c",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.172,
+            0.1031
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "weld_rod",
+          "layer": 0
+        }
+      }
+    },
+    {
       "name": "screw_a",
       "components": {
         "core.Transform2D": {
           "pos": [
-            0.2,
-            0.02
+            0.199,
+            0.0967
           ],
           "rot": 0.0
         },
@@ -395,8 +511,8 @@
       "components": {
         "core.Transform2D": {
           "pos": [
-            0.21,
-            0.02
+            0.209,
+            0.0967
           ],
           "rot": 0.0
         },
@@ -407,17 +523,97 @@
       }
     },
     {
-      "name": "welder",
+      "name": "screw_c",
       "components": {
         "core.Transform2D": {
           "pos": [
-            0.235,
-            0.02
+            0.199,
+            0.0999
           ],
           "rot": 0.0
         },
         "build.Kit": {
-          "kind": "welder",
+          "kind": "screw",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "screw_d",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.209,
+            0.0999
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "screw",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "bolt_a",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.2235,
+            0.0972
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "bolt",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "bolt_b",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.2235,
+            0.1014
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "bolt",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "nut_a",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.2375,
+            0.0978
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "nut",
+          "layer": 0
+        }
+      }
+    },
+    {
+      "name": "nut_b",
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.2445,
+            0.0978
+          ],
+          "rot": 0.0
+        },
+        "build.Kit": {
+          "kind": "nut",
           "layer": 0
         }
       }

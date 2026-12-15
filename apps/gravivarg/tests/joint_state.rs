@@ -1719,8 +1719,9 @@ fn hostile_kind_files_and_scene_files() {
             }),
         ),
     ];
-    // Kind files: a screw whose Stress holds 0 ticks, a welder whose limit is infinite, a block
-    // (no tool) with a Stress.
+    // Kind files: a screw whose Stress holds 0 ticks, an anchor item whose limit is infinite, a
+    // block with a Stress. (Until stage 7 a screw item and a welder item: the screw is a
+    // consumable now, a part like the block.)
     let root = tmp("joint_state_files");
     let kind = |k: &str, stress: Value| {
         let mut file = kind_file(k);
@@ -1729,7 +1730,7 @@ fn hostile_kind_files_and_scene_files() {
     };
     let mut files: Vec<(String, String)> = vec![
         ("prefabs/kinds/screw.prefab.json".into(), kind("screw", json!({"break_force": 1.0, "hold": 0}))),
-        ("prefabs/kinds/welder.prefab.json".into(), kind("welder", json!({"break_force": 1e39}))),
+        ("prefabs/kinds/anchor.prefab.json".into(), kind("anchor", json!({"break_force": 1e39}))),
         ("prefabs/kinds/block.prefab.json".into(), kind("block", json!({"break_force": 1e-9, "hold": 1, "over": 1}))),
     ];
     for (i, (_, s)) in scenes.iter().enumerate() {
@@ -1759,7 +1760,7 @@ fn hostile_kind_files_and_scene_files() {
         outcomes.push(format!("scene, {what}: {got}"));
     }
     // The kind files.
-    for k in ["screw", "welder", "block"] {
+    for k in ["screw", "anchor", "block"] {
         let r = app.call("build.spawn", json!({"kind": k, "pos": [0.5, 0.5], "layer": 3, "force": true}));
         let got = match r {
             Ok(v) => {

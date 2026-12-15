@@ -92,23 +92,16 @@ fn on_a_parked_motor(app: &mut App, rig: Rig) -> (Entity, Entity, Entity, f32, f
     (rod, pin, weld, (m + mt) * rig.g(), mt * rig.g(), mt * rig.g() * HALF_5)
 }
 
-/// A package whose `screw` and `welder` kinds state a Stress (it replaces the base game's).
-fn stressed_tools(root: &Path, screw: Value, welder: Value) {
-    let with = |kind: &str, stress: Value| {
-        let mut file = kind_file(kind);
-        file["components"]["joint.Stress"] = stress;
-        file.to_string()
-    };
-    package(
-        root,
-        "stressed",
-        &[("prefabs/kinds/screw.prefab.json", with("screw", screw)), ("prefabs/kinds/welder.prefab.json", with("welder", welder))],
-    );
+/// A package whose `tool`'s join that makes `kind` states `stress` and takes one tick of work
+/// (its row replaces the base game's; until stage 7 the `screw` and `welder` items' kind files
+/// stated a Stress).
+fn stressed_tool(root: &Path, tool: &str, kind: &str, stress: Value) {
+    package(root, "stressed", &[("tables/tools.json", stressed_tool_table(tool, kind, stress))]);
 }
 
 /// NO FALSE BREAKS. Every way a connector comes to carry a load without anything having
-/// hit it: made (`joint.make`, two at once, a tool item whose kind file states the limits, a
-/// scene file), restored, woken, moved to another layer (awake and asleep), moved and turned
+/// hit it: made (`joint.make`, two at once, a tool whose row states the limits, a scene
+/// file), restored, woken, moved to another layer (awake and asleep), moved and turned
 /// by the editor in stasis and played, the workshop's scale changed, a lock made anew on a
 /// pin. In each the limits are a tenth over the static load, the load is read in every tick,
 /// and nothing breaks. The rows are the table of docs/systems/joint.md.
@@ -158,11 +151,12 @@ fn nothing_breaks_that_was_only_made_moved_restored_or_woken() {
             row(&mut rows, "joint.make: a hinge on a parked motor", rig, &r[0]);
             row(&mut rows, "joint.make: a weld on what the motor holds", rig, &r[1]);
         }
-        // A tool item whose kind file states the limits: a screw between two layers.
+        // A tool whose row states the limits: the screwdriver's screw between two layers (a
+        // screw item whose kind file stated them until stage 7).
         {
             let (fs, ts) = (ROD_5_KG * rig.g(), ROD_5_KG * rig.g() * 0.02);
             let root = tmp(&format!("kind_{rig:?}"));
-            stressed_tools(&root, tenth_over(fs, ts), json!({"break_force": 1.0}));
+            stressed_tool(&root, "screwdriver", "screw", tenth_over(fs, ts));
             let mut e = engine_over(rig, &[&root]);
             let app = &mut e.app;
             let heard = ear(app);
@@ -170,16 +164,30 @@ fn nothing_breaks_that_was_only_made_moved_restored_or_woken() {
             let hole = [HALF + 0.05, 0.1];
             let arm = spawn(app, "rod_5", [hole[0] + 0.02, 0.1], 2);
             assert!((mass(app, arm) - ROD_5_KG).abs() < 1e-7);
-            let item = spawn(app, "screw", hole, 3);
-            let used = call(app, "build.use", json!({"item": item}));
-            assert_eq!(used["made"], "screw", "{used}");
-            let screw = ent(&used["entity"]);
-            let s = stress_of(app, screw).expect("the screw has the Stress of its kind");
-            assert_eq!((s.break_force, s.break_torque, s.quiet, s.over), (Some(1.1 * fs), Some(1.1 * ts), QUIET_TICKS, 0));
-            assert!(!alive(app, item) && alive(app, b.weld));
+            // The screwdriver on layer 3, its tip (30 mm along it) on the hole, worked a tick.
+            let p = json!({"kind": "screwdriver", "pos": [hole[0] - 0.03, hole[1]], "layer": 3, "force": true});
+            let driver = ent(&call(app, "build.spawn", p)["entity"]);
+            call(app, "tool.load", json!({"tool": driver, "kind": "screw"}));
+            call(app, "tool.use", json!({"tool": driver, "on": arm}));
+            step(app, 1);
+            let info = call(app, "tool.info", json!({"tool": driver}));
+            let screws: Vec<Value> = call(app, "joint.list", json!({"entity": arm}))["connectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["kind"] == "screw")
+                .cloned()
+                .collect();
+            assert_eq!((screws.len(), &info["loaded"]), (1, &json!({})), "{info}");
+            let screw = ent(&screws[0]["connector"]);
+            call(app, "build.delete", json!({"entity": driver}));
+            let s = stress_of(app, screw).expect("the screw has the Stress of the tool's row");
+            // Made in the tick, before the solver: one of its quiet ticks is gone.
+            assert_eq!((s.break_force, s.break_torque, s.quiet, s.over), (Some(1.1 * fs), Some(1.1 * ts), QUIET_TICKS - 1, 0));
+            assert!(alive(app, b.weld));
             keep_awake(app, arm);
             let r = watch(app, &heard, &[(screw, fs, Some(ts))], 120);
-            row(&mut rows, "a kind file: a screw item used", rig, &r[0]);
+            row(&mut rows, "a tool's row: the screwdriver's screw", rig, &r[0]);
         }
         // A scene file: the beam saved, its Stress cut down to the limits a file would state.
         {
@@ -478,29 +486,39 @@ fn a_long_chain_made_in_one_go_reads_up_to_twice_its_load_while_it_settles() {
 
 // ------------------------------------------------------------------------------------ real overloads
 
-/// The limits a tool item's kind file states are limits: a welder whose welds hold a tenth
-/// less than the rod it welds on breaks them.
+/// The limits a tool's row states are limits: a torch whose welds hold a tenth less than the
+/// rod it welds on breaks them. (Until stage 7 a welder item whose kind file stated them.)
 #[test]
-fn a_weld_of_a_weak_welder_breaks_under_the_rod() {
+fn a_weld_of_a_weak_torch_breaks_under_the_rod() {
     for rig in RIGS {
         let (fs, ts) = (ROD_5_KG * rig.g(), ROD_5_KG * rig.g() * HALF_5);
         let root = tmp(&format!("welder_{rig:?}"));
-        stressed_tools(&root, json!({}), json!({"break_force": 1.1 * fs, "break_torque": 0.9 * ts, "effect": "destroy_glass"}));
+        stressed_tool(&root, "torch", "weld", json!({"break_force": 1.1 * fs, "break_torque": 0.9 * ts, "effect": "destroy_glass"}));
         let mut e = engine_over(rig, &[&root]);
         let app = &mut e.app;
         let heard = ear(app);
         let b = beam(app, rig, 0.1, json!({}));
         let tip = spawn(app, "rod_5", [2.0 * HALF + HALF_5 + 0.0005, 0.1], 1);
         keep_awake(app, tip);
-        // The welder is put on the seam and taken away before a tick runs (it is a part).
-        let welder =
-            ent(&call(app, "build.spawn", json!({"kind": "welder", "pos": [2.0 * HALF, 0.1], "layer": 1, "force": true}))["entity"]);
-        let used = call(app, "build.use", json!({"item": welder}));
-        assert_eq!((&used["made"], used["consumed"].as_bool()), (&json!("weld"), Some(false)), "{used}");
-        let weld = ent(&used["entity"]);
-        call(app, "build.delete", json!({"entity": welder}));
+        // The torch points down at the seam with a rod in its jaw and is worked a tick: it
+        // welds before physics steps, and goes.
+        let p = json!({"kind": "torch", "pos": [2.0 * HALF, 0.1 + 0.055], "rot": -std::f32::consts::FRAC_PI_2, "layer": 1, "force": true});
+        let torch = ent(&call(app, "build.spawn", p)["entity"]);
+        call(app, "tool.load", json!({"tool": torch, "kind": "weld_rod"}));
+        call(app, "tool.use", json!({"tool": torch, "on": tip}));
+        step(app, 1);
+        let welds: Vec<Value> = call(app, "joint.list", json!({"entity": tip}))["connectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["kind"] == "weld")
+            .cloned()
+            .collect();
+        assert_eq!(welds.len(), 1, "{:?}: {}", rig, call(app, "tool.info", json!({"tool": torch})));
+        let weld = ent(&welds[0]["connector"]);
+        call(app, "build.delete", json!({"entity": torch}));
         let mut broke = None;
-        for _ in 0..30 {
+        for _ in 0..29 {
             step(app, 1);
             if !alive(app, weld) {
                 broke = Some(app.world.tick);
@@ -510,7 +528,8 @@ fn a_weld_of_a_weak_welder_breaks_under_the_rod() {
         let tick = broke.unwrap_or_else(|| panic!("{rig:?}: the weld of a weak welder holds"));
         assert!((6..=9).contains(&tick), "{rig:?}: tick {tick}");
         let h = heard.borrow();
-        assert_eq!((h.len(), h[0].1, h[1].1), (2, b.rod, tip), "{h:?}");
+        // Told to both, in the weld's order: the torch used `on` the tip makes it its `a`.
+        assert_eq!((h.len(), h[0].1, h[1].1), (2, tip, b.rod), "{h:?}");
         near("torque", f(&h[0].2["torque"]), ts, if rig == Rig::Workshop { 0.03 } else { 0.4 });
         assert_eq!(break_effects(app)[0].1, "destroy_glass", "the effect its Stress states");
     }

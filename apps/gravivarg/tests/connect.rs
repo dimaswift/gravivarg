@@ -249,8 +249,14 @@ fn an_axle_is_refused_with_the_reason() {
     let err = fails(app, "build.axle", json!({"at": [0.05, 0.1]}), gv_core::codes::BAD_STATE);
     assert_eq!((ent(&err.data["behind"]), err.data["behind_layer"].as_i64()), (rod, Some(0)), "{err}");
     fails(app, "build.axle", json!({"at": [0.3, 0.3]}), gv_core::codes::BAD_STATE);
-    let tool = spawn(app, "screw", [0.2, 0.2], 0, 0.0);
-    fails(app, "build.axle", json!({"at": [0.2, 0.2], "part": tool}), gv_core::codes::BAD_STATE);
+    // A tool item and a tool are not parts to put on an axle (the item was a screw until stage
+    // 7, when the screw became a consumable: a part).
+    for kind in ["anchor", "torch"] {
+        let tool = spawn(app, kind, [0.2, 0.2], 0, 0.0);
+        let err = fails(app, "build.axle", json!({"at": [0.2, 0.2], "part": tool}), gv_core::codes::BAD_STATE);
+        assert!(err.message.contains("is not a part"), "{kind}: {err}");
+        call(app, "build.delete", json!({"entity": tool}));
+    }
     fails(app, "build.axle", json!({"at": [0.0, 0.1], "speed": 2.0}), gv_core::codes::INVALID_PARAMS);
     fails(app, "build.axle", json!({"at": [f32::NAN, 0.1]}), gv_core::codes::INVALID_PARAMS);
     // Nothing was made by a refusal.

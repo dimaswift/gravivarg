@@ -228,6 +228,25 @@ pub fn kind_file(kind: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
 }
 
+/// The base game's `tables/tools.json` with the join verb of `tool` that makes `kind` making it
+/// with `stress`, in one tick of work: a package's table with that row replaces the base
+/// game's tool of that name (docs/systems/tool.md).
+pub fn stressed_tool_table(tool: &str, kind: &str, stress: Value) -> String {
+    let path = packages().join("core/tables/tools.json");
+    let table: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut row = table["tools"][tool].clone();
+    let join = row["verbs"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no tool {tool} in {path:?}"))
+        .iter_mut()
+        .filter_map(|v| v.get_mut("join"))
+        .find(|j| j["makes"]["kind"] == kind)
+        .unwrap_or_else(|| panic!("{tool} has no join that makes a {kind}"));
+    join["makes"] = json!({"kind": kind, "stress": stress});
+    join["ticks"] = json!(1);
+    json!({"doc": "A test's tool whose joins state their limits", "tools": {tool: row}}).to_string()
+}
+
 /// A fixed floor on every layer: its top at `y`, from `x0` to `x1`.
 pub fn floor(app: &mut App, x0: f32, x1: f32, y: f32) -> Entity {
     let c = json!({

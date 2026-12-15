@@ -116,8 +116,10 @@ fn tool_methods_between_ticks_restore_to_the_same_hashes() {
 
 const SESSION_TICKS: u64 = 140;
 
-/// The session's last state hash: the same natively and as wasm under node.
-const SESSION_HASH: &str = "708000afab394b18";
+/// The session's last state hash: the same natively and as wasm under node. It was
+/// 708000afab394b18 until part B of stage 7 gave the core package its tools: the world's
+/// `tool.Kit` holds the torch and the screwdriver next to the test tools since.
+const SESSION_HASH: &str = "a2721d95820cc8c9";
 
 type Action = Box<dyn Fn(&mut App)>;
 

@@ -1,6 +1,6 @@
 {
   "doc": "Tool item. Use it above a body (or the bare board): leaves a pin there; parts snapped onto the pin's layer lock on it",
-  "meta": {"kind": {"order": 150, "item": true, "radius": 0.004}},
+  "meta": {"kind": {"order": 150, "key": "b", "item": true, "radius": 0.004}},
   "components": {
     "body.Body": {"material": "brass", "volume": 4.7058825e-07},
     "build.Part": {"sockets": []},

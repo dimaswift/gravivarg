@@ -228,7 +228,8 @@ fn the_new_systems_cost_what_the_docs_say_while_currents_change() {
 }
 
 /// An engine set up like the game executable but without the stage's plugins (dock, sense,
-/// power): the workshop as it was before the stage, for comparison.
+/// power): the workshop as it was before the stage, for comparison. The `tool` plugin of stage 7
+/// is in both: the workshop's kit has a torch and a screwdriver, which need it.
 fn engine_without_stage(scene: Option<&str>, stage: bool) -> Engine {
     let mut args: Vec<String> = ["--mode=nogpu", "--audio=off", "--paused", "--log=error", &format!("--packages={}", packages().display())]
         .iter()
@@ -256,6 +257,7 @@ fn engine_without_stage(scene: Option<&str>, stage: bool) -> Engine {
             .add_plugin(gravivarg::joint::JointPlugin)
             .add_plugin(gravivarg::machine::MachinePlugin)
             .add_plugin(gravivarg::hand::HandPlugin)
+            .add_plugin(gravivarg::tool::ToolPlugin)
             .add_plugin(gravivarg::editor::EditorPlugin)
             .add_plugin(gravivarg::project::ProjectPlugin { scene: project });
     });

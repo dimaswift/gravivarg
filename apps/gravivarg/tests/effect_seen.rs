@@ -366,7 +366,9 @@ fn session(roots: &[PathBuf], watch: Watch) -> (Vec<String>, Value, Value) {
 /// What the ticks of the session counted: (emitted, streamed, particles, records made,
 /// records dropped, emissions of streams, streams seen to turn on). Pinned: the same in every
 /// way of watching, natively and in wasm.
-const GOLDEN_SESSION: [u64; 7] = [302, 228, 587, 233, 0, 228, 6];
+/// [302, 228, 587, 233, 0, 228, 6] until stage 7 changed the workshop's kit (the shelf, the
+/// torch and the screwdriver with what they use, the welder and screw items gone).
+const GOLDEN_SESSION: [u64; 7] = [299, 229, 590, 234, 0, 229, 6];
 
 fn counted(st: &Value) -> [u64; 7] {
     [
@@ -504,7 +506,8 @@ fn a_stream_never_writes_its_component() {
     assert_eq!(call(app, "world.query", json!({"with": ["effect.Stream"], "include": ["effect.Stream"]})), before);
     let st = stats(app);
     assert_eq!(u(&st["streams"]["emissions"]), 600 + 75, "{st}");
-    assert_eq!((u(&st["streams"]["streams"]), u(&st["streams"]["on"])), (4, 3));
+    // The four and the workshop torch's arc, off (stage 7).
+    assert_eq!((u(&st["streams"]["streams"]), u(&st["streams"]["on"])), (5, 3));
 }
 
 /// Emissions of the 16 streams of `golden_emissions_follow_the_rate` over 600 ticks, in the
@@ -1357,14 +1360,16 @@ fn an_agent_switches_a_stream_and_reads_what_it_does() {
     let far = streamer(app, "far", [100.0, 0.05], json!({"effect": "arc", "on": true}));
     let unknown = streamer(app, "unknown", [0.0, 0.05], json!({"effect": "nobody_has_it", "on": true}));
     let all = streams(app);
+    // These four and the workshop torch's arc, off (stage 7).
+    let torch = app.world.find_by_name("torch")[0];
     assert_eq!(
         (u(&all["total"]), u(&all["on"]), u(&all["held"]), &all["paused"], s(&all["audio"]), u(&all["max_held"]), u(&all["max_driven"])),
-        (4, 4, 0, &json!(true), "on", 16, 32),
+        (5, 4, 0, &json!(true), "on", 16, 32),
         "{all}"
     );
     let rows = all["streams"].as_array().unwrap();
     assert_eq!(rows.iter().map(|r| ent(&r["entity"])).collect::<Vec<_>>(), {
-        let mut v = vec![gear, welder, far, unknown];
+        let mut v = vec![gear, welder, far, unknown, torch];
         v.sort();
         v
     });

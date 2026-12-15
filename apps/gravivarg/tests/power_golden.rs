@@ -382,21 +382,24 @@ fn session(r: &mut Rec) -> Made {
 /// The session's state hashes at every 50th tick, native (the test profile): the same in wasm
 /// and with a frame after every tick. Changed on purpose by the stage 6 review: the power is
 /// booked after the step (`power.book`: the currents, charges and speeds of every tick differ),
-/// and the lamp's base is drawn 21 mm wide (its `render.Visual`).
+/// and the lamp's base is drawn 21 mm wide (its `render.Visual`). And by stage 7: the workshop
+/// has a tool shelf with the kit on it (the torch, the screwdriver and what they use up), so
+/// the world holds tools and the packages' `tool.Kit` (from tick 50: 474462cb4111c520,
+/// a1bcc8fec49460fb, ... 16784de005b8533b before).
 const GOLDEN: &[(u64, &str)] = &[
-    (50, "474462cb4111c520"),
-    (100, "a1bcc8fec49460fb"),
-    (150, "c8c457d1f2db5de8"),
-    (200, "e5b5052e6e3e5fc0"),
-    (250, "759f97dec0b6c418"),
-    (300, "c6fb00b474dde89e"),
-    (350, "6cda23c587cd106a"),
-    (400, "4069420815607607"),
-    (450, "b7d11c5dd15b3427"),
-    (500, "5392c372f7008108"),
-    (550, "d8dc8d3e928498b5"),
-    (600, "f4a6425218ea2fe0"),
-    (650, "16784de005b8533b"),
+    (50, "0d8254734d8ad87f"),
+    (100, "5c1c90690a1719dd"),
+    (150, "919a39a36db59ffa"),
+    (200, "8c76a340e2761e44"),
+    (250, "9c771c8efd2aca1b"),
+    (300, "ec2988e0f22e7ef4"),
+    (350, "ace3ae48fc17c8ad"),
+    (400, "0931281414fba585"),
+    (450, "dfc26ce741800c7a"),
+    (500, "a708c37cabd8527d"),
+    (550, "089ce6d4df0b9fbd"),
+    (600, "428c8928e23edb0a"),
+    (650, "1fb0790bc1da88b9"),
 ];
 
 /// The session gives the same state hash at every tick with a frame after each tick and

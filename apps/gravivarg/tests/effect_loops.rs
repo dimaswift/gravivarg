@@ -569,7 +569,8 @@ fn a_paused_world_is_silent_and_says_why() {
     assert_eq!(peak_of(&y[(0.08 * RATE as f64) as usize + 480..]), 0.0, "a paused world is silent once the loop has faded (0.08 s)");
     assert_eq!(e.app.state_hash_hex(), hash, "and stands still");
     let all = call(&mut e.app, "effect.streams", json!({}));
-    let row = &all["streams"][0];
+    // (The workshop's torch has an arc too, off: its row is listed first.)
+    let row = &stream_of(&mut e.app, a);
     assert_eq!((&all["paused"], u(&all["held"]), u(&all["on"])), (&json!(true), 0, 1), "{all}");
     assert_eq!((s(&row["loop"]["state"]), s(&row["loop"]["would"]), row["loop"].get("voice")), ("paused", "held", None), "{row}");
     // Stepped while paused (an agent's sim.step, a fast-forward): ticks, particles, no loop.
@@ -591,11 +592,8 @@ fn a_paused_world_is_silent_and_says_why() {
     drop(e.app.world.take_runtime::<gv_audio::AudioRuntime>());
     assert_eq!(e.frame(TICK), Step::Continue);
     let all = call(&mut e.app, "effect.streams", json!({}));
-    assert_eq!(
-        (s(&all["audio"]), s(&all["streams"][0]["loop"]["state"]), s(&all["streams"][0]["loop"]["would"])),
-        ("absent", "no_audio", "held"),
-        "{all}"
-    );
+    let row = stream_of(&mut e.app, a);
+    assert_eq!((s(&all["audio"]), s(&row["loop"]["state"]), s(&row["loop"]["would"])), ("absent", "no_audio", "held"), "{all}");
 }
 
 /// A world restored with a stream that is on: the loop is heard again (a new voice, at the
@@ -656,7 +654,8 @@ fn twenty_streams_keep_the_cap_and_the_mix_stays_under_the_knee() {
     let all = call(&mut e.app, "effect.streams", json!({}));
     let rows = all["streams"].as_array().unwrap();
     let state = |name: &str| rows.iter().filter(|r| r["loop"]["state"] == name).count();
-    assert_eq!((u(&all["total"]), u(&all["on"]), u(&all["held"]), u(&all["max_held"])), (20, 20, 16, 16), "{all}");
+    // The twenty and the workshop torch's arc, off (stage 7).
+    assert_eq!((u(&all["total"]), u(&all["on"]), u(&all["held"]), u(&all["max_held"])), (21, 20, 16, 16), "{all}");
     assert_eq!((state("held"), state("capped")), (16, 4), "{rows:?}");
     // The quietest are the ones without a voice: four of the five hums (0.096 × their strength
     // against the arcs' 0.16).

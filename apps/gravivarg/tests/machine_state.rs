@@ -1291,6 +1291,9 @@ fn game(scene: Option<&str>, machines: bool) -> Engine {
                 .add_plugin(joint::JointPlugin)
                 .add_plugin(MachinesOff)
                 .add_plugin(hand::HandPlugin)
+                // The workshop's kit holds tools since stage 7: their components are the tool
+                // plugin's.
+                .add_plugin(tool::ToolPlugin)
                 .add_plugin(editor::EditorPlugin)
                 .add_plugin(project::ProjectPlugin { scene });
         }
@@ -1368,7 +1371,8 @@ fn timed(e: &mut Engine, ticks: u64) -> (f64, f64, Vec<String>) {
 }
 
 /// The worlds of before stage 5 (the rover on the marble pile, the part limit in
-/// ropes: no machine component, the scenes unchanged since c3a7f5f) run with the same hashes
+/// ropes: no machine component, the scenes unchanged since c3a7f5f but for the workshop's tool
+/// shelf and kit of stage 7, which hold no machine either) run with the same hashes
 /// with the machine plugin and without it, and an image taken without it, restored into an
 /// engine with it, runs on with the same hashes. What the plugin costs a tick there, by the
 /// per-system clock: `machine.track` + `machine.follow` within the 0.03 ms machine.md states

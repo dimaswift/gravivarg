@@ -716,9 +716,28 @@ fn a_tick_that_loses_the_table_ends_well() {
 
 // ------------------------------------------------------------------------------------ apply
 
-const KINDS: [&str; 16] = [
-    "anchor", "block", "crank", "drum", "gear_12", "gear_20", "gear_32", "marble", "motor", "rod_11", "rod_5", "rod_7", "screw", "weight",
-    "welder", "wheel",
+/// The single-body kinds (the welder item went in stage 7; the tools and what they use up came).
+const KINDS: [&str; 20] = [
+    "anchor",
+    "block",
+    "bolt",
+    "crank",
+    "drum",
+    "gear_12",
+    "gear_20",
+    "gear_32",
+    "marble",
+    "motor",
+    "nut",
+    "rod_11",
+    "rod_5",
+    "rod_7",
+    "screw",
+    "screwdriver",
+    "torch",
+    "weight",
+    "weld_rod",
+    "wheel",
 ];
 
 /// Empty world without gravity: parts stay where they are put.
@@ -1218,25 +1237,30 @@ fn rover_run(app: &mut App) {
 
 /// The stage's claim that no behaviour changed, checked on the rover golden: every pose and
 /// every velocity after the 620 ticks of `golden_rover_on_a_marble_pile_hash` has the bits it
-/// had before the stage. The pre-stage digests are the two lines of that test in the baseline
-/// the implementers recorded before part B (scratch: stage1/d1.sorted); their full hashes there
-/// are the ones committed before the stage (06628040a1d03427 for the room in tests/catalog.rs,
-/// 7dc8acf4ce31db4f for the rover in tests/workshop.rs at f31a67e), which ties the baseline to
-/// the pre-stage tree. The run is the golden's: it ends at today's GOLDEN_ROVER_HASH (which
-/// stage 4 changed by the layout fingerprint of `build.Fastener` alone: tests/workshop.rs has
-/// what it was; the motion digests here are still the ones of before stage 1).
+/// had before the stage. The pre-stage digests were the two lines of that test in the baseline
+/// the implementers recorded before part B (scratch: stage1/d1.sorted): cb5b79f7db097895 at
+/// tick 0 and d5c86d8582c62185 at tick 620; their full hashes there were the ones committed
+/// before the stage (06628040a1d03427 for the room in tests/catalog.rs, 7dc8acf4ce31db4f for
+/// the rover in tests/workshop.rs at f31a67e), which tied the baseline to the pre-stage tree.
+/// They held, through stage 4's new fingerprint of `build.Fastener`, until stage 7 put a tool
+/// shelf with its kit into the start scene: a run before the stage cannot be made over that
+/// scene. What is held since is the run's motion as stage 7 left it, next to its state hash
+/// (today's GOLDEN_ROVER_HASH of tests/workshop.rs): a change to either is seen apart.
 #[test]
-fn the_rover_golden_moves_bit_for_bit_as_before_the_stage() {
-    const PRE_STAGE_MOTION_TICK_0: &str = "cb5b79f7db097895";
-    const PRE_STAGE_MOTION_TICK_620: &str = "d5c86d8582c62185";
-    const GOLDEN_ROVER_HASH: &str = "a07366b96eab8fdf";
+fn the_rover_golden_moves_bit_for_bit_as_pinned() {
+    const MOTION_TICK_0: &str = "1d2c95bf14a6342d";
+    const MOTION_TICK_620: &str = "f8f89620d68f3d05";
+    const GOLDEN_ROVER_HASH: &str = "3ede046a445fab3d";
     let mut e = engine_over(&[], None);
     let app = &mut e.app;
-    assert_eq!(motion_digest(app), PRE_STAGE_MOTION_TICK_0, "the room at tick 0");
+    let at_start = motion_digest(app);
     rover_run(app);
     assert_eq!(app.world.tick, 620);
-    assert_eq!(app.state_hash_hex(), GOLDEN_ROVER_HASH, "this is the run of golden_rover_on_a_marble_pile_hash");
-    assert_eq!(motion_digest(app), PRE_STAGE_MOTION_TICK_620, "poses and velocities after the rover's trip");
+    let got = (at_start, app.state_hash_hex(), motion_digest(app));
+    eprintln!("ROVER motion at 0, hash and motion at 620: {got:?}");
+    assert_eq!(got.0, MOTION_TICK_0, "the room at tick 0");
+    assert_eq!(got.1, GOLDEN_ROVER_HASH, "this is the run of golden_rover_on_a_marble_pile_hash");
+    assert_eq!(got.2, MOTION_TICK_620, "poses and velocities after the rover's trip");
 }
 
 // ------------------------------------------------------------------------------------ after the removal

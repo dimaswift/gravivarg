@@ -149,19 +149,24 @@ fn log_cursor(app: &mut App) -> u64 {
     call(app, "log.tail", json!({"limit": 1}))["cursor"].as_u64().unwrap_or(0)
 }
 
-/// The toolbox before the stage (the Rust `CATALOG` of commit 1a65921), in its order.
-const KINDS_BEFORE: [&str; 17] = [
-    "gear_12", "gear_20", "gear_32", "rod_5", "rod_7", "rod_11", "crank", "wheel", "marble", "drum", "block", "weight", "rope", "screw",
-    "anchor", "motor", "welder",
+/// The toolbox before the stage (the Rust `CATALOG` of commit 1a65921), in its order, less the
+/// `screw` and `welder` items that went in stage 7 of ADR 0009 (the first was between the rope
+/// and the anchor, the second after the motor).
+const KINDS_BEFORE: [&str; 15] = [
+    "gear_12", "gear_20", "gear_32", "rod_5", "rod_7", "rod_11", "crank", "wheel", "marble", "drum", "block", "weight", "rope", "anchor",
+    "motor",
 ];
 
 /// The devices of stage 6 C (rootless machine kinds of the core package), after them by their
-/// order: the catalog is the toolbox of before and these.
+/// order.
 const DEVICES: [&str; 5] = ["battery", "electric_motor", "wire", "button", "lamp"];
 
-/// The catalog's kinds in order: the toolbox of before, then the devices.
+/// The hand tools of stage 7 and what they use up (kind files of the core package), last.
+const KIT: [&str; 6] = ["torch", "weld_rod", "screwdriver", "screw", "bolt", "nut"];
+
+/// The catalog's kinds in order: the toolbox of before, the devices, the kit.
 fn kinds_now() -> Vec<&'static str> {
-    KINDS_BEFORE.iter().chain(&DEVICES).copied().collect()
+    KINDS_BEFORE.iter().chain(&DEVICES).chain(&KIT).copied().collect()
 }
 
 // ------------------------------------------------------------------------------------ discover
@@ -209,7 +214,7 @@ fn an_agent_lists_the_catalog_spawns_every_kind_and_reads_its_body() {
     let mut e = space_over(&[]);
     let app = &mut e.app;
     let cat = call(app, "build.catalog", json!({}));
-    assert_eq!(kind_names(app), kinds_now(), "the kinds of the Rust catalog in the same order, then the devices");
+    assert_eq!(kind_names(app), kinds_now(), "the kinds of the Rust catalog in the same order, then the devices and the kit");
     assert!(cat.get("skipped").is_none_or(Value::is_null), "{}", cat["skipped"]);
     for k in cat["kinds"].as_array().unwrap() {
         let name = k["kind"].as_str().unwrap();
@@ -230,7 +235,7 @@ fn an_agent_lists_the_catalog_spawns_every_kind_and_reads_its_body() {
     let materials = call(app, "body.materials", json!({}));
     assert_eq!(materials["default"], "steel");
     let mut made = std::collections::BTreeMap::new();
-    for (i, kind) in KINDS_BEFORE.iter().enumerate() {
+    for (i, kind) in KINDS_BEFORE.iter().chain(&KIT).enumerate() {
         let r = call(app, "build.spawn", json!({"kind": kind, "pos": [-0.15 + 0.15 * (i % 3) as f32, 0.15], "layer": 1 + i / 3}));
         let root = ent(&r["entity"]);
         assert_eq!(r["entities"].as_array().unwrap().len(), if *kind == "rope" { 12 } else { 1 }, "{kind}");
@@ -422,9 +427,11 @@ fn the_kit_the_panel_the_editor_and_the_hand_use_the_catalog() {
     // The parts panel.
     let ids = view_ids(app);
     let shown: Vec<&str> = ids.iter().filter_map(|i| i.strip_prefix("parts.kind.")).collect();
-    // The parts (the devices among them, after the rope), then the tool items.
+    // The parts (the devices among them, after the rope, and what the tools use up), then the
+    // hand tools: the tool items and the tools.
     let (parts, items) = KINDS_BEFORE.split_at(13);
-    let panel: Vec<&str> = parts.iter().chain(&DEVICES).chain(items).copied().collect();
+    let used_up = ["weld_rod", "screw", "bolt", "nut"];
+    let panel: Vec<&str> = parts.iter().chain(&DEVICES).chain(&used_up).chain(items).chain(&["torch", "screwdriver"]).copied().collect();
     assert_eq!(shown, panel, "the parts panel: the same kinds in the same order, the devices among the parts");
     // The editor.
     let g = ent(&call(app, "editor.spawn", json!({"kind": "gear_20", "layer": 3}))["entity"]);
@@ -456,7 +463,7 @@ fn the_kit_the_panel_the_editor_and_the_hand_use_the_catalog() {
     call(app, "hand.spawn", json!({"kind": "screw"}));
     step(app, 5);
     let hand = call(app, "hand.state", json!({}))["hands"][0].clone();
-    assert_eq!(parts_of(app, "screw").len(), screws + 1, "hand.spawn of a tool item: {hand}");
+    assert_eq!(parts_of(app, "screw").len(), screws + 1, "hand.spawn of a consumable (a tool item until stage 7): {hand}");
     let screw = *parts_of(app, "screw").last().unwrap();
     assert_eq!(call(app, "body.info", json!({"entity": screw}))["material"], "steel");
 }
@@ -533,7 +540,7 @@ fn the_catalog_is_not_state_and_the_materials_table_is() {
     let at = names.iter().position(|k| k == "puck").unwrap_or_else(|| panic!("no puck in {names:?}"));
     assert_eq!(
         (names.len(), names[at - 1].as_str(), names[at + 1].as_str()),
-        (KINDS_BEFORE.len() + DEVICES.len() + 1, "wheel", "marble"),
+        (kinds_now().len() + 1, "wheel", "marble"),
         "order 85 is between 80 and 90: {names:?}"
     );
     let cat = call(app, "build.catalog", json!({}));

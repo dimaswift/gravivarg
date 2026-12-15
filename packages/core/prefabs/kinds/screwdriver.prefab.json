@@ -1,0 +1,17 @@
+{
+  "doc": "Screwdriver, 45 mm (tool.Kit 'screwdriver'): F at a screw, a bolt or a nut loads it (4 screws, 2 bolts, 2 nuts); F held over two parts stacked on the two layers behind it drives a bolt and its nut through them (strength 40 N) in 40 ticks, else a screw (16 N) in 30; F held at a screw or a bolt takes it out, back into the screwdriver",
+  "meta": {"kind": {"order": 240, "key": "s", "radius": 0.0235, "box": [0.0225, 0.0055]}},
+  "components": {
+    "body.Body": {"material": "pom", "volume": 4.27649e-06},
+    "build.Part": {"sockets": []},
+    "tool.Tool": {"def": "screwdriver"},
+    "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.0225, 0.0055]}}, "friction": 0.6, "layer": 1, "mask": 4294967295},
+    "physics.MassProps": {"mass": 0.00602986, "center": [0.0, 0.0]},
+    "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+    "render.Visual": {
+      "mesh": "builtin:/prim/cylinder?r=0.0055&h=0.045&seg=8&bevel=0.0012",
+      "material": "pm/plastic?tint=#e0b020",
+      "euler": [0.0, 1.5708, 0.0]
+    }
+  }
+}

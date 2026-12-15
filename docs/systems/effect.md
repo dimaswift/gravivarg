@@ -477,8 +477,8 @@ pitch = (pitch_mass / mass) ^ pitch_power, within 0.88..1.14  10 g sounds at pit
   another only when it hits at least twice as strong.
 - **A loaded scene settles in silence.** The hits of the `settle_ticks` (30) ticks after the
   control plane loaded a scene between ticks (the start scene, `scene.load`, `project.new`)
-  are listed and counted as `settling` and no frame plays them: the workshop's start is 38
-  bursts in ticks 4..21. Only hits are muted: `effect.emit` and a destroyed body are heard in
+  are listed and counted as `settling` and no frame plays them: the workshop's start is 34
+  bursts in ticks 4..21 (38 before stage 7 changed its kit). Only hits are muted: `effect.emit` and a destroyed body are heard in
   those ticks too. A restore starts no such window and ends a running one: it puts back a
   world as it was, and a part the player lets go right after it must be heard. The setting
   is no state (the hashes with 0 and with 30 are the same).

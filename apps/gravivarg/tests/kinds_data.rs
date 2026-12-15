@@ -7,6 +7,11 @@
 //! `mod old` is the catalog, the builders and the room check of the commit before the stage
 //! (1a65921, apps/gravivarg/src/build.rs), written out again by hand from that source. The
 //! tests compare it with what the engine makes now, and with tests/data/kinds_v0.json.
+//!
+//! Stage 7 retired two of the old kinds, the `screw` and `welder` items ([`RETIRED`]: the
+//! screwdriver and the torch do their work now, and `screw` names a consumable). The old code
+//! still makes them, and the fixture still holds what it made (`the_fixture_is_what_the_old_code_made`
+//! compares all seventeen); the engine is compared with the old code on the other fifteen.
 use gravivarg::build::{Fastener, FastenerKind, Part};
 use gv_assets::scene::{Placement, spawn_prefab};
 use gv_core::{App, Entity, Transform2D, Value, json};
@@ -564,6 +569,19 @@ mod old {
 
 // ------------------------------------------------------------------------------------ nothing moved
 
+/// The old kinds that stage 7 retired: the `screw` item (a consumable kind file has the name
+/// now) and the `welder` item (the torch welds).
+const RETIRED: [&str; 2] = ["screw", "welder"];
+
+/// The kinds the core package added in stage 7, last in toolbox order: the tools and what they
+/// use up.
+const KIT: [&str; 6] = ["torch", "weld_rod", "screwdriver", "screw", "bolt", "nut"];
+
+/// The old kinds the engine still has as they were: all but the [`RETIRED`] ones.
+fn kept() -> impl Iterator<Item = &'static old::Kind> {
+    old::CATALOG.iter().filter(|k| !RETIRED.contains(&k.name))
+}
+
 /// (pos, rot, layer, name): the three poses of kinds_v0.json, and one more.
 const POSES: [([f32; 2], f32, i32, Option<&str>); 4] = [
     ([0.123, 0.071], 0.37, 1, None),
@@ -637,17 +655,20 @@ fn the_fixture_is_what_the_old_code_made() {
     assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-/// `build.catalog` answers what the old code answered, to the last bit and in the same order;
-/// what is new is where each kind comes from, nothing is skipped, and after the old kinds come
-/// the five devices of stage 6 C (machine kinds, counted in `machines`).
+/// `build.catalog` answers what the old code answered, to the last bit and in the same order
+/// (but the two kinds stage 7 retired); what is new is where each kind comes from and the spawn
+/// key it states, nothing is skipped, and after the old kinds come the five devices of stage
+/// 6 C (machine kinds, counted in `machines`) and the kit of stage 7.
 #[test]
 fn the_catalog_reply_is_the_old_one_and_says_where_kinds_come_from() {
     let mut e = engine(&[], Some("none"));
     let mut now = call(&mut e.app, "build.catalog", json!({}));
     assert!(skipped_of(&now).is_empty());
     now.as_object_mut().unwrap().remove("skipped");
-    let devices = &CORE_ORDER[17..];
     let rows = now["kinds"].as_array_mut().unwrap();
+    let kit: Vec<Value> = rows.split_off(rows.len() - KIT.len());
+    assert_eq!(kit.iter().map(|k| k["kind"].as_str().unwrap()).collect::<Vec<_>>(), KIT);
+    let devices = &CORE_ORDER[15..20];
     let added: Vec<Value> = rows.split_off(rows.len() - devices.len());
     assert_eq!(added.iter().map(|k| k["kind"].as_str().unwrap()).collect::<Vec<_>>(), devices);
     assert!(added.iter().all(|k| k["machine"]["root"] == json!(false)), "the devices are rootless machine kinds: {added:?}");
@@ -655,6 +676,11 @@ fn the_catalog_reply_is_the_old_one_and_says_where_kinds_come_from() {
     for k in now["kinds"].as_array_mut().unwrap() {
         let k = k.as_object_mut().unwrap();
         let (source, package) = (k.remove("source").unwrap(), k.remove("package").unwrap_or(Value::Null));
+        // Stage 7: the key of `meta.kind.key` (until then a table in the hand's code) and the
+        // tool def of a tool kind (none of the old kinds is one).
+        let (key, def) = (k.remove("key").unwrap_or(Value::Null), k.remove("kit").unwrap_or(Value::Null));
+        assert!(def.is_null(), "{k:?}");
+        assert!(key.is_null() || key.as_str().is_some_and(|s| s.len() == 1), "{key}");
         let name = k["kind"].as_str().unwrap();
         if name == "rope" {
             assert_eq!((source.as_str(), package.as_str()), (Some("builtin"), None));
@@ -665,7 +691,9 @@ fn the_catalog_reply_is_the_old_one_and_says_where_kinds_come_from() {
             );
         }
     }
-    assert_eq!(canon(&now), canon(&old::catalog_reply()));
+    let mut was = old::catalog_reply();
+    was["kinds"].as_array_mut().unwrap().retain(|k| !RETIRED.contains(&k["kind"].as_str().unwrap()));
+    assert_eq!(canon(&now), canon(&was));
 }
 
 /// The mass and the inertia of the cooked kinds, worked out here: the cooked part's numbers (its
@@ -674,7 +702,7 @@ fn the_catalog_reply_is_the_old_one_and_says_where_kinds_come_from() {
 fn cooked_kinds_weigh_the_cooked_mass_times_the_old_scale() {
     let mut e = space(&[]);
     let app = &mut e.app;
-    for (i, k) in old::CATALOG.iter().filter(|k| k.cooked.is_some()).enumerate() {
+    for (i, k) in kept().filter(|k| k.cooked.is_some()).enumerate() {
         let stem = k.cooked.unwrap();
         let file: Value =
             serde_json::from_str(&std::fs::read_to_string(packages().join(format!("core/prefabs/parts/{stem}.prefab.json"))).unwrap())
@@ -712,7 +740,7 @@ fn every_kind_is_built_as_the_old_code_built_it() {
     let (mut a, mut b) = (space(&[]), space(&[]));
     let table = call(&mut a.app, "body.materials", json!({}));
     let mut wrong = Vec::new();
-    for (i, k) in old::CATALOG.iter().enumerate() {
+    for (i, k) in kept().enumerate() {
         for pose in POSES {
             // Each kind in a row of its own (the negative zero of the third pose stays).
             let dy = 0.3 * i as f32;
@@ -770,7 +798,7 @@ fn a_heap_of_every_kind_falls_as_it_did() {
     let (mut a, mut b) = (floor(&[]), floor(&[]));
     let mut n = 0;
     for round in 0..2 {
-        for (i, k) in old::CATALOG.iter().enumerate() {
+        for (i, k) in kept().enumerate() {
             let pos = [-0.03 + 0.06 * ((i + round) % 2) as f32 + 0.004 * i as f32, 0.06 + 0.075 * n as f32];
             let (rot, layer) = (0.4 * i as f32 - 1.0, 1);
             let r = call(&mut a.app, "build.spawn", json!({"kind": k.name, "pos": pos, "rot": rot, "layer": layer}));
@@ -827,8 +855,9 @@ fn the_workshop_scene_moves_as_it_did_without_bodies() {
         let (ma, mb) = (motion(&a.app), motion(&b.app));
         assert!(ma == mb, "tick {tick}: {}", first_difference(&ma, &mb));
     }
+    // In a row above the tool shelf (stage 7: until then at 0.11, where the shelf is now).
     for (i, k) in ["gear_20", "rod_7", "marble", "block", "weight", "wheel", "rope", "crank"].iter().enumerate() {
-        let (pos, rot) = ([-0.2 + 0.055 * i as f32, 0.11], 0.3 * i as f32);
+        let (pos, rot) = ([-0.2 + 0.055 * i as f32, 0.16], 0.3 * i as f32);
         let r = call(&mut a.app, "build.spawn", json!({"kind": k, "pos": pos, "rot": rot, "layer": 0}));
         let ids = old::spawn(&mut b.app, k, pos, rot, 0, None);
         assert_eq!(r["entities"], json!(ids), "{k}");
@@ -856,7 +885,7 @@ fn clutter(app: &mut App) -> usize {
     let mut rng = Lcg(20261209);
     let mut put = 0;
     for round in 0..2 {
-        for (i, k) in old::CATALOG.iter().enumerate() {
+        for (i, k) in kept().enumerate() {
             let pos = [-0.26 + 0.52 * rng.next(), 0.005 + 0.11 * rng.next()];
             let rot = 6.2 * rng.next() - 3.1;
             let layer = ((i + round) % 3) as i32;
@@ -913,7 +942,7 @@ fn the_room_check_is_the_old_one_at_every_spot() {
     let rots = [0.0f32, 0.6, std::f32::consts::FRAC_PI_2, -2.2, 3.0];
     let (mut spots, mut blocked, mut differ) = (0usize, 0usize, Vec::new());
     let t0 = std::time::Instant::now();
-    for k in old::CATALOG {
+    for k in kept() {
         let def = gravivarg::build::kind(app, "test", k.name).unwrap_or_else(|e| panic!("{e}"));
         for layer in 0..4 {
             for rot in rots {
@@ -951,7 +980,8 @@ fn the_room_grid_of_the_fixture_is_the_old_check() {
     let (y0, dy, ny) = (f(&gy[0]), f(&gy[1]), gy[2].as_u64().unwrap() as usize);
     let sets: Vec<&str> = room["sets"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
     let (mut cells, mut wrong) = (0usize, Vec::new());
-    for k in old::CATALOG {
+    assert!(RETIRED.iter().all(|k| room["kinds"].get(k).is_none()), "the room was written again without the retired kinds");
+    for k in kept() {
         let rows = room["kinds"][k.name].as_array().unwrap_or_else(|| panic!("{} has no rows", k.name));
         let mut row = rows.iter();
         for lay in room["grid"]["layers"].as_array().unwrap() {
@@ -1020,7 +1050,9 @@ fn skipped_of(reply: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-const CORE_ORDER: [&str; 22] = [
+/// The core package's kinds in toolbox order: the old ones (but the two stage 7 retired), the
+/// devices of stage 6 C and the kit of stage 7.
+const CORE_ORDER: [&str; 26] = [
     "gear_12",
     "gear_20",
     "gear_32",
@@ -1034,15 +1066,19 @@ const CORE_ORDER: [&str; 22] = [
     "block",
     "weight",
     "rope",
-    "screw",
     "anchor",
     "motor",
-    "welder",
     "battery",
     "electric_motor",
     "wire",
     "button",
     "lamp",
+    "torch",
+    "weld_rod",
+    "screwdriver",
+    "screw",
+    "bolt",
+    "nut",
 ];
 
 /// What a plain engine (the repository's packages alone) answers: the catalog's core kinds and
@@ -1125,16 +1161,20 @@ fn a_modder_adds_kinds_and_a_material_without_rust() {
         "block",
         "weight",
         "rope",
-        "screw",
         "anchor",
         "motor",
-        "welder",
         "battery",
         "electric_motor",
         "pick",
         "wire",
         "button",
         "lamp",
+        "torch",
+        "weld_rod",
+        "screwdriver",
+        "screw",
+        "bolt",
+        "nut",
         "ell",
         "mithril_bar",
         "offset_disc",
@@ -1706,14 +1746,14 @@ fn five_hundred_kind_files_load() {
     assert!(took.as_secs() < 60, "{took:?}");
     let cat = call(&mut e.app, "build.catalog", json!({}));
     let kinds = kind_names(&cat);
-    assert_eq!(kinds.len(), 522);
-    assert_eq!(kinds[..22], CORE_ORDER);
+    assert_eq!(kinds.len(), 526);
+    assert_eq!(kinds[..26], CORE_ORDER);
     for k in CORE_ORDER {
         assert_eq!(canon(kind_entry(&cat, k)), canon(kind_entry(&plain, k)), "{k}");
     }
     // By order (1000 - i for the even ones: k498 first), then the ones without, by name.
     assert_eq!(
-        (kinds[22].as_str(), kinds[23].as_str(), kinds[271].as_str(), kinds[272].as_str(), kinds[521].as_str()),
+        (kinds[26].as_str(), kinds[27].as_str(), kinds[275].as_str(), kinds[276].as_str(), kinds[525].as_str()),
         ("k498", "k496", "k000", "k001", "k499")
     );
     assert_eq!(skipped_of(&cat).len(), 200);
@@ -1723,7 +1763,7 @@ fn five_hundred_kind_files_load() {
     step(&mut e.app, 20);
     assert_eq!(canon(&call(&mut e.app, "build.catalog", json!({}))), canon(&cat));
     assert_eq!(logs(&mut e.app, cursor, "warn", "build", "many:/").len(), 200, "one warning per broken file");
-    let built = logs(&mut e.app, cursor, "info", "build", "part catalog: 522 kind(s)").len();
+    let built = logs(&mut e.app, cursor, "info", "build", "part catalog: 526 kind(s)").len();
     assert_eq!(built, 1, "the catalog is built once");
     for i in 0..50 {
         call(&mut e.app, "build.spawn", json!({"kind": format!("k{:03}", i * 7), "pos": [-3.0 + 0.1 * i as f32, 2.0], "layer": 3}));

@@ -97,8 +97,8 @@
       { "type": "text", "style": "bullet", "text": "C Rope: click the start (a drum winds it), Shift+click points it runs over, click the end" },
       { "type": "text", "style": "bullet", "text": "Escape or right click: drop the rope, then back to Select" },
       { "type": "heading", "label": "Hand (physics running)" },
-      { "type": "text", "style": "bullet", "text": "1..0, B, M, N choose a part; right click makes it; left click grabs" },
-      { "type": "text", "style": "bullet", "text": "Q / E: hop a layer    Z / X: snap    R / T: turn    F: use a tool" },
+      { "type": "text", "style": "bullet", "text": "1..0 and the letters each part states (B M N W S O U) make that part at the hand; right click makes the hand solid; left click grabs" },
+      { "type": "text", "style": "bullet", "text": "Q / E: hop a layer    Z / X: snap    R / T: turn    F: use an item, or hold it to work the tool held (the torch welds, the screwdriver screws)" },
       { "type": "text", "style": "bullet", "text": "Space: pause into stasis    Reset: back to where Start was pressed" }
     ] },
 

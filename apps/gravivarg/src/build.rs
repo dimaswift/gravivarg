@@ -1,6 +1,7 @@
 //! Building on depth layers: parts, tool items and connectors (docs/systems/workshop.md).
 //!
-//! - `build.Part`: something a hand can carry (gears, rods, wheels, rope segments, tool items).
+//! - `build.Part`: something a hand can carry (gears, rods, wheels, rope segments, tool items,
+//!   tools and their consumables).
 //!   `sockets` are part-local points that lock onto an anchor pin.
 //! - `build.Anchor`: a pin fixed to a host body (or to the world) that sticks into the layer in
 //!   front of it. A part that arrives on that layer with a socket over the pin is locked onto it
@@ -9,8 +10,9 @@
 //!   layers), `weld` (two bodies on one layer), `slide`, `spring`, `dock` (reserved), `link`
 //!   (rope segments). [`connected_set`] is the one answer to "what is joined to this": what a
 //!   body carries changes layer with it ([`shift`]).
-//! - Tool items (`screw`, `anchor`, `motor`, `welder`) are parts; [`use_item`] applies one where
-//!   it is.
+//! - Tool items (kinds whose file says `item`: the core's anchor and motor) are parts;
+//!   [`use_item`] applies one where it is and it leaves a pin. Welds, screws and bolts are made
+//!   by tools (`crate::tool`: the torch and the screwdriver are data) and by `joint.make`.
 //! - What a part kind is (its body, sockets and room) is data: a prefab file per kind, read into
 //!   the catalog (`crate::catalog`). What the workshop does with every part is here: [`spawn`]
 //!   puts it on its depth layer, marks it `build.Part` and hardens it; snapping, locking, tools
@@ -42,8 +44,8 @@ pub const BOUNDS: f32 = 10.0;
 /// beyond it are refused, so no player can grow the world, and its snapshots, without end.
 pub const MAX_PARTS: usize = 1024;
 /// Most connectors a workshop holds ([`connectors`]: pins, ropes and fasteners of every kind
-/// but a rope's links): a used anchor, motor or screw item frees its part and leaves a
-/// connector, which [`MAX_PARTS`] does not count.
+/// but a rope's links): a used anchor or motor item frees its part and leaves a connector,
+/// which [`MAX_PARTS`] does not count, as a screw does that a screwdriver drove.
 pub const MAX_CONNECTORS: usize = 1024;
 /// Most bodies a forced spawn (`build.spawn {force: true}`) may be put into. It bounds what a
 /// pile costs: with it the parts of a full workshop overlap in at most 8 x [`MAX_PARTS`] pairs,
@@ -84,7 +86,9 @@ pub const MESH_REACH: f32 = 0.002;
 const ADDENDUM: f32 = 0.002;
 /// A hand reaches pins and connectors within this distance of its centre (m).
 pub const PIN_REACH: f32 = 0.012;
-/// The welder joins the two nearest bodies within this distance of its centre (m).
+/// A weld that `build.fix` (the editor's Fix) makes where nothing lies over the point joins
+/// the two nearest bodies within this distance of it (m); `joint.make` welds two bodies within
+/// it of the point.
 pub const WELD_REACH: f32 = 0.012;
 /// Radius of an anchor pin (m): two pins cannot share a spot.
 pub const PIN_RADIUS: f32 = 0.0035;
@@ -170,7 +174,7 @@ pub(crate) fn is_dynamic(world: &World, e: Entity) -> bool {
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Part {
-    /// Catalog kind, e.g. "gear_20", "rod_7", "screw".
+    /// Catalog kind, e.g. "gear_20", "rod_7".
     pub kind: String,
     /// Part-local points [x, y] (m) that lock onto an anchor pin when the part arrives on the
     /// pin's layer (gear bores, rod holes, rope ends).
@@ -369,7 +373,7 @@ pub(crate) fn is_tool(world: &World, e: Entity) -> bool {
     world.get::<Part>(e).is_some_and(|p| known_catalog(world).get(&p.kind).is_some_and(|k| k.item))
 }
 
-/// Can connectors (screws, welds, anchors) attach to `e`? Any body that is not a hand, a tool
+/// Can connectors (screws, welds, pins) attach to `e`? Any body that is not a hand, a tool
 /// item or a tool (`tool.Tool`, and what it shows loaded: nothing is welded onto a torch).
 pub(crate) fn buildable(world: &World, e: Entity) -> bool {
     !world.has::<Hand>(e) && !is_tool(world, e) && !crate::tool::is_tool_body(world, e)
@@ -995,6 +999,11 @@ pub fn spawn(
         if let Some(why) = crate::body::problem(&app.world, *e) {
             crate::catalog::warn_part(&app.world, &k.name, &why);
         }
+    }
+    // A tool brings the packages' kit to a world that has none yet, at once (between ticks; in a
+    // tick, before the next one): what it works as is there when it is.
+    if k.kit.is_some() {
+        crate::tool::fill(app);
     }
     Ok(made)
 }
@@ -2003,13 +2012,13 @@ pub fn shift_by(app: &mut App, root: Entity, delta: i32, rider: Option<Entity>, 
 /// What using a tool did (`build.use`).
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Used {
-    /// "screw" | "weld" | "anchor" | "motor".
+    /// "anchor" | "motor": the kind of pin it left.
     pub made: &'static str,
-    /// The connector entity (the joint of a screw or a weld, the pin of an anchor or a motor).
+    /// The connector entity: the pin.
     pub entity: Entity,
-    /// The bodies it connects (an anchor on the bare board has none).
+    /// The body it is fixed to (none on the bare board).
     pub bodies: Vec<Entity>,
-    /// The tool item is gone.
+    /// The tool item is gone (always: an item is used up).
     pub consumed: bool,
 }
 
@@ -2030,8 +2039,8 @@ pub(crate) fn fastener_look(kind: FastenerKind) -> Option<(&'static str, &'stati
     }
 }
 
-/// The one place a weld, a screw or a bolt is made (`joint.make`, `build.fix`, the tool items,
-/// the editor): a fixed joint between `a` and `b` as they are now, marked as a fastener of
+/// The one place a weld, a screw or a bolt is made (`joint.make`, `build.fix`, the tools, the
+/// editor): a fixed joint between `a` and `b` as they are now, marked as a fastener of
 /// `kind` and drawn at `at`. None when `kind` is not a fixed one or a body has no pose.
 pub(crate) fn fixed_between(app: &mut App, kind: FastenerKind, a: Entity, b: Entity, at: [f32; 2]) -> Option<Entity> {
     if !kind.rigid() {
@@ -2091,16 +2100,27 @@ pub(crate) fn fastener_pos(world: &World, j: Entity, a: Entity) -> Option<[f32; 
     Some(to_world(&pose(world, a)?, anchor_a))
 }
 
-/// Apply tool item `item` where it is. Screws and anchors are used up; the welder stays.
-/// Refuses when the workshop holds [`MAX_CONNECTORS`] connectors. An item with a
-/// `joint.Stress` (its kind file states one: a weak screw, a welder that tacks) hands its
-/// limits down to the connector it makes.
+/// Apply tool item `item` where it is: an anchor or a motor leaves a pin there (on the body
+/// right behind it, or on the board) and is used up. Refuses when the workshop holds
+/// [`MAX_CONNECTORS`] connectors. An item with a `joint.Stress` (its kind file states one)
+/// hands its limits down to the pin it makes. Welds, screws and bolts are a tool's work
+/// (`crate::tool`), not an item's.
 pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
     let (Some(p), Some(t), Some(layer)) = (app.world.get_cloned::<Part>(item), pose(&app.world, item), layer_of(&app.world, item)) else {
         return Err(ToolRefused::new(
             "it is not a tool item on a layer",
-            "use a screw, anchor, motor or welder item (build.state lists the parts)",
+            "use an anchor or a motor item (build.state lists the parts; build.catalog marks the items `tool`)",
         ));
+    };
+    let is_motor = match p.kind.as_str() {
+        "anchor" => false,
+        "motor" => true,
+        other => {
+            return Err(ToolRefused::new(
+                format!("a {other} is not a tool item"),
+                "the items are anchors and motors (they leave a pin); welds, screws and bolts are made with a tool (tool.list: hold it and work it, or tool.use) or with joint.make",
+            ));
+        }
     };
     // The item's layer is data anyone can write: tools work on the workshop's layers only.
     if !(MIN_LAYER..=MAX_LAYER).contains(&layer) {
@@ -2111,7 +2131,7 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
     }
     let at = t.pos;
     let have = connectors(&app.world);
-    if have >= MAX_CONNECTORS && matches!(p.kind.as_str(), "screw" | "anchor" | "motor" | "welder") {
+    if have >= MAX_CONNECTORS {
         return Err(ToolRefused::new(
             format!("the workshop is full of connectors ({have} of {MAX_CONNECTORS}): delete some first"),
             "delete connectors you no longer need: pins, ropes, fixings of any kind (build.delete, a hand's delete; joint.list lists them): the item stays and can be used then",
@@ -2119,119 +2139,25 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
         .with("connectors", json!(have))
         .with("max_connectors", json!(MAX_CONNECTORS)));
     }
-    match p.kind.as_str() {
-        "screw" => {
-            // The first refusal of a pair that is there (a fixing already, an axle).
-            let mut first_refusal = None;
-            // From above (the two layers behind the screw), else from below.
-            for (la, lb) in [(layer - 1, layer - 2), (layer + 1, layer + 2)] {
-                let (Some(a), Some(b)) = (body_at(app, at, la, &[item]), body_at(app, at, lb, &[item])) else { continue };
-                // The joint's first body is the one behind, as `joint.make` and `build.fix` make
-                // a screw.
-                let (behind, front) = if la < lb { (a, b) } else { (b, a) };
-                // One fixing holds two bodies at a point; a second one there adds only a joint.
-                let here = fasteners(&app.world).into_iter().find(|(j, k, x, y)| {
-                    *k != FastenerKind::Link
-                        && ((*x == a && *y == b) || (*x == b && *y == a))
-                        && fastener_pos(&app.world, *j, *x).is_some_and(|sp| dist(sp, at) < 2.0 * PIN_RADIUS)
-                });
-                if let Some((j, k, ..)) = here {
-                    let why = if k == FastenerKind::Screw {
-                        "these two are already screwed together here".to_string()
-                    } else {
-                        format!("these two are already fixed together here (a {})", k.name())
-                    };
-                    let mut r = ToolRefused::new(
-                        why,
-                        format!(
-                            "one fixing holds two bodies at a point (the {} in data.fastener): to hold them more firmly, use this one {:.0} mm or more from it",
-                            k.name(),
-                            2000.0 * PIN_RADIUS
-                        ),
-                    );
-                    if k == FastenerKind::Screw {
-                        r = r.with("screw", json!(j));
-                    }
-                    first_refusal.get_or_insert(r.with("fastener", json!(j)));
-                    continue;
-                }
-                // The one way a fixing is made (`joint.make`, `build.fix`): it refuses a part
-                // screwed to the body it turns on.
-                match crate::connect::fasten(app, "build.use", FastenerKind::Screw, behind, front, at) {
-                    Ok(j) => {
-                        crate::joint::stress::hand_down(app, item, j);
-                        app.world.despawn(item);
-                        return Ok(Used { made: "screw", entity: j, bodies: vec![behind, front], consumed: true });
-                    }
-                    Err(e) => {
-                        first_refusal.get_or_insert(ToolRefused::from_api("build.use", e));
-                    }
-                }
-            }
-            if let Some(r) = first_refusal {
-                return Err(r);
-            }
-            Err(ToolRefused::new(
-                format!("a screw needs two bodies under it on layers {} and {} (or {} and {})", layer - 1, layer - 2, layer + 1, layer + 2),
-                "hold the screw one layer in front of two stacked bodies (or one layer behind them), over a solid spot of both: the middle of a rod hole does not count",
-            ))
-        }
-        "anchor" | "motor" => {
-            let taken = anchors(&app.world)
-                .into_iter()
-                .find(|(_, a)| a.layer == layer && pin_pos(&app.world, a).is_some_and(|pp| dist(pp, at) < 2.0 * PIN_RADIUS));
-            if let Some((pe, _)) = taken {
-                return Err(ToolRefused::new(
-                    "there is already a pin here",
-                    format!(
-                        "two pins cannot share a spot: use the item {:.0} mm or more from the pin in data.pin, or delete that pin first",
-                        2000.0 * PIN_RADIUS
-                    ),
-                )
-                .with("pin", json!(pe)));
-            }
-            let host = body_at(app, at, layer - 1, &[item]);
-            let is_motor = p.kind == "motor";
-            let motor = is_motor.then_some(PinMotor { on: true, speed: MOTOR_SPEED, max_torque: MOTOR_TORQUE });
-            let pin = make_pin(app, at, layer, host, motor);
-            crate::joint::stress::hand_down(app, item, pin);
-            app.world.despawn(item);
-            Ok(Used { made: if is_motor { "motor" } else { "anchor" }, entity: pin, bodies: host.into_iter().collect(), consumed: true })
-        }
-        "welder" => {
-            let found: Vec<Entity> = near(app, at, WELD_REACH, layer, false, &[item])
-                .into_iter()
-                .map(|(e, _)| e)
-                .filter(|e| buildable(&app.world, *e))
-                .collect();
-            // The two nearest bodies that can move; a fixed one (the bench) only as the second.
-            let (free, fixed): (Vec<Entity>, Vec<Entity>) = found.into_iter().partition(|e| is_dynamic(&app.world, *e));
-            let (Some(a), Some(b)) = (free.first().copied(), free.get(1).or(fixed.first()).copied()) else {
-                return Err(ToolRefused::new(
-                    "a weld needs two bodies within reach on the welder's layer",
-                    format!(
-                        "put the welder on the layer of the two bodies, touching both (within {:.0} mm of each); with one loose body it welds that one to the bench",
-                        WELD_REACH * 1000.0
-                    ),
-                ));
-            };
-            let already = fasteners(&app.world)
-                .into_iter()
-                .find(|(_, k, x, y)| *k == FastenerKind::Weld && ((*x == a && *y == b) || (*x == b && *y == a)));
-            if let Some((j, ..)) = already {
-                return Err(ToolRefused::new(
-                    "these two are already welded",
-                    "a weld holds two bodies rigidly, so a second one between them adds nothing: weld another pair (keep other loose parts out of the welder's reach), or delete the weld in data.weld first",
-                )
-                .with("weld", json!(j)));
-            }
-            let j = crate::connect::fasten(app, "build.use", FastenerKind::Weld, a, b, at)
-                .map_err(|e| ToolRefused::from_api("build.use", e))?;
-            crate::joint::stress::hand_down(app, item, j);
-            Ok(Used { made: "weld", entity: j, bodies: vec![a, b], consumed: false })
-        }
-        other => Err(ToolRefused::new(format!("a {other} is not a tool"), "the tools are screw, anchor, motor and welder items")),
+    let taken = anchors(&app.world)
+        .into_iter()
+        .find(|(_, a)| a.layer == layer && pin_pos(&app.world, a).is_some_and(|pp| dist(pp, at) < 2.0 * PIN_RADIUS));
+    if let Some((pe, _)) = taken {
+        return Err(ToolRefused::new(
+            "there is already a pin here",
+            format!(
+                "two pins cannot share a spot: use the item {:.0} mm or more from the pin in data.pin, or delete that pin first",
+                2000.0 * PIN_RADIUS
+            ),
+        )
+        .with("pin", json!(pe)));
     }
+    let host = body_at(app, at, layer - 1, &[item]);
+    let motor = is_motor.then_some(PinMotor { on: true, speed: MOTOR_SPEED, max_torque: MOTOR_TORQUE });
+    let pin = make_pin(app, at, layer, host, motor);
+    crate::joint::stress::hand_down(app, item, pin);
+    app.world.despawn(item);
+    Ok(Used { made: if is_motor { "motor" } else { "anchor" }, entity: pin, bodies: host.into_iter().collect(), consumed: true })
 }
 
 /// Why a tool item could not be used: what is wrong (`why`, also a hand's note), what to do
@@ -2250,24 +2176,6 @@ impl ToolRefused {
     fn with(mut self, key: &'static str, v: Value) -> Self {
         self.data.push((key, v));
         self
-    }
-    /// The refusal of method `m` (its message less the method's name, its hint, its data).
-    fn from_api(m: &str, e: ApiError) -> Self {
-        let why = e.message.strip_prefix(m).and_then(|w| w.strip_prefix(": ")).unwrap_or(&e.message).to_string();
-        let hint = e.hint_text().unwrap_or_default().to_string();
-        let mut r = ToolRefused::new(why, hint);
-        if let Some(map) = e.data.as_object() {
-            for (k, v) in map {
-                // The keys a refusal of `connect::fasten` carries.
-                let key: &'static str = match k.as_str() {
-                    "pin" => "pin",
-                    "fastener" => "fastener",
-                    _ => continue,
-                };
-                r = r.with(key, v.clone());
-            }
-        }
-        r
     }
     /// The `build.use` error.
     pub fn api_error(self) -> ApiError {
@@ -2629,7 +2537,8 @@ struct SpawnParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct UseParams {
-    /// A tool item (`build.Part` of kind screw | anchor | motor | welder).
+    /// A tool item (`build.Part` of kind anchor | motor: `build.catalog` marks the items
+    /// `tool`).
     item: Entity,
 }
 
@@ -2774,7 +2683,7 @@ fn register_api(app: &mut App) {
     );
     api.add(
         "build.use",
-        spec("build", "Apply a tool item where it is: screw / anchor / motor (used up) or welder")
+        spec("build", "Apply a tool item where it is: an anchor or a motor leaves a pin there and is used up")
             .mutates()
             .returns::<Used>()
             .example(json!({"item": "9v0"})),

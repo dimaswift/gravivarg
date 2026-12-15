@@ -579,11 +579,10 @@ fn watch_all(app: &mut App, heard: &Heard, made: &[(Entity, f32, Option<f32>)], 
     (wf, wt, broke)
 }
 
-/// A package whose welder states `stress` (it replaces the base game's).
-fn stressed_welder(root: &std::path::Path, stress: Value) {
-    let mut file = kind_file("welder");
-    file["components"]["joint.Stress"] = stress;
-    package(root, "stressed", &[("prefabs/kinds/welder.prefab.json", file.to_string())]);
+/// A package whose torch welds with `stress` in one tick of work (its row replaces the base
+/// game's; until stage 7 a welder item whose kind file stated a `joint.Stress`).
+fn stressed_torch(root: &std::path::Path, stress: Value) {
+    package(root, "stressed", &[("tables/tools.json", stressed_tool_table("torch", "weld", stress))]);
 }
 
 /// A script on a maker entity: in its first tick it welds each `vars.beams[i] = {post, rod,
@@ -610,7 +609,8 @@ end
 ///   (welds at an angle and on a post with a weight, screws, bolts, hinges on the board and
 ///   on parked motors, sprung slides on their stops, springs at twice their length);
 /// - the same 200 saved as a scene file (the Stress cut to its limits) and loaded;
-/// - 25 beams welded by a welder item whose kind file states the limits;
+/// - 25 beams welded by a torch whose row of the tools table states the limits (a welder item
+///   whose kind file stated them until stage 7);
 /// - 25 beams welded by a script from inside a tick;
 /// - 25 beams welded by `build.fix` and given their limits by `joint.set`.
 #[test]
@@ -687,13 +687,13 @@ fn two_hundred_connectors_made_every_way_with_limits_a_tenth_over_hold_600_ticks
                 format!("{rig:?}: 200 from a scene file: {} false breaks, first {:?}", broke.len(), broke.first()),
             );
         }
-        // 25 beams: a welder whose kind file states the limits, a script inside a tick, and
-        // build.fix with joint.set.
+        // 25 beams: a torch whose row states the limits, a script inside a tick, and build.fix
+        // with joint.set.
         let (fs, ts) = (ROD_11_KG * rig.g(), ROD_11_KG * rig.g() * HALF);
         let tenth = json!({"break_force": 1.1 * fs, "break_torque": 1.1 * ts});
-        for how in ["a welder's kind file", "a script inside a tick", "build.fix and joint.set"] {
+        for how in ["a torch's row", "a script inside a tick", "build.fix and joint.set"] {
             let root = tmp(&format!("review_ways_{rig:?}_{}", how.len()));
-            stressed_welder(&root, tenth.clone());
+            stressed_torch(&root, tenth.clone());
             package(&root, "reviewmaker", &[("scripts/maker.lua", MAKER.into())]);
             let mut e = engine_over(rig, &[&root]);
             let app = &mut e.app;
@@ -706,14 +706,28 @@ fn two_hundred_connectors_made_every_way_with_limits_a_tenth_over_hold_600_ticks
             }
             let mut made = Vec::new();
             match how {
-                "a welder's kind file" => {
-                    for (_, _, at) in &beams {
-                        let welder =
-                            ent(&call(app, "build.spawn", json!({"kind": "welder", "pos": at, "layer": 1, "force": true}))["entity"]);
-                        let used = call(app, "build.use", json!({"item": welder}));
-                        assert_eq!(used["made"], "weld", "{used}");
-                        made.push(ent(&used["entity"]));
-                        call(app, "build.delete", json!({"entity": welder}));
+                "a torch's row" => {
+                    // A torch over each seam, pointing down at it, a rod in its jaw: worked
+                    // for a tick (the row's join takes one), it welds before physics steps,
+                    // as the script does. The torches go once they welded.
+                    let torches: Vec<Entity> = beams
+                        .iter()
+                        .map(|(_, _, at)| {
+                            let p = json!({"kind": "torch", "pos": [at[0], at[1] + 0.055], "rot": -std::f32::consts::FRAC_PI_2, "layer": 1, "force": true});
+                            let torch = ent(&call(app, "build.spawn", p)["entity"]);
+                            call(app, "tool.load", json!({"tool": torch, "kind": "weld_rod"}));
+                            call(app, "tool.use", json!({"tool": torch}));
+                            torch
+                        })
+                        .collect();
+                    step(app, 1);
+                    for ((_, rod, _), torch) in beams.iter().zip(&torches) {
+                        let joints = call(app, "joint.list", json!({"entity": rod}))["connectors"].clone();
+                        let welds: Vec<&Value> = joints.as_array().unwrap().iter().filter(|c| c["kind"] == "weld").collect();
+                        assert_eq!(welds.len(), 1, "{joints}");
+                        made.push(ent(&welds[0]["connector"]));
+                        assert_eq!(call(app, "tool.info", json!({"tool": torch}))["loaded"], json!({}), "the rod went into the weld");
+                        call(app, "build.delete", json!({"entity": torch}));
                     }
                 }
                 "a script inside a tick" => {

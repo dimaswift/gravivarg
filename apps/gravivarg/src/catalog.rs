@@ -88,6 +88,12 @@ pub struct KindDef {
     pub rooms: Vec<Room>,
     /// Tool item (`build.use` / a hand's `use` applies it).
     pub item: bool,
+    /// The key that spawns one at the local player's hand (`meta.kind.key`: one of a-z, 0-9
+    /// that the hand's own controls leave free); None: no key, or another kind earlier in
+    /// toolbox order has it.
+    pub key: Option<String>,
+    /// A tool kind: the `tool.Kit` def its body works as (`tool.Tool.def` in its file).
+    pub kit: Option<String>,
     /// `build.Part` entities a spawn makes (a rope: one per segment).
     pub bodies: usize,
     /// Place in the toolbox (`meta.kind.order`); kinds without one come last, by name.
@@ -198,12 +204,14 @@ impl KindDef {
     }
 
     /// How far it reaches from its origin: to the left, to the right, and up / down (m). Where
-    /// a hand puts a new one beside itself.
+    /// a hand puts a new one beside itself, within its grab reach (a box was put as far off as
+    /// its corners reach: a screw's top 4.8 mm under the hand, a torch's 22.5 mm, out of reach).
     pub fn reach(&self) -> (f32, f32, f32) {
         match self.shape() {
             Some(RoomShape::Bar { x0, x1, r }) => (r - x0, x1 + r, *r),
             // A rope lies along X: as long as its radius, 2 mm thick.
             Some(RoomShape::Chain { .. }) => (self.radius, self.radius, 0.002),
+            Some(RoomShape::Box { center, half }) => (half[0] - center[0], half[0] + center[0], half[1] + center[1].abs()),
             _ => (self.radius, self.radius, self.radius),
         }
     }
@@ -243,6 +251,15 @@ impl Catalog {
     fn new(mut kinds: Vec<KindDef>, skipped: Vec<Skipped>, colliders: Vec<String>) -> Self {
         // Toolbox order: by `order`, kinds without one last, then by name (names are unique).
         kinds.sort_by(|a, b| (a.order.is_none(), a.order, &a.name).cmp(&(b.order.is_none(), b.order, &b.name)));
+        // A spawn key belongs to the first kind in toolbox order that states it.
+        let mut keys = BTreeSet::new();
+        for k in &mut kinds {
+            if let Some(key) = k.key.take()
+                && keys.insert(key.clone())
+            {
+                k.key = Some(key);
+            }
+        }
         let index = kinds.iter().enumerate().map(|(i, k)| (k.name.clone(), i)).collect();
         Catalog { kinds: kinds.into_iter().map(Arc::new).collect(), index, skipped, colliders }
     }
@@ -288,8 +305,10 @@ fn builtin_kinds() -> Vec<KindDef> {
         radius: 0.05,
         rooms: vec![Room { layer: 0, shape: RoomShape::Chain { count: ROPE_SEGMENTS, pitch: ROPE_PITCH, radius: ROPE_PITCH * 0.5 + ROPE_RADIUS } }],
         item: false,
+        key: Some("9".into()),
+        kit: None,
         bodies: ROPE_SEGMENTS,
-        // Between the weight (120) and the screw (140) of the core package.
+        // After the weight (120) of the core package, before its items (150).
         order: Some(130),
         machine: None,
     }]
@@ -536,6 +555,9 @@ struct KindMeta {
     /// A tool item.
     #[serde(default)]
     item: bool,
+    /// The key that spawns one at the local player's hand.
+    #[serde(default)]
+    key: Option<String>,
     /// Bounding radius about the origin (m): the room a new one needs, unless `bar` or `box`.
     #[serde(default)]
     radius: Option<f32>,
@@ -561,6 +583,22 @@ struct Loaded {
     kind: KindDef,
     /// Its collider files.
     colliders: Vec<String>,
+}
+
+/// A spawn key a kind file may state: one lower-case letter or digit that the hand's own
+/// controls leave free ([`crate::hand::reserved_key`]).
+fn spawn_key(key: &str) -> Result<(), String> {
+    let one = key.len() == 1 && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !one {
+        return Err(format!("meta.kind.key '{}' is one lower-case letter or digit (a-z, 0-9)", key.chars().take(16).collect::<String>()));
+    }
+    if crate::hand::reserved_key(key) {
+        return Err(format!(
+            "meta.kind.key '{key}' is a key of the hand's own controls ({}): pick another",
+            crate::hand::RESERVED_KEYS.join(" ")
+        ));
+    }
+    Ok(())
 }
 
 fn length(what: &str, v: f32) -> Result<f32, String> {
@@ -594,6 +632,9 @@ fn load_kind(app: &App, name: &str, path: &str, package: &str, read: &mut Vec<St
         Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("meta.kind: {e}"))?,
         None => KindMeta::default(),
     };
+    if let Some(key) = &meta.key {
+        spawn_key(key)?;
+    }
     match prefab.entities.len() {
         1 => {}
         0 => return Err("it has no entity: a kind is one body (or a machine: several bodies and their connectors)".into()),
@@ -704,6 +745,8 @@ fn load_kind(app: &App, name: &str, path: &str, package: &str, read: &mut Vec<St
         Some(r) => length("meta.kind.radius", r)?,
         None => room_reach,
     };
+    // A tool kind: the def its body works as (the component was checked above).
+    let kit = body.components.get("tool.Tool").and_then(|t| t.get("def")).and_then(Value::as_str).map(str::to_string);
     let kind = KindDef {
         name: name.to_string(),
         doc: prefab.doc.clone().unwrap_or_default(),
@@ -711,6 +754,8 @@ fn load_kind(app: &App, name: &str, path: &str, package: &str, read: &mut Vec<St
         radius,
         rooms: vec![Room { layer: 0, shape }],
         item: meta.item,
+        key: meta.key.clone(),
+        kit,
         bodies: 1,
         order: meta.order,
         machine: None,
@@ -1145,6 +1190,8 @@ fn load_machine(
         radius,
         rooms,
         item: false,
+        key: meta.key.clone(),
+        kit: None,
         bodies: bodies.len(),
         order: meta.order,
         machine: Some(spec),
@@ -1164,7 +1211,7 @@ pub(crate) fn invalidate(world: &World) {
 pub(crate) fn kind_json(k: &KindDef) -> Value {
     let rope = k.chain().map(|(segments, pitch)| json!({"segments": segments, "pitch": pitch, "radius": ROPE_RADIUS}));
     let mut v = json!({
-        "kind": k.name, "doc": k.doc, "tool": k.item, "sockets": k.sockets, "radius": k.radius,
+        "kind": k.name, "doc": k.doc, "tool": k.item, "key": k.key, "kit": k.kit, "sockets": k.sockets, "radius": k.radius,
         "bar": k.bar(), "box": k.room_box().filter(|_| k.machine.is_none()).map(|(_, half)| half), "rope": rope,
         "source": k.source_path(), "package": k.package(),
     });

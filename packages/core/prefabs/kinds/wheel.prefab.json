@@ -1,6 +1,6 @@
 {
   "doc": "Rubber wheel, radius 20 mm; socket: hub",
-  "meta": {"kind": {"order": 80, "radius": 0.02}},
+  "meta": {"kind": {"order": 80, "key": "8", "radius": 0.02}},
   "components": {
     "body.Body": {"material": "rubber", "volume": 2.7272727e-05},
     "build.Part": {"sockets": [[0.0, 0.0]]},

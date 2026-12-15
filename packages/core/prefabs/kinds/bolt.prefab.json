@@ -1,0 +1,16 @@
+{
+  "doc": "Bolt, 10 mm, steel: a consumable; the screwdriver loads it (F at it) and drives it with a nut through two stacked parts, which it holds more firmly than a screw",
+  "meta": {"kind": {"order": 242, "key": "o", "radius": 0.0055, "box": [0.005, 0.002]}},
+  "components": {
+    "body.Body": {"material": "steel", "volume": 1.25664e-07},
+    "build.Part": {"sockets": []},
+    "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.005, 0.002]}}, "friction": 0.5, "layer": 1, "mask": 4294967295},
+    "physics.MassProps": {"mass": 0.00098646, "center": [0.0, 0.0]},
+    "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
+    "render.Visual": {
+      "mesh": "builtin:/prim/cylinder?r=0.002&h=0.01&seg=6&bevel=0.0004",
+      "material": "pm/steel_cast",
+      "euler": [0.0, 1.5708, 0.0]
+    }
+  }
+}

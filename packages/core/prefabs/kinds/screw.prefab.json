@@ -1,15 +1,16 @@
 {
-  "doc": "Tool item. Use it above two bodies on adjacent layers: fixes them together where it is",
-  "meta": {"kind": {"order": 140, "item": true, "radius": 0.003}},
+  "doc": "Screw, 8 mm, steel: a consumable; the screwdriver loads it (F at it) and drives it through two stacked parts",
+  "meta": {"kind": {"order": 241, "key": "0", "radius": 0.0043, "box": [0.004, 0.0015]}},
   "components": {
-    "body.Body": {"material": "steel", "volume": 2.547771e-07},
+    "body.Body": {"material": "steel", "volume": 5.65487e-08},
     "build.Part": {"sockets": []},
-    "physics.Collider": {"shape": {"circle": {"radius": 0.003}}, "friction": 0.5, "layer": 1, "mask": 4294967295},
-    "physics.MassProps": {"mass": 0.002, "center": [0.0, 0.0]},
+    "physics.Collider": {"shape": {"cuboid": {"half_extents": [0.004, 0.0015]}}, "friction": 0.5, "layer": 1, "mask": 4294967295},
+    "physics.MassProps": {"mass": 0.000443907, "center": [0.0, 0.0]},
     "physics.RigidBody": {"kind": "dynamic", "linear_damping": 0.0, "angular_damping": 0.0},
     "render.Visual": {
-      "mesh": "builtin:/prim/cylinder?r=0.003&h=0.005&seg=32&bevel=0.0004",
-      "material": "pm/steel_brushed"
+      "mesh": "builtin:/prim/cylinder?r=0.0015&h=0.008&seg=16&bevel=0.0004",
+      "material": "pm/steel_brushed",
+      "euler": [0.0, 1.5708, 0.0]
     }
   }
 }

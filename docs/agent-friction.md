@@ -815,3 +815,33 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     bench. Proposal: `physics.set_gravity` answers with a `note` when `build.Workshop.scale`
     will set gravity again (the scale in the data), with the hint to set the scale to null
     first.
+150. **Checks against old builds were pinned on the game's start scene** (tests, stage 7 B):
+    putting a tool shelf and its kit into the workshop scene changed every digest of it, and
+    with them the proofs that an earlier stage changed nothing but one thing
+    (`oracle::hash_before_stage_4` on the start scene, body_state's and effect_state's motion
+    digests from before stages 1 and 2): those runs cannot be made again over another scene,
+    so they were dropped or restated (the values are in the files' history). Proposal: a
+    check against an old build runs on a scene of its own, frozen under `tests/data/`, not on
+    the scene the game starts with.
+151. **No way to put a tool's tip somewhere** (tool, stage 7 B): a player (and a test) turns
+    the torch down with `hand.turn {steps: -6}` and moves the hand until the tip is where the
+    work is, reading `tool.info.tip` and correcting the cursor by what is still missing
+    (hand_tools.rs `tip_to`, up to a few hundred ticks). Proposal: `hand.move {player, tip:
+    [x, y]}` that moves the hand so the held tool's tip goes there (the grip and the tool's
+    pose are known).
+152. **No `tool.unload`** (tool, stage 7 B): a test that needs a tool emptied patches
+    `/loaded` of `tool.Tool` to `{}` with `entity.patch`; the consumables vanish without a
+    trace. Proposal: `tool.unload {tool, kind?, count?}` that spawns them at the tip (through
+    `build.spawn`, refused where there is no room), the inverse of `tool.load`.
+153. **A part a hand made could be out of its reach** (hand, stage 7 B; fixed): `hand.spawn`
+    of a screw at a solid hand answered "spawn: screw 58v0", and the grab next answered "grab:
+    nothing within reach": the hand put a box-shaped kind as far off as its corners reach
+    (4.3 mm for an 8 x 3 mm screw), its top 4.8 mm from the hand, beyond the 4 mm a grab
+    reaches (a torch's 22.5 mm). `Kind::reach` now takes a box's own extent, and
+    `a_hand_makes_every_part_within_its_grab_reach` (hand_tools.rs) makes and grabs every kind.
+154. **Bounds written for the old items did not hold for the consumables** (workshop, stage
+    7 B): the stability tests used the 2 g screw item; its successor weighs 0.44 g and a hand's
+    5 N pushes it 1.8 mm into the bench (a nut 3.2 mm, a weld rod 3.4). The tests hold the old
+    bounds with the lightest tool item left (a 4 g anchor) and the consumables with bounds of
+    their own; the limit is in workshop.md. Proposal: a hand that presses with at most a few
+    times the weight of the lightest thing it touches, or consumables of 2 g and more.

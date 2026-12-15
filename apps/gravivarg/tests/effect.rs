@@ -598,7 +598,9 @@ fn workshop() -> Engine {
 /// What the three scenes of `golden_rest_is_silent` emit while they settle: (ticks until everything
 /// sleeps, bursts, impacts heard, digest of the bursts). Pinned: the same natively and in wasm.
 const GOLDEN_SETTLING: [(&str, u64, u64, u64, &str); 3] = [
-    ("workshop start", 95, 38, 19, "54f384465deb4cf5"),
+    // (95, 38, 19, "54f384465deb4cf5") until stage 7 put the tool shelf and its kit in the scene
+    // and took the welder and screw items out.
+    ("workshop start", 95, 34, 17, "033a7500ddd15b2f"),
     ("parked rover", 46, 4, 2, "bc04d2b8318f4541"),
     ("stack of ten weights", 38, 8, 4, "adf3e206b3f3bf5b"),
 ];
@@ -668,7 +670,8 @@ fn hits_since(app: &mut App, from: u64) -> ((u64, u64), Vec<String>) {
 /// A scene's parts settle when it is loaded, and that is not heard: the hits of the first
 /// `impact.settle_ticks` ticks (30) after a scene load of the control plane (the start scene,
 /// `scene.load`, `project.new`) are listed and counted as `settling` and no frame plays them.
-/// Measured: the workshop's start is 38 bursts in ticks 4 to 21. Only hits are muted: what an
+/// Measured: the workshop's start is 34 bursts in ticks 4 to 21 (38 until stage 7 changed its
+/// kit: what lies on the shelf rests where it is put). Only hits are muted: what an
 /// agent or a script emits and what is destroyed is heard in those ticks too. A restore starts
 /// no such window and ends one: it puts back a world as it was. The setting changes no state.
 #[test]
@@ -677,10 +680,10 @@ fn a_loaded_scene_settles_in_silence() {
     call(&mut e.app, "snapshot.save", json!({"slot": "start"}));
     play(&mut e, 120);
     let (span, outcomes) = hits_since(&mut e.app, 0);
-    assert_eq!((span, outcomes.len()), ((4, 21), 38), "the start scene settles: {outcomes:?}");
+    assert_eq!((span, outcomes.len()), ((4, 21), 34), "the start scene settles: {outcomes:?}");
     assert!(outcomes.iter().all(|o| o == "settling"), "{outcomes:?}");
     let st = stats(&mut e.app);
-    assert_eq!((u(&st["total"]["settling"]), u(&st["total"]["played"]), u(&st["impacts"]["heard"])), (38, 0, 19), "{st}");
+    assert_eq!((u(&st["total"]["settling"]), u(&st["total"]["played"]), u(&st["impacts"]["heard"])), (34, 0, 17), "{st}");
     accounted(&st);
     assert_eq!(call(&mut e.app, "audio.status", json!({}))["stats"]["played"], 0, "no voice was started");
     assert!(span.1 < u(&call(&mut e.app, "effect.list", json!({}))["impact"]["settle_ticks"]));
@@ -713,7 +716,7 @@ fn a_loaded_scene_settles_in_silence() {
     let from = last(&mut e.app);
     play(&mut e, 120);
     let (span, outcomes) = hits_since(&mut e.app, from);
-    assert_eq!((span, outcomes.len()), ((4, 21), 38));
+    assert_eq!((span, outcomes.len()), ((4, 21), 34));
     assert!(outcomes.iter().all(|o| o != "settling") && outcomes.iter().any(|o| o == "played"), "{outcomes:?}");
     assert_eq!(e.app.state_hash_hex(), quiet, "the same world, heard or not");
 
@@ -724,7 +727,7 @@ fn a_loaded_scene_settles_in_silence() {
     assert_eq!(call(&mut loud.app, "effect.list", json!({}))["impact"]["settle_ticks"], 0);
     play(&mut loud, 120);
     let (span, outcomes) = hits_since(&mut loud.app, 0);
-    assert_eq!((span, outcomes.len()), ((4, 21), 38));
+    assert_eq!((span, outcomes.len()), ((4, 21), 34));
     assert!(outcomes.iter().all(|o| o != "settling") && outcomes.iter().any(|o| o == "played"), "{outcomes:?}");
     assert_eq!(loud.app.state_hash_hex(), quiet, "settle_ticks changed the simulation");
     spawn(&mut loud.app, "marble", [0.0, 0.14], 1);
@@ -796,7 +799,8 @@ fn golden_a_dropped_marble_is_heard_once_and_louder_from_higher() {
     assert_eq!((shown.as_slice(), digest(&all).as_str()), (&GOLDEN_MARBLE_DROPS.0[..], GOLDEN_MARBLE_DROPS.1));
 }
 
-/// From the same height a steel weight (40 g) is louder than a screw (2 g) and lower; a small
+/// From the same height a steel weight (40 g) is louder than a screw (0.44 g; a 2 g screw item
+/// until stage 7, the same pitch: both are under the band's top) and lower; a small
 /// gear is higher than a large one of the same plastic. Heard through a frame after every
 /// tick: the sound of each burst is started at the recipe's volume times its strength.
 #[test]
@@ -819,15 +823,15 @@ fn heavy_parts_are_louder_and_lower() {
     assert!(f(&weight["volume"]) > 2.0 * f(&screw["volume"]), "{} against {}", weight["volume"], screw["volume"]);
     assert!((f(&weight["volume"]) - 0.28 * f(&weight["strength"])).abs() < 1e-6, "volume = recipe volume x strength: {weight}");
     // (10 g / mass) ^ 0.08, kept within 0.88..1.14.
-    for (burst, mass) in [(&weight, 0.04f32), (&screw, 0.002), (&small, 0.00323), (&large, 0.0265)] {
+    for (burst, mass) in [(&weight, 0.04f32), (&screw, 0.000443907), (&small, 0.00323), (&large, 0.0265)] {
         let want = (0.01 / mass).powf(0.08).clamp(0.88, 1.14);
         assert!((f(&burst["pitch"]) - want).abs() < 2e-3, "pitch {} for {mass} kg, expected {want}", burst["pitch"]);
         // What was played: the recipe's pitch (1) x the burst's x a jitter of at most 7 %.
         let ratio = f(&burst["played_pitch"]) / f(&burst["pitch"]);
         assert!((ratio - 1.0).abs() <= 0.0701, "jitter {ratio}");
     }
-    // Lower, and by less than the materials are apart: 2 g against 40 g is 1.27, the whole
-    // band 1.295.
+    // Lower, and by less than the materials are apart: the screw against 40 g is 1.27 (the
+    // band's top, 1.14, against 0.895), the whole band 1.295.
     assert!(f(&screw["pitch"]) > 1.25 * f(&weight["pitch"]) && f(&small["pitch"]) > 1.15 * f(&large["pitch"]));
     assert!(f(&screw["pitch"]) < 1.3 * f(&weight["pitch"]));
 }
@@ -1038,8 +1042,9 @@ fn an_emit_between_ticks_queues_nothing_a_snapshot_would_miss() {
                 assert_eq!(r, json!({"emitted": true}), "{effect}");
             }
             let st = stats(app);
-            assert_eq!((u(&st["waiting"]), u(&st["total"]["emitted"]) - 38), (3, 3), "{st}");
-            let b = &recent(app)[38..];
+            // The start scene's 34 settling hits, then these three.
+            assert_eq!((u(&st["waiting"]), u(&st["total"]["emitted"]) - 34), (3, 3), "{st}");
+            let b = &recent(app)[34..];
             assert_eq!(
                 (u(&b[0]["tick"]), s(&b[0]["source"]), s(&b[0]["outcome"]), &b[0]["dir"], b[1]["known"] == false),
                 (127, "api", "pending", &json!([0.0, 1.0]), true)
@@ -1583,7 +1588,7 @@ fn the_api_lists_describes_and_defines_effects() {
     assert_eq!(info["used_by"], json!(["iron.impact", "steel.impact"]));
     assert_eq!(
         (s(&info["file"]), s(&info["package"]), u(&info["stats"]["emitted"])),
-        ("core:/tables/effects.json", "core", 35),
+        ("core:/tables/effects.json", "core", 33),
         "most of the kits are steel: {info}"
     );
     let near = fails(app, "effect.info", json!({"name": "impact_metl"}), codes::NOT_FOUND);
@@ -1669,7 +1674,7 @@ fn the_api_lists_describes_and_defines_effects() {
     assert_eq!(stats(app)["effects"].get("ping"), None, "an effect the table no longer has is not counted by name");
     let back = call(app, "effect.info", json!({"name": "impact_metal"}));
     assert_eq!((s(&back["file"]), back["sound"]["ref"].as_array().unwrap().len()), ("core:/tables/effects.json", 3));
-    assert_eq!(u(&back["stats"]["emitted"]), 35, "the counters stay: {back}");
+    assert_eq!(u(&back["stats"]["emitted"]), 33, "the counters stay: {back}");
 }
 
 /// Every parameter of every method, given something it cannot be: a structured error with a

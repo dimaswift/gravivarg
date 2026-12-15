@@ -455,23 +455,23 @@ fn a_sparse_resource_at_its_default_is_left_out_of_images() {
     let j = kit.call("snapshot.export", json!({"format": "json"})).unwrap();
     assert!(j["resources"].get("test.Kit").is_none(), "{}", j["resources"]);
     // An image without it: Default, and no note says it was missing.
-    kit.world.resource_mut::<Kit>().tools.insert("torch".into(), 1);
+    kit.world.resource_mut::<Kit>().tools.insert("probe".into(), 1);
     kit.restore(&bytes).unwrap();
     assert_eq!(*kit.world.resource::<Kit>(), Kit::default());
     assert!(kit.world.restore_notes().iter().all(|n| !n.contains("test.Kit")), "{:?}", kit.world.restore_notes());
     // Used: written, hashed and restored like any resource, in both formats.
-    kit.world.resource_mut::<Kit>().tools.insert("torch".into(), 2);
+    kit.world.resource_mut::<Kit>().tools.insert("probe".into(), 2);
     let used = kit.snapshot().unwrap();
     assert_ne!(used, bytes);
     assert_ne!(kit.state_hash_hex(), plain.state_hash_hex());
     let j = kit.call("snapshot.export", json!({"format": "json"})).unwrap();
-    assert_eq!(j["resources"]["test.Kit"], json!({"tools": {"torch": 2}}));
+    assert_eq!(j["resources"]["test.Kit"], json!({"tools": {"probe": 2}}));
     kit.world.resource_mut::<Kit>().tools.clear();
     kit.restore(&used).unwrap();
-    assert_eq!(kit.world.resource::<Kit>().tools.get("torch"), Some(&2));
+    assert_eq!(kit.world.resource::<Kit>().tools.get("probe"), Some(&2));
     kit.world.resource_mut::<Kit>().tools.clear();
     kit.call("snapshot.import", json!({"format": "json", "data": j})).unwrap();
-    assert_eq!(kit.world.resource::<Kit>().tools.get("torch"), Some(&2));
+    assert_eq!(kit.world.resource::<Kit>().tools.get("probe"), Some(&2));
     // Back at its default, it leaves the image again.
     kit.world.resource_mut::<Kit>().tools.clear();
     assert_eq!(kit.snapshot().unwrap(), bytes);

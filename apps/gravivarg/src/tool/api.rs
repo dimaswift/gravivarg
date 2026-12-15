@@ -72,8 +72,13 @@ fn tool_of(w: &World, method: &str, e: Entity) -> Result<Tool, ApiError> {
 
 fn unknown_def(w: &World, method: &str, def: &str) -> ApiError {
     let names: Vec<String> = w.resource::<Kit>().tools.keys().cloned().collect();
+    let hint = if names.is_empty() {
+        "this world has no kit yet: it takes the packages' (tool.kit) before the next tick, now that it holds a tool: step once (sim.step), then ask again"
+    } else {
+        "tool.kit lists the defs (tables/tools.json of the packages); set the tool's def to one of them"
+    };
     ApiError::bad_state(format!("{method}: the tool's def '{def}' is not in this world's kit"))
-        .hint("tool.kit lists the defs (tables/tools.json of the packages); set the tool's def to one of them")
+        .hint(hint)
         .with("similar", json!(gv_core::registry::similar(def, names.iter().map(String::as_str))))
         .with("defs", json!(names))
 }
@@ -197,8 +202,11 @@ fn list(app: &mut App, p: ListParams) -> Result<results::ToolList, ApiError> {
 fn kit(app: &mut App, _: KitParams) -> Result<results::ToolKit, ApiError> {
     super::refresh(app);
     let w = &app.world;
-    let tools = w.resource::<Kit>().tools.clone();
+    let own = w.resource::<Kit>().tools.clone();
+    let taken = !own.is_empty();
     let reg = w.runtime::<Registry>();
+    // A world without a kit yet shows the one it takes with its first tool.
+    let tools = if taken { own } else { reg.as_deref().map(|r| (*r.tools).clone()).unwrap_or_default() };
     let (packaged, files, skipped) = match reg.as_deref() {
         Some(r) => (
             r.tools.keys().cloned().collect(),
@@ -207,7 +215,7 @@ fn kit(app: &mut App, _: KitParams) -> Result<results::ToolKit, ApiError> {
         ),
         None => (Vec::new(), BTreeMap::new(), Vec::new()),
     };
-    Ok(results::ToolKit { tools, packaged, files, skipped })
+    Ok(results::ToolKit { tools, taken, packaged, files, skipped })
 }
 
 pub fn register(app: &mut App) {
@@ -242,7 +250,7 @@ pub fn register(app: &mut App) {
     );
     api.add(
         "tool.kit",
-        spec("tool", "This world's tools by name (tool.Kit), and the packages' (tables/tools.json) with the files left out")
+        spec("tool", "This world's tools by name (tool.Kit; before its first tool, the packages' it will take), and the packages' table files and the ones left out")
             .returns::<results::ToolKit>()
             .example(json!({})),
         kit,

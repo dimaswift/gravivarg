@@ -174,8 +174,8 @@ impl ToolDef {
 }
 
 /// `tool.Kit`: the tools of this world by name. Empty: the world gets the packages' kit before
-/// the next tick (and keeps it: a save keeps its kit). Sparse: left out of images while empty,
-/// so a world without tools hashes as it did before there were any.
+/// the first tick it holds a tool in (and keeps it: a save keeps its kit). Sparse: left out of
+/// images while empty, so a world without tools hashes as it did before there were any.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct Kit {
@@ -464,9 +464,12 @@ pub fn packaged(world: &World) -> Arc<BTreeMap<String, ToolDef>> {
     world.runtime::<Registry>().map_or_else(Default::default, |r| r.tools.clone())
 }
 
-/// Give a world with an empty kit the packages' one. Never inside a tick.
+/// Give a world with an empty kit that holds a tool the packages' kit. A world without a tool
+/// keeps its kit empty, left out of its image (it hashes as it did before the packages had
+/// tools); the first tool that comes, by a spawn, a scene or a script, brings the kit before
+/// the next tick. Never inside a tick.
 pub(crate) fn fill(app: &App) {
-    if body::in_tick(app) || !refresh(app) || !app.world.resource::<Kit>().tools.is_empty() {
+    if body::in_tick(app) || !refresh(app) || !app.world.resource::<Kit>().tools.is_empty() || app.world.store::<Tool>().is_empty() {
         return;
     }
     let tools = packaged(&app.world);
@@ -475,13 +478,10 @@ pub(crate) fn fill(app: &App) {
     }
 }
 
-/// A new world: its kit is the packages' one again (`project.new`). Returns the kit it had.
+/// A new world: its kit is empty again, and it takes the packages' with its first tool
+/// (`project.new`). Returns the kit it had.
 pub(crate) fn reset(app: &App) -> Kit {
-    if !body::in_tick(app) {
-        refresh(app);
-    }
-    let next = Kit { tools: (*packaged(&app.world)).clone() };
-    std::mem::replace(&mut *app.world.resource_mut::<Kit>(), next)
+    std::mem::take(&mut *app.world.resource_mut::<Kit>())
 }
 
 /// Undo a [`reset`].
@@ -637,7 +637,9 @@ fn touching(app: &mut App, c: &Ctx) -> Result<Vec<Entity>, No> {
     let pair = match c.on {
         Some(on) if !found.contains(&on) => return Err((1, format!("{on} is not at the tip"))),
         Some(on) => found.iter().find(|x| **x != on && (dynamic(on) || dynamic(**x))).map(|o| (on, *o)),
-        None => found.iter().copied().find(|x| dynamic(*x)).and_then(|a| found.iter().find(|x| **x != a).map(|b| (a, *b))),
+        // In entity order: two parts as near the tip as each other are one target whichever is
+        // the nearer in a tick (a tip that wavers across the seam keeps its progress).
+        None => found.iter().copied().find(|x| dynamic(*x)).and_then(|a| found.iter().find(|x| **x != a).map(|b| (a.min(*b), a.max(*b)))),
     };
     pair.map(|(a, b)| vec![a, b]).ok_or_else(|| (2, "neither part can move".into()))
 }
@@ -645,11 +647,13 @@ fn touching(app: &mut App, c: &Ctx) -> Result<Vec<Entity>, No> {
 /// Two bodies stacked under the tip: on the two layers behind the tool, else in front of it.
 fn stacked(app: &mut App, c: &Ctx) -> Result<Vec<Entity>, No> {
     let r = c.reach.min(PIN_RADIUS);
-    let on_board = |l: i32| (build::MIN_LAYER..=build::MAX_LAYER).contains(&l);
+    // In i64: a tool's layer is data (a component), and may be any i32.
+    let on_board = |l: i64| (build::MIN_LAYER as i64..=build::MAX_LAYER as i64).contains(&l);
+    let l0 = c.layer as i64;
     let mut partial = false;
-    for (l1, l2) in [(c.layer - 1, c.layer - 2), (c.layer + 1, c.layer + 2)] {
-        let front = if on_board(l1) { at_tip(app, c, r, l1, true).first().copied() } else { None };
-        let back = if on_board(l2) { at_tip(app, c, r, l2, true).first().copied() } else { None };
+    for (l1, l2) in [(l0 - 1, l0 - 2), (l0 + 1, l0 + 2)] {
+        let front = if on_board(l1) { at_tip(app, c, r, l1 as i32, true).first().copied() } else { None };
+        let back = if on_board(l2) { at_tip(app, c, r, l2 as i32, true).first().copied() } else { None };
         match (front, back) {
             (Some(f), Some(b)) => {
                 if let Some(on) = c.on
@@ -687,7 +691,7 @@ fn connector_at(app: &App, c: &Ctx, kinds: &[String]) -> Result<Entity, No> {
         {
             continue;
         }
-        let near = [a, b].iter().any(|e| build::layer_of(w, *e).is_none_or(|l| (l - c.layer).abs() <= 2));
+        let near = [a, b].iter().any(|e| build::layer_of(w, *e).is_none_or(|l| (l as i64 - c.layer as i64).abs() <= 2));
         let Some(p) = build::pose(w, j) else { continue };
         let d = build::dist(p.pos, c.tip);
         if near && d <= c.reach && best.is_none_or(|(bd, _)| d < bd) {
@@ -981,11 +985,12 @@ fn work(app: &mut App, e: Entity, t: &mut Tool, holder: Option<Entity>, def: &To
     let v = def.verbs.0[i].clone();
     let target = Target { verb: i as u32, bodies: targets.clone() };
     if t.target.as_ref() != Some(&target) {
+        // Work on another target: what the note said was about something else.
         t.progress = 0;
         t.target = Some(target);
+        t.note.clear();
     }
     t.progress += 1;
-    t.note.clear();
     if t.progress == 1 {
         tell(app, e, "tool_started", json!({"verb": v.name(), "targets": targets, "ticks": v.ticks()}));
     }
@@ -1007,8 +1012,9 @@ fn work(app: &mut App, e: Entity, t: &mut Tool, holder: Option<Entity>, def: &To
                 return;
             }
             Err(why) => {
+                // Refused at the end: it starts on the same target again (while it is worked)
+                // and its note stays until it works on another one or does it.
                 t.progress = 0;
-                t.target = None;
                 set_stream(app, e, def, None);
                 refused(app, t, why);
             }
@@ -1142,7 +1148,7 @@ impl Plugin for ToolPlugin {
             .register::<Spent>("What a tool's join used up, on the connector it made: {uses {kind: n}}. unjoin {returns: loaded} gives it back.")
             .register::<Shown>("A loaded consumable drawn on its tool: {tool, kind}. tool.follow makes, moves and removes it.");
         app.world.register_resource::<Kit>(
-            "The tools of this world by name (tables/tools.json of the packages; an empty kit gets theirs before the next tick): {tools {name: {doc, tip, reach, grip, holds, verbs, shows}}}.",
+            "The tools of this world by name (tables/tools.json of the packages; an empty kit gets theirs before the first tick the world holds a tool in): {tools {name: {doc, tip, reach, grip, holds, verbs, shows}}}.",
         );
         app.world.insert_runtime(Registry::default());
         app.add_system(Stage::Tick, "tool.work", WORK_ORDER, work_all);
