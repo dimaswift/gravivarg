@@ -954,9 +954,10 @@ fn all_values(app: &App) -> Vec<String> {
 /// with a script listening for impacts and ten for contacts: as machines (`machines`: each
 /// rooted, the scripts machine scripts) or as plain parts (no root, the scripts plain
 /// `script.Script`s on a block). Asleep, then 600 ticks: (columns written, machine passes
-/// before and after, values that changed).
-fn rest(machines: bool) -> (Vec<&'static str>, (u64, u64), Vec<String>) {
-    let pkg = session_package(if machines { "rest_m" } else { "rest_p" });
+/// before and after, values that changed). `who`: the caller, for a temp folder of its own
+/// (tests run in parallel, and `tmp` empties its folder first).
+fn rest(machines: bool, who: &str) -> (Vec<&'static str>, (u64, u64), Vec<String>) {
+    let pkg = session_package(&format!("rest_{}_{who}", if machines { "m" } else { "p" }));
     let mut e = engine_over(Rig::Workshop, &[&pkg]);
     let app = &mut e.app;
     floor(app, -9.5, 9.5, 0.0);
@@ -1006,8 +1007,8 @@ fn rest(machines: bool) -> (Vec<&'static str>, (u64, u64), Vec<String>) {
 /// [`a_world_at_rest_writes_no_column_but_the_poses`]), change no value, run no pass.
 #[test]
 fn a_hundred_machines_asleep_write_nothing_a_world_without_machines_does_not() {
-    let plain = rest(false);
-    let machines = rest(true);
+    let plain = rest(false, "asleep");
+    let machines = rest(true, "asleep");
     assert_eq!(machines.0, plain.0, "the columns written in 600 ticks at rest, with machines and without");
     assert_eq!(machines.1.0, machines.1.1, "machine passes at rest");
     assert!(machines.2.is_empty() && plain.2.is_empty(), "values changed at rest: {:?} / {:?}", machines.2, plain.2);
@@ -1021,7 +1022,7 @@ fn a_hundred_machines_asleep_write_nothing_a_world_without_machines_does_not() {
 /// changed its vars. (Both were written every tick before, older than stage 5.)
 #[test]
 fn a_world_at_rest_writes_no_column_but_the_poses() {
-    let plain = rest(false);
+    let plain = rest(false, "poses");
     assert!(plain.2.is_empty(), "values changed at rest: {:?}", plain.2);
     assert_eq!(plain.0, vec!["core.Transform2D"], "the columns written in 600 ticks of a world at rest");
 }
