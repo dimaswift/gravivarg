@@ -10,6 +10,13 @@
 //! are held (a closed loop, a body fixed twice, a hand or a fixed body on each side) nothing
 //! can turn: the connector does not bend, and holds or breaks.
 //!
+//! **A step goes down in energy** ([`Bender::aim`]). The bodies a turn moves keep their motion,
+//! so a turn that lifts them would make energy unless something pays for it. A step is made as
+//! far as the side's weight takes it down ([`to_the_bottom`]), and beyond that (up, or past
+//! the bottom) only as far as what pushes the side pays for it and for the work of bending:
+//! the springs with an end on it and the solid hands that press on it ([`Lift`]). The
+//! solver's give, the side's swing, a blow or a motor through the weld pay for nothing.
+//!
 //! **A bend does not push what it turns into the body it is welded to** (their contacts are
 //! off): when the turn about the weld's point would put the turning body deeper into its
 //! partner, it turns about the point of it that would go deepest instead (the edge it presses
@@ -25,7 +32,7 @@
 //! squares of what each carries over its limits). They do not bend (both sides are held).
 use super::stress::{Carried, Stress, arm};
 use crate::build::{self, Fastener, FastenerKind, MAX_SET};
-use crate::hand::Hand;
+use crate::hand::{self, Hand};
 use gv_core::{Entity, Transform2D, World};
 use gv_physics::{BodyKind, Joint, JointKind, PhysicsState, RigidBody, layers};
 use std::collections::{BTreeMap, BTreeSet};
@@ -277,7 +284,9 @@ pub(super) enum Stop {
 
 /// One step of the bend of fixed joint `j` by `bend` rad (of b against a), with the turning side
 /// at `poses` (where they are when not listed) and the joint as `kind`; the step is halved up
-/// to `halvings` times when it would push something into something or tear the connector.
+/// to `halvings` times when it would push something into something or tear the connector, or
+/// (`paid`: a step part of which lifts the side, [`Lift`]) when what pushes the side would not
+/// pay for it.
 #[allow(clippy::too_many_arguments)]
 fn step(
     w: &World,
@@ -289,6 +298,7 @@ fn step(
     poses: &BTreeMap<Entity, Transform2D>,
     bend: f32,
     halvings: u32,
+    paid: Option<&Lift>,
 ) -> Result<Turn, Stop> {
     let JointKind::Fixed { anchor_a, anchor_b, angle } = *kind else { return Err(Stop::Held) };
     let moved = side.moved();
@@ -310,6 +320,7 @@ fn step(
             break;
         }
         if let Some(q) = pivot(st, moved, partner, &pm, &pp, p, d, welded_meet.then_some(was))
+            && paid.is_none_or(|lift| lift.fits(q, d))
             && let Some(turned) = clear_of_the_rest(w, st, boxes, side, partner, &at, q, d)
         {
             let mut kind = JointKind::Fixed { anchor_a, anchor_b, angle: angle + sign * d };
@@ -445,6 +456,27 @@ pub(super) struct Bender {
     /// of the fasteners' and the bodies' columns they were found at.
     groups: Vec<(Nodes, Vec<Entity>)>,
     grouped_at: Option<(u64, u64)>,
+    /// The springs of the world by body: (a body, the spring joint), sorted (built with
+    /// [`Bender::links`]): what pulls a side besides its weight ([`Lift`]).
+    springs: Vec<(Entity, Entity)>,
+    /// The solid hands that press on bodies in this tick ([`Bender::pushes_now`]).
+    hands: Hands,
+}
+
+/// How near a hand (or what it grips) must be to a body to press on it, m: its drive keeps it
+/// against what it pushes, but the solver's last sub-step of a tick may have just pushed them a
+/// hair apart (measured: up to a millimetre in the workshop).
+const PRESS_GAP: f32 = 0.002;
+
+/// The solid hands that press on bodies in a tick, bare or through what they grip, and with
+/// what push (`hand::push`, along the normal of the contact): what pays for a bend that lifts
+/// the side they press on ([`Lift`]). A hand pays for one bend a tick.
+#[derive(Default)]
+pub(super) struct Hands {
+    /// (body pressed on, the hand (an index into `used`), the contact point, the push on the
+    /// body, N), sorted by body.
+    presses: Vec<(Entity, usize, [f32; 2], [f32; 2])>,
+    used: Vec<bool>,
 }
 
 impl Bender {
@@ -461,9 +493,41 @@ impl Bender {
         }
         if b.joints != Some(version) {
             b.links = Links::of(w);
+            b.springs = springs_of(w);
             b.joints = Some(version);
         }
+        b.hands = Hands::default();
         b
+    }
+
+    /// The solid hands that press on bodies now ([`Hands`]): read once in a tick that bends,
+    /// before any bend of it moved a body (the contacts are those of the physics step).
+    pub(super) fn pushes_now(&mut self, w: &World) {
+        let st = w.resource::<PhysicsState>();
+        let mut hands = Hands::default();
+        for (e, h) in w.store::<Hand>().iter() {
+            let Some(push) = hand::push(w, e) else { continue };
+            let i = hands.used.len();
+            hands.used.push(false);
+            // Bare, and through what it grips.
+            for by in std::iter::once(e).chain(h.grip.map(|g| g.target)) {
+                for t in layers::touching(&st, by, PRESS_GAP) {
+                    let along = push[0] * t.normal[0] + push[1] * t.normal[1];
+                    if along > 0.0 && along.is_finite() && !w.has::<Hand>(t.other) {
+                        hands.presses.push((t.other, i, t.point, [along * t.normal[0], along * t.normal[1]]));
+                    }
+                }
+            }
+        }
+        hands.presses.sort_by_key(|p| (p.0, p.1));
+        self.hands = hands;
+    }
+
+    /// Something besides its weight pushes body `e` in this tick: a spring with an end on it, or
+    /// a hand that presses on it.
+    fn pushed(&self, e: Entity) -> bool {
+        self.springs.get(self.springs.partition_point(|r| r.0 < e)).is_some_and(|r| r.0 == e)
+            || self.hands.presses.get(self.hands.presses.partition_point(|p| p.0 < e)).is_some_and(|p| p.0 == e)
     }
 
     /// The groups of [`shares`] ([`Bender::take`]).
@@ -509,20 +573,118 @@ impl Bender {
 
     /// The step of the bend of fixed connector `j` by `bend` rad in this tick, worked out, or
     /// why it is not made (even at a sixteenth). `side`: the side it turns, when it was found
-    /// already ([`Bender::plan`]).
-    /// A step goes downhill only, to the bottom at most ([`to_the_bottom`]); one that would lift
-    /// the side is not made (`Stop::Held`).
-    pub(super) fn turn(&mut self, w: &World, st: &PhysicsState, j: Entity, bend: f32, side: Option<Side>) -> Result<Turn, Stop> {
+    /// already ([`Bender::plan`]); `yield_torque`: the connector's, N·m.
+    /// A step goes down in energy ([`Bender::aim`]): downhill in the weight of the side, to the
+    /// bottom at most ([`to_the_bottom`]), and beyond that (up, or past the bottom) only as far
+    /// as the springs and the hands that push the side pay for it ([`Lift`]). Not at all:
+    /// `Stop::Held`.
+    pub(super) fn turn(
+        &mut self,
+        w: &World,
+        st: &PhysicsState,
+        j: Entity,
+        bend: f32,
+        side: Option<Side>,
+        yield_torque: f32,
+    ) -> Result<Turn, Stop> {
         let joint = w.get_cloned::<Joint>(j).ok_or(Stop::Held)?;
         let side = match side {
             Some(side) => side,
             None => turning_side(w, &self.links, &mut self.seen, j, joint.a, joint.b).ok_or(Stop::Held)?,
         };
-        let bend = to_the_bottom(w, st, &joint, &side, bend);
-        if bend == 0.0 {
-            return Err(Stop::Held);
+        let aim = self.aim(w, st, &joint, &side, bend, yield_torque).ok_or(Stop::Held)?;
+        let made = step(w, st, &self.boxes, &joint, &joint.kind.clone(), &side, &BTreeMap::new(), aim.bend, HALVINGS, aim.lift.as_ref());
+        if made.is_ok()
+            && let Some(lift) = &aim.lift
+        {
+            for h in &lift.hands {
+                if let Some(used) = self.hands.used.get_mut(h.0) {
+                    *used = true;
+                }
+            }
         }
-        step(w, st, &self.boxes, &joint, &joint.kind.clone(), &side, &BTreeMap::new(), bend, HALVINGS)
+        made
+    }
+
+    /// How side `side` of fixed connector `joint` may turn for a bend of `bend` rad (of b against
+    /// a): as far as [`to_the_bottom`] takes it in its weight (all of it without gravity), and
+    /// the rest of `bend` (a step that lifts the side, or the part past the bottom) as far as
+    /// [`Lift`] finds it paid for, halved up to [`HALVINGS`] times. None: not at all.
+    fn aim(&self, w: &World, st: &PhysicsState, joint: &Joint, side: &Side, bend: f32, yield_torque: f32) -> Option<Aim> {
+        let down = to_the_bottom(w, st, joint, side, bend);
+        if down == bend {
+            return (bend != 0.0).then_some(Aim { bend, lift: None });
+        }
+        let lift = self.lift(w, st, joint, side, down, yield_torque);
+        let sign = if side.moved() == joint.b { 1.0 } else { -1.0 };
+        if let Some(lift) = lift {
+            // The rest, in the moved body's turn.
+            let rest = sign * (bend - down);
+            let mut e = rest;
+            for _ in 0..=HALVINGS {
+                let d = sign * down + e;
+                if lift.fits(lift.p, d) {
+                    return Some(Aim { bend: sign * d, lift: Some(lift) });
+                }
+                e *= 0.5;
+            }
+        }
+        (down != 0.0).then_some(Aim { bend: down, lift: None })
+    }
+
+    /// What pushes side `side` of fixed connector `joint` besides its weight, when anything
+    /// does (a spring with one end on it, a hand that presses on it and has not paid for a bend
+    /// in this tick): the energy a turn of it costs ([`Lift`]). `down`: the part of the bend its
+    /// weight takes (rad, of b against a).
+    fn lift(&self, w: &World, st: &PhysicsState, joint: &Joint, side: &Side, down: f32, yield_torque: f32) -> Option<Lift> {
+        let JointKind::Fixed { anchor_a, anchor_b, .. } = joint.kind else { return None };
+        if !side.members.iter().any(|e| self.pushed(*e)) {
+            return None;
+        }
+        let moved = side.moved();
+        let tfs = w.store::<Transform2D>();
+        let p = build::to_world(tfs.get(moved)?, if moved == joint.a { anchor_a } else { anchor_b });
+        let g = st.gravity();
+        let (mut m, mut mx, mut my) = (0.0f64, 0.0f64, 0.0f64);
+        let mut springs = Vec::new();
+        let mut hands = Vec::new();
+        let joints = w.store::<Joint>();
+        for e in &side.members {
+            let Some(t) = tfs.get(*e) else { continue };
+            if let Some((mass, local)) = st.weight_of(*e) {
+                let c = build::to_world(t, local);
+                m += mass as f64;
+                mx += mass as f64 * c[0] as f64;
+                my += mass as f64 * c[1] as f64;
+            }
+            let from = self.springs.partition_point(|r| r.0 < *e);
+            for (_, s) in self.springs[from..].iter().take_while(|r| r.0 == *e) {
+                let Some(spring) = joints.get(*s) else { continue };
+                let JointKind::Spring { anchor_a, anchor_b, rest_length, stiffness, .. } = spring.kind else { continue };
+                let (on, off, at_on, at_off) =
+                    if spring.a == *e { (spring.a, spring.b, anchor_a, anchor_b) } else { (spring.b, spring.a, anchor_b, anchor_a) };
+                if on == off || side.members.binary_search(&off).is_ok() {
+                    continue;
+                }
+                let Some(t_off) = tfs.get(off) else { continue };
+                springs.push((build::to_world(t, at_on), build::to_world(t_off, at_off), stiffness, rest_length));
+            }
+            let from = self.hands.presses.partition_point(|r| r.0 < *e);
+            for (_, h, at, push) in self.hands.presses[from..].iter().take_while(|r| r.0 == *e) {
+                if !self.hands.used.get(*h).copied().unwrap_or(true) {
+                    hands.push((*h, *at, *push));
+                }
+            }
+        }
+        if springs.is_empty() && hands.is_empty() {
+            return None;
+        }
+        let weight = if m > 0.0 { [m * g[0] as f64, m * g[1] as f64] } else { [0.0; 2] };
+        let centre = if m > 0.0 { [mx / m, my / m] } else { [p[0] as f64, p[1] as f64] };
+        let sign = if moved == joint.b { 1.0 } else { -1.0 };
+        let mut lift = Lift { p, done: sign * down, yield_torque: yield_torque.max(0.0), weight, centre, springs, hands, now: 0.0 };
+        lift.now = lift.energy(p, 0.0);
+        lift.now.is_finite().then_some(lift)
     }
 
     /// Turn `t` is about to be made: its bodies are where it puts them from now on.
@@ -533,11 +695,102 @@ impl Bender {
     }
 }
 
+/// How a side turns in a tick ([`Bender::aim`]): the bend (of b against a, rad), and what pays
+/// for the part of it its weight does not take, when there is one.
+struct Aim {
+    bend: f32,
+    lift: Option<Lift>,
+}
+
+/// What pushes a side besides its weight, and what a turn of it costs (`Bender::lift`): the
+/// potential energy of the side in the gravity, of the springs with one end on it, and of the
+/// hands that press on it (each a constant push at its point of contact: what its drive keeps
+/// up as it follows). A turn by `d` (the moved body's, rad) about a point `q` **fits** when it
+/// is no more than the part its weight takes ([`to_the_bottom`]), or when it lowers that
+/// energy by at least the work of bending: the yield torque times the angle the rest turns.
+/// So a step that lifts a side is paid for by what pushes it, and the bend's own work besides,
+/// and no step makes energy: a side nothing but its weight pushes is never lifted (the stage-4
+/// pump: joint.md, "How it moves").
+pub(super) struct Lift {
+    /// The connector's point (what a turn of the weight alone is about), world.
+    p: [f32; 2],
+    /// The part of the turn the weight takes, rad (the moved body's).
+    done: f32,
+    yield_torque: f32,
+    /// The weight of the side, N (m·g), and its centre of mass, world.
+    weight: [f64; 2],
+    centre: [f64; 2],
+    /// (its end on the side, its other end, both world; stiffness N/m; rest length m).
+    springs: Vec<([f32; 2], [f32; 2], f32, f32)>,
+    /// (the hand, the point it presses at, world, its push on the side, N).
+    hands: Vec<(usize, [f32; 2], [f32; 2])>,
+    /// The energy as the side is, J.
+    now: f64,
+}
+
+impl Lift {
+    /// The energy of the side turned by `d` about `q`, J (to an arbitrary zero).
+    fn energy(&self, q: [f32; 2], d: f32) -> f64 {
+        let q = [q[0] as f64, q[1] as f64];
+        let turn = |x: [f64; 2]| {
+            let r = rotate64([x[0] - q[0], x[1] - q[1]], d as f64);
+            [q[0] + r[0], q[1] + r[1]]
+        };
+        let c = turn(self.centre);
+        // Height: −m·g·(where the centre goes).
+        let mut e = -(self.weight[0] * (c[0] - self.centre[0]) + self.weight[1] * (c[1] - self.centre[1]));
+        for (on, off, k, rest) in &self.springs {
+            let x = turn([on[0] as f64, on[1] as f64]);
+            let len = (x[0] - off[0] as f64).hypot(x[1] - off[1] as f64);
+            let s = len - *rest as f64;
+            e += 0.5 * *k as f64 * s * s;
+        }
+        // A hand does the work of its push along the way its point goes (the least of the
+        // points it presses at, for a hand that presses at several).
+        let mut i = 0;
+        while i < self.hands.len() {
+            let h = self.hands[i].0;
+            let mut least = f64::INFINITY;
+            while i < self.hands.len() && self.hands[i].0 == h {
+                let (_, at, push) = self.hands[i];
+                let x = turn([at[0] as f64, at[1] as f64]);
+                least = least.min(push[0] as f64 * (x[0] - at[0] as f64) + push[1] as f64 * (x[1] - at[1] as f64));
+                i += 1;
+            }
+            e -= least;
+        }
+        e
+    }
+
+    /// A turn by `d` about `q` fits ([`Lift`]).
+    fn fits(&self, q: [f32; 2], d: f32) -> bool {
+        if d.abs() <= self.done.abs() {
+            return true;
+        }
+        let work = self.yield_torque as f64 * (d.abs() - self.done.abs()) as f64;
+        self.energy(q, d) - self.now + work <= 0.0
+    }
+}
+
+/// The springs of a world by body: (a body, the spring), both ends, sorted.
+fn springs_of(w: &World) -> Vec<(Entity, Entity)> {
+    let mut v = Vec::new();
+    for (j, joint) in w.store::<Joint>().iter() {
+        if matches!(joint.kind, JointKind::Spring { .. }) && joint.a != joint.b {
+            v.push((joint.a, j));
+            v.push((joint.b, j));
+        }
+    }
+    v.sort_unstable();
+    v
+}
+
 /// `bend` (rad, as `Stress::bent` counts it), as much of it as takes the weight of the side
-/// down, in the gravity of the moment: a load bends a connector downhill only, and no further
-/// than the bottom (the side's centre of mass straight below the connector's point); 0 for a
-/// step that would lift the side. The bodies a step turns keep their motion, and the solver
-/// stops them as it did before the step: a step that lifts them makes energy from nowhere
+/// down, in the gravity of the moment: the part of a step the weight makes, downhill and no
+/// further than the bottom (the side's centre of mass straight below the connector's point);
+/// 0 for a step that would lift the side. The rest is made only as far as something else
+/// pays for it ([`Lift`]): the bodies a step turns keep their motion, and the solver stops
+/// them as it did before the step, so a step that lifts them unpaid makes energy from nowhere
 /// (stage 4 review: a rod with a 40 g weight whose weld yields at 0.3 % of their moment sagged
 /// a step past straight down, sprang back on the solver's give and was lifted a step by it,
 /// over and over, its energy rising by 2.1e-4 J in a tick at 5 rad/s, by 4e-5 J at 2 rad/s).
@@ -604,7 +857,7 @@ pub(super) fn set_turn(w: &World, st: &PhysicsState, j: Entity, bend: f32) -> Re
     let mut kind = joint.kind.clone();
     let mut done = 0.0f32;
     for _ in 0..n {
-        let t = step(w, st, &boxes, &joint, &kind, &side, &poses, each, 0).map_err(|why| Stuck::Blocked(why, done))?;
+        let t = step(w, st, &boxes, &joint, &kind, &side, &poses, each, 0, None).map_err(|why| Stuck::Blocked(why, done))?;
         poses.extend(t.poses);
         kind = t.kind;
         done += t.bent;
@@ -1086,11 +1339,17 @@ impl Bender {
     /// under their load (as [`clear_of_the_rest`] keeps it); then each body that moves is
     /// checked once against what is near where it goes: it may not go deeper than [`CLEAR`]
     /// into a body that does not move with it (the partner of the bend it hangs by apart), as
-    /// a bend alone may not. None when one would: the caller makes the bends one by one
-    /// instead ([`Bender::turn`], in their order). The boxes hold where the bodies go.
+    /// a bend alone may not. None when one would, or when something besides the weight pushes
+    /// a body of it (a spring, a hand: [`Lift`]): the caller makes the bends one by one instead
+    /// ([`Bender::turn`], in their order). The boxes hold where the bodies go.
     pub(super) fn series(&mut self, w: &World, st: &PhysicsState, s: &Series, asks: &[(Entity, f32)]) -> Option<Made> {
         let tfs = w.store::<Transform2D>();
         let nodes = &s.nodes;
+        // Something besides the weight pushes a body of it (a spring, a hand): what pays for a
+        // step that lifts is worked out for one bend at a time ([`Bender::turn`]).
+        if nodes.iter().any(|node| self.pushed(node.e)) {
+            return None;
+        }
         let n = nodes.len();
         let mut start = Vec::with_capacity(n);
         self.nodes.clear();
@@ -1436,5 +1695,64 @@ mod tests {
         let d0 = build::dist(t.pos, q);
         let d1 = build::dist(r.pos, q);
         assert!((d0 - d1).abs() < 1e-6, "{d0} {d1}");
+    }
+
+    /// A side of 20 g whose centre is 5 cm right of the connector at the origin, in a gravity
+    /// of 9.81, yielding at 1e-3 N·m, nothing of its turn taken by its weight.
+    fn lifted(springs: Vec<([f32; 2], [f32; 2], f32, f32)>, hands: Vec<(usize, [f32; 2], [f32; 2])>) -> Lift {
+        let mut l = Lift {
+            p: [0.0, 0.0],
+            done: 0.0,
+            yield_torque: 1e-3,
+            weight: [0.0, -0.02 * 9.81],
+            centre: [0.05, 0.0],
+            springs,
+            hands,
+            now: 0.0,
+        };
+        l.now = l.energy(l.p, 0.0);
+        l
+    }
+
+    /// The rule of [`Lift`] on numbers worked by hand: a turn up (counter-clockwise) lifts the
+    /// centre by 0.05·sin(d), m·g·Δh = 9.81e-3·sin(d) J, and costs 1e-3·d J of bending.
+    #[test]
+    fn a_lift_is_made_only_as_far_as_what_pushes_pays_for_it() {
+        let d = 0.05f32;
+        let (lift, bending) = (0.02 * 9.81 * 0.05 * libm::sin(d as f64), 1e-3 * d as f64);
+        // Its weight alone lifts nothing, however little; down is its weight's part.
+        let alone = lifted(Vec::new(), Vec::new());
+        assert!(!alone.fits([0.0, 0.0], d) && !alone.fits([0.0, 0.0], 1e-6));
+        assert!((alone.energy([0.0, 0.0], d) - alone.now - lift).abs() < 1e-12);
+        // A hand pushing up at 10 cm: its push times the way its point goes up pays for the
+        // height and the bending, or not.
+        let point = [0.1f32, 0.0];
+        let rise = 0.1 * libm::sin(d as f64);
+        let enough = ((lift + bending) / rise * 1.001) as f32;
+        assert!(lifted(Vec::new(), vec![(0, point, [0.0, enough])]).fits([0.0, 0.0], d));
+        assert!(!lifted(Vec::new(), vec![(0, point, [0.0, 0.99 * enough])]).fits([0.0, 0.0], d));
+        // Pushing the other way pays nothing.
+        assert!(!lifted(Vec::new(), vec![(0, point, [0.0, -enough])]).fits([0.0, 0.0], d));
+        // A hand pressing at two points pays with the one that goes least far.
+        let two = lifted(Vec::new(), vec![(0, point, [0.0, enough]), (0, [0.02, 0.0], [0.0, enough])]);
+        assert!(!two.fits([0.0, 0.0], d));
+        // A spring of 4 N/m from 10 cm out to a point 5 cm above it (0.02 N·m about the
+        // connector, twice the weight's) pulls the side up as far as its energy falls by more
+        // than the height and the bending cost: 0.05 rad (−9.5e-4 J against 5.4e-4 J), not
+        // 0.5 rad (−4.7e-3 J against 5.2e-3 J).
+        let k = 4.0;
+        let sprung = lifted(vec![(point, [0.1, 0.05], k, 0.0)], Vec::new());
+        assert!(sprung.fits([0.0, 0.0], 0.05));
+        assert!(!sprung.fits([0.0, 0.0], 0.5), "past its pull's end: the spring gives less than the height costs");
+        // A turn no further than the weight's part needs nothing.
+        let mut down = lifted(Vec::new(), Vec::new());
+        down.done = -0.1;
+        assert!(down.fits([0.0, 0.0], -0.05));
+        // Hanging straight down, its weight takes nothing: a turn either way lifts it (the
+        // stage-4 pump: a step past the bottom, then steps back up).
+        let mut hanging = lifted(Vec::new(), Vec::new());
+        hanging.centre = [0.0, -0.05];
+        hanging.now = hanging.energy([0.0, 0.0], 0.0);
+        assert!(!hanging.fits([0.0, 0.0], 0.01) && !hanging.fits([0.0, 0.0], -0.01));
     }
 }

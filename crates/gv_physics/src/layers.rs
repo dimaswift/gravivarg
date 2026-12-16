@@ -787,6 +787,76 @@ pub fn overlap_depth_between(st: &PhysicsState, a: Entity, at_a: Option<&Transfo
     }
 }
 
+/// A body that body `e` touches or nearly touches ([`touching`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Touch {
+    /// The body it touches.
+    pub other: Entity,
+    /// The point of `other` closest to `e` (deepest in it when they overlap), world.
+    pub point: [f32; 2],
+    /// Unit, world, from `e` into `other`: the way `e` pushes it.
+    pub normal: [f32; 2],
+}
+
+/// The solid bodies the collider of `e` touches or comes within `gap` m of, where they are now,
+/// and that it pushes when it does (same depth layer or one on every layer, category bits that
+/// meet, no joint with contacts disabled between them): what it presses on, measured on the
+/// shapes, not read from the solver (whose last sub-step may have just pushed them apart).
+/// Entity order; for a compound the closest part.
+pub fn touching(st: &PhysicsState, e: Entity, gap: f32) -> Vec<Touch> {
+    let Some(mine) = st.bodies.get(&e) else { return Vec::new() };
+    let Some((co, pose)) = collider_of(st, mine) else { return Vec::new() };
+    if co.is_sensor() || !co.is_enabled() || gap.is_nan() || gap < 0.0 {
+        return Vec::new();
+    }
+    let apart = joined_to(st, mine);
+    let mut bb = co.shape().compute_aabb(&pose);
+    bb.mins -= Vector::splat(gap);
+    bb.maxs += Vector::splat(gap);
+    let mut out = Vec::new();
+    for (o, entry) in st.bodies.iter() {
+        if *o == e || entry.body == mine.body || apart.contains(&entry.body) {
+            continue;
+        }
+        let Some((oc, op)) = collider_of(st, entry) else { continue };
+        if oc.is_sensor()
+            || !oc.is_enabled()
+            || !layers_meet(layer_of(co.user_data), layer_of(oc.user_data))
+            || !co.collision_groups().test(oc.collision_groups())
+            || !aabb_overlap(&bb, &oc.shape().compute_aabb(&op))
+        {
+            continue;
+        }
+        if let Some((point, normal, _)) = closest(&pose, co.shape(), &op, oc.shape(), gap) {
+            out.push(Touch { other: *o, point, normal });
+        }
+    }
+    out
+}
+
+/// The contact of shape 1 with shape 2 within `gap`: the point of shape 2, the unit normal out
+/// of shape 1 and the distance (negative inside). Compounds part by part, the closest.
+fn closest(p1: &Pose, s1: &dyn rp::Shape, p2: &Pose, s2: &dyn rp::Shape, gap: f32) -> Option<([f32; 2], [f32; 2], f32)> {
+    let pick = |best: Option<([f32; 2], [f32; 2], f32)>, x: Option<([f32; 2], [f32; 2], f32)>| match (best, x) {
+        (Some(b), Some(x)) => Some(if x.2 < b.2 { x } else { b }),
+        (b, x) => b.or(x),
+    };
+    if let Some(c) = s1.as_compound() {
+        return c.shapes().iter().map(|(lp, s)| closest(&(*p1 * *lp), &**s, p2, s2, gap)).fold(None, pick);
+    }
+    if let Some(c) = s2.as_compound() {
+        return c.shapes().iter().map(|(lp, s)| closest(p1, s1, &(*p2 * *lp), &**s, gap)).fold(None, pick);
+    }
+    match parry::query::contact(p1, s1, p2, s2, gap) {
+        Ok(Some(c)) => {
+            let n = c.normal1;
+            let ok = c.dist <= gap && c.point2.x.is_finite() && c.point2.y.is_finite() && n.x.is_finite() && n.y.is_finite();
+            ok.then_some(([c.point2.x, c.point2.y], [n.x, n.y], c.dist))
+        }
+        _ => None,
+    }
+}
+
 /// Two solid colliders that are inside each other.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Overlap {

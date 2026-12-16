@@ -500,18 +500,8 @@ fn wrap_angle(x: f32) -> f32 {
 /// change. The gain counts the gripped body's mass so a load is carried, not dangled.
 fn drive(app: &mut App, e: Entity, h: &mut Hand, cursor: [f32; 2], dt: f32) {
     let (Some(t), Some(v)) = (app.world.get::<Transform2D>(e).map(|t| *t), app.world.get::<Velocity>(e).map(|v| *v)) else { return };
-    let k = 1.0 + FOLLOW_RATE * dt;
-    let (kk, gain) = (k * k, dt * FOLLOW_RATE * FOLLOW_RATE);
     let (load_m, load_i) = h.grip.map_or((0.0, 0.0), |g| (g.mass, g.inertia));
-    let m = HAND_MASS + load_m;
-    let mut j = [0.0f32; 2];
-    for i in 0..2 {
-        j[i] = m * (gain * (cursor[i] - t.pos[i]) - v.linvel[i] * (kk - 1.0)) / kk;
-    }
-    let (len, cap) = ((j[0] * j[0] + j[1] * j[1]).sqrt(), MAX_FORCE * dt);
-    if len > cap {
-        j = [j[0] * cap / len, j[1] * cap / len];
-    }
+    let j = pull(HAND_MASS + load_m, cursor, t.pos, v.linvel, dt);
     // The wrist: past WRIST_SLIP the target angle is dragged along instead of fighting.
     let mut err = wrap_angle(h.angle - t.rot);
     if err.abs() > WRIST_SLIP {
@@ -525,6 +515,39 @@ fn drive(app: &mut App, e: Entity, h: &mut Hand, cursor: [f32; 2], dt: f32) {
     if next.linvel.iter().all(|x| x.is_finite()) && next.angvel.is_finite() {
         app.world.insert(e, next);
     }
+}
+
+/// The impulse [`drive`] gives a hand that carries `m` kg (its own and what it grips) at `pos`,
+/// moving at `vel`, toward `cursor` in a tick of `dt` s, N·s: the critically damped spring,
+/// at most [`MAX_FORCE`] × `dt`.
+fn pull(m: f32, cursor: [f32; 2], pos: [f32; 2], vel: [f32; 2], dt: f32) -> [f32; 2] {
+    let k = 1.0 + FOLLOW_RATE * dt;
+    let (kk, gain) = (k * k, dt * FOLLOW_RATE * FOLLOW_RATE);
+    let mut j = [0.0f32; 2];
+    for i in 0..2 {
+        j[i] = m * (gain * (cursor[i] - pos[i]) - vel[i] * (kk - 1.0)) / kk;
+    }
+    let (len, cap) = ((j[0] * j[0] + j[1] * j[1]).sqrt(), MAX_FORCE * dt);
+    if len > cap {
+        j = [j[0] * cap / len, j[1] * cap / len];
+    }
+    j
+}
+
+/// The push of a solid hand toward its player's cursor, N: the force [`drive`] pulls it with
+/// in the next tick, where it is and as it moves now (at most [`MAX_FORCE`]), bare or through
+/// what it grips. It is what the hand presses on what it touches with, and keeps pressing with
+/// as that gives way (a weld bending under it: joint.md, "How it moves"). None: a ghost hand,
+/// a hand of no player, or no push.
+pub(crate) fn push(world: &World, e: Entity) -> Option<[f32; 2]> {
+    let h = world.get::<Hand>(e).filter(|h| h.solid)?;
+    let input = world.try_resource::<Players>()?.get(h.player)?.cursor;
+    let cursor = input.iter().all(|x| x.is_finite()).then(|| input.map(|x| x.clamp(-BOUNDS, BOUNDS)))?;
+    let (t, v) = (world.get::<Transform2D>(e)?, world.get::<Velocity>(e)?);
+    let dt = world.try_resource::<Time>().map(|t| t.dt).filter(|dt| dt.is_finite() && *dt > 0.0)?;
+    let j = pull(HAND_MASS + h.grip.map_or(0.0, |g| g.mass), cursor, t.pos, v.linvel, dt);
+    let f = [j[0] / dt, j[1] / dt];
+    (f.iter().all(|x| x.is_finite()) && (f[0] != 0.0 || f[1] != 0.0)).then_some(f)
 }
 
 fn step_hand(app: &mut App, e: Entity, input: &PlayerInput, dt: f32) {

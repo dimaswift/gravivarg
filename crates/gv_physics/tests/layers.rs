@@ -997,3 +997,41 @@ fn blockers_come_with_their_depth() {
     drop(st);
     assert_eq!(app.state_hash_hex(), before, "queries change nothing");
 }
+
+/// What a body presses on (`layers::touching`, stage 7 part C: a hand pushing a welded part):
+/// measured on the shapes where the bodies are, within a gap, only what it would collide with
+/// (its layer or every layer, no joint with contacts off between them), with the point of the
+/// other and the way it pushes it.
+#[test]
+fn touching_lists_what_a_body_presses_on_within_a_gap() {
+    use gv_physics::{PhysicsState, layers};
+    let mut app = app();
+    app.call("physics.set_gravity", json!({"gravity": [0.0, 0.0]})).unwrap();
+    let g = ground(&mut app);
+    let b = ball(&mut app, "b", 0.0, 0.25, Some(1));
+    // 1 mm to its right, on its layer: within a gap of 2 mm, not of half a millimetre.
+    let near = ball(&mut app, "near", 0.501, 0.25, Some(1));
+    // 1 cm to its left: too far.
+    ball(&mut app, "far", -0.51, 0.25, Some(1));
+    // Above it, touching, but on layer 2: it passes through.
+    ball(&mut app, "behind", 0.0, 0.75, Some(2));
+    // Below-right, touching, joined to it (contacts off).
+    let joined = ball(&mut app, "joined", 0.354, -0.104, Some(1));
+    spawn(&mut app, "pin", json!({"physics.Joint": {"a": b, "b": joined, "kind": {"revolute": {}}}}));
+    // A sensor over all of it.
+    spawn(&mut app, "zone", json!({"physics.Collider": {"shape": {"circle": {"radius": 9.0}}, "sensor": true}}));
+    gv_physics::sync_world(&mut app.world);
+    let before = app.state_hash_hex();
+    let st = app.world.resource::<PhysicsState>();
+    let near_to = |x: [f32; 2], y: [f32; 2]| (x[0] - y[0]).abs() < 1e-4 && (x[1] - y[1]).abs() < 1e-4;
+    let t = layers::touching(&st, b, 0.002);
+    assert_eq!(t.iter().map(|t| t.other).collect::<Vec<_>>(), vec![g, near], "{t:?}");
+    // The ground under it: its top at the ball's lowest point, pushed down.
+    assert!(near_to(t[0].point, [0.0, 0.0]) && near_to(t[0].normal, [0.0, -1.0]), "{:?}", t[0]);
+    // The ball to its right: its leftmost point, pushed right.
+    assert!(near_to(t[1].point, [0.251, 0.25]) && near_to(t[1].normal, [1.0, 0.0]), "{:?}", t[1]);
+    assert_eq!(layers::touching(&st, b, 0.0005).iter().map(|t| t.other).collect::<Vec<_>>(), vec![g]);
+    assert!(layers::touching(&st, b, -1.0).is_empty() && layers::touching(&st, b, f32::NAN).is_empty(), "no gap, nothing");
+    drop(st);
+    assert_eq!(app.state_hash_hex(), before, "queries change nothing");
+}

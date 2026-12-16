@@ -689,14 +689,64 @@ one read 313 times, and a weld between two moving rods snapped early
   (`the_joint_is_edited_in_place_and_the_parts_still_meet_at_the_weld`). The joints inside the
   side keep in the world what they give under their load (the turn is of what they hold, not
   of how they sag under it, or each would spring back);
-- **a load bends downhill only** (`to_the_bottom`): a step goes the way the weight of the
-  side goes down, in the gravity of the moment, and no further than the bottom (its centre
-  of mass straight below the connector's point); a step that would lift it is not made. The
-  bodies a step turns keep their motion and the solver stops them as before, so a step that
-  lifts them makes energy from nowhere: a rod with a 40 g weight whose weld yields at 0.3 %
-  of their moment sagged a step past straight down, sprang back on the solver's give and was
-  lifted a step by it, over and over, 2.1e-4 J a tick at 5 rad/s. Without gravity, or with
-  the weight at the connector's point, a step is made whole;
+- **a step goes down in energy: downhill, and up only as far as what pushes the side pays
+  for it** (`Bender::aim`, `Lift`; stage 7, part C). The bodies a step turns keep their
+  motion and the solver stops them as before, so a step that lifts them makes energy from
+  nowhere unless something pays for it: in stage 4's review a rod with a 40 g weight whose
+  weld yields at 0.3 % of their moment sagged a step past straight down, sprang back on the
+  solver's give and was lifted a step by it, over and over, 2.1e-4 J a tick at 5 rad/s; from
+  then until this part a load bent a connector downhill only. A step is made in two parts:
+  - **the part the side's weight takes** (`to_the_bottom`): the way its centre of mass goes
+    down, in the gravity of the moment, and no further than the bottom (the centre straight
+    below the connector's point). Without gravity, or with the weight at the connector's
+    point, that is the whole step;
+  - **the rest** (a step that lifts the side, or the part past the bottom) only as far as
+    the energy of what pushes the side falls, over the whole step, by at least the work of
+    bending that rest: the yield torque times its angle. That energy is
+    **Π = m·g·h** (the side's weight, its centre's height in the gravity of the moment)
+    **+ ½·k·(L − L₀)²** for each spring with one end on the side and the other off it
+    **− F·s** for each solid hand that presses on the side: F its push, s the way its point
+    of contact goes along it. A hand presses when it (or what it grips) is within 2 mm
+    (`PRESS_GAP`) of a body of the side and pushes into it (`layers::touching`, physics.md);
+    its push is the force its drive pulls it with toward its cursor in the next tick, where
+    it is and as it moves (`hand::push`: the critically damped spring of the hand, at most
+    `MAX_FORCE`, 5 N), along the contact's normal, and it pays for one bend a tick. The rest
+    is tried whole, then halved up to four times; when none fits, the weight's part alone is
+    made. The halvings for what the step would push into or tear check the energy again;
+    a series with such a side in it is made one by one ("Bends in series").
+
+  **Why it is right.** Bending a weld plastically through dθ takes τ_y·dθ of work; a slow
+  plastic bend goes as far as the work its loads do pays for that, and no further. Π is the
+  potential of the loads that do sustained work on the side: its weight, a spring giving up
+  its energy, a hand whose drive keeps its push up as it follows. A step that lowers Π by
+  τ_y·|dθ| is one those loads bend it through, in their direction (the other way raises Π);
+  past the bottom, a spring or a hand carries the side on only as far as it pays for the
+  height. **Why it cannot pump**: every step lowers the side's height plus the springs'
+  energy, less a hand's work, by the work of bending, and the bodies keep their motion, so
+  the world never gains more than a hand's drive gives it (and a hand whose point does not
+  follow is out of `PRESS_GAP` within a step). The solver's give, the side's own swing, a
+  blow, a motor that turns the side through the weld and a body that merely touches it do no
+  work the rule can count, so they pay for nothing: a side that nothing but its weight
+  pushes is never lifted. The stage-4 pump case comes out of this rule as it came out of
+  stage 4's, bit for bit, and so does every scene without a spring or a hand on a bending
+  side, and every scene without gravity.
+
+  Measured (`apps/gravivarg/tests/joint_work.rs`, the workshop's settings; the defaults,
+  natively and in wasm): a solid hand under a `rod_11` welded to a post that yields at three
+  times its moment, its cursor 6 cm above, bends it up 0.80 rad; 0.77 rad in four seconds
+  (stage 4's rule: 0; −0.033 rad, down, with the defaults: the hand's first blow). The rod's
+  height rose by 8.5e-4 J; 8.2e-3 J, the hand's drive did 0.93 J; 0.62 J of work, and the
+  rod, the hand and the weld's give never held more than at the start plus the drive's work
+  (3.4e-2 J; 1.8e-2 J to spare at worst). A spring pulling the rod's end up with four times
+  its weight (5 cm to a point of the board above it) bends a weld that yields at twice the
+  moment up 0.0997 rad; 0.0995 rad, where it rests (stage 4's rule: 0); height, motion, the
+  spring and the give fall from 5.35e-3 to 5.06e-3 J (ten times that with the defaults) and
+  rise in a tick by 9.2e-11 J; 9.2e-10 J at most (1.7e-8 of it). A motor at 3 rad/s lifting a
+  rod welded to the end of its hub bends the weld downhill as it lifts (−0.18 rad; −1.06 rad,
+  as before) and nothing gains more than its torque limit times its turn. The pump case
+  gains nothing in 600 ticks (it rose in a tick by 0 J; 1.7e-7 J, 9.4e-7 of it), an L of two
+  rods thrown spinning with nothing to push it bends 1.43 rad; 0.83 rad and its energy never
+  rises in a tick;
 - **a part does not go into the part it is welded to.** Welded bodies do not collide (a
   fastener's joint has `contacts_enabled: false`), so the step itself keeps them apart: when
   the turn about the connector's point would take the turning body deeper into its partner
@@ -1007,6 +1057,15 @@ few cells), and writes the poses: 4.2 µs a bending weld, 26 to 27 % of that tic
 and in wasm, inside the bound but near it. A first version that asked every collider of the world for each step took 7.2 ms.
 No budget was set.
 
+**Bends paid by work** (stage 7, part C; `a_bend_paid_by_work_costs_a_small_part_of_the_tick`,
+the workshop's settings): 100 brackets pulled up by springs, every weld bending up in every
+tick (each step's energy worked out from the springs on its side, `Lift`), with a solid hand
+pushing a welded rod up among them (what it touches read once a tick, `layers::touching`):
+`joint.stress` 0.94 ms of a tick of 2.19 ms (43 %), against 0.82 ms of 1.71 ms (48 %) for the
+same 100 welds bending downhill with nothing pushing them: 1.2 times. The test holds the
+share under 70 % and the paid bends under three times the downhill ones. A tick in which no
+weld asks to bend reads no hand.
+
 **Bends in series cost what they move, once** (tests/joint_series.rs; "Bends in series"
 above). A chain of n blocks on welds that yield at 1e-9 N·m, the gravity turned by π/4, every
 weld bending in every tick; `joint.stress` by the per-system clock in the test profile, the
@@ -1293,6 +1352,16 @@ connected`), a chain of welded blocks:
   64 welds at rest, captured and spawned beside themselves, read within 2 % of their static
   load from the first tick and break nothing in 600 ticks, both rigs; the same value in the
   made poses breaks ("A copy carries its load").
+- `apps/gravivarg/tests/joint_work.rs` (7, native and wasm; stage 7 part C, both rigs): a
+  hand that pushes a welded rod up bends it up and its drive pays for the height; a spring
+  that pulls a bracket up bends its weld and the energy falls; a motor lifting an arm through
+  a weld bends it, and nothing gains more than the motor can give; nothing but a weight
+  lifts nothing (the stage-4 pump case over 600 ticks, a welded L thrown spinning) and
+  without gravity all is as before (those two and a hand and a spring without gravity end
+  with the state hashes stage 4's rule gave them, recorded with it); a bend paid by work
+  replays after a restore; at rest it writes nothing; the cost. With
+  `a_lift_is_made_only_as_far_as_what_pushes_pays_for_it` in `joint/bend.rs` (the rule on
+  numbers worked by hand).
 - `apps/gravivarg/tests/stress/mod.rs`: what the stress tests share (the two rigs, the beam,
   the chain and how it is settled, the ear for `joint_broke`).
 - `apps/gravivarg/tests/effect_sound.rs`: the break sounds against the hits, the creaks
@@ -1395,11 +1464,26 @@ connected`), a chain of welded blocks:
 - **A bend moves a body by putting it there**, with no velocity: a weight on a sagging beam
   does not feel it fall, and what is in the way stops the step (halved four times, then
   not made) rather than being hit.
-- **A load bends a connector downhill only** ("How it moves"): a hand, a spring or a blow
-  that pushes a beam up does not bend its weld up against gravity (it holds, and breaks
-  over its limits); without gravity, or with the side's weight at the connector's point,
-  any load bends it either way. A load that bends a side up while its weight goes down (a
-  motor lifting an arm through a weld) is a case for later.
+- **Only the weight, the springs and the hands pay for a bend** ("How it moves"): a step that
+  lifts a side, or the part of it past the bottom, is made as far as the springs on the side
+  and the solid hands that press on it pay for it. A blow, the side's own swing, a motor
+  whose torque reaches the side through the weld or through a part that presses on it, and
+  anything else that only touches it pay for nothing: such a load bends the weld downhill
+  only, and breaks it over its limits. A motor lifting an arm through a weld bends it (the
+  arm sags as it rises); a motor-driven cam pushing a welded bracket up does not bend it up.
+  The way to more is another sustained push the rule can read as it reads a hand's (a
+  motor's torque limit at its pin, the lever to the point it presses at).
+- **A bend turns one side about the connector's point**: a load whose real motion is
+  elsewhere (a motor pressing an arm down onto a floor: the arm would pivot on the floor
+  while its welded end goes down) asks for a turn of the side that lifts it, which nothing
+  pays for, and the weld holds until it breaks.
+- **A hand's push is taken as constant over a step**, at the point it presses at (the one
+  that goes least far, for a hand that presses at several), within 2 mm (`PRESS_GAP`), and
+  pays for one bend a tick. The hand follows the side with its drive; at its cursor it
+  pushes nothing, and one held back by something else in its way pays for the side's going
+  no further than the 2 mm it may be away (a step or two: at most its 5 N over 2 mm, 0.01 J).
+- **A side something pushes besides its weight is bent alone**: a series with a body pushed
+  by a spring or a hand is made one by one ("Bends in series").
 - **A part rolling on the edge it presses on** goes deeper than `CLEAR` by the rounding a
   step may add (0.1 µm): a `rod_11` rolling on its post for 400 ticks ends 3.5 µm past it.
   The faceted round end of a rod rolls from 37.8°, not from the 25° a true circle would.

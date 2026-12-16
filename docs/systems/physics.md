@@ -715,7 +715,12 @@ bodies at poses to try (whatever joins them and whatever their layers);
 metres; None when they are apart or the shapes have no contact query); `push_depth_between`
 the same depth only where the two would collide (their layers meet and no joint between them
 disables contacts), else 0; `point_distance_at(e, at, p)` how far a point is from a body's
-collider at a pose (0 inside). `layers::Boxes` is a grid (5 cm cells) of the solid colliders'
+collider at a pose (0 inside); `touching(e, gap)` the solid bodies `e`'s collider touches or
+comes within `gap` m of where they are now and would push (layers that meet, category bits
+that meet, no joint between them that disables contacts), each with the point of it closest
+to `e` and the unit normal from `e` into it (`Touch`; entity order; measured on the shapes,
+not read from the solver, whose last sub-step of a tick may have just pushed two pressing
+bodies a hair apart: the game's hands, joint.md "How it moves"). `layers::Boxes` is a grid (5 cm cells) of the solid colliders'
 world boxes, built once (`Boxes::new`), kept up with `put` for a body moved since, and asked
 `near(e, at, margin)` for the bodies whose boxes meet a body's box at a pose (`refresh(st, e)`
 brings one body's box up to date from the physics state, for the bodies `PhysicsRuntime.moves`

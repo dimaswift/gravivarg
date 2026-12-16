@@ -316,6 +316,33 @@ Part C, bending (joint.md, "Bending"):
   (a `max_bend` at or under its `bent`, a weld's `strength` on a weld bent past 0.5 rad),
   unless the same call takes the bend out.
 
+**As built in stage 7, part C: a weld bends under work, not only downhill** (joint.md, "How
+it moves"; `joint/bend.rs`, `Bender::aim` and `Lift`). From stage 4's review until this part
+a step went downhill only, so a hand or a spring pushing a beam up held its weld rigid. Now
+a step is the part the side's weight takes (downhill, to the bottom at most, as before) and,
+beyond it, as much of the rest as lowers the energy of what pushes the side by at least the
+work of bending (yield torque × the rest's angle): the side's height in the gravity, plus
+½·k·(L − L₀)² of every spring with one end on it, less the push of every solid hand that
+presses on it (within 2 mm, its drive's force toward its cursor, constant over the step)
+times the way its point of contact goes. Why it is right: a slow plastic bend goes as far as
+the work of its loads pays for the work of bending, in the loads' direction. Why it cannot
+pump: every step lowers that energy and keeps the bodies' motion, so the world gains no more
+than a hand's drive gives; the solver's give, a swing, a blow and a motor's torque through
+the weld pay for nothing, so a side pushed by its weight alone is never lifted. Nothing was
+added to the state (no component, field, method or event): the rule reads the springs, the
+hands and `input.Players` as they are, and a hand's contacts from the shapes
+(`layers::touching` in gv_physics). Measured, both rigs, natively and in wasm
+(`tests/joint_work.rs`): a hand bends a rod that yields at three times its moment up 0.80 and
+0.77 rad, its drive paying 0.93 and 0.62 J for 8.5e-4 and 8.2e-3 J of height; a spring bends a
+bracket up 0.0997 and 0.0995 rad with the energy falling (stage 4's rule: no bend in either);
+a motor lifting an arm through a weld bends it downhill as before; the stage-4 pump case gains
+nothing in 600 ticks, nor a welded L thrown spinning, and these, a hand and a spring without
+gravity end with the state hashes stage 4's rule gave. No golden changed: every state hash,
+signal digest and picture the joint, machine and tool tests pin is as it was
+(`weld_bent_workshop.png` too), natively and in wasm. Left: a motor, a blow or a part
+pressing on a side pays for nothing, a bend still turns one side about the connector's point,
+and a side pushed by a spring or a hand is not bent in series (joint.md, "Known limits").
+
 ## 4. Effect (`effect` plugin; sprites in gv_render/gv_gfx, loops in gv_audio)
 
 An **effect** is a named recipe: a sound and any number of particle bursts.
@@ -1115,7 +1142,10 @@ None of them is a line of Rust of its own.
    modes (§6, the same part) renamed `editor.tool` to `editor.mode` and added Bolt, Slide,
    Spring and a strength: no state hash changed; one golden image (the toolbar) and the
    registry fixture (the rope's doc) did.
-   **Stage 7 done, in three commits** (part A; the kit; the modes).
+   **Stage 7 done, in three commits** (part A; the kit; the modes). Part C, after them (a
+   weld bends under work, not only downhill: §3, "As built in stage 7, part C"), changed the
+   rule of a bend's step and added no component, system, method or event, and changed no
+   golden.
 8. Inspector read-outs, an agent session through gv-mcp over the five use cases, the system
    docs.
 
@@ -1184,6 +1214,14 @@ None of them is a line of Rust of its own.
   close a loop, or two that would turn the same piece, are made alone at the cost of before
   (joint.md, "Known limits"). The 512-block chain is the longest power of two the workshop holds
   as it swings to the gravity (577 blocks at most at 45°; a part past 10 m is removed).
+- Bends paid by work (stage 7, part C): a tick in which a weld asks to bend reads what each
+  solid hand touches (every collider's box against the hand's, then the shapes near it) and
+  works out each step that would lift a side from the springs and hands on it, halved up to
+  four times. 100 brackets bending up under their springs in every tick, a hand pushing
+  another among them, cost `joint.stress` 0.94 ms of a tick of 2.19 ms (43 %) in the test
+  profile, 1.2 times the same 100 welds bending downhill (0.82 ms of 1.71 ms); a test holds
+  the share under 70 % and the ratio under 3. No budget was set. A world in which no weld asks
+  to bend pays nothing for it.
 - A weld made with `strength` gives at half its break torque (it held up to all of it in
   part B): between half and 0.57 of it, it sags and holds; from there it sags for about a
   second and snaps. A weld that is to hold to its limit states `stress {break_force,

@@ -726,6 +726,9 @@ pub(super) fn stress(app: &mut App) {
     }
     if !wants.is_empty() {
         bender.boxes_now(&app.world);
+        // What pushes the bodies besides their weight (the hands; the springs are kept with the
+        // joints): what may pay for a step that lifts a side (bend.rs, `Lift`).
+        bender.pushes_now(&app.world);
         // The physics world agrees with the components (nothing but build.follow ran since the
         // write-back, and it moves no body): what the bends write is all it needs after them.
         let agreed = gv_physics::agreement(&app.world);
@@ -806,7 +809,7 @@ fn bent_now(app: &mut App, bender: &mut bend::Bender, written: &mut bend::Writte
     let made = (bend != 0.0).then(|| {
         let turn = {
             let st = app.world.resource::<PhysicsState>();
-            let t = bender.turn(&app.world, &st, want.e, bend, side);
+            let t = bender.turn(&app.world, &st, want.e, bend, side, want.n.yield_torque.unwrap_or(0.0));
             if let Ok(t) = &t {
                 bender.made(&st, t);
             }
