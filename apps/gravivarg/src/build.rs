@@ -2108,8 +2108,8 @@ pub(crate) fn fastener_pos(world: &World, j: Entity, a: Entity) -> Option<[f32; 
 pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
     let (Some(p), Some(t), Some(layer)) = (app.world.get_cloned::<Part>(item), pose(&app.world, item), layer_of(&app.world, item)) else {
         return Err(ToolRefused::new(
-            "it is not a tool item on a layer",
-            "use an anchor or a motor item (build.state lists the parts; build.catalog marks the items `tool`)",
+            "it is not an item on a layer",
+            "use an anchor or a motor item (build.state lists the parts; build.catalog marks the items `item`)",
         ));
     };
     let is_motor = match p.kind.as_str() {
@@ -2117,7 +2117,7 @@ pub fn use_item(app: &mut App, item: Entity) -> Result<Used, ToolRefused> {
         "motor" => true,
         other => {
             return Err(ToolRefused::new(
-                format!("a {other} is not a tool item"),
+                format!("a {other} is not an item"),
                 "the items are anchors and motors (they leave a pin); welds, screws and bolts are made with a tool (tool.list: hold it and work it, or tool.use) or with joint.make",
             ));
         }
@@ -2537,8 +2537,8 @@ struct SpawnParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct UseParams {
-    /// A tool item (`build.Part` of kind anchor | motor: `build.catalog` marks the items
-    /// `tool`).
+    /// An item (`build.Part` of kind anchor | motor: `build.catalog` marks the items
+    /// `item`).
     item: Entity,
 }
 

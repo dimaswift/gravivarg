@@ -801,10 +801,14 @@ fn the_torch_joins_two_parts_on_its_own_layer() {
     let torch = spawn(app, "torch", [0.15, 0.005], 0);
     step(app, 30);
     let seam = [0.0, pos(app, a)[1] + 0.006];
-    // On another layer the torch finds nothing to weld (only the floor is there).
+    // On another layer the torch finds nothing to weld, and says where the rods are (stage 7's
+    // review: it said "nothing at the tip" of a seam one layer back).
     let far = tool_at(app, "torch", seam, 1, -std::f32::consts::FRAC_PI_2, "weld_rod");
     call(app, "entity.patch", json!({"entity": far, "component": "physics.RigidBody", "pointer": "/kind", "value": "fixed"}));
-    assert_eq!(work_tool(app, far, 41), Err("nothing at the tip".to_string()));
+    assert_eq!(
+        work_tool(app, far, 41),
+        Err("nothing at the tip on layer 1: there are parts under it on layer 0 (hop back: Q)".to_string())
+    );
     call(app, "build.delete", json!({"entity": far}));
     // The hand takes the torch (its jaw holds one rod), turns it to point down and holds F at
     // the seam.
@@ -869,17 +873,18 @@ fn a_refused_tool_says_what_to_do() {
     call(app, "entity.patch", json!({"entity": rod, "component": "physics.RigidBody", "pointer": "/kind", "value": "fixed"}));
     assert_eq!(work_tool(app, sd, 31), Err("only one part under the tip: a join holds two stacked".to_string()));
     assert_eq!(call(app, "tool.info", json!({"tool": sd}))["loaded"], json!({"screw": 1}));
-    // Two rods welded twice: the torch names the two and keeps its rod.
+    // Two rods welded twice: the torch says so, in words (stage 7's review: it named the two by
+    // their entity handles), and keeps its rod.
     spawn(app, "rod_5", [-0.0255, 0.006], 0);
     spawn(app, "rod_5", [0.0255, 0.006], 0);
     step(app, 30);
     let torch = tool_at(app, "torch", [0.0, 0.0121], 0, -std::f32::consts::FRAC_PI_2, "weld_rod");
     call(app, "entity.patch", json!({"entity": torch, "component": "physics.RigidBody", "pointer": "/kind", "value": "fixed"}));
     let weld = work_tool(app, torch, 41).unwrap();
-    let ji = call(app, "joint.info", json!({"joint": weld}));
+    assert_eq!(call(app, "joint.info", json!({"joint": weld}))["kind"], json!("weld"));
     call(app, "tool.load", json!({"tool": torch, "kind": "weld_rod"}));
     let again = work_tool(app, torch, 41).unwrap_err();
-    assert_eq!(again, format!("{} and {} are already fixed together here", ent(&ji["a"]), ent(&ji["b"])));
+    assert_eq!(again, "the two parts are already fixed together here");
     assert_eq!(call(app, "tool.info", json!({"tool": torch}))["loaded"], json!({"weld_rod": 1}));
     // An empty torch says what it needs.
     call(app, "entity.patch", json!({"entity": torch, "component": "tool.Tool", "pointer": "/loaded", "value": {}}));
@@ -1255,8 +1260,10 @@ const GOLDEN_GEAR_TRAIN_HASH: &str = "dcd6ffef972030d4";
 const GOLDEN_DUO_SESSION_HASH: &str = "76d1c13fd472e551";
 const DUO_SESSION_BEFORE_STAGE_4: &str = "a2506c58421e5bce";
 /// The workshop scene after five seconds, then a player carries the wheel to layer 1. It was
-/// a2a2bb94df33643f until stage 7 (the tool shelf and its kit).
-const GOLDEN_WORKSHOP_HASH: &str = "6a36e8c8194a5c2b";
+/// a2a2bb94df33643f until stage 7 (the tool shelf and its kit), and 6a36e8c8194a5c2b until
+/// stage 7's review changed the kit's table (every world's `tool.Kit`: the torch's load got a
+/// point, the screwdriver's verbs an effect); its motion held (effect_state's digests).
+const GOLDEN_WORKSHOP_HASH: &str = "87b4f6e7f89e0561";
 
 #[test]
 fn golden_gear_train_built_by_hand_hash() {
@@ -2189,8 +2196,11 @@ fn rover_run(app: &mut App) -> String {
 
 /// The rover on the marble pile, after its trip there and back. (Stage 4 of ADR 0009: only
 /// the fingerprint of `build.Fastener` changed, see the other goldens above. It was
-/// a07366b96eab8fdf until stage 7 put the tool shelf and its kit into the start scene.)
-const GOLDEN_ROVER_HASH: &str = "3ede046a445fab3d";
+/// a07366b96eab8fdf until stage 7 put the tool shelf and its kit into the start scene, and
+/// 3ede046a445fab3d until stage 7's review changed the kit's table, which every world holds as
+/// its `tool.Kit`: the torch's load got a point, the screwdriver's verbs an effect. The rover
+/// moves bit for bit as before: body_state's motion digests held.)
+const GOLDEN_ROVER_HASH: &str = "db4235e8897ae37b";
 
 /// A mechanism built by an agent drives over a pile of round marbles: it gets across and back,
 /// and no marble, wheel or rod is ever stuck in another.
@@ -3561,7 +3571,7 @@ fn a_refused_spawn_leaves_the_state_as_it_was() {
             match method {
                 "spawn" => assert_eq!(err.data["blocked_by"], json!([first]), "{err}"),
                 "snap" => assert_eq!(err.data["blocked_by"], json!([block]), "{err}"),
-                _ => assert!(err.message.contains("is not a tool item"), "{err}"),
+                _ => assert!(err.message.contains("is not an item"), "{err}"),
             }
             assert_eq!(app.state_hash_hex(), before, "the refused build.{method} changed the state");
         }
@@ -3603,13 +3613,15 @@ fn a_refused_spawn_leaves_the_state_as_it_was() {
 /// are held here. Stage 4 of ADR 0009 changed both by the layout fingerprint of
 /// `build.Fastener` alone (c332d937055045d3 and 9a383b3961539e48 before it); stage 7 changed
 /// them on purpose, from e088bc4fc1fcad92 and 10f10ee10536b841: the start scene got the tool
-/// shelf and its kit (the torch, the screwdriver and what they use up).
+/// shelf and its kit (the torch, the screwdriver and what they use up); stage 7's review, from
+/// 0309e6f0a56ea230 and f260422a4cbeaa87: the kit's table (`tool.Kit`, state) gave the torch's
+/// load a point and the screwdriver's verbs an effect.
 #[test]
 fn the_start_scene_runs_to_the_hashes_the_documents_print() {
     let mut e = engine(None);
     let app = &mut e.app;
     step(app, 600);
-    assert_eq!(app.state_hash_hex(), "0309e6f0a56ea230", "600 ticks");
+    assert_eq!(app.state_hash_hex(), "ecd45cb717923e76", "600 ticks");
     step(app, 600);
-    assert_eq!(app.state_hash_hex(), "f260422a4cbeaa87", "1200 ticks");
+    assert_eq!(app.state_hash_hex(), "2e12ffaa00c6df55", "1200 ticks");
 }

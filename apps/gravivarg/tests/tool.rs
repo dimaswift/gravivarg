@@ -100,6 +100,7 @@ fn verbs_are_self_describing_and_the_layouts_are_complete() {
         ("tool.Tool", gv_core::registry::layout_trace::<Tool>()),
         ("tool.Spent", gv_core::registry::layout_trace::<Spent>()),
         ("tool.Shown", gv_core::registry::layout_trace::<Shown>()),
+        ("tool.Steady", gv_core::registry::layout_trace::<gravivarg::tool::Steady>()),
     ] {
         assert!(t.complete, "{name}: {}", t.text);
     }
@@ -574,6 +575,62 @@ fn two_hands_with_tools_work_at_once_and_a_hand_without_one_ignores_work() {
     let after: Vec<Tool> = [w1, w2].iter().map(|w| app.world.get_cloned::<Tool>(*w).unwrap()).collect();
     assert_eq!(before, after);
     assert_eq!(call(app, "tool.list", json!({"working": true}))["count"], json!(0));
+}
+
+/// Two players hold one loaded welder (a hand may grab what another holds), its tip at a seam:
+/// player 1 holds work 40 ticks and the welder welds, as with one hand (the control, after
+/// player 2 lets go). Stage 7's review: the second hand, only holding the tool, stopped the
+/// work of the hand that held work in every tick (a hand's work stops when its hand lets go,
+/// and the other hand's grip counted as "not working"), so a tool held by two hands never
+/// worked.
+#[test]
+fn a_tool_held_by_two_hands_works_for_the_hand_that_holds_work() {
+    let mut e = tool_engine("two_hands_one_tool");
+    let app = &mut e.app;
+    let c = [0.1, 0.1];
+    plates(app, c, 0);
+    let w = tool_at(app, "test_welder", [0.08, 0.2], 0, 0.0);
+    call(app, "tool.load", json!({"tool": w, "kind": "test_rod", "count": 2}));
+    step(app, 1);
+    take(app, 1, [0.037, 0.2], 0);
+    carry_tip(app, 1, "test_welder", seam_tip(c));
+    assert_eq!(hand(app, 1)["grip"]["target"], json!(w));
+    let at = pos(app, w);
+    take(app, 2, [at[0] + 0.004, at[1] + 0.003 + 0.006 + 0.0015], 0);
+    step(app, 30);
+    let tip = |app: &mut gv_core::App| {
+        let t = tool_info(app, w)["tip"].clone();
+        [f(&t[0]), f(&t[1])]
+    };
+    let held: Vec<bool> = [1u32, 2].iter().map(|p| hand(app, *p)["grip"]["target"] == json!(w)).collect();
+    let tip_off = dist(tip(app), seam_tip(c));
+    assert_eq!(held, [true, true], "both hands hold the welder");
+    assert!(tip_off < 0.002, "the tip is still at the seam: {tip_off}");
+    call(app, "hand.work", json!({"player": 1, "on": true}));
+    let mut working = Vec::new();
+    for _ in 0..40 {
+        step(app, 1);
+        let i = tool_info(app, w);
+        working.push(format!("{}/{}", i["working"], i["progress"]));
+    }
+    call(app, "hand.work", json!({"player": 1, "on": false}));
+    step(app, 1);
+    let two = connectors(app, "weld").len();
+    // The control: player 2 lets go; the same work welds the next seam (the welder holds a
+    // second rod; the first weld is where it was).
+    call(app, "hand.grab", json!({"player": 2, "on": false}));
+    step(app, 30);
+    let d = [0.1, -0.1];
+    plates(app, d, 0);
+    step(app, 1);
+    carry_tip(app, 1, "test_welder", seam_tip(d));
+    call(app, "hand.work", json!({"player": 1, "on": true}));
+    step(app, 40);
+    call(app, "hand.work", json!({"player": 1, "on": false}));
+    step(app, 1);
+    let one = connectors(app, "weld").len() - two;
+    assert_eq!(one, 1, "the control welds with one hand: {}", tool_info(app, w));
+    assert_eq!(two, 1, "two hands hold it, player 1 holds work: working/progress by tick {working:?}");
 }
 
 /// The F key: pressed it is `use` (ignored by a hand holding a tool), held it is `work`.

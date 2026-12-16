@@ -850,13 +850,22 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     (`tool.Tool`). They are edit modes now, `editor.mode`, a clean rename with no alias: an old
     `editor.tool` call answers METHOD_NOT_FOUND with `editor.mode` in `data.similar`, and
     `editor.state` says `edit_mode` (its `mode` is still stasis or hand).
-156. **`build.catalog`'s `tool` still means "tool item"** (catalog, stage 7 B; open): it marks
-    the anchor and motor items (what `build.use` applies), not the torch and the screwdriver
-    (those have `kit`), and the parts panel's "Hand tools" heading lists both. Proposal: rename
-    the flag `item` (a catalog format change: the registry fixture and the panels follow).
+156. **`build.catalog`'s `tool` still meant "tool item"** (catalog, stage 7 B; fixed in stage
+    7's review): it marked the anchor and motor items (what `build.use` applies), not the torch
+    and the screwdriver (those have `kit`), and the editor's selection said `what: "tool"` of
+    an anchor and `"part"` of the torch. The flag is `item` now (the registry fixture and the
+    panels follow), and the selection says `item` of an item and `tool` of a body with
+    `tool.Tool` (`tool_means_one_thing_in_the_api`, tool_agent.rs).
 157. **A test run reads the packages of the working tree** (tests, stage 7 B): panels, scenes
     and tables are read at run time, so a long background run of one commit's tests, while the
     next commit was being written, pressed the next commit's toolbar and compared its pictures
     (two golden images failed for nothing). Proposal: `cargo xtask check
     --commit <rev>` that tests a commit from a clean export of it (one target directory), or a
     note in tooling.md to keep `packages/` still while tests run.
+158. **`tool.use` did not work in the game's gravity** (tool, stage 7's review; fixed): tool.md's
+    quick start (`build.spawn` a torch, `tool.load`, `tool.use`) welded nothing in the workshop:
+    nothing held a tool no hand held, so it fell off the seam in the first ticks, and every
+    `tool.use` test ran without gravity, which hid it. `tool.use` now holds such a tool still
+    where it is until the work ends (`tool.Steady`), and `tool_use_as_the_quick_start_says_welds_in_the_workshop`
+    (tool_agent.rs) runs the quick start in the start scene. Lesson: a test fixture without
+    gravity hides what the player's world does; one test per method in the game's world.

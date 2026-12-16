@@ -757,6 +757,13 @@
         }
       ]
     },
+    "screw_drive": {
+      "doc": "A screwdriver at work: drives a screw or a bolt in, or takes one out. The dry tick of the blade in the head as it turns, a loop a running effect.Stream holds while the tool works, and now and then a fleck of steel at the tip. Made for an effect.Stream at rate 20.",
+      "loop": {"ref": "synth:ratchet?clicks=6&rate=12&freq=3400&decay=0.004&jitter=0.15&gain=0.6&seed=7", "volume": 0.18, "fade_in": 0.02, "fade_out": 0.06},
+      "particles": [
+        {"count": 1, "life": 0.3, "speed": 0.06, "spread": 2.0, "gravity": 1.0, "drag": 3.0, "size": [0.0009, 0.0006], "color": [[0.8, 0.8, 0.82, 1.0], [0.55, 0.55, 0.58, 1.0]], "blend": "alpha", "shape": "dot"}
+      ]
+    },
     "motor_hum": {
       "doc": "An electric motor that turns: a hum. Made to be driven: an effect.Stream whose drive reads the speed raises its pitch and its volume with it.",
       "loop": {

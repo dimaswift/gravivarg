@@ -86,12 +86,17 @@ pub enum Returns {
     Nothing,
 }
 
-/// `load`: take a consumable body at the tip into the tool.
+/// `load`: take a consumable body at the tip (or at `at`) into the tool. One joined to anything
+/// (welded into a frame, on a pin, in a hand) is not taken.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Load {
     /// The part kinds it takes, each one the tool `holds`.
     pub kinds: Vec<String>,
+    /// Where it takes them, [x, y] m in the tool's frame, within 0.5 m of its origin (left out:
+    /// the tip). A torch's jaw, where a rod is clamped, is not its tip, the far end of the rod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f32; 2]>,
     /// Ticks of work it takes (1..=600, default 1).
     #[serde(default = "one")]
     pub ticks: u32,
@@ -239,6 +244,13 @@ impl Verb {
             Verb::Signal(v) => v.effect.as_deref(),
         }
     }
+    /// Where it works in the tool's frame when not at the tip (a load's `at`).
+    pub fn at(&self) -> Option<[f32; 2]> {
+        match self {
+            Verb::Load(v) => v.at,
+            _ => None,
+        }
+    }
     /// What it uses up, by kind.
     pub fn uses(&self) -> Option<&BTreeMap<String, u32>> {
         match self {
@@ -376,7 +388,7 @@ impl JsonSchema for Verbs {
             "type": "array",
             "maxItems": 16,
             "items": {"type": "object"},
-            "description": "What the tool does, in order: each tick of work the first verb that applies runs. Each is one of {\"load\": {kinds, ticks?, effect?}}, {\"join\": {targets: touching | stacked, uses, makes: {kind, strength? | stress?}, ticks?, needs?, effect?}}, {\"unjoin\": {kinds, ticks?, returns?: loaded | nothing, effect?}}, {\"spawn\": {kind, uses?, ticks?, effect?}}, {\"destroy\": {kinds, ticks?, effect?}}, {\"signal\": {name, ticks?, effect?}} (docs/systems/tool.md)."
+            "description": "What the tool does, in order: each tick of work the first verb that applies runs. Each is one of {\"load\": {kinds, at?, ticks?, effect?}}, {\"join\": {targets: touching | stacked, uses, makes: {kind, strength? | stress?}, ticks?, needs?, effect?}}, {\"unjoin\": {kinds, ticks?, returns?: loaded | nothing, effect?}}, {\"spawn\": {kind, uses?, ticks?, effect?}}, {\"destroy\": {kinds, ticks?, effect?}}, {\"signal\": {name, ticks?, effect?}} (docs/systems/tool.md)."
         })
     }
 }

@@ -4,7 +4,7 @@
 //! A kind is a prefab file, `<package>:/prefabs/kinds/<name>.prefab.json`: the file's stem is the
 //! kind's name, its `doc` the kind's doc, its one entity the part's body, `build.Part.sockets`
 //! on that body its sockets, and `meta.kind` what the workshop needs to know beside the body
-//! (toolbox order, tool item or not, the room a new one needs). Adding a kind is adding a file.
+//! (toolbox order, item or not, the room a new one needs). Adding a kind is adding a file.
 //! The rope, twelve bodies and their links, is still made in code and is in the same catalog as
 //! a built-in kind.
 //!
@@ -86,7 +86,8 @@ pub struct KindDef {
     pub radius: f32,
     /// The room a new one needs: one entry per body.
     pub rooms: Vec<Room>,
-    /// Tool item (`build.use` / a hand's `use` applies it).
+    /// An item (`build.use` / a hand's `use` applies it, and it is used up: the anchor and the
+    /// motor), not a tool (a body a hand works, `kit`).
     pub item: bool,
     /// The key that spawns one at the local player's hand (`meta.kind.key`: one of a-z, 0-9
     /// that the hand's own controls leave free); None: no key, or another kind earlier in
@@ -370,7 +371,7 @@ fn in_tick(app: &App) -> bool {
 
 /// The catalog as it was last built: complete unless the packages are being mounted (again),
 /// and the built-in kinds alone before the first build. For what asks about a part that exists
-/// (is it a tool item?); what makes parts asks [`catalog`].
+/// (is it an item?); what makes parts asks [`catalog`].
 pub fn known(world: &World) -> Arc<Catalog> {
     world.runtime::<Registry>().map_or_else(|| Arc::new(Catalog::builtin()), |r| r.current.clone())
 }
@@ -552,7 +553,7 @@ struct KindMeta {
     /// Place in the toolbox; kinds without one come last, by name.
     #[serde(default)]
     order: Option<i64>,
-    /// A tool item.
+    /// An item (used up where a hand uses it: the anchor, the motor).
     #[serde(default)]
     item: bool,
     /// The key that spawns one at the local player's hand.
@@ -1211,7 +1212,7 @@ pub(crate) fn invalidate(world: &World) {
 pub(crate) fn kind_json(k: &KindDef) -> Value {
     let rope = k.chain().map(|(segments, pitch)| json!({"segments": segments, "pitch": pitch, "radius": ROPE_RADIUS}));
     let mut v = json!({
-        "kind": k.name, "doc": k.doc, "tool": k.item, "key": k.key, "kit": k.kit, "sockets": k.sockets, "radius": k.radius,
+        "kind": k.name, "doc": k.doc, "item": k.item, "key": k.key, "kit": k.kit, "sockets": k.sockets, "radius": k.radius,
         "bar": k.bar(), "box": k.room_box().filter(|_| k.machine.is_none()).map(|(_, half)| half), "rope": rope,
         "source": k.source_path(), "package": k.package(),
     });

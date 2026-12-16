@@ -1250,7 +1250,9 @@ fn rover_run(app: &mut App) {
 fn the_rover_golden_moves_bit_for_bit_as_pinned() {
     const MOTION_TICK_0: &str = "1d2c95bf14a6342d";
     const MOTION_TICK_620: &str = "f8f89620d68f3d05";
-    const GOLDEN_ROVER_HASH: &str = "3ede046a445fab3d";
+    // 3ede046a445fab3d until stage 7's review changed the kit's table (`tool.Kit`); the motion
+    // held.
+    const GOLDEN_ROVER_HASH: &str = "db4235e8897ae37b";
     let mut e = engine_over(&[], None);
     let app = &mut e.app;
     let at_start = motion_digest(app);

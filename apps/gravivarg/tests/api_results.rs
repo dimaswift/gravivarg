@@ -118,7 +118,7 @@ fn fixture(app: &mut App) -> Fixture {
     call(
         app,
         "world.set_resource",
-        json!({"name": "tool.Kit", "value": {"tools": {"probe": {"tip": [0.02, 0.0], "reach": 0.004, "holds": {"rod_5": 2}, "verbs": [{"load": {"kinds": ["rod_5"]}}]}}}}),
+        json!({"name": "tool.Kit", "value": {"tools": {"probe": {"tip": [0.02, 0.0], "reach": 0.004, "holds": {"weld_rod": 2}, "verbs": [{"load": {"kinds": ["weld_rod"]}}]}}}}),
     );
     let tool = spawn(app, "rod_5", [0.5, 0.3], 3, 0.0);
     call(app, "entity.set", json!({"entity": tool, "components": {"tool.Tool": {"def": "probe"}}}));

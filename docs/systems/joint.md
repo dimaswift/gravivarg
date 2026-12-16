@@ -699,7 +699,13 @@ one read 313 times, and a weld between two moving rods snapped early
   - **the part the side's weight takes** (`to_the_bottom`): the way its centre of mass goes
     down, in the gravity of the moment, and no further than the bottom (the centre straight
     below the connector's point). Without gravity, or with the weight at the connector's
-    point, that is the whole step;
+    point, no weight takes part and the step is made whole, whatever pushes the side. In a
+    gravity, when a spring or a hand acts on the side, this part too is made only as far as
+    it does not raise Π (below; halved up to four times, else no bend this tick): a weight
+    that goes down while it stretches a spring by more than its fall gives is held by the
+    spring (stage 7's review: a downhill bend stretched a 20 N/m spring for free, 9.4e-4 J
+    over a session in the workshop). With no spring and no hand on the side it is made
+    whole, as before;
   - **the rest** (a step that lifts the side, or the part past the bottom) only as far as
     the energy of what pushes the side falls, over the whole step, by at least the work of
     bending that rest: the yield torque times its angle. That energy is
@@ -1308,9 +1314,10 @@ connected`), a chain of welded blocks:
   a break says why, and a bending weld breaks all the same; a blow dents a weld (workshop
   settings); principle 5 for the methods; what they refuse; the ends of the ranges; a
   script on a body hears its weld bend and break; the cost.
-- `apps/gravivarg/tests/joint_series.rs` (8, native and wasm; and two `--ignored` that print the
+- `apps/gravivarg/tests/joint_series.rs` (9, native and wasm; and two `--ignored` that print the
   numbers of "What the system costs"): bends in series cost what they move (64 against 256
-  blocks); one sagging weld among 2 000 bodies at rest reads its side; a chain on welds that
+  blocks); one sagging weld among 2 000 bodies at rest reads its side, and costs its side
+  with a solid hand pressing on something 5 m away too (stage 7's review); a chain on welds that
   yield comes to hang along the gravity (the statics, the same as one by one); bends asked for
   from the bottom up are made in series too; a series that would push into a wall is made one
   by one and stays clear of it, the same after a restore; bends in series are the same after a
@@ -1352,14 +1359,19 @@ connected`), a chain of welded blocks:
   64 welds at rest, captured and spawned beside themselves, read within 2 % of their static
   load from the first tick and break nothing in 600 ticks, both rigs; the same value in the
   made poses breaks ("A copy carries its load").
-- `apps/gravivarg/tests/joint_work.rs` (7, native and wasm; stage 7 part C, both rigs): a
+- `apps/gravivarg/tests/joint_work.rs` (9, native and wasm; stage 7 part C, both rigs): a
   hand that pushes a welded rod up bends it up and its drive pays for the height; a spring
   that pulls a bracket up bends its weld and the energy falls; a motor lifting an arm through
   a weld bends it, and nothing gains more than the motor can give; nothing but a weight
   lifts nothing (the stage-4 pump case over 600 ticks, a welded L thrown spinning) and
   without gravity all is as before (those two and a hand and a spring without gravity end
   with the state hashes stage 4's rule gave them, recorded with it); a bend paid by work
-  replays after a restore; at rest it writes nothing; the cost. With
+  replays after a restore; at rest it writes nothing; the cost; and from stage 7's review, a
+  downhill bend does not stretch a spring for free (a spring along the rod, k 20 and 2 N/m:
+  no bend step raises height plus springs, and the weld comes to rest), and no bend lifts
+  anything for free in six scenes (a rod on a stop, a closed frame of welds, a chain pushed
+  by a hand, an L on a spring, an arm on a motor that flips, two hands against each other:
+  the world never gains beyond the outside work more than its rigid control). With
   `a_lift_is_made_only_as_far_as_what_pushes_pays_for_it` in `joint/bend.rs` (the rule on
   numbers worked by hand).
 - `apps/gravivarg/tests/stress/mod.rs`: what the stress tests share (the two rigs, the beam,

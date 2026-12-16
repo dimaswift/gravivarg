@@ -417,7 +417,11 @@ fn the_part(app: &mut App, method: &str, at: [f32; 2], part: Option<Entity>, mov
             return Err(ApiError::not_found("entity", e).hint(format!("{method}: build.state lists the parts")));
         }
         if !app.world.has::<Part>(e) || !build::buildable(&app.world, e) {
-            return Err(refused(method, format!("{e} is not a part"), "pass a part (gear, rod, wheel...), not a tool item, pin or hand"));
+            return Err(refused(
+                method,
+                format!("{e} is not a part"),
+                "pass a part (gear, rod, wheel...), not an item, a tool, a pin or a hand",
+            ));
         }
         if movable && !build::is_dynamic(&app.world, e) {
             return Err(refused(method, format!("{e} cannot move"), "only a part that can move turns on an axle"));
@@ -665,12 +669,7 @@ pub(crate) fn fasten(app: &mut App, m: &str, kind: FastenerKind, a: Entity, b: E
         )
         .with("pin", json!(pin)));
     }
-    let already = build::fasteners(&app.world).into_iter().find(|(j, k, x, y)| {
-        *k != FastenerKind::Link
-            && ((*x == a && *y == b) || (*x == b && *y == a))
-            && build::fastener_pos(&app.world, *j, *x).is_some_and(|sp| dist(sp, at) < 2.0 * PIN_RADIUS)
-    });
-    if let Some((j, ..)) = already {
+    if let Some(j) = fixed_together_at(&app.world, a, b, at) {
         let (first, second) = if kind == FastenerKind::Weld { (a, b) } else { (b, a) };
         return Err(refused(
             m,
@@ -681,6 +680,21 @@ pub(crate) fn fasten(app: &mut App, m: &str, kind: FastenerKind, a: Entity, b: E
     }
     room_for_connector(m, &app.world)?;
     build::fixed_between(app, kind, a, b, at).ok_or_else(|| ApiError::internal(format!("{m}: a body has no pose")))
+}
+
+/// The fixing (not a rope's link) that already holds `a` and `b` together within two pin radii
+/// of `at`, if one does: where [`fasten`] refuses another (so does a tool's join, before it
+/// starts).
+pub(crate) fn fixed_together_at(world: &World, a: Entity, b: Entity, at: [f32; 2]) -> Option<Entity> {
+    let fasteners = world.store::<build::Fastener>();
+    let joints = world.store::<Joint>();
+    fasteners.iter().find_map(|(j, f)| {
+        let jt = joints.get(j)?;
+        (f.kind != FastenerKind::Link
+            && ((jt.a == a && jt.b == b) || (jt.a == b && jt.b == a))
+            && build::fastener_pos(world, j, jt.a).is_some_and(|sp| dist(sp, at) < 2.0 * PIN_RADIUS))
+        .then_some(j)
+    })
 }
 
 /// Where a screw pointed at `at` goes: `at` when it is inside both parts, else the nearest point

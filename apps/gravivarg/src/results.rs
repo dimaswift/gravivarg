@@ -24,8 +24,9 @@ pub struct CatalogKind {
     pub kind: String,
     /// What it is.
     pub doc: String,
-    /// A tool item (`build.use` applies it).
-    pub tool: bool,
+    /// An item: `build.use` (a hand's use) applies it and it is used up, as the anchor and the
+    /// motor are. Not a tool: a tool is a body a hand works (`kit`).
+    pub item: bool,
     /// The key (a-z, 0-9) that spawns one at the local player's hand (`meta.kind.key`).
     pub key: Option<String>,
     /// A tool kind: the `tool.Kit` def its body works as (`tool.kit` lists the defs).

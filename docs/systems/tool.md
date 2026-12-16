@@ -25,15 +25,20 @@ probe that hands the work to its own script. ADR 0009 §6 is the design; this is
 
 ```
 call tool.kit                                  # the tools of this world: tip, reach, holds, verbs
-call build.spawn {kind: "<a tool kind>", pos: [0.1, 0.1], layer: 1}
-call tool.load {tool: "60v0", kind: "<a consumable it holds>", count: 2}
+call build.spawn {kind: "torch", pos: [sx, sy + 0.055], layer: 1, rot: -1.5708}   # pointing down: its tip (55 mm out) at the seam [sx, sy]
+call tool.load {tool: "60v0", kind: "weld_rod", count: 1}
 call tool.use {tool: "60v0"}                   # work it at its tip, as a hand holding F would
-step {ticks: 30}
+step {ticks: 45}
 call tool.info {tool: "60v0"}                  # verb, target, progress, note (why not), loaded
 ```
 
-A player takes the tool with a solid hand (`hand.grab`: it is put in the hand by its grip),
-carries its tip where the work is and holds F (`hand.work {on: true}`).
+`tool.use` works a tool **where it is**, and a tool no hand holds is **held still there**
+while it works (`tool.Steady`: its body is `kinematic_position` until the work ends, then
+dynamic again), so it works in the workshop's gravity and does not fall off the seam; a hand
+cannot take it until then. A player takes the tool with a solid hand (`hand.grab`: it is put in
+the hand by its grip), carries its tip where the work is and holds F (`hand.work {on: true}`);
+the status line says what the tool in the player's hand says when it refuses ("torch: no weld
+rod loaded": `editor.state`'s `tool_note`).
 
 ## Components and the kit
 
@@ -42,6 +47,7 @@ carries its tip where the work is and holds F (`hand.work {on: true}`).
 | `tool.Tool` | the tool's body (its kind file) | `def` (a name of the kit), `loaded {kind: n}`, `progress` (ticks of work on the target), `target {verb, bodies}?`, `working`, `note` (why the last tick of work did nothing; "" when it did something), `left` (ticks `tool.use` still asks for; 0: a hand drives it), `on` (`tool.use {on}`'s body) |
 | `tool.Spent` | a connector a tool's join made | `uses {kind: n}`: what the join used up; `unjoin {returns: loaded}` gives exactly that back |
 | `tool.Shown` | an entity of its own (a pose and a `render.Visual`, no body) | `tool`, `kind`: a loaded consumable drawn on its tool, made, moved and removed by `tool.follow` |
+| `tool.Steady` | a tool `tool.use` holds still | `{}`: its body was dynamic and is `kinematic_position` while `tool.use` works it, no hand holding it; when the work ends (done, its ticks out, or `working` written false) the body is dynamic again and the component goes |
 | `tool.Kit` (resource) | the world | `tools {name: ToolDef}`: the tools of this world |
 
 `ToolDef` (a row of the table, `tool.kit` shows them):
@@ -53,7 +59,7 @@ carries its tip where the work is and holds F (`hand.work {on: true}`).
 | `reach` | required | how far from the tip it finds what it works on, 0.0005..=0.05 m (a stacked join looks within 3.5 mm at most) |
 | `grip` | `{at: [0, 0], angle: 0}` | a grab puts `at` (m, the tool's frame) on the hand, the tool turned `angle` (rad) from the hand |
 | `holds` | {} | consumable part kinds it holds, each with how many at most (1..=999), 16 kinds at most |
-| `verbs` | required | what it does, in order (16 at most): the verbs below |
+| `verbs` | required | what it does, in order (16 at most): the verbs below (a `load` may say where it takes from: `at`, within 0.5 m of the origin) |
 | `shows` | {} | how a loaded consumable is drawn on it, by kind it holds: `{mesh, material, at, angle}` |
 
 **The kit is state, the table is not.** A world gets the packages' tools with its first
@@ -112,7 +118,7 @@ no Rust names either of them, a weld rod, a screw, a bolt or a nut.
 
 | Kind file | Key | What | Mass |
 |---|---|---|---|
-| `torch` | n | the welding torch: a 50 mm electrode holder (POM, red), `tool.Tool {def: "torch"}` and an `effect.Stream` of `arc` at its jaw, off | 5.5 g |
+| `torch` | n | the welding torch: a 50 mm electrode holder (POM, red), `tool.Tool {def: "torch"}` and an `effect.Stream` of `arc` at its tip, off | 5.5 g |
 | `weld_rod` | w | a 30 mm steel rod in its flux: what the torch burns | 1.7 g |
 | `screwdriver` | s | a 45 mm screwdriver (POM, yellow), `tool.Tool {def: "screwdriver"}` | 6.0 g |
 | `screw` | 0 | an 8 mm steel screw | 0.44 g |
@@ -123,19 +129,22 @@ The consumables are ordinary parts (`build.Part`, a body of steel, a box room): 
 shelf, fall, are carried, and are spawned with their key at the hand or from the Parts panel.
 The tools are not buildable (above, "What a tool is not"); neither tool is a machine.
 
-**The torch** (`tip` 55 mm along it, `reach` 5 mm, held 12 mm behind its back end):
+**The torch** (`tip` 55 mm from its middle, the far end of a clamped rod, 30 mm past its jaw;
+`reach` 5 mm; held 13 mm in front of its back end, `grip.at` [-0.012, 0]):
 
 ```json
 "holds": {"weld_rod": 1},
 "shows": {"weld_rod": {"mesh": "builtin:/prim/box?w=0.03&h=0.003&d=0.003&bevel=0.0008", "material": "pm/steel_cast?tint=#b5aa92", "at": [0.04, 0.0]}},
 "verbs": [
-  {"load": {"kinds": ["weld_rod"]}},
+  {"load": {"kinds": ["weld_rod"], "at": [0.025, 0.0]}},
   {"join": {"targets": "touching", "uses": {"weld_rod": 1}, "makes": {"kind": "weld", "strength": 10.0}, "ticks": 40, "needs": "weldable", "effect": "arc"}}
 ]
 ```
 
-- F pressed with the tip at a weld rod clamps it in the jaw (`load`), where it is drawn
-  (`tool.Shown`); one rod at a time, one rod a weld.
+- F pressed with the **jaw** (the front end of its body, `at` [0.025, 0]) at a weld rod clamps
+  it there (`load`), where it is drawn (`tool.Shown`), sticking out 30 mm to the tip; one rod
+  at a time, one rod a weld. A rod welded into something (or on a pin, or in a hand) is not
+  taken: "the weld rod at the tip is joined to something: the tool takes a loose one".
 - F held with the tip at the seam of two parts that touch on the torch's layer: the arc burns
   (its stream on: a glow held at the tip, a puff of smoke and sparks at 60 emissions a second)
   and at the 40th tick `joint.make {kind: weld, strength: 10}` welds them; the rod is burnt
@@ -149,17 +158,22 @@ The tools are not buildable (above, "What a tool is not"); neither tool is a mac
 - The torch is held by its back end and is turned to point down (`hand.turn`: a quarter turn
   is six steps) to reach a seam from above.
 
-**The screwdriver** (`tip` 30 mm along it, `reach` 4 mm, held 10 mm behind its back end):
+**The screwdriver** (`tip` 30 mm from its middle, 7.5 mm past the end of its blade; `reach`
+4 mm; held 12.5 mm in front of its back end, `grip.at` [-0.01, 0]):
 
 ```json
 "holds": {"screw": 4, "bolt": 2, "nut": 2},
 "verbs": [
   {"load": {"kinds": ["screw", "bolt", "nut"]}},
-  {"unjoin": {"kinds": ["screw", "bolt"], "ticks": 20, "returns": "loaded"}},
-  {"join": {"targets": "stacked", "uses": {"bolt": 1, "nut": 1}, "makes": {"kind": "bolt", "strength": 40.0}, "ticks": 40}},
-  {"join": {"targets": "stacked", "uses": {"screw": 1}, "makes": {"kind": "screw", "strength": 16.0}, "ticks": 30}}
+  {"unjoin": {"kinds": ["screw", "bolt"], "ticks": 20, "returns": "loaded", "effect": "screw_drive"}},
+  {"join": {"targets": "stacked", "uses": {"bolt": 1, "nut": 1}, "makes": {"kind": "bolt", "strength": 40.0}, "ticks": 40, "effect": "screw_drive"}},
+  {"join": {"targets": "stacked", "uses": {"screw": 1}, "makes": {"kind": "screw", "strength": 16.0}, "ticks": 30, "effect": "screw_drive"}}
 ]
 ```
+
+- While it drives or takes out a screw or a bolt it is heard and seen: the `screw_drive`
+  effect (effect.md) on its tip, a dry ratchet tick held as a loop and a fleck of steel now and
+  then (20 emissions a second).
 
 - F pressed at a screw, a bolt or a nut loads it (4 screws, 2 bolts, 2 nuts at most); what it
   holds is drawn at its tip, the bolt before the screw.
@@ -168,7 +182,10 @@ The tools are not buildable (above, "What a tool is not"); neither tool is a mac
   30 (16 N). The verbs are first-that-applies, so a loaded bolt and nut are always used first.
 - F held at a screw or a bolt (one a tool made) takes it out in 20 ticks: what its
   `tool.Spent` says comes back into the screwdriver (a bolt gives back its bolt and its nut).
-  A screw made otherwise (`joint.make`, `build.fix`) comes out and gives nothing back.
+  A screw made otherwise (`joint.make`, `build.fix`) comes out and gives nothing back. A full
+  screwdriver cannot take one out: "no room in the tool for 1 screw" (it does not drive a
+  second screw where one holds the two parts: "the two parts are already fixed together
+  here").
 - A bolt holds more than a screw: its strength is 2.5 times a screw's and its arm (the torque
   it takes, joint.md) is longer, so a rod hung from one lets go at about three times the load
   (`a_bolt_and_a_nut_hold_more_than_a_screw`: a rod_7 hung by its first hole from a screw
@@ -194,15 +211,15 @@ refuses no save.
 
 | Verb | Fields (default) | Applies when | Does |
 |---|---|---|---|
-| `load` | `kinds`, `ticks` 1, `effect?` | a dynamic part of one of `kinds` is within reach of the tip on the tool's layer, and the tool has room for it | removes the part (`build.delete`), one more of its kind in the tool |
-| `join` | `targets`: `touching` \| `stacked`, `uses {kind: n}` {}, `makes {kind, strength? \| stress?}`, `ticks` 1, `needs?` (a material tag), `effect?` | `touching`: two parts within reach on the tool's layer (one can move); `stacked`: a part on each of the two layers behind the tool (else in front of it) under the tip (within 3.5 mm; one can move); both of `needs` (e.g. "weldable"); the tool holds what it `uses` | `joint.make {kind, a, b, at: tip, strength \| stress}`; uses up `uses`, puts `tool.Spent {uses}` on the connector. Touching parts are welded (`weld`), stacked ones screwed or bolted (`screw`, `bolt`); `strength` / `stress` are joint.make's, checked when the def is written |
+| `load` | `kinds`, `at?` (the tip), `ticks` 1, `effect?` | a dynamic part of one of `kinds`, joined to nothing (no fastener, pin or hand's grip), is within reach of `at` (the point of the tool it takes from, [x, y] m in its frame: a torch's jaw) on the tool's layer, and the tool has room for it | removes the part (`build.delete`), one more of its kind in the tool |
+| `join` | `targets`: `touching` \| `stacked`, `uses {kind: n}` {}, `makes {kind, strength? \| stress?}`, `ticks` 1, `needs?` (a material tag), `effect?` | `touching`: two parts within reach on the tool's layer (one can move); `stacked`: a part on each of the two layers behind the tool (else in front of it) under the tip (within 3.5 mm; one can move); both of `needs` (e.g. "weldable"); no fixing holds the two within 7 mm of the tip already (`joint.make` would refuse it); the tool holds what it `uses` | `joint.make {kind, a, b, at: tip, strength \| stress}`; uses up `uses`, puts `tool.Spent {uses}` on the connector. Touching parts are welded (`weld`), stacked ones screwed or bolted (`screw`, `bolt`); `strength` / `stress` are joint.make's, checked when the def is written |
 | `unjoin` | `kinds` (weld, screw, bolt, slide, spring), `ticks` 1, `returns`: `loaded` \| `nothing` (nothing), `effect?` | a connector of one of `kinds` within reach of the tip, on the tool's layer or within two of it; with `returns: loaded`, room in the tool for what its `tool.Spent` says | `build.delete` of the connector; `loaded`: what a tool's join used comes back into the tool (a connector made otherwise gives nothing back) |
 | `spawn` | `kind`, `uses` {}, `ticks` 1, `effect?` | the catalog has `kind`; the tool holds what it `uses` | `build.spawn {kind, pos: tip, layer, rot: the tool's}`; uses up `uses` |
 | `destroy` | `kinds`, `ticks` 1, `effect?` | a part of one of `kinds` within reach of the tip on the tool's layer | `build.delete` of it |
 | `signal` | `name`, `ticks` 1, `effect?` | always (its targets are the parts within reach, 8 at most) | hands the work to the tool's script: `tool_work` every tick of work, `tool_done` after `ticks` |
 
-`effect`: an `effect.Stream` of that effect on the tool, at its tip, pointing along it, on in
-the ticks the verb is worked and off when the work stops (a tool that has none gets one;
+`effect`: an `effect.Stream` of that effect on the tool, at its tip (a load's `at`), pointing
+along it, on in the ticks the verb is worked and off when the work stops (a tool that has none gets one;
 docs/systems/effect.md). `ticks` 1..=600 (60 a second). Names (kinds, tags, effects, signals)
 are lower-case names of 64 bytes at most; a verb names 16 kinds at most, uses 99 of one at
 most.
@@ -214,6 +231,9 @@ is there, else "nothing at the tip".
 | Note | |
 |---|---|
 | `nothing at the tip` | no verb found anything to work on |
+| `nothing at the tip on layer 3: there are parts under it on layer 2 (hop back: Q)` | nothing on the tool's layer, but parts under the tip one layer behind (or in front: `hop forward: E`): the hand is on the wrong layer |
+| `the weld rod at the tip is joined to something: the tool takes a loose one` | load: the only part of its kinds at the tip is welded, screwed, on a pin or in a hand |
+| `the two parts are already fixed together here` | join: a fixing holds the two within 7 mm of the tip and the tool has what the join uses (an empty torch at its own weld says `no weld rod loaded`; a full screwdriver at its own screw says `no room in the tool for 1 screw` first) |
 | `only one part at the tip: a join holds two that touch` | touching join, one part |
 | `only one part under the tip: a join holds two stacked` | stacked join, a part on one layer only |
 | `neither part can move` | two fixed parts (the bench and a fixed part) |
@@ -232,7 +252,7 @@ After `hand.update` (200) set what is worked, before docks, power and physics, e
 is worked does a tick of work, in entity order:
 
 1. A hand's work (`left` 0) whose hand no longer holds the tool stops: dropped, the progress
-   is lost.
+   is lost. Two hands may hold one tool: the work goes on while one of them holds `work`.
 2. Each verb in order is asked what it would work on; the first that applies is the verb.
    None: the progress is lost, the effect off, the note says why (`tool_refused` when the
    note changes), and the work goes on (a hand that holds F over nothing keeps trying).
@@ -241,7 +261,8 @@ is worked does a tick of work, in entity order:
 4. At the verb's `ticks` it is done through its method: `tool_done`, and **the work ends**
    (`working` false, progress 0): one weld per press. A refusal of the method is the note and
    the progress starts again.
-5. `tool.use`'s ticks count down; at 0 the work ends.
+5. `tool.use`'s ticks count down; at 0 the work ends. A tool `tool.use` held still is let go
+   whenever its work ends (`tool.Steady` goes, the body is dynamic again).
 
 The tool's own state is written only when it changes; a world whose tools are not worked
 skips the system at once.
@@ -251,8 +272,12 @@ skips the system at once.
 - **F**: pressed it is `use` (as before), held it is `work` (`hand::WORK_KEY`; the device
   binder sends `work` down on the press and up on the release).
 - **The press starts the work afresh** on the tool the hand holds (progress 0); while `work` is
-  held the tool works; **releasing F loses the progress**, and so does a tool dropped while it
-  works. A verb done ends the work: press again for the next.
+  held the tool works; **releasing F loses the progress** (unless another hand that holds the
+  tool holds `work`), and so does a tool dropped while it works. A verb done ends the work:
+  press again for the next.
+- **The status line** says what the tool in the local player's hand says (`editor.state`'s
+  `tool_note`: "torch: no weld rod loaded", in the warning colour), so a refused tool and a
+  tool held over nothing do not look the same.
 - A hand holding a tool ignores `use`; a hand holding anything else (or nothing) ignores
   `work`.
 - **A grab takes a tool by its grip**: the tool is put so that its grip point is on the hand,
@@ -275,7 +300,7 @@ tools (`editor.tool`).
 
 | Method | Flags | Params | |
 |---|---|---|---|
-| `tool.use` | mutates | `tool`, `on?`, `ticks?` (1..=600; default the def's longest verb) | work the tool at its tip, as a hand holding F would; only on what includes `on`. Writes the tool's state at once (principle 5: a snapshot right after holds it); the next tick works it; it stops sooner when a verb is done. Refused (BAD_STATE) for a body without `tool.Tool`, a def the kit does not have (`similar`, `defs`), a def without verbs → `{tool, def, ticks, on, note}` |
+| `tool.use` | mutates | `tool`, `on?`, `ticks?` (1..=600; default the def's longest verb) | work the tool at its tip, as a hand holding F would; only on what includes `on`; a dynamic tool no hand holds is held still where it is until the work ends (`tool.Steady`). Writes the tool's state at once (principle 5: a snapshot right after holds it); the next tick works it; it stops sooner when a verb is done. Refused (BAD_STATE) for a body without `tool.Tool`, a def the kit does not have (`similar`, `defs`), a def without verbs → `{tool, def, ticks, on, note}` |
 | `tool.load` | mutates | `tool`, `kind`, `count?` (1..=999, 1) | put consumables in without bodies, up to what it holds (a scene's or an agent's set-up); a kind it does not hold is INVALID_PARAMS (`holds`, `similar`), no room is BAD_STATE (`loaded`, `holds`) → `{tool, kind, loaded, holds}` |
 | `tool.info` | | `tool` | `{tool, def, known, loaded, holds, working, progress, verb, ticks, target, left, on, note, tip, layer, holder, verbs}` |
 | `tool.list` | | `working?`, `limit?` (256, 1..=2048) | `{tools: [as tool.info], count}` |
@@ -304,19 +329,24 @@ To the tool: its own script hears them (`on_<name>(self, data)`), and through th
 
 ## State and determinism
 
-- All state is `tool.Tool`, `tool.Spent`, `tool.Shown` and `tool.Kit`. Which hand holds a tool
-  is read from `hand.Hand` each tick; the packages' table is runtime (what a world without a
-  kit gets), never state.
+- All state is `tool.Tool`, `tool.Spent`, `tool.Shown`, `tool.Steady` and `tool.Kit`. Which
+  hand holds a tool is read from `hand.Hand` each tick; the packages' table is runtime (what a
+  world without a kit gets), never state; so are the boxes the work finds the parts at a tip
+  with (`Near`: brought up to date with the bodies that moved, `gv_physics::Moves`, and built
+  again after a restore).
 - Principle 5 (`tool_methods_between_ticks_restore_to_the_same_hashes`): `tool.use` on every
   test tool, `tool.load`, `hand.work` and `hand.grab` of a tool, called between ticks; a
   snapshot (for the queued `hand.*` input, after the tick that applies it), 40 ticks; restored,
   the same hash and the same signals.
 - The session (`tool_state.rs`): a hand works a welder, lets go early, works it through; a
   driver screws and unscrews; the wand, the maker (spawn, destroy), the cutter and a load;
-  the welder dropped mid-work. The same hashes and signals with frames, after a restore at
-  every one of its 140 ticks, and through `project.save` / `project.open` every 10th tick; its
-  last hash is the same natively and in wasm (`a2721d95820cc8c9`; `708000afab394b18` until the
-  core package shipped its tools, which are in that world's kit too).
+  the welder held again at its own weld (refused before it starts: "the two parts are already
+  fixed together here") and dropped. The same hashes and signals with frames, after a restore
+  at every one of its 140 ticks, and through `project.save` / `project.open` every 10th tick;
+  its last hash is the same natively and in wasm (`e2e073bc3aaddc38`; `708000afab394b18` until
+  the core package shipped its tools, which are in that world's kit too, and
+  `a2721d95820cc8c9` until stage 7's review changed the kit's table, held a worked tool still
+  and refused that second weld up front).
 - The start scene's kit at rest (`hand_tools.rs`, `the_starter_kit_at_rest_writes_nothing`):
   once the tools and consumables sleep on the shelf, 600 ticks write no `tool.Tool`,
   `tool.Shown`, `tool.Spent`, `tool.Kit`, `effect.Stream` or fastener.
@@ -351,6 +381,22 @@ opt-level 0. The test asserts about ten times the larger number (4.5 ms, 0.1 ms;
 floor, 0.01 ms, with no tool) and that the work was done: 11 or 12 verbs done by each tool in
 the 179 or 180 ticks measured, none refused. A tool that is not worked costs nothing.
 
+A worked tool costs what is near its tip, not the world (stage 7's review): the screwdriver
+of the core kit worked by `tool.use` over nothing it can work, natively
+(`a_worked_tool_costs_what_is_at_its_tip_not_the_world`, tests/tool_kit_state.rs):
+
+| `tool.work` | among no bodies | among 1 000 resting blocks |
+|---|---|---|
+| one screwdriver | 0.016 ms | 0.021 ms (0.5 % of a 3.8 ms tick) |
+| ten screwdrivers | 0.125 ms | 0.138 ms (3.5 % of a 4.0 ms tick) |
+
+Before the review every verb synced the physics world and asked every body (nine passes over
+the world a tick for the torch and the screwdriver): ten screwdrivers among the 1 000 blocks
+took 9.32 ms, 71 % of a 13.1 ms tick. The work now keeps the bodies' boxes up to date with the
+bodies that moved since it last looked (`Near`, runtime: the moves log of the physics world)
+and asks only the bodies whose boxes are near the tip. The test asserts ten times the share
+of the tick (35 %) and five times the cost among no bodies (measured 1.11 times).
+
 ## Tests
 
 `apps/gravivarg/tests/tool.rs` and `tool_state.rs`, natively and as wasm under node, with test
@@ -365,8 +411,9 @@ destroys pellets, a wand whose script counts what it hears):
 - every verb and every refusal note, `tool_started` / `tool_done` / `tool_refused` /
   `tool_work` and their data, the effect stream, what a tool shows;
 - a hand's work held across ticks, let go early (the progress lost), a tool dropped mid-work,
-  two hands at once, a hand without a tool ignoring `work`, `use` ignored with a tool, the F
-  key, the grip snap and its fallback, `tool.use {on}`, what a tool is not;
+  two hands at once, two hands on one tool (the work goes on for the hand that holds `work`),
+  a hand without a tool ignoring `work`, `use` ignored with a tool, the F key, the grip snap
+  and its fallback, `tool.use {on}`, what a tool is not;
 - principle 5, the session (frames, restore at every tick, project save and open, the hash
   pinned natively and in wasm), at rest, cost.
 
@@ -387,6 +434,23 @@ held through `input.press`:
   and a screw item) load with a warning; the old screw is loaded as a consumable;
 - the kit at rest writes nothing.
 
+What stage 7's review found, each a test that failed before its fix (natively and as wasm
+under node):
+
+- `tool_play.rs`, the kit as a player drives it in the start scene: a refused torch says why on
+  the status line; the empty torch loads the rod its jaw is put on; a weld rod welded into a
+  frame stays in it; a seam one layer back is named (hop back: Q); the screwdriver at work is
+  seen and heard (`screw_drive`); a full screwdriver at a screw says it is full; the parts
+  panel's words;
+- `tool_agent.rs`, what a cold agent reads: the quick start's `tool.use` welds in the workshop's
+  gravity; `tool.load`'s example loads what a tool holds; tool.md says where the tools are
+  held; workshop.md's Tools section and its links; "tool" means one thing in the API
+  (`build.catalog`'s `item`, the editor's `what`);
+- `tool_kit_state.rs`: a long session of the core kit among bends under a hand and a motor and
+  the editor's modes (its hashes pinned natively and in wasm, `golden_...`), restored at every
+  tick and saved as a project; hostile tables, scripts, calls and `tool.Tool` data; what a
+  worked tool costs among resting bodies (below, "Cost").
+
 `fixing_tools.rs` holds what the screw item's tests pinned, through the screwdriver (no screw
 into the part an axle turns, no second fixing where one holds the two, the order of a screw's
 bodies); `workshop.rs` the torch and the screwdriver at the limits (connectors, layers far out
@@ -400,7 +464,15 @@ of range) and in the refusals.
   (the connector's own effects, a weld's sparks when it breaks, are joint.md's).
 - A tool works only on parts (bodies with a shape that are buildable); it never works on a
   tool, a hand, a pin, a connector's own body or the board.
-- `tool.use` works a tool where it is: an agent moves it (or a hand) to the work first.
+- `tool.use` works a tool where it is and holds it still there (`tool.Steady`): an agent puts
+  it at the work first (`build.spawn` turned, `editor.move`, or a hand), and a hand cannot take
+  it until the work ends.
+- **What a join makes is one of the connector kinds**: a `touching` join makes a `weld`, drawn
+  as the weld's bead and "Welded" in the inspector, whatever the tool. A glue gun as a row of
+  the table (ADR 0009 §6) glues wood with welds of its strength; a def cannot name what its
+  join is called or how it looks. That needs connectors described by data (a `makes {kind,
+  look?, name?}` the joint plugin draws and names, or new connector kinds), not a row: open
+  (stage 7's review).
 - The consumables of the core kit are real steel parts of 0.4 to 1.7 g: a hand pushing one
   at the bench or slamming onto it squeezes it up to a few millimetres until it lets go
   (workshop.md, Known limits). The tools themselves (5.5 and 6 g) are held off like any part.

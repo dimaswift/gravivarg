@@ -123,6 +123,12 @@ pub fn applied_layer(st: &PhysicsState, e: Entity) -> Option<i32> {
     st.bodies.get(&e).and_then(|b| b.layer)
 }
 
+/// Has the body of `e` a joint in the physics world (any physics.Joint: a fastener, a pin, a
+/// hand's grip, a rope's link)? What the joints of that one body cost, not the world's.
+pub fn jointed(st: &PhysicsState, e: Entity) -> bool {
+    st.bodies.get(&e).is_some_and(|b| st.world.impulse_joints.attached_joints(b.body).next().is_some())
+}
+
 /// One collider found by [`circle_hits`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CircleHit {
@@ -149,31 +155,38 @@ pub struct CircleQuery<'a> {
 
 /// Colliders within `radius` of `center` (world metres), in entity order.
 pub fn circle_hits(st: &PhysicsState, center: [f32; 2], radius: f32, q: &CircleQuery) -> Vec<CircleHit> {
-    let pt = v2(center);
-    let mut out = Vec::new();
-    for (e, entry) in st.bodies.iter() {
-        let Some((co, pose)) = collider_of(st, entry) else { continue };
-        let layer = layer_of(co.user_data);
-        if !co.is_enabled()
-            || (!q.sensors && co.is_sensor())
-            || q.exclude.contains(e)
-            || q.mask.is_some_and(|m| co.collision_groups().memberships.bits() & m == 0)
-            || q.layer.is_some_and(|l| !layers_meet(Some(l), layer) || (q.layered_only && layer.is_none()))
-        {
-            continue;
-        }
-        // Cheap reject on the bounding box before the exact distance.
-        let aabb = co.shape().compute_aabb(&pose);
-        let d = (pt - aabb.center()).abs() - aabb.half_extents();
-        if d.x > radius || d.y > radius {
-            continue;
-        }
-        let distance = co.shape().distance_to_point(&pose, pt, true);
-        if distance <= radius {
-            out.push(CircleHit { entity: *e, distance, sensor: co.is_sensor(), layer });
-        }
+    st.bodies.iter().filter_map(|(e, entry)| circle_hit(st, *e, entry, center, radius, q)).collect()
+}
+
+/// [`circle_hits`] among the bodies `among` alone (sorted by entity, as [`Boxes::near_point`]
+/// gives them): what it would find of them, in entity order. With the bodies a [`Boxes`] up to
+/// date with the world puts near the circle (its solid colliders) it is what [`circle_hits`]
+/// finds without sensors, at the cost of what is near instead of the world.
+pub fn circle_hits_among(st: &PhysicsState, center: [f32; 2], radius: f32, q: &CircleQuery, among: &[Entity]) -> Vec<CircleHit> {
+    among.iter().filter_map(|e| circle_hit(st, *e, st.bodies.get(e)?, center, radius, q)).collect()
+}
+
+/// The hit of one body of [`circle_hits`], if it is one.
+fn circle_hit(st: &PhysicsState, e: Entity, entry: &BodyEntry, center: [f32; 2], radius: f32, q: &CircleQuery) -> Option<CircleHit> {
+    let (co, pose) = collider_of(st, entry)?;
+    let layer = layer_of(co.user_data);
+    if !co.is_enabled()
+        || (!q.sensors && co.is_sensor())
+        || q.exclude.contains(&e)
+        || q.mask.is_some_and(|m| co.collision_groups().memberships.bits() & m == 0)
+        || q.layer.is_some_and(|l| !layers_meet(Some(l), layer) || (q.layered_only && layer.is_none()))
+    {
+        return None;
     }
-    out
+    // Cheap reject on the bounding box before the exact distance.
+    let pt = v2(center);
+    let aabb = co.shape().compute_aabb(&pose);
+    let d = (pt - aabb.center()).abs() - aabb.half_extents();
+    if d.x > radius || d.y > radius {
+        return None;
+    }
+    let distance = co.shape().distance_to_point(&pose, pt, true);
+    (distance <= radius).then_some(CircleHit { entity: e, distance, sensor: co.is_sensor(), layer })
 }
 
 /// How much further than `depth` a collider must reach into a box for [`box_hits`] to count it
@@ -689,6 +702,29 @@ impl Boxes {
         out.sort_unstable();
         out.dedup();
         out.retain(|x| *x != e);
+        out
+    }
+
+    /// The bodies whose box comes within `radius` m of point `center`: those whose solid
+    /// collider may be within `radius` of it ([`circle_hits_among`] tells which are); sorted.
+    pub fn near_point(&self, center: [f32; 2], radius: f32) -> Vec<Entity> {
+        let r = radius.max(0.0);
+        let bb = [center[0] - r, center[1] - r, center[0] + r, center[1] + r];
+        let mut out: Vec<Entity> = self.big.iter().copied().collect();
+        match cells_of(bb) {
+            Some(c) => {
+                for x in c[0]..=c[2] {
+                    for y in c[1]..=c[3] {
+                        if let Some(v) = self.grid.get(&(x, y)) {
+                            out.extend(v.iter().copied());
+                        }
+                    }
+                }
+            }
+            None => out.extend(self.cells.keys().copied()),
+        }
+        out.sort_unstable();
+        out.dedup();
         out
     }
 

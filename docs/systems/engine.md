@@ -405,10 +405,12 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
     boot), and asynchronous IO; plus the `[scripts] main` mod's `on_load` at tick 0 and a
     corrupt collider that opens the gate with collider status `error`. Natively and under node.
 - **Game:** `gravivarg --mode=nogpu --ticks=600 --print-hash` (the workshop scene) gives
-  `{"tick":600,"hash":"0309e6f0a56ea230"}` natively, under node, and in Chrome (packages
+  `{"tick":600,"hash":"ecd45cb717923e76"}` natively, under node, and in Chrome (packages
   fetched over HTTP; it was `e088bc4fc1fcad92` until stage 7 laid the torch, the screwdriver
-  and what they use on the start scene's shelf); with `--scene=core:/scenes/sandbox.scene.json` (the showcase) it gives
-  `35190131dc6c1745`. 1200 ticks and the showcase's physical checks: physics.md "Showcase".
+  and what they use on the start scene's shelf, and `0309e6f0a56ea230` until stage 7's review
+  changed the kit's table, which every world holds as its `tool.Kit`); with
+  `--scene=core:/scenes/sandbox.scene.json` (the showcase) it gives `35190131dc6c1745`. 1200
+  ticks and the showcase's physical checks: physics.md "Showcase".
 
 ## Web shell (`web/`)
 
@@ -467,7 +469,7 @@ that cooked meshes load over HTTP and render with WebGL2. `cargo xtask web` does
 cargo xtask web                                                          # build + dist/web
 node web/smoke.mjs                                                       # windowed: start scene loaded
 node web/smoke.mjs --scene=web/smoke/parts.scene.json                    # cooked parts (screenshot)
-node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"0309e6f0a56ea230"'
+node web/smoke.mjs --query='?mode=nogpu&ticks=600&print-hash' --expect='"hash":"ecd45cb717923e76"'
 node web/smoke.mjs --query='?exit-after=1' --expect='exit 0'             # clean shutdown, gvExit(0)
 node web/smoke.mjs --query='?mdoe=nogpu' --expect='did you mean' --allow-errors   # config error overlay
 node web/smoke.mjs --regress                                             # DPR change, save after reload

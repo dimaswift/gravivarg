@@ -137,12 +137,17 @@ fn use_tool(app: &mut App, p: UseParams) -> Result<results::ToolUsed, ApiError> 
     t.progress = 0;
     t.target = None;
     app.world.insert(p.tool, t.clone());
+    // No hand holds it: it stays where it is while it works (it does not fall off the work).
+    let still = super::hold_still(app, p.tool) || app.world.has::<super::Steady>(p.tool);
     Ok(results::ToolUsed {
         tool: p.tool,
         def: t.def,
         ticks,
         on: p.on,
-        note: format!("works for up to {ticks} tick(s) from the next tick; tool.info shows its progress and note"),
+        note: format!(
+            "works for up to {ticks} tick(s) from the next tick{}; tool.info shows its progress and note",
+            if still { ", held still where it is until the work ends" } else { "" }
+        ),
     })
 }
 
@@ -222,7 +227,7 @@ pub fn register(app: &mut App) {
     let api = &mut app.api;
     api.add(
         "tool.use",
-        spec("tool", "Work a tool at its tip for some ticks, as a hand holding work would (on: only on that body); the next tick works it")
+        spec("tool", "Work a tool at its tip for some ticks, as a hand holding work would (on: only on that body), held still where it is; the next tick works it")
             .mutates()
             .returns::<results::ToolUsed>()
             .example(json!({"tool": "60v0", "ticks": 30})),
@@ -233,7 +238,7 @@ pub fn register(app: &mut App) {
         spec("tool", "Put consumables into a tool without bodies (up to what it holds): a scene's or an agent's set-up")
             .mutates()
             .returns::<results::ToolLoaded>()
-            .example(json!({"tool": "60v0", "kind": "rod_5", "count": 2})),
+            .example(json!({"tool": "60v0", "kind": "weld_rod", "count": 1})),
         load,
     );
     api.add(

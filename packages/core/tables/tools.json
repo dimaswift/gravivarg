@@ -2,7 +2,7 @@
   "doc": "The core tools (docs/systems/tool.md): the welding torch and the screwdriver. A tool is a kind file whose body has tool.Tool {def: <a name here>}; what it loads and makes up are kind files too (weld_rod, screw, bolt, nut).",
   "tools": {
     "torch": {
-      "doc": "Welding torch, an electrode holder: F at a weld rod clamps it in the jaw; F held at the seam of two weldable parts that touch on its layer burns the rod into a weld in 40 ticks, the arc lit (one rod a weld). Steel and iron weld; wood, brass and copper do not.",
+      "doc": "Welding torch, an electrode holder: F with its jaw (the front end of the body) at a weld rod clamps it there; F held at the seam of two weldable parts that touch on its layer burns the rod into a weld in 40 ticks, the arc lit (one rod a weld). Steel and iron weld; wood, brass and copper do not.",
       "tip": [0.055, 0.0],
       "reach": 0.005,
       "grip": {"at": [-0.012, 0.0], "angle": 0.0},
@@ -11,12 +11,12 @@
         "weld_rod": {"mesh": "builtin:/prim/box?w=0.03&h=0.003&d=0.003&bevel=0.0008", "material": "pm/steel_cast?tint=#b5aa92", "at": [0.04, 0.0]}
       },
       "verbs": [
-        {"load": {"kinds": ["weld_rod"]}},
+        {"load": {"kinds": ["weld_rod"], "at": [0.025, 0.0]}},
         {"join": {"targets": "touching", "uses": {"weld_rod": 1}, "makes": {"kind": "weld", "strength": 10.0}, "ticks": 40, "needs": "weldable", "effect": "arc"}}
       ]
     },
     "screwdriver": {
-      "doc": "Screwdriver: F at a screw, a bolt or a nut loads it; F held at a screw or a bolt takes it out, back into the screwdriver; F held over two parts stacked on the two layers behind it drives a bolt and its nut through them in 40 ticks, else a screw in 30 (a bolt holds more than twice as much).",
+      "doc": "Screwdriver: F at a screw, a bolt or a nut loads it; F held at a screw or a bolt takes it out, back into the screwdriver; F held over two parts stacked on the two layers behind it drives a bolt and its nut through them in 40 ticks, else a screw in 30 (a bolt holds more than twice as much); it ticks as it turns.",
       "tip": [0.03, 0.0],
       "reach": 0.004,
       "grip": {"at": [-0.01, 0.0], "angle": 0.0},
@@ -28,9 +28,9 @@
       },
       "verbs": [
         {"load": {"kinds": ["screw", "bolt", "nut"]}},
-        {"unjoin": {"kinds": ["screw", "bolt"], "ticks": 20, "returns": "loaded"}},
-        {"join": {"targets": "stacked", "uses": {"bolt": 1, "nut": 1}, "makes": {"kind": "bolt", "strength": 40.0}, "ticks": 40}},
-        {"join": {"targets": "stacked", "uses": {"screw": 1}, "makes": {"kind": "screw", "strength": 16.0}, "ticks": 30}}
+        {"unjoin": {"kinds": ["screw", "bolt"], "ticks": 20, "returns": "loaded", "effect": "screw_drive"}},
+        {"join": {"targets": "stacked", "uses": {"bolt": 1, "nut": 1}, "makes": {"kind": "bolt", "strength": 40.0}, "ticks": 40, "effect": "screw_drive"}},
+        {"join": {"targets": "stacked", "uses": {"screw": 1}, "makes": {"kind": "screw", "strength": 16.0}, "ticks": 30, "effect": "screw_drive"}}
       ]
     }
   }

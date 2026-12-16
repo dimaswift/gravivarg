@@ -1,5 +1,5 @@
 {
- "about": "State hashes of what tests/kinds.rs makes, with bodies and the materials table in the state (stage 1 of ADR 0009); written again in stage 2 (effects), when the materials came to name their effects and every part's collider got its impact threshold; in stage 4 (joint), when build.Fastener got four more kinds: the layout fingerprint of that column changed the hashes of the rope kind (its links) and of the room (it holds a rope), and no other; and in stage 7 (tools), when the start scene got its tool shelf (the tools on it fill tool.Kit, which is in the state once it is not empty: the room's hash) and the screw and welder items were retired (their hashes went; a world without a tool hashes as it did): do not edit by hand. kinds_v0.json holds everything else.",
+ "about": "State hashes of what tests/kinds.rs makes, with bodies and the materials table in the state (stage 1 of ADR 0009); written again in stage 2 (effects), when the materials came to name their effects and every part's collider got its impact threshold; in stage 4 (joint), when build.Fastener got four more kinds: the layout fingerprint of that column changed the hashes of the rope kind (its links) and of the room (it holds a rope), and no other; and in stage 7 (tools), when the start scene got its tool shelf (the tools on it fill tool.Kit, which is in the state once it is not empty: the room's hash) and the screw and welder items were retired (their hashes went; a world without a tool hashes as it did); and in stage 7's review, when the kit's table changed (the torch's load got a point, the screwdriver's verbs an effect: tool.Kit, so the room's hash and no other): do not edit by hand. kinds_v0.json holds everything else.",
  "kinds": {
   "anchor": {"dropped":"337d7e7b51a072af","named":"4a343256f01a985b","negzero":"ae63480af54ce567","spawn":"7cf21785ccf23812","stepped":"f32ada347b0f8ae5"},
   "block": {"dropped":"7614a1a753357ccc","named":"001df49d0ff98a53","negzero":"679ae692786b3017","spawn":"06de91be6d70bbeb","stepped":"5c738508119980e7"},
@@ -17,5 +17,5 @@
   "weight": {"dropped":"478247c0e5c04da3","named":"a5ffceb687aabbb7","negzero":"cb0fa3238012822b","spawn":"b45b9382bf994026","stepped":"915d78e917c6a1e2"},
   "wheel": {"dropped":"0a4fbe5be6c72707","named":"8286970e149d4913","negzero":"54a39d998ceb982e","spawn":"64fe3610d52560e3","stepped":"a030c6d613d605ce"}
  },
- "room": "2bdf22e2b50e6475"
+ "room": "d42e9e048d47d4d3"
 }

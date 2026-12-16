@@ -25,7 +25,7 @@
         "text": "moves with {ed.selected.set - 1} joined {ed.selected.set == 2 ? 'thing' : 'things'}" },
       { "type": "text", "id": "inspector.pin", "if": "{ed.selected.what == 'pin'}", "style": "dim",
         "text": "{ed.selected.host == null ? 'fixed to the board' : 'on ' + ed.selected.host}{ed.selected.locked == null ? '' : ', holds ' + ed.selected.locked}{ed.selected.motor ? ', motor' : ''}" },
-      { "type": "group", "if": "{contains(['part', 'tool', 'pin', 'machine'], ed.selected.what)}", "enabled": "{ed.mode == 'stasis'}", "children": [
+      { "type": "group", "if": "{contains(['part', 'tool', 'item', 'pin', 'machine'], ed.selected.what)}", "enabled": "{ed.mode == 'stasis'}", "children": [
         { "type": "number", "id": "inspector.x", "label": "x", "value": "{ed.selected.pos[0] * 1000}", "format": "%.1f mm", "width": -40,
           "on_commit": { "call": "editor.move", "params": { "to": ["{value / 1000}", "{ed.selected.pos[1]}"] },
             "then": { "set": "state.error", "value": "" }, "else": { "set": "state.error", "value": "{error.message}" } } },
@@ -126,7 +126,7 @@
 
       { "type": "separator" },
       { "type": "row", "children": [
-        { "type": "button", "id": "inspector.duplicate", "label": "Duplicate", "enabled": "{contains(['part', 'tool', 'machine'], ed.selected.what)}", "tooltip": "D",
+        { "type": "button", "id": "inspector.duplicate", "label": "Duplicate", "enabled": "{contains(['part', 'tool', 'item', 'machine'], ed.selected.what)}", "tooltip": "D",
           "on_click": { "call": "editor.duplicate", "else": { "set": "state.error", "value": "{error.message}" } } },
         { "type": "button", "id": "inspector.delete", "label": "Delete", "style": "danger", "tooltip": "Delete or Backspace",
           "on_click": { "call": "editor.delete", "else": { "set": "state.error", "value": "{error.message}" } } },

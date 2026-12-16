@@ -175,7 +175,10 @@ pub fn move_tip(app: &mut App, tool: Entity, tip: [f32; 2]) {
     let (s, c) = (rot.sin(), rot.cos());
     let at = [tip[0] - (c * local[0] - s * local[1]), tip[1] - (s * local[0] + c * local[1])];
     call(app, "entity.patch", json!({"entity": tool, "component": "core.Transform2D", "pointer": "/pos", "value": at}));
-    call(app, "physics.set_velocity", json!({"entity": tool, "linvel": [0.0, 0.0], "angvel": 0.0}));
+    // A tool `tool.use` holds still (`tool.Steady`) is kinematic: it is where it is written.
+    if app.world.get_json(tool, "physics.RigidBody").is_ok_and(|b| b["kind"] == "dynamic") {
+        call(app, "physics.set_velocity", json!({"entity": tool, "linvel": [0.0, 0.0], "angvel": 0.0}));
+    }
 }
 
 pub fn tool_info(app: &mut App, tool: Entity) -> Value {

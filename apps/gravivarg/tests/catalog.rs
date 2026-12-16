@@ -28,8 +28,10 @@ const DT: f64 = 1.0 / 60.0;
 /// stage 7). It was bb1cf0ccdd63a3ce until stage 7 put a tool shelf into the scene with the kit
 /// on it (the torch, the screwdriver and what they use up, in place of the welder and the
 /// screw items) and every world got the packages' `tool.Kit`: a scene of other entities, whose
-/// hash of before stage 4 cannot be made again.
-const WORKSHOP_HASH: &str = "2bdf22e2b50e6475";
+/// hash of before stage 4 cannot be made again. It was 2bdf22e2b50e6475 until stage 7's review
+/// changed the kit's table, which the `tool.Kit` holds (the torch's load got a point, its jaw;
+/// the screwdriver's verbs an effect): no entity changed.
+const WORKSHOP_HASH: &str = "d42e9e048d47d4d3";
 
 fn packages() -> PathBuf {
     PathBuf::from(format!("{}/../../packages", env!("CARGO_MANIFEST_DIR")))
@@ -275,7 +277,7 @@ fn a_kind_file_added_to_a_package_is_a_kind() {
     assert!(cat.get("skipped").is_none(), "{cat}");
     let k = kind(&cat, "paddle");
     let expect = json!({
-        "kind": "paddle", "doc": "A paddle: a flat bar held at one end", "tool": false, "sockets": [], "bar": null, "rope": null,
+        "kind": "paddle", "doc": "A paddle: a flat bar held at one end", "item": false, "sockets": [], "bar": null, "rope": null,
         "source": "shop_mod:/prefabs/kinds/paddle.prefab.json", "package": "shop_mod",
         // No spawn key and no tool def (stage 7: `meta.kind.key`, `tool.Tool.def`).
         "key": null, "kit": null,

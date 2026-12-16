@@ -4,7 +4,7 @@
 //! bends a weld up, and nothing else lifts a side (the stage-4 pump stays shut). Every scene
 //! runs with the workshop's solver settings and with the defaults (tests/stress/mod.rs).
 use gravivarg::hand::{HAND_INERTIA, HAND_MASS};
-use gv_core::{App, Entity, Stage, json};
+use gv_core::{App, Entity, Stage, Transform2D, json};
 use gv_physics::{Joint, JointKind, PhysicsState, Velocity};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -520,4 +520,349 @@ fn a_bend_paid_by_work_costs_a_small_part_of_the_tick() {
     let (down, paid) = (measured[0], measured[1]);
     assert!(paid.0 < 0.7 * paid.1, "100 welds bending paid by work: {:.4} ms of a tick of {:.3} ms", paid.0, paid.1);
     assert!(paid.0 < 3.0 * down.0, "paid by work: {:.4} ms a tick, downhill {:.4} ms", paid.0, down.0);
+}
+
+// ------------------------------------------------------------------------------------ nothing for free (stage 7 review)
+
+/// The height of every dynamic body in the gravity (its weight as physics has it, gravity scale
+/// in), plus ½·k·(L − L0)² of every spring, J, from the poses of the components (what a bend
+/// step writes). Motion is left out: a bend step keeps it.
+fn held_energy(app: &App) -> f64 {
+    let st = app.world.resource::<PhysicsState>();
+    let g = st.gravity();
+    let tfs = app.world.store::<Transform2D>();
+    let mut e = 0.0f64;
+    for b in st.body_entities() {
+        let (Some((m, local)), Some(t)) = (st.weight_of(b), tfs.get(b)) else { continue };
+        let c = gravivarg::build::to_world(t, local);
+        e -= m as f64 * (g[0] as f64 * c[0] as f64 + g[1] as f64 * c[1] as f64);
+    }
+    for (_, j) in app.world.store::<Joint>().iter() {
+        let JointKind::Spring { anchor_a, anchor_b, rest_length, stiffness, .. } = j.kind else { continue };
+        let (Some(ta), Some(tb)) = (tfs.get(j.a), tfs.get(j.b)) else { continue };
+        let (pa, pb) = (gravivarg::build::to_world(ta, anchor_a), gravivarg::build::to_world(tb, anchor_b));
+        let s = ((pb[0] - pa[0]) as f64).hypot((pb[1] - pa[1]) as f64) - rest_length as f64;
+        e += 0.5 * stiffness as f64 * s * s;
+    }
+    e
+}
+
+/// Motion of every body as physics has it, J.
+fn motion(app: &App) -> f64 {
+    let st = app.world.resource::<PhysicsState>();
+    st.world.bodies.iter().map(|(_, b)| if b.is_dynamic() { b.kinetic_energy() as f64 } else { 0.0 }).sum()
+}
+
+/// What `joint.stress` (Tick 530: the bends) changes in [`held_energy`] in each tick: (tick, J),
+/// read just before and just after it.
+type Jumps = Rc<RefCell<Vec<(u64, f64)>>>;
+
+fn bend_jumps(app: &mut App) -> Jumps {
+    let jumps: Jumps = Rc::new(RefCell::new(Vec::new()));
+    let before = Rc::new(RefCell::new(0.0f64));
+    let b = before.clone();
+    app.add_system(Stage::Tick, "test.before_bends", 529, move |app: &mut App| {
+        *b.borrow_mut() = held_energy(app);
+    });
+    let j = jumps.clone();
+    app.add_system(Stage::Tick, "test.after_bends", 531, move |app: &mut App| {
+        let d = held_energy(app) - *before.borrow();
+        j.borrow_mut().push((app.world.tick + 1, d));
+    });
+    jumps
+}
+
+/// A rod_11 welded by its left end to a post, yielding at half its moment at 5 rad/s, and a
+/// spring from a point of the rod 10 cm out to a point of the board 5 cm further along the rod
+/// (rest length 0, `k` N/m): it pulls along the rod, through the weld's point, so the weld
+/// carries the rod's weight alone and the bend goes downhill, stretching the spring.
+fn spring_along_the_rod(app: &mut App, rig: Rig, k: f32) -> (Entity, Entity, Entity) {
+    let y = 0.3;
+    let (post, rod) = beam_parts(app, y, 1);
+    let moment = mass(app, rod) * rig.g() * HALF;
+    let weld = make(
+        app,
+        json!({"kind": "weld", "a": post, "b": rod, "at": seam(y), "stress": {"yield_torque": 0.5 * moment, "bend_rate": 5.0, "quiet": 0}}),
+    );
+    let spring = make(app, json!({"kind": "spring", "a": rod, "at": [0.1, y], "at_b": [0.15, y], "rest_length": 0.0, "stiffness": k}));
+    keep_awake(app, rod);
+    (rod, weld, spring)
+}
+
+/// A downhill bend does not stretch a spring for free: with [`spring_along_the_rod`] (k 20 and
+/// 2 N/m, both rigs, 1 000 ticks) no bend step raises the height plus the springs (the change
+/// across `joint.stress`, 1e-7 J), and the weld comes to rest. Stage 7's review: a downhill
+/// step of the weight was made without the springs' energy check (`Bender::aim`), so it
+/// stretched the spring by more than the weight gave; the weld never rested (a free step down,
+/// a step back up paid by the spring, 30 times a second; 9.4e-4 J at k 20 in the workshop).
+#[test]
+fn a_downhill_bend_does_not_stretch_a_spring_for_free() {
+    let mut failed = Vec::new();
+    for k in [20.0f32, 2.0] {
+        for rig in RIGS {
+            let mut e = engine(rig);
+            let app = &mut e.app;
+            let (_, weld, _) = spring_along_the_rod(app, rig, k);
+            let jumps = bend_jumps(app);
+            let e0 = held_energy(app) + motion(app);
+            let mut most = f64::MIN;
+            let mut trace = Vec::new();
+            for t in 0..1000 {
+                step(app, 1);
+                most = most.max(held_energy(app) + motion(app) - e0);
+                if t >= 940 {
+                    trace.push(bent(app, weld));
+                }
+            }
+            let worst = jumps.borrow().iter().copied().fold((0, f64::MIN), |a, b| if b.1 > a.1 { b } else { a });
+            let rises = jumps.borrow().iter().filter(|j| j.1 > 1e-7).count();
+            let (lo, hi) = trace.iter().fold((f32::MAX, f32::MIN), |(l, h), b| (l.min(*b), h.max(*b)));
+            eprintln!(
+                "SPRING ALONG k {k} {rig:?}: bent {:.4} rad, over the last 60 ticks {lo:.4}..{hi:.4}; the bends raised height + springs by \
+                 {:.3e} J at most in a tick (tick {}), in {rises} of 1000 ticks; the world's energy rose over its start by {most:.3e} J at most \
+                 (start {e0:.4e} J)",
+                bent(app, weld),
+                worst.1,
+                worst.0
+            );
+            if worst.1 > 1e-7 {
+                failed.push(format!(
+                    "k {k} {rig:?}: a bend step raised height + springs by {:.3e} J in tick {} ({rises} ticks)",
+                    worst.1, worst.0
+                ));
+            }
+            if hi - lo > 1e-4 {
+                failed.push(format!("k {k} {rig:?}: the weld never rests: bent {lo}..{hi} in the last 60 of 1000 ticks"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The work the hands' drives (`hand.update`, Tick 200) do, summed from now on, J: the motion
+/// each gives its hand in a tick, read just before and just after it ([`drive_work`] for every
+/// hand).
+fn drives_work(app: &mut App) -> Rc<RefCell<f64>> {
+    use gravivarg::hand::Hand;
+    fn hands_motion(app: &App) -> f64 {
+        let hands: Vec<Entity> = app.world.store::<Hand>().iter().map(|(e, _)| e).collect();
+        hands
+            .iter()
+            .filter_map(|h| app.world.get::<Velocity>(*h).map(|v| *v))
+            .map(|v| {
+                let (m, i) = (HAND_MASS as f64, HAND_INERTIA as f64);
+                0.5 * m * ((v.linvel[0] as f64).powi(2) + (v.linvel[1] as f64).powi(2)) + 0.5 * i * (v.angvel as f64).powi(2)
+            })
+            .sum()
+    }
+    let sum = Rc::new(RefCell::new(0.0f64));
+    let before = Rc::new(RefCell::new(0.0f64));
+    let b = before.clone();
+    app.add_system(Stage::Tick, "test.before_drive", 199, move |app: &mut App| {
+        *b.borrow_mut() = hands_motion(app);
+    });
+    let s = sum.clone();
+    app.add_system(Stage::Tick, "test.after_drive", 201, move |app: &mut App| {
+        *s.borrow_mut() += hands_motion(app) - *before.borrow();
+    });
+    sum
+}
+
+/// What a scene of [`energy_cases`] has: the motor pin's part it drives and its torque limit
+/// (N·m) and how often (ticks) its direction flips, if it has one.
+struct Case {
+    name: &'static str,
+    motor: Option<(Entity, f64, u64)>,
+    welds: Vec<Entity>,
+}
+
+/// Player 1's solid hand at `at` (layer 0), then its cursor at `to`.
+fn hand_pushing(app: &mut App, player: u32, at: [f32; 2], to: [f32; 2]) -> Entity {
+    call(app, "hand.move", json!({"player": player, "to": at}));
+    step(app, 1);
+    call(app, "hand.materialize", json!({"player": player}));
+    step(app, 2);
+    let h = ent(&call(app, "hand.state", json!({"player": player}))["hands"][0]["entity"]);
+    call(app, "hand.move", json!({"player": player, "to": to}));
+    h
+}
+
+/// The scenes where a bend could lift something for free (stage 7's review), on layer 0, at y = 0.3:
+/// a rod resting on a stop; welds inside a closed frame hung off-centre from a post; a chain of
+/// three welds pushed up at its end by a hand; a welded L hung from the board by a spring on the
+/// piece that turns; an arm welded at the edge of its yield to a hub on a motor whose direction
+/// flips every 10 ticks; two hands pushing one welded rod from both sides.
+fn energy_case(app: &mut App, rig: Rig, which: usize) -> Case {
+    let y = 0.3;
+    let g = rig.g();
+    let yielding = |c: f32, rate: f32| json!({"yield_torque": c, "bend_rate": rate, "quiet": 0});
+    match which {
+        0 => {
+            let (post, rod) = beam_parts(app, y, 0);
+            let moment = mass(app, rod) * g * HALF;
+            let weld = make(app, json!({"kind": "weld", "a": post, "b": rod, "at": seam(y), "stress": yielding(0.5 * moment, 5.0)}));
+            // The stop: a fixed block under the rod's far end, 0.2 mm below it.
+            post_at(app, [0.095, y - 0.0055 - 0.01 - 0.0002]);
+            keep_awake(app, rod);
+            Case { name: "rod on a stop", motor: None, welds: vec![weld] }
+        }
+        1 => {
+            // A square of four rod_11 welded at its corners, hung by a weld at x = 20 mm of
+            // its top from a fixed post above it: the hanging weld yields, the frame's own welds
+            // close a loop.
+            let a = spawn(app, "rod_11", [HALF, y], 0);
+            let b = spawn_turned(app, "rod_11", [2.0 * HALF + 0.0055, y - HALF + 0.0055], 0, std::f32::consts::FRAC_PI_2);
+            let c = spawn(app, "rod_11", [HALF, y - 0.1], 0);
+            let d = spawn_turned(app, "rod_11", [-0.0055, y - HALF + 0.0055], 0, std::f32::consts::FRAC_PI_2);
+            let m = mass(app, a);
+            let small = 0.01 * m * g * HALF;
+            let mut welds = Vec::new();
+            for (p, q, at) in [(a, b, [2.0 * HALF, y]), (b, c, [2.0 * HALF, y - 0.1]), (c, d, [0.0, y - 0.1]), (d, a, [0.0, y])] {
+                welds.push(make(app, json!({"kind": "weld", "a": p, "b": q, "at": at, "stress": yielding(small, 5.0)})));
+            }
+            let post = post_at(app, [0.02, y + 0.0055 + 0.0105]);
+            let frame_moment = 4.0 * m * g * (HALF - 0.02);
+            welds.push(make(
+                app,
+                json!({"kind": "weld", "a": post, "b": a, "at": [0.02, y + 0.0055], "stress": yielding(0.3 * frame_moment, 5.0)}),
+            ));
+            for r in [a, b, c, d] {
+                keep_awake(app, r);
+            }
+            Case { name: "closed frame", motor: None, welds }
+        }
+        2 => {
+            let (post, r1) = beam_parts(app, y, 0);
+            let r2 = spawn(app, "rod_11", [3.0 * HALF + 0.0005, y], 0);
+            let r3 = spawn(app, "rod_11", [5.0 * HALF + 0.001, y], 0);
+            let m = mass(app, r1);
+            let mg = m * g;
+            let w1 = make(app, json!({"kind": "weld", "a": post, "b": r1, "at": seam(y), "stress": yielding(1.5 * mg * 9.0 * HALF, 1.0)}));
+            let w2 = make(
+                app,
+                json!({"kind": "weld", "a": r1, "b": r2, "at": [2.0 * HALF + 0.00025, y], "stress": yielding(1.5 * mg * 4.0 * HALF, 1.0)}),
+            );
+            let w3 = make(
+                app,
+                json!({"kind": "weld", "a": r2, "b": r3, "at": [4.0 * HALF + 0.00075, y], "stress": yielding(1.5 * mg * HALF, 1.0)}),
+            );
+            hand_pushing(app, 1, [5.0 * HALF, y - 0.0055 - 0.006 - 0.0005], [5.0 * HALF, y + 0.1]);
+            Case { name: "chain pushed by a hand", motor: None, welds: vec![w1, w2, w3] }
+        }
+        3 => {
+            // B hangs from the board by a spring at its left end; A hangs from B's right end,
+            // welded (b = B: B's side turns, with the spring on it).
+            let bb = spawn(app, "rod_11", [HALF, y], 0);
+            let aa = spawn_turned(app, "rod_11", [2.0 * HALF + 0.0055, y - HALF + 0.0055], 0, std::f32::consts::FRAC_PI_2);
+            let m = mass(app, aa);
+            let weld =
+                make(app, json!({"kind": "weld", "a": aa, "b": bb, "at": [2.0 * HALF, y], "stress": yielding(0.3 * m * g * HALF, 5.0)}));
+            make(
+                app,
+                json!({"kind": "spring", "a": bb, "at": [0.005, y], "at_b": [0.005, y + 0.03], "rest_length": 0.0, "stiffness": 2.0}),
+            );
+            keep_awake(app, aa);
+            keep_awake(app, bb);
+            Case { name: "L on a spring", motor: None, welds: vec![weld] }
+        }
+        4 => {
+            let hub = spawn(app, "rod_11", [HALF, y], 0);
+            let arm = spawn(app, "rod_11", [3.0 * HALF + 0.0005, y], 0);
+            let moment = mass(app, arm) * g * HALF;
+            let weld = make(
+                app,
+                json!({"kind": "weld", "a": hub, "b": arm, "at": [2.0 * HALF + 0.00025, y], "stress": yielding(1.05 * moment, 5.0)}),
+            );
+            let max_torque = 0.5f64;
+            make(app, json!({"kind": "hinge", "a": hub, "at": [0.0055, y], "motor": true, "speed": 3.0, "max_torque": max_torque}));
+            keep_awake(app, hub);
+            keep_awake(app, arm);
+            Case { name: "vibrating motor", motor: Some((hub, max_torque, 10)), welds: vec![weld] }
+        }
+        _ => {
+            let (post, rod) = beam_parts(app, y, 0);
+            let moment = mass(app, rod) * g * HALF;
+            let weld = make(app, json!({"kind": "weld", "a": post, "b": rod, "at": seam(y), "stress": yielding(3.0 * moment, 1.0)}));
+            hand_pushing(app, 1, [0.075, y - 0.0055 - 0.006 - 0.0005], [0.075, y + 0.06]);
+            hand_pushing(app, 2, [0.03, y + 0.0055 + 0.006 + 0.0005], [0.03, y - 0.06]);
+            Case { name: "two hands against each other", motor: None, welds: vec![weld] }
+        }
+    }
+}
+
+/// What [`energy_run`] gives: the scene's name; the most the world gained over its start beyond
+/// the outside work, J, and the tick; the tick and J of the most a bend step raised height and
+/// springs; the bends; the drives' work; the angle a motor turned; whether a hand pushes.
+type EnergyRun = (&'static str, (f64, u64), (u64, f64), Vec<String>, f64, f64, bool);
+
+/// One run of scene `which` of [`energy_case`] for 1 000 ticks ([`EnergyRun`]). `rigid`: its
+/// welds' Stress taken off (the control: what the solver gains by itself).
+fn energy_run(rig: Rig, which: usize, rigid: bool) -> EnergyRun {
+    let mut e = engine(rig);
+    let app = &mut e.app;
+    let case = energy_case(app, rig, which);
+    if rigid {
+        for w in &case.welds {
+            call(app, "joint.set", json!({"joint": w, "stress": null}));
+        }
+    }
+    let jumps = bend_jumps(app);
+    let work = drives_work(app);
+    let world = |app: &App| held_energy(app) + motion(app);
+    let e0 = world(app);
+    let (mut worst, mut worst_at, mut turned) = (f64::MIN, 0u64, 0.0f64);
+    let mut last_rot = case.motor.map(|(hub, _, _)| tf(app, hub).rot);
+    for t in 0..1000u64 {
+        if let Some((hub, _, every)) = case.motor
+            && t % every == 0
+        {
+            let speed = if (t / every) % 2 == 0 { 3.0 } else { -3.0 };
+            call(app, "build.motor", json!({"anchor": hub, "speed": speed}));
+        }
+        step(app, 1);
+        if let (Some((hub, _, _)), Some(r)) = (case.motor, last_rot.as_mut()) {
+            let now = tf(app, hub).rot;
+            turned += (now - *r).abs() as f64;
+            *r = now;
+        }
+        let paid = *work.borrow() + case.motor.map_or(0.0, |(_, max, _)| max * turned);
+        let gain = world(app) - e0 - paid;
+        if gain > worst {
+            (worst, worst_at) = (gain, t + 1);
+        }
+    }
+    let jump = jumps.borrow().iter().copied().fold((0, f64::MIN), |a, b| if b.1 > a.1 { b } else { a });
+    let bends: Vec<String> = case.welds.iter().filter(|w| alive(app, **w)).map(|w| format!("{:.3}", bent(app, *w))).collect();
+    let pushed = case.name == "chain pushed by a hand" || case.name == "two hands against each other";
+    let w = *work.borrow();
+    (case.name, (worst, worst_at), jump, bends, w, turned, pushed)
+}
+
+/// Every scene of [`energy_case`], 1 000 ticks in both rigs: the whole world's
+/// height, springs and motion never rise over the start beyond what outside works gave (the
+/// hands' drives, measured; a motor's torque limit times the angle it turned, its most) by more
+/// than the same scene with rigid welds gains (the solver's own: 1e-6 J over it); and with no
+/// hand pushing, no bend step (the change across `joint.stress`) raises height and springs.
+#[test]
+fn no_bend_lifts_anything_for_free() {
+    let mut failed = Vec::new();
+    for rig in RIGS {
+        for which in 0..6 {
+            let (name, (worst, at), jump, bends, work, turned, pushed) = energy_run(rig, which, false);
+            let (_, (control, control_at), _, _, _, _, _) = energy_run(rig, which, true);
+            eprintln!(
+                "ENERGY {name} {rig:?}: bent {bends:?}; gained beyond the outside work at worst {worst:.3e} J (tick {at}; rigid welds: \
+                 {control:.3e} J, tick {control_at}; drives {work:.3e} J, motor turned {turned:.2} rad); a bend step raised height + springs \
+                 by {:.3e} J at most (tick {})",
+                jump.1, jump.0
+            );
+            if worst > control.max(0.0) + 1e-6 {
+                failed.push(format!("{name} {rig:?}: gained {worst:.3e} J beyond the outside work (tick {at}), rigid {control:.3e} J"));
+            }
+            if !pushed && jump.1 > 1e-7 {
+                failed.push(format!("{name} {rig:?}: a bend step raised height + springs by {:.3e} J (tick {})", jump.1, jump.0));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }

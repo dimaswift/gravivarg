@@ -861,6 +861,57 @@ component, system or method was added for them.
   changed on purpose, and the rope's catalog doc ("made in the Rope mode") is in
   `tests/data/registry_v1.txt`; no state hash changed.
 
+**Stage 7's review** (three reviewers: a player and a builder, the project's rules, state and
+cost) changed, each with a test that failed first:
+- **Energy is not created by a downhill bend.** The weight's part of a step (`to_the_bottom`)
+  was made whole even when a spring on the side stretched by more than the fall gave: a rod
+  welded to a post with a 20 N/m spring along it gained 9.4e-4 J over a session in the
+  workshop, its weld never at rest. In a gravity, with a spring or a hand on the side, the
+  weight's part is made only as far as it does not raise the energy of what pushes the side
+  (joint.md, "How it moves"); with neither, and without gravity, a step is made as before,
+  bit for bit (`joint_work.rs`).
+- **The torch loads at its jaw.** A `load` verb may say where it takes from (`at`, in the
+  tool's frame); the torch's is its jaw, the front end of its body, where the rod is drawn (it
+  loaded at the tip, 30 mm out in the air). A consumable joined to anything (welded into a
+  frame, on a pin, in a hand) is not taken: a tap of F with an empty torch pulled a weld rod
+  out of a weld.
+- **What a tool says reaches the player**: the status line shows the note of the tool in the
+  local player's hand (`editor.state`'s `tool_note`); the notes name a seam a layer back
+  ("hop back: Q"), a full screwdriver ("no room in the tool for 1 screw") and parts already
+  fixed together, in words, not entity handles; the screwdriver is heard and seen while it
+  works (`screw_drive`, a new effect: a ratchet loop and a fleck of steel now and then).
+- **`tool.use` works in the game's gravity**: it holds a tool no hand holds still where it is
+  until the work ends (`tool.Steady`); the quick start welded nothing in the workshop (the
+  torch fell off the seam), and every `tool.use` test had run without gravity.
+- **Two hands on one tool**: the work goes on while one of them holds `work` (the second hand
+  stopped it in every tick).
+- **A worked tool costs what is at its tip**: the work asked the physics world to sync and
+  queried every body for every verb (nine passes over the world a tick); it keeps the bodies'
+  boxes up to date with the bodies that moved (`Near`, runtime) and asks only those near the
+  tip: ten screwdrivers worked among 1 000 resting blocks take 3.5 % of the tick, 71 % before
+  (tool.md, "Cost").
+- **`editor.mode` refuses what it cannot click**: a refused click leaves the mode, the
+  strength and a slide's first point as they were; a layer off the board, a point drawn off
+  the screen and a click off the screen are refused with a hint.
+- **"Tool" means one thing in the API**: `build.catalog`'s `tool` flag is `item`
+  (agent-friction #156), the editor's selection says `item` and `tool`; the docs lost the
+  retired items and the dead links, and `tool.load`'s example loads a weld rod.
+- **Open** (a redesign): a `touching` join makes a weld, drawn and named as one, whatever the
+  tool (a glue gun as a row glues with welds); connectors described by data would fix it.
+- Golden hashes changed on purpose, and no motion with them (body_state's and effect_state's
+  motion digests held): the core kit's table (the torch's `load {at}`, the screwdriver's
+  `effect`) is state (`tool.Kit`), so every world in the start scene changed. The game's
+  `--print-hash` gives `ecd45cb717923e76` at 600 ticks and `2e12ffaa00c6df55` at 1200,
+  natively and under node (`0309e6f0a56ea230` and `f260422a4cbeaa87` before); catalog's
+  `WORKSHOP_HASH` and kinds_v1_hashes.json's room (`d42e9e048d47d4d3`), workshop's
+  `GOLDEN_WORKSHOP_HASH` (`87b4f6e7f89e0561`, also effect_state's start-scene golden) and
+  `GOLDEN_ROVER_HASH` (`db4235e8897ae37b`, also body_state's), effect_bounds' `GOLDEN_STATE`,
+  effect_state's `rest` digests, effect_stream_rules' agent session (`a3fe84c8278c57b0`),
+  power_golden's `GOLDEN`, and tool_state's `SESSION_HASH` (with `tool.use` holding its tools
+  still and the welder's second weld at its own weld refused before it starts) changed with
+  it; the registry text took `item` (registry_v1.txt). The shipped effects are 27. No golden
+  image changed.
+
 ## 7. Docks, senses and power (`dock`, `sense`, `power` plugins)
 
 **Dock.** `dock.Socket { host, local, dir, accepts: tag, reach, strength, on, plug? }` is a

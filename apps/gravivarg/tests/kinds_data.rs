@@ -655,6 +655,26 @@ fn the_fixture_is_what_the_old_code_made() {
     assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// A catalog reply of before stage 7's review as it reads since: the `tool` flag of every row is
+/// `item` (a tool is what a hand works, tool.md), and the anchor's and the motor's docs say
+/// what they are instead of "Tool item.".
+fn items_since_stage_7(reply: &mut Value) {
+    for k in reply["kinds"].as_array_mut().unwrap() {
+        let k = k.as_object_mut().unwrap();
+        let flag = k.remove("tool").expect("a reply of before has the flag `tool`");
+        k.insert("item".into(), flag);
+        let doc = match k["kind"].as_str().unwrap() {
+            "anchor" => {
+                "Anchor pin, an item used up where it is used: above a body (or the bare board) it leaves a pin there; parts \
+                         snapped onto the pin's layer lock on it"
+            }
+            "motor" => "Motor pin, an item used up where it is used: like an anchor, but its pin drives the part locked on it",
+            _ => continue,
+        };
+        k.insert("doc".into(), json!(doc));
+    }
+}
+
 /// `build.catalog` answers what the old code answered, to the last bit and in the same order
 /// (but the two kinds stage 7 retired, and the rope's doc, which names the Rope mode since);
 /// what is new is where each kind comes from and the spawn key it states, nothing is skipped,
@@ -698,6 +718,9 @@ fn the_catalog_reply_is_the_old_one_and_says_where_kinds_come_from() {
     let rope = was["kinds"].as_array_mut().unwrap().iter_mut().find(|k| k["kind"] == "rope").unwrap();
     let doc = rope["doc"].as_str().unwrap().replace("made with the Rope tool", "made in the Rope mode");
     rope["doc"] = json!(doc);
+    // Stage 7's review: "tool" means a body a hand works, so the flag of the items is `item`
+    // and their docs no longer begin "Tool item." (the anchor's and the motor's).
+    items_since_stage_7(&mut was);
     assert_eq!(canon(&now), canon(&was));
 }
 
@@ -1203,7 +1226,7 @@ fn a_modder_adds_kinds_and_a_material_without_rust() {
     assert_eq!((f(&ball["box"][0]), f(&ball["box"][1])), (0.006, 0.006), "{ball}");
     assert!(ball.get("box_center").is_none_or(Value::is_null), "{ball}");
     assert!((f(&ball["radius"]) - 0.006 * 2f32.sqrt()).abs() < 1e-7, "{ball}");
-    assert_eq!((&ball["tool"], &ball["sockets"], &ball["bar"]), (&json!(false), &json!([]), &Value::Null));
+    assert_eq!((&ball["item"], &ball["sockets"], &ball["bar"]), (&json!(false), &json!([]), &Value::Null));
     let disc = kind_entry(&cat, "offset_disc");
     assert!((f(&disc["box_center"][0]) - 0.01).abs() < 1e-7 && (f(&disc["box_center"][1]) - 0.003).abs() < 1e-7, "{disc}");
     assert!((f(&disc["box"][0]) - 0.006).abs() < 1e-7 && (f(&disc["box"][1]) - 0.006).abs() < 1e-7, "{disc}");
@@ -1213,7 +1236,7 @@ fn a_modder_adds_kinds_and_a_material_without_rust() {
     let paddle = kind_entry(&cat, "paddle");
     assert_eq!(canon(&paddle["bar"]), canon(&json!([-0.016f32, 0.016f32, 0.004f32])), "{paddle}");
     assert_eq!(canon(&paddle["sockets"]), canon(&json!([[-0.016f32, 0.0f32], [0.016f32, 0.0f32]])));
-    assert_eq!(kind_entry(&cat, "pick")["tool"], json!(true));
+    assert_eq!(kind_entry(&cat, "pick")["item"], json!(true));
     let shown = call(app, "scene.prefab_info", json!({"prefab": kind_entry(&cat, "ell")["source"]}));
     assert!(serde_json::to_string(&shown).unwrap().contains("An angle bracket"), "scene.prefab_info shows the kind file: {shown}");
     // The material.

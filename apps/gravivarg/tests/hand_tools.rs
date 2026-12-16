@@ -173,16 +173,38 @@ fn hold_f(app: &mut App, ticks: u64) {
     step(app, 1);
 }
 
-/// Player `p` loads `part` into `tool` (pointing down): the tip over it, F pressed once.
+/// Where `tool` loads, in its own frame: its `load` verb's `at` (the torch's jaw), else its
+/// tip (the screwdriver's end).
+fn load_point(app: &mut App, tool: Entity) -> [f32; 2] {
+    let def = tool_info(app, tool)["def"].as_str().unwrap().to_string();
+    let d = call(app, "tool.kit", json!({}))["tools"][&def].clone();
+    let load = d["verbs"].as_array().unwrap().iter().find_map(|v| v.get("load").cloned()).expect("a tool that loads");
+    let at = if load["at"].is_array() { &load["at"] } else { &d["tip"] };
+    [f(&at[0]), f(&at[1])]
+}
+
+/// Player `p` loads `part` into `tool` (pointing down): the point it loads at (the torch's jaw,
+/// the screwdriver's tip) over it, F pressed once.
 fn load_from(app: &mut App, p: u32, tool: Entity, part: Entity) {
     let kind = component(app, part, "build.Part")["kind"].as_str().unwrap().to_string();
     let had = loaded(app, tool, &kind);
     let at = pos(app, part);
-    tip_to(app, p, tool, [at[0], at[1] + 0.002]);
+    // The tip goes where it is when the load point is over the part (the tool keeps its turn).
+    let (local, t) = (load_point(app, tool), tf(app, tool));
+    let (sn, cs) = t.rot.sin_cos();
+    let load = [t.pos[0] + cs * local[0] - sn * local[1], t.pos[1] + sn * local[0] + cs * local[1]];
+    let now = tip(app, tool);
+    tip_to(app, p, tool, [at[0] + now[0] - load[0], at[1] + 0.002 + now[1] - load[1]]);
     call(app, "input.press", json!({"key": WORK_KEY, "ticks": 1}));
     step(app, 2);
     assert!(!alive(app, part), "{part} loaded: {}", tool_info(app, tool));
     assert_eq!(loaded(app, tool, &kind), had + 1, "{}", tool_info(app, tool));
+    // Lifted 4 cm, as a player does before carrying it on: with the torch's jaw down at a rod
+    // on the bench its body hangs low, and carried sideways from there it sweeps what lies on
+    // its layer.
+    let c = hand_of(app, p)["cursor"].clone();
+    call(app, "hand.move", json!({"player": p, "to": [f(&c[0]), f(&c[1]) + 0.04]}));
+    step(app, 30);
 }
 
 /// What is drawn on `tool` (its `tool.Shown` entities' kinds).
@@ -573,9 +595,9 @@ fn old_worlds_that_name_the_items_that_went_load_with_a_warning() {
     let kinds: Vec<Value> = call(app, "build.catalog", json!({}))["kinds"].as_array().unwrap().iter().map(|k| k["kind"].clone()).collect();
     assert!(!kinds.contains(&json!("welder")) && kinds.contains(&json!("screw")), "{kinds:?}");
     let err = refused(app, "build.use", json!({"item": welder}), gv_core::codes::BAD_STATE);
-    assert!(err.message.contains("a welder is not a tool item"), "{err}");
+    assert!(err.message.contains("a welder is not an item"), "{err}");
     let err = refused(app, "build.use", json!({"item": screw}), gv_core::codes::BAD_STATE);
-    assert!(err.message.contains("a screw is not a tool item"), "{err}");
+    assert!(err.message.contains("a screw is not an item"), "{err}");
     let err = refused(app, "build.spawn", json!({"kind": "welder", "pos": [0.0, 0.05], "layer": 0}), -32602);
     assert!(err.message.contains("unknown kind 'welder'"), "{err}");
     // A hand takes the welder and presses F: nothing happens, nothing breaks.
@@ -603,6 +625,7 @@ fn versions(app: &App) -> Vec<(&'static str, u64)> {
         ("tool.Tool", w.store_version::<Tool>()),
         ("tool.Shown", w.store_version::<Shown>()),
         ("tool.Spent", w.store_version::<Spent>()),
+        ("tool.Steady", w.store_version::<gravivarg::tool::Steady>()),
         ("tool.Kit", w.resource_version::<Kit>()),
         ("effect.Stream", w.store_version::<gravivarg::effect::Stream>()),
         ("build.Fastener", w.store_version::<gravivarg::build::Fastener>()),

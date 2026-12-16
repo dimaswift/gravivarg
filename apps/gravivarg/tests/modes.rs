@@ -883,3 +883,155 @@ fn the_panels_drive_an_electric_motor_by_its_throttle() {
     let problems = call(app, "ui.list", json!({}))["problems"].clone();
     assert_eq!(problems, json!([]), "{problems}");
 }
+
+// ------------------------------------------------------------------------------------ hostile clicks (stage 7 review)
+
+fn step(app: &mut App, ticks: u64) {
+    call(app, "sim.step", json!({"ticks": ticks}));
+}
+
+/// Every pose and velocity of the world is finite.
+fn all_finite(app: &App) -> Result<(), String> {
+    for (e, t) in app.world.store::<gv_core::Transform2D>().iter() {
+        if !(t.pos.iter().all(|x| x.is_finite()) && t.rot.is_finite()) {
+            return Err(format!("{e}: pose {t:?}"));
+        }
+    }
+    for (e, v) in app.world.store::<gv_physics::Velocity>().iter() {
+        if !(v.linvel.iter().all(|x| x.is_finite()) && v.angvel.is_finite()) {
+            return Err(format!("{e}: velocity {v:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// The editor's mode, strength and laid points (what `editor.mode {}` reads back).
+fn editor_now(app: &mut App) -> Value {
+    let v = call(app, "editor.mode", json!({}));
+    json!({"mode": v["mode"], "strength": v["strength"], "points": v["points"]})
+}
+
+/// An empty world with the workshop's camera, a rod_7 on layer 3 and a slide begun on it in
+/// the editor (its first point laid, strength 2 N): the editor as it is, and the world's image.
+fn a_slide_begun(app: &mut App) -> (Value, Vec<u8>) {
+    let camera = json!({
+        "core.Transform2D": {"pos": [0.0, 0.12]},
+        "render.Camera": {"projection": {"perspective": {"fov_y": 0.6}}, "position": [0.0, 0.17, 0.52], "target": [0.0, 0.125, 0.0]},
+    });
+    call(app, "entity.spawn", json!({"name": "camera", "components": camera}));
+    spawn(app, "rod_7", [0.0, 0.15], 3);
+    step(app, 1);
+    call(app, "editor.mode", json!({"mode": "slide", "strength": 2.0, "at": [0.0, 0.15], "layer": 3}));
+    let before = editor_now(app);
+    assert_eq!(before["points"].as_array().map(Vec::len), Some(1), "{before}");
+    (before, app.snapshot().unwrap())
+}
+
+/// Back to the world of `image` and lay the slide's first point again.
+fn return_to_one_slide_point(app: &mut App, image: &[u8]) {
+    app.restore(image).unwrap();
+    call(app, "editor.mode", json!({"mode": "select", "strength": 2.0}));
+    call(app, "editor.mode", json!({"mode": "slide", "at": [0.0, 0.15], "layer": 3}));
+}
+
+/// Hostile `editor.mode`: unknown modes and fields, strengths out of range or not finite, a
+/// point without its layer, layers at the ends of i32, points and clicks far off the screen,
+/// a click in Select, a click on nothing: each refused with a hint, no panic, the world as it
+/// was, and the editor's mode, strength and the slide's first point as they were ("A refused
+/// click changes nothing", editor.md). Stage 7's review: `{mode, strength, at}` with a click
+/// that was refused still switched the mode and the strength, and dropped the slide's point.
+#[test]
+fn editor_mode_refuses_hostile_input_and_a_refused_click_changes_nothing() {
+    let mut e = engine(Some("none"));
+    let app = &mut e.app;
+    let (before, image) = a_slide_begun(app);
+    let hostile = [
+        json!({"mode": "weld"}),
+        json!({"mode": "Bolt"}),
+        json!({"mode": 3}),
+        json!({"strength": -1.0}),
+        json!({"strength": 1e7}),
+        json!({"strength": 1e-9}),
+        json!({"strength": 1e39}),
+        json!({"strength": "strong"}),
+        json!({"at": [0.0, 0.15]}),
+        json!({"layer": 3}),
+        json!({"at": [0.0, 0.15], "layer": 3, "click": [0.5, 0.5]}),
+        json!({"at": [0.0, 1e39], "layer": 3}),
+        json!({"at": [0.0, 0.15], "layer": 2147483647}),
+        json!({"at": [0.0, 0.15], "layer": 2147483648u64}),
+        json!({"click": [1e39, 0.5]}),
+        json!({"click": [0.5]}),
+        json!({"mode": "select", "click": [0.5, 0.5]}),
+        json!({"shift": true, "nonsense": 1}),
+        json!({"click": [0.5, 0.5], "shift": "yes"}),
+        // Refused clicks in another mode: nothing at the point.
+        json!({"mode": "bolt", "strength": 5.0, "at": [0.3, 0.3], "layer": 3}),
+        json!({"mode": "fix", "at": [0.3, 0.3], "layer": 3}),
+        json!({"mode": "axle", "strength": 7.0, "at": [-0.3, 0.3], "layer": 3}),
+    ];
+    let mut bad = Vec::new();
+    for p in hostile {
+        let hash = app.state_hash_hex();
+        match app.call("editor.mode", p.clone()) {
+            Ok(v) => bad.push(format!("{p} was taken: {v}")),
+            Err(err) => {
+                if !err.data["hint"].as_str().is_some_and(|h| !h.is_empty()) {
+                    bad.push(format!("{p}: refused without a hint: {err}"));
+                }
+                let now = editor_now(app);
+                if now != before {
+                    bad.push(format!("{p}: refused ({}) yet the editor went from {before} to {now}", err.message));
+                    return_to_one_slide_point(app, &image);
+                }
+            }
+        }
+        assert_eq!(app.last_panic, None, "{p}");
+        if app.state_hash_hex() != hash {
+            let made = call(app, "joint.list", json!({}))["connectors"].clone();
+            bad.push(format!("{p}: the world changed; connectors now {made}"));
+            return_to_one_slide_point(app, &image);
+        }
+    }
+    all_finite(app).unwrap();
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// `editor.mode {at, layer}` clicks a world point where it is drawn; one drawn nowhere on the
+/// screen (1e30 m off, or on a layer that is not the board's 0..=7, down to i32::MIN) is
+/// refused ("not in view", or the layer named), as a direct `click` off the screen is: with a
+/// slide begun, such a call does not finish the slide. Stage 7's review: such a point was
+/// clicked at a screen position far off the screen and made a slide there.
+#[test]
+fn editor_mode_at_a_point_drawn_nowhere_on_the_screen_is_not_in_view() {
+    let mut e = engine(Some("none"));
+    let app = &mut e.app;
+    let (before, _) = a_slide_begun(app);
+    let mut bad = Vec::new();
+    for p in [
+        json!({"at": [1e30, 0.0], "layer": 3}),
+        json!({"at": [0.0, -1e30], "layer": 3}),
+        json!({"at": [0.0, 0.15], "layer": 8}),
+        json!({"at": [0.0, 0.15], "layer": -1}),
+        json!({"at": [0.0, 0.15], "layer": -2147483648}),
+        json!({"click": [1e30, 0.5]}),
+        json!({"click": [-5.0, 7.0]}),
+    ] {
+        let hash = app.state_hash_hex();
+        let r = app.call("editor.mode", p.clone());
+        assert_eq!(app.last_panic, None, "{p}");
+        all_finite(app).unwrap();
+        match r {
+            Ok(v) => bad.push(format!("{p}: taken, clicked at screen {}: {}", v["clicked"], v["note"])),
+            Err(err) => {
+                if !err.data["hint"].as_str().is_some_and(|h| !h.is_empty()) {
+                    bad.push(format!("{p}: refused without a hint: {err}"));
+                }
+            }
+        }
+        if app.state_hash_hex() != hash || editor_now(app) != before {
+            bad.push(format!("{p}: the world or the editor changed"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

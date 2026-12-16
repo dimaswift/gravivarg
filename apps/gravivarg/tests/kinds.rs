@@ -311,7 +311,7 @@ fn record_kinds_v1_hashes() {
     let made = capture();
     let kinds: serde_json::Map<String, Value> = made["kinds"].as_object().unwrap().iter().map(|(k, c)| (k.clone(), hashes_of(c))).collect();
     let hashes = json!({
-        "about": "State hashes of what tests/kinds.rs makes, with bodies and the materials table in the state (stage 1 of ADR 0009); written again in stage 2 (effects), when the materials came to name their effects and every part's collider got its impact threshold; in stage 4 (joint), when build.Fastener got four more kinds: the layout fingerprint of that column changed the hashes of the rope kind (its links) and of the room (it holds a rope), and no other; and in stage 7 (tools), when the start scene got its tool shelf (the tools on it fill tool.Kit, which is in the state once it is not empty: the room's hash) and the screw and welder items were retired (their hashes went; a world without a tool hashes as it did): do not edit by hand. kinds_v0.json holds everything else.",
+        "about": "State hashes of what tests/kinds.rs makes, with bodies and the materials table in the state (stage 1 of ADR 0009); written again in stage 2 (effects), when the materials came to name their effects and every part's collider got its impact threshold; in stage 4 (joint), when build.Fastener got four more kinds: the layout fingerprint of that column changed the hashes of the rope kind (its links) and of the room (it holds a rope), and no other; and in stage 7 (tools), when the start scene got its tool shelf (the tools on it fill tool.Kit, which is in the state once it is not empty: the room's hash) and the screw and welder items were retired (their hashes went; a world without a tool hashes as it did); and in stage 7's review, when the kit's table changed (the torch's load got a point, the screwdriver's verbs an effect: tool.Kit, so the room's hash and no other): do not edit by hand. kinds_v0.json holds everything else.",
         "kinds": kinds,
         "room": made["room"]["hash"],
     });
@@ -476,13 +476,29 @@ fn the_catalog_reply_is_what_it_was_plus_where_each_kind_comes_from() {
     for k in &kit {
         let kind = k["kind"].as_str().unwrap();
         assert_eq!((&k["source"], &k["package"]), (&json!(format!("core:/prefabs/kinds/{kind}.prefab.json")), &json!("core")), "{k}");
-        assert!(k["key"].as_str().is_some_and(|key| key.len() == 1) && k["tool"] == false && k["machine"].is_null(), "{k}");
+        assert!(k["key"].as_str().is_some_and(|key| key.len() == 1) && k["item"] == false && k["machine"].is_null(), "{k}");
     }
     want["kinds"].as_array_mut().unwrap().retain(|k| !RETIRED.contains(&k["kind"].as_str().unwrap()));
     // Stage 7: the editor's tools became edit modes, and the rope's doc says so.
     let rope = want["kinds"].as_array_mut().unwrap().iter_mut().find(|k| k["kind"] == "rope").unwrap();
     let doc = rope["doc"].as_str().unwrap().replace("made with the Rope tool", "made in the Rope mode");
     rope["doc"] = json!(doc);
+    // Stage 7's review: the flag of the items is `item` (a tool is what a hand works), and the
+    // anchor's and the motor's docs no longer begin "Tool item.".
+    for k in want["kinds"].as_array_mut().unwrap() {
+        let k = k.as_object_mut().unwrap();
+        let flag = k.remove("tool").expect("the fixture's rows have the flag `tool`");
+        k.insert("item".into(), flag);
+        let doc = match k["kind"].as_str().unwrap() {
+            "anchor" => {
+                "Anchor pin, an item used up where it is used: above a body (or the bare board) it leaves a pin there; parts \
+                         snapped onto the pin's layer lock on it"
+            }
+            "motor" => "Motor pin, an item used up where it is used: like an anchor, but its pin drives the part locked on it",
+            _ => continue,
+        };
+        k.insert("doc".into(), json!(doc));
+    }
     // The devices: the five rows before, machine kinds; taken out with their count.
     let devices: Vec<Value> = rows.split_off(rows.len() - DEVICES.len());
     let names: Vec<&str> = devices.iter().map(|k| k["kind"].as_str().unwrap()).collect();

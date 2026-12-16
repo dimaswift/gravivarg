@@ -753,14 +753,17 @@ fn counted(st: &Value) -> [u64; 7] {
 /// stage 7); stage 7 changed it on purpose, from af401f8391ad8556, 8d253107cc033bc9, ...
 /// f723f96104e66dd6: the session runs in the start scene, which got a tool shelf with the kit
 /// on it (the torch, the screwdriver and what they use up) and the packages' `tool.Kit`.
+/// Stage 7's review changed it on purpose, from 804e05b5e343617e, 5eaa8f7515846a65, ...
+/// 0fdc273b03447938: the kit's table (in every world's `tool.Kit`) gave the torch's load a
+/// point (its jaw) and the screwdriver's verbs an effect; no motion changed.
 const GOLDEN_STATE: [&str; 7] = [
-    "804e05b5e343617e",
-    "5eaa8f7515846a65",
-    "6601c84265d7ae6a",
-    "b1f3adb33d9babce",
-    "f5f31c58e67e2ab6",
-    "93bdd6ce1382fc58",
-    "0fdc273b03447938",
+    "a9e1676d9de04054",
+    "64013c6a06dd48c3",
+    "9b0c2d9ccf232328",
+    "446f9cef05944be4",
+    "2d19c447054d56ac",
+    "64245d6002c9f55e",
+    "af1169d2dd8b03be",
 ];
 /// Pinned, the same natively and in wasm: [`counted`], the digests of `effect.recent` (what
 /// was emitted; every field), the number of sprites the particles are at the end and the

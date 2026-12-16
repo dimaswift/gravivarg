@@ -240,12 +240,17 @@ fn define_weld(app: &mut App, start: bool) {
 /// The shipped loops as docs/systems/effect.md has them ("Levels", the loops): the effect,
 /// the volume of its loop, and at the listener, alone, at strength 1: the peak and the rms of
 /// a second.
-const DOC_LOOPS: [(&str, f32, f32, f64); 2] = [("motor_hum", 0.096, 0.0313, 0.0151), ("arc", 0.16, 0.0662, 0.0156)];
+const DOC_LOOPS: [(&str, f32, f32, f64); 3] =
+    [("motor_hum", 0.096, 0.0313, 0.0151), ("arc", 0.16, 0.0662, 0.0156), ("screw_drive", 0.18, SCREW_PEAK, SCREW_RMS)];
+/// The screwdriver's ratchet (stage 7's review), measured as the others: its peak and rms.
+const SCREW_PEAK: f32 = 0.0887;
+const SCREW_RMS: f64 = 0.0071;
 
 /// A stream that is switched on is heard from the frame that sees it on, at its level once
 /// the fade-in of its loop is over, on a rising line until then; switched off it falls over
-/// the loop's fade-out and is then silent, to the sample. Measured for both shipped loops,
-/// whose levels are the documented ones.
+/// the loop's fade-out and is then silent, to the sample. Measured for the two shipped loops
+/// that are tones, whose levels are the documented ones (the screwdriver's ratchet is
+/// clicks: `the_screwdrivers_loop_ticks_at_its_level_and_stops_with_its_fade_out`).
 #[test]
 fn a_loop_is_heard_within_its_fade_in_and_silent_after_its_fade_out() {
     let mut e = workshop();
@@ -312,6 +317,68 @@ fn a_loop_is_heard_within_its_fade_in_and_silent_after_its_fade_out() {
     let st = status(&mut e.app);
     assert_eq!((u(&st["stats"]["held_started"]), u(&st["stats"]["held_faded"]), u(&st["stats"]["held_lost"])), (2, 2, 0), "{st}");
 }
+
+/// The times of the clicks in `x`: where it first goes over half of `peak`, 30 ms or more
+/// after the click before.
+fn clicks_of(x: &[f32], peak: f32) -> Vec<usize> {
+    let mut at: Vec<usize> = Vec::new();
+    for (i, v) in x.iter().enumerate() {
+        if v.abs() > 0.5 * peak && at.last().is_none_or(|l| i - l > RATE * 30 / 1000) {
+            at.push(i);
+        }
+    }
+    at
+}
+
+/// The screwdriver's loop is a ratchet, not a tone: it is heard from its first click (in the
+/// first frame of a stream switched on), it ticks about eleven times a second (six clicks a
+/// loop of 0.54 s) at its documented level, every loop as loud as the next; switched off it
+/// is silent 10 ms after its fade-out of 0.06 s, to the sample. (A rising and a falling line
+/// over 10 ms steps, as `a_loop_is_heard_within_its_fade_in_and_silent_after_its_fade_out`
+/// asks of a tone, says nothing of clicks 83 ms apart.)
+#[test]
+fn the_screwdrivers_loop_ticks_at_its_level_and_stops_with_its_fade_out() {
+    let mut e = workshop();
+    let info = call(&mut e.app, "effect.info", json!({"name": "screw_drive"}));
+    let doc = DOC_LOOPS.iter().find(|d| d.0 == "screw_drive").unwrap();
+    assert_eq!(f(&info["loop"]["volume"]), doc.1, "{info}");
+    assert_eq!((f(&info["loop"]["fade_in"]), f(&info["loop"]["fade_out"])), (0.02, 0.06), "{info}");
+    let a = streamer(&mut e.app, "screw_drive", [0.0, 0.1], json!({"effect": "screw_drive"}));
+    assert_eq!(peak_of(&run(&mut e, 5)), 0.0, "a stream that is off is silent");
+    switch(&mut e.app, a, "/on", json!(true));
+    let x = run(&mut e, 180);
+    assert!(peak_of(&x[..FRAME]) > 0.0, "heard in the first frame");
+    let row = stream_of(&mut e.app, a);
+    assert_eq!((s(&row["loop"]["state"]), row["loop"]["voice"].is_u64()), ("held", true), "{row}");
+    let (peak, rms) = (peak_of(&x[RATE..2 * RATE]), rms_of(&x[RATE..2 * RATE]));
+    // Every loop as loud as the next: the rms of each 0.54 s after the first.
+    let loop_len = RATE * 538 / 1000;
+    let each: Vec<f64> = x[RATE / 10..].chunks_exact(loop_len).map(rms_of).map(|l| l / rms).collect();
+    let clicks = clicks_of(&x[RATE..2 * RATE], peak).len();
+    eprintln!("SCREW peak {peak:.4} rms {rms:.4}; {clicks} clicks in a second; loops at {each:.3?} of the level");
+    assert!(
+        (peak / doc.2 - 1.0).abs() < 0.03 && (rms / doc.3 - 1.0).abs() < 0.03,
+        "peak {peak:.4} and rms {rms:.4} are not the documented {} and {}",
+        doc.2,
+        doc.3
+    );
+    assert!((10..=12).contains(&clicks), "about eleven clicks a second: {clicks}");
+    assert!(each.len() >= 4 && each.iter().all(|l| (l - 1.0).abs() < SCREW_LOOPS_WITHIN), "every loop at the level: {each:?}");
+    // Off: nothing is louder than it was, and 10 ms after the fade-out nothing at all.
+    switch(&mut e.app, a, "/on", json!(false));
+    let y = run(&mut e, 30);
+    let n = (0.06 * RATE as f64) as usize;
+    assert!(peak_of(&y[..n]) <= peak * 1.001, "its fade-out is no louder than the loop: {} > {peak}", peak_of(&y[..n]));
+    assert_eq!(peak_of(&y[n + 480..]), 0.0, "silent, to the sample, 10 ms after its fade-out of 0.06 s");
+    let row = stream_of(&mut e.app, a);
+    assert_eq!((s(&row["loop"]["state"]), row["loop"].get("voice")), ("off", None), "{row}");
+    let st = status(&mut e.app);
+    assert_eq!((u(&st["stats"]["held_started"]), u(&st["stats"]["held_faded"]), u(&st["stats"]["held_lost"])), (1, 1, 0), "{st}");
+}
+
+/// How far the rms of one loop of the ratchet may be from the rms of a second: ten times what
+/// was measured (every loop at 0.997 of it; the test's SCREW line).
+const SCREW_LOOPS_WITHIN: f64 = 0.03;
 
 /// A stream that leaves is not heard on: its entity despawned, its component removed, its
 /// effect changed to one without a loop, moved out of earshot. And one that comes into
@@ -849,7 +916,7 @@ fn golden_render_of_running_streams() {
 #[ignore = "prints a table; nothing is asserted that the other tests do not"]
 fn measure_the_shipped_loops() {
     let mut e = workshop();
-    for effect in ["arc", "motor_hum"] {
+    for effect in ["arc", "motor_hum", "screw_drive"] {
         let info = call(&mut e.app, "effect.info", json!({"name": effect}));
         let a = streamer(&mut e.app, effect, [0.0, 0.1], json!({"effect": effect, "on": true}));
         run(&mut e, 30);

@@ -26,7 +26,8 @@ use gv_assets::{AssetId, AssetPath, Assets};
 use gv_core::{
     App, Component, Deserialize, Entity, JsonSchema, Plugin, Resource, Serialize, Signal, Stage, Transform2D, Value, World, json,
 };
-use gv_physics::{Collider, PhysicsState, RigidBody, Velocity, layers, sync_world};
+use gv_engine::Players;
+use gv_physics::{BodyKind, Collider, PhysicsState, RigidBody, Velocity, layers, sync_world};
 use gv_render::Visual;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -152,6 +153,11 @@ impl ToolDef {
         }
         for (i, v) in self.verbs.0.iter().enumerate() {
             v.check(&self.holds, &crate::joint::limits_ok).map_err(|why| format!("verbs[{i}]: {why}"))?;
+            if let Some(at) = v.at()
+                && !local_ok(at)
+            {
+                return Err(format!("verbs[{i}]: {}: at {at:?} must be finite and within {MAX_LOCAL} m of the tool's origin", v.name()));
+            }
         }
         for (k, look) in &self.shows {
             if !self.holds.contains_key(k) {
@@ -304,6 +310,16 @@ impl Component for Shown {
     fn check_invariants(&self) -> Result<(), String> {
         verb::check_name("kind", &self.kind)
     }
+}
+
+/// `tool.Steady`: `tool.use` holds this tool still where it is while it works it, no hand
+/// holding it: its body, dynamic before, is `kinematic_position` until the work ends; then it is
+/// dynamic again and the component goes. (A tool that is not dynamic is worked as it is.)
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Steady {}
+impl Component for Steady {
+    const NAME: &'static str = "tool.Steady";
 }
 
 /// Is `e` a tool (it has `tool.Tool`)?
@@ -519,7 +535,8 @@ pub(crate) fn snap(app: &mut App, tool: Entity, hand: Entity, hand_pose: Transfo
 }
 
 /// The hand that holds `tool` presses `work` (start: the work begins again) or no longer holds
-/// it (stop: the progress is lost). Called by `hand.update` for the tool a hand holds.
+/// it (stop: the progress is lost, unless another hand that holds the tool holds work). Called
+/// by `hand.update` for the tool a hand holds.
 pub(crate) fn from_hand(app: &mut App, tool: Entity, pressed: bool, held: bool) {
     let Some(mut t) = app.world.get_cloned::<Tool>(tool) else { return };
     let before = t.clone();
@@ -529,13 +546,22 @@ pub(crate) fn from_hand(app: &mut App, tool: Entity, pressed: bool, held: bool) 
         t.on = None;
         t.progress = 0;
         t.target = None;
-    } else if !held && t.working && t.left == 0 {
+    } else if !held && t.working && t.left == 0 && !worked_by_a_hand(&app.world, tool) {
         let def = def_of(&app.world, tool);
         stop(app, tool, &mut t, def.as_ref());
     }
     if t != before {
         app.world.insert(tool, t);
     }
+}
+
+/// Does a hand that holds `tool` hold `work` (its player's) in this tick? Two hands may hold one
+/// tool: the work goes on while one of them does.
+fn worked_by_a_hand(w: &World, tool: Entity) -> bool {
+    let Some(players) = w.try_resource::<Players>() else { return false };
+    w.store::<Hand>()
+        .iter()
+        .any(|(_, h)| h.grip.is_some_and(|g| g.target == tool) && players.get(h.player).is_some_and(|i| i.is_held("work")))
 }
 
 /// Tool → the hand that holds it (the first by entity).
@@ -556,7 +582,8 @@ pub fn holder(world: &World, e: Entity) -> Option<Entity> {
 
 // ------------------------------------------------------------------------------------ the work
 
-/// Where a tool works this tick.
+/// Where a tool works this tick (`tip`: where the verb at hand works).
+#[derive(Clone, Copy)]
 struct Ctx {
     tool: Entity,
     holder: Option<Entity>,
@@ -583,12 +610,73 @@ fn workable(w: &World, e: Entity) -> bool {
         && !build::is_board_point(w, e)
 }
 
-/// What is within `radius` of the tip on `layer` that a tool works on, nearest first.
-fn at_tip(app: &mut App, c: &Ctx, radius: f32, layer: i32, layered_only: bool) -> Vec<Entity> {
+/// Where the bodies are, for the tools' questions in a tick (what is at a tip): the boxes of
+/// the solid colliders, brought up to date with the bodies that moved since they were last read
+/// ([`gv_physics::Moves`]) and built again after a restore. Runtime and derived, never state:
+/// the work of a tool costs what is near its tip, not the world (docs/systems/tool.md,
+/// "Cost").
+#[derive(Default)]
+struct Near {
+    boxes: layers::Boxes,
+    /// The log of moves and the entry of it the boxes are up to date with.
+    moves: Option<(u64, u64)>,
+    /// Physics agrees with the world and the boxes with physics: since the first question of
+    /// the tick, no verb was done (a verb goes through a method that may add, remove or move
+    /// bodies).
+    fresh: bool,
+}
+
+impl Near {
+    /// Physics in step with the world (a sync only when something it reads was written since
+    /// it last agreed), the boxes with physics.
+    fn now(&mut self, w: &mut World) {
+        if self.fresh {
+            return;
+        }
+        if !gv_physics::in_sync(w) {
+            sync_world(w);
+        }
+        let st = w.resource::<PhysicsState>();
+        let rt = w.runtime::<gv_physics::PhysicsRuntime>();
+        let log = rt.as_ref().map(|rt| &rt.moves);
+        let since = match (log, self.moves) {
+            (Some(log), Some((id, seq))) if log.id() == id => log.since(seq),
+            _ => None,
+        };
+        match since {
+            Some(moved) => {
+                for e in moved {
+                    self.boxes.refresh(&st, *e);
+                }
+            }
+            None => self.boxes = layers::Boxes::new(&st),
+        }
+        self.moves = log.map(|log| (log.id(), log.end()));
+        self.fresh = true;
+    }
+}
+
+/// What is within `radius` of the tip on `layer` that a tool works on, nearest first (as far as
+/// each other: in entity order).
+fn at_tip(app: &mut App, near: &mut Near, c: &Ctx, radius: f32, layer: i32, layered_only: bool) -> Vec<Entity> {
+    near.now(&mut app.world);
     let mut not: Vec<Entity> = vec![c.tool];
     not.extend(c.holder);
-    let hits = build::near(app, c.tip, radius, layer, layered_only, &not);
-    hits.into_iter().map(|(e, _)| e).filter(|e| workable(&app.world, *e)).collect()
+    let hits = {
+        let st = app.world.resource::<PhysicsState>();
+        let q = layers::CircleQuery { layer: Some(layer), layered_only, mask: None, exclude: &not, sensors: false };
+        let among = near.boxes.near_point(c.tip, radius);
+        let mut hits = layers::circle_hits_among(&st, c.tip, radius, &q, &among);
+        hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        hits
+    };
+    hits.into_iter().map(|h| h.entity).filter(|e| workable(&app.world, *e)).collect()
+}
+
+/// Is `e` joined to anything (a fastener, a pin, a hand's grip)?
+fn jointed(app: &mut App, near: &mut Near, e: Entity) -> bool {
+    near.now(&mut app.world);
+    layers::jointed(&app.world.resource::<PhysicsState>(), e)
 }
 
 fn kind_of(w: &World, e: Entity) -> Option<String> {
@@ -625,8 +713,8 @@ fn has_tag(w: &World, e: Entity, tag: &str) -> bool {
 }
 
 /// Two bodies side by side at the tip: a dynamic one (or `on`) and the nearest other.
-fn touching(app: &mut App, c: &Ctx) -> Result<Vec<Entity>, No> {
-    let found = at_tip(app, c, c.reach, c.layer, false);
+fn touching(app: &mut App, near: &mut Near, c: &Ctx) -> Result<Vec<Entity>, No> {
+    let found = at_tip(app, near, c, c.reach, c.layer, false);
     match found.len() {
         0 => return Err(nothing()),
         1 => return Err((1, "only one part at the tip: a join holds two that touch".into())),
@@ -645,15 +733,15 @@ fn touching(app: &mut App, c: &Ctx) -> Result<Vec<Entity>, No> {
 }
 
 /// Two bodies stacked under the tip: on the two layers behind the tool, else in front of it.
-fn stacked(app: &mut App, c: &Ctx) -> Result<Vec<Entity>, No> {
+fn stacked(app: &mut App, near: &mut Near, c: &Ctx) -> Result<Vec<Entity>, No> {
     let r = c.reach.min(PIN_RADIUS);
     // In i64: a tool's layer is data (a component), and may be any i32.
     let on_board = |l: i64| (build::MIN_LAYER as i64..=build::MAX_LAYER as i64).contains(&l);
     let l0 = c.layer as i64;
     let mut partial = false;
     for (l1, l2) in [(l0 - 1, l0 - 2), (l0 + 1, l0 + 2)] {
-        let front = if on_board(l1) { at_tip(app, c, r, l1 as i32, true).first().copied() } else { None };
-        let back = if on_board(l2) { at_tip(app, c, r, l2 as i32, true).first().copied() } else { None };
+        let front = if on_board(l1) { at_tip(app, near, c, r, l1 as i32, true).first().copied() } else { None };
+        let back = if on_board(l2) { at_tip(app, near, c, r, l2 as i32, true).first().copied() } else { None };
         match (front, back) {
             (Some(f), Some(b)) => {
                 if let Some(on) = c.on
@@ -702,13 +790,30 @@ fn connector_at(app: &App, c: &Ctx, kinds: &[String]) -> Result<Entity, No> {
 }
 
 /// The bodies (or the connector) verb `v` would work on now, or why it does not apply.
-fn find(app: &mut App, c: &Ctx, t: &Tool, def: &ToolDef, v: &Verb) -> Result<Vec<Entity>, No> {
+fn find(app: &mut App, near: &mut Near, c: &Ctx, t: &Tool, def: &ToolDef, v: &Verb) -> Result<Vec<Entity>, No> {
     match v {
         Verb::Load(l) => {
-            let found: Vec<Entity> = at_tip(app, c, c.reach, c.layer, false)
+            let of_kind: Vec<Entity> = at_tip(app, near, c, c.reach, c.layer, false)
                 .into_iter()
                 .filter(|e| build::is_dynamic(&app.world, *e) && kind_of(&app.world, *e).is_some_and(|k| l.kinds.contains(&k)))
                 .collect();
+            // A consumable joined to something (welded into a frame, on a pin, in a hand) is
+            // part of the work: the tool takes only a loose one.
+            let mut found = Vec::new();
+            let mut fixed = None;
+            for e in of_kind {
+                if jointed(app, near, e) {
+                    fixed = fixed.or(Some(e));
+                } else {
+                    found.push(e);
+                }
+            }
+            if let (true, Some(f)) = (found.is_empty(), fixed)
+                && c.on.is_none_or(|on| on == f)
+            {
+                let kind = kind_of(&app.world, f).unwrap_or_default();
+                return Err((2, format!("the {} at the tip is joined to something: the tool takes a loose one", spoken(&kind))));
+            }
             let e = pick(&found, c.on)?;
             let kind = kind_of(&app.world, e).unwrap_or_default();
             let (cap, have) = (def.holds.get(&kind).copied().unwrap_or(0), t.loaded.get(&kind).copied().unwrap_or(0));
@@ -719,15 +824,20 @@ fn find(app: &mut App, c: &Ctx, t: &Tool, def: &ToolDef, v: &Verb) -> Result<Vec
         }
         Verb::Join(j) => {
             let pair = match j.targets {
-                verb::Targets::Touching => touching(app, c)?,
-                verb::Targets::Stacked => stacked(app, c)?,
+                verb::Targets::Touching => touching(app, near, c)?,
+                verb::Targets::Stacked => stacked(app, near, c)?,
             };
             if let Some(tag) = &j.needs
                 && !pair.iter().all(|e| has_tag(&app.world, *e, tag))
             {
                 return Err((2, format!("the parts are not {tag}")));
             }
+            // What it needs first (an empty torch says so, wherever it is held).
             uses_ok(t, &j.uses)?;
+            // joint.make would refuse it at the end of the work: said before it starts.
+            if crate::connect::fixed_together_at(&app.world, pair[0], pair[1], c.tip).is_some() {
+                return Err((2, "the two parts are already fixed together here".into()));
+            }
             Ok(pair)
         }
         Verb::Unjoin(u) => {
@@ -752,14 +862,14 @@ fn find(app: &mut App, c: &Ctx, t: &Tool, def: &ToolDef, v: &Verb) -> Result<Vec
             Ok(Vec::new())
         }
         Verb::Destroy(d) => {
-            let found: Vec<Entity> = at_tip(app, c, c.reach, c.layer, false)
+            let found: Vec<Entity> = at_tip(app, near, c, c.reach, c.layer, false)
                 .into_iter()
                 .filter(|e| kind_of(&app.world, *e).is_some_and(|k| d.kinds.contains(&k)))
                 .collect();
             Ok(vec![pick(&found, c.on)?])
         }
         Verb::Signal(_) => {
-            let mut found = at_tip(app, c, c.reach, c.layer, false);
+            let mut found = at_tip(app, near, c, c.reach, c.layer, false);
             if let Some(on) = c.on
                 && !found.contains(&on)
             {
@@ -855,31 +965,25 @@ fn tell(app: &App, tool: Entity, name: &'static str, data: Value) {
     app.send_event(Signal { entity: tool, name: name.into(), data });
 }
 
-/// The effect stream of a verb on the tool: `want` on (put on the tool at its tip if it has
-/// none of that effect), or every stream of the def's verbs off. Writes only what changes.
-fn set_stream(app: &mut App, e: Entity, def: &ToolDef, want: Option<&str>) {
+/// The effect stream of a verb on the tool: `want` on at `at` (the point in the tool's frame
+/// where the verb works; put on the tool if it has none of that effect), or every stream of
+/// the def's verbs off. Writes only what changes.
+fn set_stream(app: &mut App, e: Entity, def: &ToolDef, want: Option<&str>, at: [f32; 2]) {
     let cur = app.world.get_cloned::<Stream>(e);
+    let len = (at[0] * at[0] + at[1] * at[1]).sqrt();
+    let dir = if len > 1e-6 { [at[0] / len, at[1] / len] } else { [0.0, 1.0] };
     match (want, cur) {
-        (Some(effect), Some(s)) if s.effect == effect && s.on => {}
+        (Some(effect), Some(s)) if s.effect == effect && s.on && s.offset == at => {}
         (Some(effect), Some(mut s)) if s.effect == effect => {
             s.on = true;
+            s.offset = at;
+            s.dir = dir;
             app.world.insert(e, s);
         }
         (Some(effect), _) => {
-            let len = (def.tip[0] * def.tip[0] + def.tip[1] * def.tip[1]).sqrt();
-            let dir = if len > 1e-6 { [def.tip[0] / len, def.tip[1] / len] } else { [0.0, 1.0] };
             app.world.insert(
                 e,
-                Stream {
-                    effect: effect.to_string(),
-                    on: true,
-                    strength: 1.0,
-                    pitch: 1.0,
-                    rate: STREAM_RATE,
-                    offset: def.tip,
-                    dir,
-                    drive: None,
-                },
+                Stream { effect: effect.to_string(), on: true, strength: 1.0, pitch: 1.0, rate: STREAM_RATE, offset: at, dir, drive: None },
             );
         }
         (None, Some(mut s)) if s.on && def.verbs.0.iter().any(|v| v.effect() == Some(s.effect.as_str())) => {
@@ -890,7 +994,8 @@ fn set_stream(app: &mut App, e: Entity, def: &ToolDef, want: Option<&str>) {
     }
 }
 
-/// The work ends: nothing worked, no progress, no target; a verb's effect stream off.
+/// The work ends: nothing worked, no progress, no target; a verb's effect stream off; a tool
+/// `tool.use` held still ([`Steady`]) is let go.
 fn stop(app: &mut App, e: Entity, t: &mut Tool, def: Option<&ToolDef>) {
     t.working = false;
     t.progress = 0;
@@ -898,7 +1003,33 @@ fn stop(app: &mut App, e: Entity, t: &mut Tool, def: Option<&ToolDef>) {
     t.left = 0;
     t.on = None;
     if let Some(d) = def {
-        set_stream(app, e, d, None);
+        set_stream(app, e, d, None, d.tip);
+    }
+    let_go(app, e);
+}
+
+/// `tool.use` holds tool `e` still while it works it ([`Steady`]): a dynamic body no hand holds
+/// is made `kinematic_position` where it is. Returns whether it was.
+pub(crate) fn hold_still(app: &mut App, e: Entity) -> bool {
+    if holder(&app.world, e).is_some() || app.world.has::<Steady>(e) {
+        return false;
+    }
+    let Some(mut rb) = app.world.get_cloned::<RigidBody>(e).filter(|rb| rb.kind == BodyKind::Dynamic) else { return false };
+    rb.kind = BodyKind::KinematicPosition;
+    app.world.insert(e, rb);
+    app.world.insert(e, Velocity::default());
+    app.world.insert(e, Steady {});
+    true
+}
+
+/// A tool held still by `tool.use` ([`Steady`]) is dynamic again, where it is.
+fn let_go(app: &mut App, e: Entity) {
+    if app.world.remove::<Steady>(e).is_none() {
+        return;
+    }
+    if let Some(mut rb) = app.world.get_cloned::<RigidBody>(e).filter(|rb| rb.kind == BodyKind::KinematicPosition) {
+        rb.kind = BodyKind::Dynamic;
+        app.world.insert(e, rb);
     }
 }
 
@@ -915,17 +1046,18 @@ fn clip_note(mut s: String) -> String {
 }
 
 /// One tick of tool `e`.
-fn step(app: &mut App, e: Entity, holder: Option<Entity>) {
+fn step(app: &mut App, near: &mut Near, e: Entity, holder: Option<Entity>) {
     let Some(mut t) = app.world.get_cloned::<Tool>(e) else { return };
     let before = t.clone();
     let def = app.world.resource::<Kit>().tools.get(&t.def).cloned();
     if !t.working {
-        // Data left a target behind: tidy it, once.
-        if t.progress != 0 || t.target.is_some() || t.left != 0 || t.on.is_some() {
+        // Data left a target behind (or a tool held still): tidy it, once.
+        if t.progress != 0 || t.target.is_some() || t.left != 0 || t.on.is_some() || app.world.has::<Steady>(e) {
             stop(app, e, &mut t, def.as_ref());
+            near.fresh = false;
         }
     } else if let Some(def) = def {
-        work(app, e, &mut t, holder, &def);
+        work(app, near, e, &mut t, holder, &def);
     } else {
         stop(app, e, &mut t, None);
         t.note = clip_note(format!("unknown tool '{}': tool.kit lists the tools", verb::clip(&t.def)));
@@ -935,24 +1067,29 @@ fn step(app: &mut App, e: Entity, holder: Option<Entity>) {
     }
 }
 
-fn work(app: &mut App, e: Entity, t: &mut Tool, holder: Option<Entity>, def: &ToolDef) {
+fn work(app: &mut App, near: &mut Near, e: Entity, t: &mut Tool, holder: Option<Entity>, def: &ToolDef) {
     if t.left == 0 && holder.is_none() {
         // A hand's work, and no hand holds the tool any more (it was dropped).
         stop(app, e, t, Some(def));
+        near.fresh = false;
         return;
     }
     let (Some(pose), Some(layer)) = (build::pose(&app.world, e), build::layer_of(&app.world, e)) else {
         stop(app, e, t, Some(def));
+        near.fresh = false;
         t.note = "the tool is on no layer: it works on its own".into();
         return;
     };
     let c = Ctx { tool: e, holder, tip: build::to_world(&pose, def.tip), layer, rot: pose.rot, reach: def.reach, on: t.on };
+    // Where verb `v` works: its own point (`at`), else the tip.
+    let at = |v: &Verb| v.at().unwrap_or(def.tip);
     let mut best: Option<No> = None;
-    let mut chosen: Option<(usize, Vec<Entity>)> = None;
+    let mut chosen: Option<(usize, Vec<Entity>, Ctx)> = None;
     for (i, v) in def.verbs.0.iter().enumerate() {
-        match find(app, &c, t, def, v) {
+        let cv = Ctx { tip: build::to_world(&pose, at(v)), ..c };
+        match find(app, near, &cv, t, def, v) {
             Ok(targets) => {
-                chosen = Some((i, targets));
+                chosen = Some((i, targets, cv));
                 break;
             }
             Err(no) => {
@@ -969,17 +1106,17 @@ fn work(app: &mut App, e: Entity, t: &mut Tool, holder: Option<Entity>, def: &To
         }
         t.note = note;
     };
-    let Some((i, targets)) = chosen else {
+    let Some((i, targets, c)) = chosen else {
         t.progress = 0;
         t.target = None;
-        set_stream(app, e, def, None);
+        set_stream(app, e, def, None, def.tip);
         let note = match best {
             None => "this tool has no verbs".to_string(),
-            Some((0, _)) => nothing().1,
+            Some((0, _)) => elsewhere(app, near, &c).unwrap_or_else(|| nothing().1),
             Some((_, note)) => note,
         };
         refused(app, t, note);
-        count_down(app, e, t, def);
+        count_down(app, near, e, t, def);
         return;
     };
     let v = def.verbs.0[i].clone();
@@ -994,7 +1131,7 @@ fn work(app: &mut App, e: Entity, t: &mut Tool, holder: Option<Entity>, def: &To
     if t.progress == 1 {
         tell(app, e, "tool_started", json!({"verb": v.name(), "targets": targets, "ticks": v.ticks()}));
     }
-    set_stream(app, e, def, v.effect());
+    set_stream(app, e, def, v.effect(), at(&v));
     if let Verb::Signal(s) = &v {
         tell(
             app,
@@ -1005,7 +1142,10 @@ fn work(app: &mut App, e: Entity, t: &mut Tool, holder: Option<Entity>, def: &To
         );
     }
     if t.progress >= v.ticks() {
-        match apply(app, &c, t, def, &v, &targets) {
+        let done = apply(app, &c, t, def, &v, &targets);
+        // A verb goes through a method that may add, remove or move bodies.
+        near.fresh = false;
+        match done {
             Ok(done) => {
                 tell(app, e, "tool_done", done);
                 stop(app, e, t, Some(def));
@@ -1015,20 +1155,34 @@ fn work(app: &mut App, e: Entity, t: &mut Tool, holder: Option<Entity>, def: &To
                 // Refused at the end: it starts on the same target again (while it is worked)
                 // and its note stays until it works on another one or does it.
                 t.progress = 0;
-                set_stream(app, e, def, None);
+                set_stream(app, e, def, None, def.tip);
                 refused(app, t, why);
             }
         }
     }
-    count_down(app, e, t, def);
+    count_down(app, near, e, t, def);
+}
+
+/// Nothing at the tip on the tool's layer: is there something under the tip one layer behind
+/// or in front (the hand on the wrong layer)? The note that says so.
+fn elsewhere(app: &mut App, near: &mut Near, c: &Ctx) -> Option<String> {
+    let on_board = |l: i64| (build::MIN_LAYER as i64..=build::MAX_LAYER as i64).contains(&l);
+    for (d, way) in [(-1i64, "hop back: Q"), (1, "hop forward: E")] {
+        let l = c.layer as i64 + d;
+        if on_board(l) && !at_tip(app, near, c, c.reach, l as i32, true).is_empty() {
+            return Some(format!("nothing at the tip on layer {}: there are parts under it on layer {l} ({way})", c.layer));
+        }
+    }
+    None
 }
 
 /// `tool.use`'s ticks: one less; none left, the work ends.
-fn count_down(app: &mut App, e: Entity, t: &mut Tool, def: &ToolDef) {
+fn count_down(app: &mut App, near: &mut Near, e: Entity, t: &mut Tool, def: &ToolDef) {
     if t.working && t.left > 0 {
         t.left -= 1;
         if t.left == 0 {
             stop(app, e, t, Some(def));
+            near.fresh = false;
         }
     }
 }
@@ -1041,20 +1195,26 @@ fn work_all(app: &mut App) {
         if store.is_empty() {
             return;
         }
-        store
+        let mut v: Vec<Entity> = store
             .iter()
             .filter(|(_, t)| t.working || t.progress != 0 || t.target.is_some() || t.left != 0 || t.on.is_some())
             .map(|(e, _)| e)
-            .collect()
+            .collect();
+        v.extend(app.world.store::<Steady>().iter().map(|(e, _)| e).filter(|e| store.contains(*e)));
+        v
     };
     if tools.is_empty() {
         return;
     }
     tools.sort_unstable();
+    tools.dedup();
     let holders = holders(&app.world);
+    let mut near = app.world.take_runtime::<Near>().unwrap_or_default();
+    near.fresh = false;
     for e in tools {
-        step(app, e, holders.get(&e).copied());
+        step(app, &mut near, e, holders.get(&e).copied());
     }
+    app.world.insert_runtime(near);
 }
 
 // ------------------------------------------------------------------------------------ shown
@@ -1146,7 +1306,8 @@ impl Plugin for ToolPlugin {
         app.world
             .register::<Tool>("A tool: {def (a tool.Kit name), loaded {kind: n}, progress, target {verb, bodies}, working, note, left, on}. A hand's work (F) or tool.use works it at its tip.")
             .register::<Spent>("What a tool's join used up, on the connector it made: {uses {kind: n}}. unjoin {returns: loaded} gives it back.")
-            .register::<Shown>("A loaded consumable drawn on its tool: {tool, kind}. tool.follow makes, moves and removes it.");
+            .register::<Shown>("A loaded consumable drawn on its tool: {tool, kind}. tool.follow makes, moves and removes it.")
+            .register::<Steady>("tool.use holds this tool still while it works it: its body is kinematic_position until the work ends, then dynamic again ({}).");
         app.world.register_resource::<Kit>(
             "The tools of this world by name (tables/tools.json of the packages; an empty kit gets theirs before the first tick the world holds a tool in): {tools {name: {doc, tip, reach, grip, holds, verbs, shows}}}.",
         );

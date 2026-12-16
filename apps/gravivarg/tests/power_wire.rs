@@ -42,7 +42,7 @@ fn power_wire_works_with_the_shipped_content() {
     let mut made = false;
     let catalog = call(app, "build.catalog", json!({}));
     for k in catalog["kinds"].as_array().unwrap() {
-        if k["tool"] == json!(true) {
+        if k["item"] == json!(true) {
             continue;
         }
         let kind = k["kind"].as_str().unwrap().to_string();

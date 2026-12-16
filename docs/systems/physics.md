@@ -927,7 +927,7 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 | ARGS | `--ticks=600` | `--ticks=1200` |
 |---|---|---|
 | `--scene=core:/scenes/sandbox.scene.json --mode=nogpu --ticks=N --print-hash` (this showcase) | `35190131dc6c1745` | `1a82e2205b8ce71c` |
-| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `0309e6f0a56ea230` | `f260422a4cbeaa87` |
+| `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `ecd45cb717923e76` | `2e12ffaa00c6df55` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change, and
 when state is added: the game's `body` plugin (a `body.Body` on every part, the
@@ -941,7 +941,10 @@ holds a rope part); with the old fingerprint put back into the saved bytes they 
 fastener, kept its two. They changed again in stage 7 (from `e088bc4fc1fcad92` and
 `10f10ee10536b841`): the start scene's shelf holds the core kit (the torch, the screwdriver,
 three rods, four screws, two bolts and two nuts) and the world took the `tool.Kit`; the
-showcase holds no tool and kept its two. The workshop's are asserted by
+showcase holds no tool and kept its two. Stage 7's review changed the workshop's two once more
+(from `0309e6f0a56ea230` and `f260422a4cbeaa87`): the kit's table, which the `tool.Kit` holds,
+gave the torch's load a point (its jaw) and the screwdriver's verbs an effect; no motion
+changed (body_state's rover digests). The workshop's are asserted by
 `the_start_scene_runs_to_the_hashes_the_documents_print` (apps/gravivarg/tests/workshop.rs,
 natively and in wasm); the showcase's are recorded here only; the engine e2e goldens use no
 packages.

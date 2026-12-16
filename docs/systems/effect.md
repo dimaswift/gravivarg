@@ -35,7 +35,7 @@ read as what it is ("Content" says what each looks like).
 ## Quick start (what an agent sends)
 
 ```
-call effect.list {}                                   # 26 effects (variants, particles, loop), the impact settings
+call effect.list {}                                   # 27 effects (variants, particles, loop), the impact settings
 call effect.info {name: "impact_glass"}               # 3 clink variants, volume 0.37, 1 particle recipe (from 0.25), used_by ["glass.impact"]
 call effect.emit {effect: "impact_metal", pos: [0, 0.05], strength: 0.6, dir: [0, 1]}   # {emitted: true}, whatever the name
 call build.spawn {kind: "marble", pos: [0, 0.2], layer: 1}
@@ -547,8 +547,9 @@ signal (900) and the body is removed (910). `build.delete` announces nothing and
 | glass | `impact_glass` (clink) | `destroy_glass` (shatter) |
 
 Every one of these has three variants (seeds and a few percent of frequency apart) and a
-jitter of 0.04..0.07. Two more effects run (`effect.Stream`) and have a loop instead of a
-sound: `arc` and `motor_hum`.
+jitter of 0.04..0.07. Three more effects run (`effect.Stream`) and have a loop instead of a
+sound: `arc`, `motor_hum` and `screw_drive` (the screwdriver at work, stage 7's review: a dry
+ratchet tick of its blade in the head and now and then a fleck of steel at its tip).
 
 Seven more are what a **connector that breaks** plays (`joint.Stress`,
 [joint.md](joint.md#stress-a-connector-carries-a-load-and-breaks-jointstress)): the effect its
@@ -619,6 +620,7 @@ renders them at 3, 10 and 24 ticks at strength 0.7 and 1, as a break emits them.
 | `destroy_rubber` | 2 / 7 / 14 | 14 black crumbs (round dots, 3 mm, 0.9 s, 0.3 m/s, falling) | black round crumbs that spread and fall |
 | `arc` (a stream at 60 a second) | held: 3 sprites; an emission: 2 / 2 / 3 (emitted once: 5 / 5 / 6) | `held`: a halo in two layers (a blue alpha puff of 28 mm at 0.35 under a blue additive one at 0.3) and a core (additive puff, 8 mm, white-blue 2, 2.6, 4). An emission: 2 sparks (additive, cream to orange, 1.4 mm, 0.25 s, 0.4 m/s, within 1.3 rad of the stream's direction, falling); 1 smoke puff (grey, alpha 0.12, 8 to 35 mm, 1.3 s, rising) | a white core with a soft edge, about 8 mm across, in a round blue halo of nearly 3 cm that stays blue over wood and over the light board and is whole on the face of the part it burns on; the same in every frame and at the same place on a part that moves; thin cream-to-orange sparks spraying along the direction to about 3 cm and arcing down; a pale column of smoke that rises above it and thins |
 | `motor_hum` | 0 | none | nothing: a hum is heard, not seen |
+| `screw_drive` (a stream at 20 a second) | 1 / 1 / 1 | 1 fleck (alpha dot, grey 0.8 darkening to 0.55, 0.9 by 0.6 mm, 0.3 s, 0.06 m/s within 2 rad of the stream's direction, drag 3, falling) | looked at close (9 cm from the board) while a screwdriver drives a screw through two rods: one to three small pale-grey dots at the blade and under it, falling a centimetre and gone, all the time it turns; at the workshop's camera a dot of a pixel or two, and its ratchet is what tells that it works |
 | `lamp_glow` (a stream, silent, driven) | held: 3 sprites | a warm halo (an alpha puff of 50 mm at 0.22, an additive one of 34 mm at 0.45) and a hot core (additive, 12 mm, 3, 2.5, 1.4), each times the drive's glow | on the lamp's bulb, a cream-white core in a soft orange halo about two bulbs across; at a third of its volts a faint warm blush; dark, nothing |
 | `break_weld` | 3 / 9 / 18 (a break plays at 0.7 to 1: 13 to 18) | 14 sparks (additive, as an impact's: orange-white cooling, 1.8 mm, 0.32 s, 0.6 m/s all round, drag 5, stretched 2.5); 4 flakes of the bead (near-black alpha dots, 2.4 mm, 0.7 s, 0.18 m/s, falling) | yellow-white to orange streaks radiating from the seam, each under a centimetre, for a third of a second; a few small dark flakes that stay near the seam and fall with the part |
 | `break_screw` | 1 / 4 / 7 | 7 chips (dark grey alpha dots, 2 mm, 0.7 s, 0.22 m/s, falling) | five to seven small dark specks that spread a centimetre round the head and fall |
@@ -650,9 +652,17 @@ showed them.)
 |---|---|---|---|---|---|---|---|---|
 | `arc` | `synth:arc` (3 s: buzz, hiss, crackle) | 0.16 | 0.066..0.068 | 0.0157 | 100 Hz (centroid 1678 Hz) | 0.03 s (0.19, 0.50, 0.87 of its level by 10 ms steps) | 0.99..1.01 of its level by tenth of a second | 0.12 s, to the sample |
 | `motor_hum` | `synth:hum?freq=100&harmonics=0.6` (2 s, beats once a loop) | 0.096 | 0.031 | 0.0151 | 100 Hz | 0.08 s (0.06 to 0.82) | 0.87..1.11 (the beat of the hum) | 0.25 s, to the sample |
+| `screw_drive` | `synth:ratchet?clicks=6&rate=12&freq=3400&decay=0.004&jitter=0.15&gain=0.6&seed=7` (0.54 s: six clicks, a longer gap) | 0.18 | 0.089 | 0.0071 | 3422 Hz (centroid 6251 Hz) | 0.02 s (its first click in the first frame) | 0.997 of its level in every loop; 11 clicks a second | 0.06 s, to the sample |
 
-- **A loop is a background, a hit stands out of it.** The two are set to about the same rms
-  (0.015..0.016); the arc's peak (0.068 in that test) is two fifths of the quietest
+The screwdriver's loop is clicks, not a tone: a rising line in 10 ms steps says nothing of
+clicks 83 ms apart, so `the_screwdrivers_loop_ticks_at_its_level_and_stops_with_its_fade_out`
+holds what a ratchet has instead (heard in the first frame, its level, the clicks a second,
+every loop as loud as the next, silent after the fade-out). It is quieter than the other two
+by rms (0.0071) and as sharp as a light hit by peak: a dry tick under a hum, short, as long
+as a screw takes (20 or 30 ticks).
+
+- **A loop is a background, a hit stands out of it.** The arc and the hum are set to about
+  the same rms (0.015..0.016), the screwdriver's ratchet to half of it; the arc's peak (0.068 in that test) is two fifths of the quietest
   full-strength hit's (glass, 0.172) or less. Against the rms of the arc at the
   same place (`a_running_loop_does_not_drown_a_hit`, tests/effect_sight.rs, which asserts:
   every impact at full strength at least 6 dB over the rms of either loop, at strength 0.45

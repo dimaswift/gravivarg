@@ -54,7 +54,7 @@ pub use components::{
 pub use settings::Settings;
 pub use shapes::{NoBox, collider_box};
 pub use state::{JointLoad, MOVES_KEPT, Moves, PhysicsRuntime, PhysicsState, STATE_FORMAT, STATE_FORMAT_EDITS};
-pub use sync::{Agreement, Impact, agreement, step, sync_world, sync_written, writeback};
+pub use sync::{Agreement, Impact, agreement, in_sync, step, sync_world, sync_written, writeback};
 
 use gv_core::{App, Plugin, Stage};
 

@@ -778,7 +778,7 @@ fn the_shipped_effects_show_nothing_at_a_tap() {
         for p in &recipes {
             assert!(p.size[0] <= 0.05 && p.size[1] <= 0.05 && p.life <= 2.0, "{name}: {p:?}");
         }
-        assert_eq!(row["loop"].is_string(), ["arc", "motor_hum"].contains(&name.as_str()), "{row}");
+        assert_eq!(row["loop"].is_string(), ["arc", "motor_hum", "screw_drive"].contains(&name.as_str()), "{row}");
     }
     eprintln!("SHIPPED particles at strength 0.1 / 0.5 / 1: {seen:?}");
     let of = |n: &str| seen.iter().find(|x| x.0 == n).cloned().unwrap();
@@ -793,6 +793,7 @@ fn the_shipped_effects_show_nothing_at_a_tap() {
     assert_eq!((of("impact_plastic").2, of("impact_rubber").2, of("impact_glass").2), (1, 2, 2), "next to nothing");
     assert!(of("impact_plastic").3 <= 2 && of("impact_rubber").3 <= 3);
     assert_eq!(of("motor_hum").3, 0, "a hum is heard, not seen");
+    assert_eq!((of("screw_drive").1, of("screw_drive").3), (1, 1), "a screwdriver: a fleck of steel now and then");
     assert_eq!(of("destroy_glass").3, 41, "many shards and a glint");
 }
 

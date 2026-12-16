@@ -118,8 +118,13 @@ const SESSION_TICKS: u64 = 140;
 
 /// The session's last state hash: the same natively and as wasm under node. It was
 /// 708000afab394b18 until part B of stage 7 gave the core package its tools: the world's
-/// `tool.Kit` holds the torch and the screwdriver next to the test tools since.
-const SESSION_HASH: &str = "a2721d95820cc8c9";
+/// `tool.Kit` holds the torch and the screwdriver next to the test tools since; and
+/// a2721d95820cc8c9 until stage 7's review, which changed the core kit's table (the torch's
+/// load got a point, the screwdriver's verbs an effect) and made `tool.use` hold the tool it
+/// works still (`tool.Steady`: the driver, the wand, the maker, the cutter and the loose
+/// welder are kinematic while they work) and refused the welder's second join at its own weld
+/// before it starts.
+const SESSION_HASH: &str = "e2e073bc3aaddc38";
 
 type Action = Box<dyn Fn(&mut App)>;
 
@@ -213,9 +218,12 @@ fn the_tool_session_says_what_it_should_with_and_without_frames() {
         ("tool_done", "\"verb\":\"load\"", 1),
         ("tool_done", "\"verb\":\"signal\"", 1),
         ("tool_work", "probe", 3),
-        // Let go at 15 and held again at 20: started again; dropped at 105: never done.
-        ("tool_started", "\"verb\":\"join\"", 4),
-        ("tool_refused", "", 0),
+        // Let go at 15 and held again at 20: started again. Held again at 95 at the seam it
+        // welded at 50: refused before it starts (since stage 7's review; it used to start and
+        // be dropped at 105, never done, as `joint.make` would have refused it at the end).
+        ("tool_started", "\"verb\":\"join\"", 3),
+        ("tool_refused", "", 1),
+        ("tool_refused", "\"note\":\"the two parts are already fixed together here\"", 1),
     ] {
         assert_eq!(has(name, what), n, "{name} {what}:\n{}", said.join("\n"));
     }
@@ -303,6 +311,7 @@ fn versions(app: &App) -> Vec<(&'static str, u64)> {
         ("tool.Tool", w.store_version::<Tool>()),
         ("tool.Shown", w.store_version::<Shown>()),
         ("tool.Spent", w.store_version::<Spent>()),
+        ("tool.Steady", w.store_version::<gravivarg::tool::Steady>()),
         ("tool.Kit", w.resource_version::<Kit>()),
         ("effect.Stream", w.store_version::<gravivarg::effect::Stream>()),
         ("render.Visual", w.store_version::<gv_render::components::Visual>()),

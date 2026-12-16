@@ -80,6 +80,16 @@ pub fn agreement(world: &World) -> Option<Agreement> {
     (agreed[1..] == now[1..]).then_some(Agreement(now))
 }
 
+/// Does the physics world agree with every column [`sync_world`] reads, core.Transform2D
+/// included: would a [`sync_world`] now do nothing? For a reader between the write-back and the
+/// next sync that cannot vouch for the transforms ([`agreement`] can be told to): true only when
+/// nothing it reads was written since physics last agreed (a game system that wrote a marker's
+/// transform makes it false too) and no collider waits for its asset. False after a restore.
+pub fn in_sync(world: &World) -> bool {
+    let agreed = world.runtime::<PhysicsRuntime>().and_then(|rt| rt.agreed);
+    agreed.is_some_and(|a| a == columns(world)) && !world.resource::<PhysicsState>().rebuild_pending
+}
+
 /// What [`sync_world`] does after writes that, since `agreed` ([`agreement`]), were of the
 /// core.Transform2D of `bodies` and the physics.Joint of `joints` and nothing else (a game system
 /// that turns a few bodies and sets the rest angles of their joints): the same for those alone,

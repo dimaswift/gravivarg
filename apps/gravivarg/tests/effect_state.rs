@@ -1086,6 +1086,9 @@ fn a_restore_counts_the_bursts_it_drops() {
 /// for the first two.) The third runs in the start scene, which stage 7 changed (the tool
 /// shelf and its kit): its digests were cb5b79f7db097895 at tick 0 and c95694e034b25c3b at
 /// tick 414 (state a2a2bb94df33643f), those of 71316bd, until then; they are stage 7's now.
+/// Stage 7's review changed the third's state hash (6a36e8c8194a5c2b until then) and not its
+/// motion: the kit's table, every world's `tool.Kit`, gave the torch's load a point and the
+/// screwdriver's verbs an effect.
 #[test]
 fn three_golden_runs_move_bit_for_bit_as_before_the_stage() {
     let mut e = floor();
@@ -1112,7 +1115,7 @@ fn three_golden_runs_move_bit_for_bit_as_before_the_stage() {
     step(app, 20);
     let got = (at_start.as_str(), app.world.tick, motion_digest(app), app.state_hash_hex());
     eprintln!("GOLDEN the start scene: {got:?}");
-    assert_eq!((got.0, got.1, got.2.as_str(), got.3.as_str()), ("1d2c95bf14a6342d", 414, "f6910b3cea89aaa7", "6a36e8c8194a5c2b"));
+    assert_eq!((got.0, got.1, got.2.as_str(), got.3.as_str()), ("1d2c95bf14a6342d", 414, "f6910b3cea89aaa7", "87b4f6e7f89e0561"));
 }
 
 // ====================================================================================
@@ -1597,7 +1600,7 @@ fn five_thousand_unknown_names_and_a_thousand_reloads_stay_bounded() {
 /// The per-effect counters follow the table: the names of effects it no longer has are given
 /// back when a table file is read again, so in a long session of `effect.define` (2 970 names
 /// here, more than the 2 048 that are counted at once; 990 a round, as the table holds 1 024
-/// with the 26 shipped) an effect defined later is still counted by `effect.info` and
+/// with the 27 shipped) an effect defined later is still counted by `effect.info` and
 /// `effect.stats`.
 #[test]
 fn an_effect_defined_after_two_thousand_others_is_still_counted() {
@@ -1617,7 +1620,7 @@ fn an_effect_defined_after_two_thousand_others_is_still_counted() {
         // The table file read again: what the API defined is gone.
         call(&mut e.app, "assets.reload", json!({"path": "core:/tables/effects.json"}));
         wait(&mut e, None);
-        assert_eq!(call(&mut e.app, "effect.list", json!({}))["effects"].as_array().unwrap().len(), 26);
+        assert_eq!(call(&mut e.app, "effect.list", json!({}))["effects"].as_array().unwrap().len(), 27);
     }
     call(&mut e.app, "effect.define", json!({"name": "late", "sound": {"ref": "synth:clink"}}));
     for _ in 0..3 {
@@ -2033,7 +2036,11 @@ fn rest_digest(app: &App) -> String {
 /// de40fdb0c3a16d03 before it), and they held until stage 7 put the tool shelf and its kit
 /// into the scene. A run before stage 2 cannot be made over the new scene, so what is held now
 /// is what needs no old build: both runs are one at tick 0 and move alike to tick 31, and their
-/// `rest` differs by what the script kept (the digests are stage 7's).
+/// `rest` differs by what the script kept (the digests are stage 7's). Stage 7's review changed
+/// the `rest` digests on purpose (3acf303ffa2597a4 at tick 0, 465fe64fe5dd435c and
+/// d37127142cdcf607 at tick 31 until then): the kit's table, which every world holds as its
+/// `tool.Kit`, gave the torch's load a point and the screwdriver's verbs an effect; the motion
+/// digests held.
 #[cfg(not(target_os = "emscripten"))]
 #[test]
 fn what_differs_outside_motion_is_what_a_script_kept_of_a_signal() {
@@ -2100,17 +2107,17 @@ end
     };
     let (start, rest, motion, told) = run("awkward", MOURNER.to_string());
     eprintln!("ATTRIBUTION the witness kept {told}; digests {start:?} {rest} {motion}");
-    assert_eq!(start, ("3acf303ffa2597a4".to_string(), "1d2c95bf14a6342d".to_string()), "tick 0: the digests of both runs");
+    assert_eq!(start, ("7d66ae201313a208".to_string(), "1d2c95bf14a6342d".to_string()), "tick 0: the digests of both runs");
     assert_eq!(motion, "7599189260643f06", "tick 31: the motion of both runs");
-    assert_eq!(rest, "465fe64fe5dd435c", "tick 31: `rest` of the run with the effect's name kept");
+    assert_eq!(rest, "7f4c2f9032a015e0", "tick 31: `rest` of the run with the effect's name kept");
     let kept = rest;
     assert_eq!(told[0]["data"]["effect"], json!("destroy_wood"));
     let silent = MOURNER.replace("\tgv.signal(", "\tdata.effect = nil\n\tgv.signal(");
     assert!(silent.contains("data.effect = nil"));
     let (start, rest, motion, told) = run("awkward", silent);
     eprintln!("ATTRIBUTION without the effect's name it kept {told}; digests {start:?} {rest} {motion}");
-    assert_eq!(start.0, "3acf303ffa2597a4");
+    assert_eq!(start.0, "7d66ae201313a208");
     assert_eq!(motion, "7599189260643f06");
     assert_ne!(rest, kept, "the name the script kept is in `rest`");
-    assert_eq!(rest, "d37127142cdcf607", "tick 31: `rest` once the script does not keep the effect's name");
+    assert_eq!(rest, "c067e72b3d592f43", "tick 31: `rest` once the script does not keep the effect's name");
 }

@@ -158,9 +158,10 @@ end
 /// effect with particles and a loop from `effect.define` and from a package file, an emit, a
 /// stream spawned on and one switched with `entity.patch` and from Luau, `effect.streams`, a
 /// material with a new impact effect and a part dropped. Its counts and its state hash are
-/// pinned: the hash is the one the native headless engine gave for this session through gv-mcp
+/// pinned: the hash was the one the native headless engine gave for this session through gv-mcp
 /// (and, until stage 7 put the tool shelf and its kit into the start scene, the wasm build under
-/// node and in headless Chrome too; since then this test holds it in wasm); the counts are
+/// node and in headless Chrome too; since then this test holds it, natively and in wasm, and
+/// stage 7's review changed it with the kit's table: below); the counts are
 /// those of the shipped table as it is tuned now (what a stream holds is no particle of a
 /// burst).
 #[test]
@@ -199,7 +200,7 @@ fn an_agent_session_counts_what_the_real_engines_counted() {
 
     // the package file was read
     let list = call(app, "effect.list", json!({}));
-    assert_eq!(list["effects"].as_array().unwrap().len(), 27, "26 shipped (effect.md) and rev_flare");
+    assert_eq!(list["effects"].as_array().unwrap().len(), 28, "27 shipped (effect.md) and rev_flare");
     let flare = call(app, "effect.info", json!({"name": "rev_flare"}));
     assert_eq!(flare["file"], "revstage3:/tables/effects.json");
     assert_eq!(flare["particles"].as_array().unwrap().len(), 2);
@@ -317,12 +318,15 @@ fn an_agent_session_counts_what_the_real_engines_counted() {
         (Some("rev_fountain"), Some(77), Some(22)),
         "{hit}"
     );
-    assert_eq!(h, "90774172fdd649b2", "the state hash of the same session on the native headless engine (gv-mcp, stage 7)");
+    assert_eq!(h, "a3fe84c8278c57b0", "the state hash of the same session, natively and in wasm (stage 7's review)");
     // It was e318e8e934afa325 when gv-mcp ran the session, before stage 4 of ADR 0009 gave
     // `build.Fastener` four more kinds, and 7549450a9b09202c from then (the fingerprint stored
     // next to that column changed and no other byte did: `oracle::hash_before_stage_4` held it
     // until stage 7). Stage 7 changed the start scene, the tool shelf and its kit, so neither
-    // can be made again.
+    // can be made again. Stage 7's review changed it once more, from 90774172fdd649b2 (gv-mcp's
+    // native headless engine), with the counts above as they were: the kit's table, which the
+    // world holds as its `tool.Kit`, gave the torch's load a point and the screwdriver's verbs
+    // an effect.
 }
 
 /// A stream is switched from a script's hook with `gv.patch` and with `gv.call("entity.patch")`
@@ -578,7 +582,7 @@ fn the_quick_start_of_the_document_is_what_happens() {
     let mut e = engine(None);
     let app = &mut e.app;
     let list = call(app, "effect.list", json!({}));
-    assert_eq!(list["effects"].as_array().unwrap().len(), 26, "26 effects");
+    assert_eq!(list["effects"].as_array().unwrap().len(), 27, "27 effects");
     let glass = call(app, "effect.info", json!({"name": "impact_glass"}));
     println!("impact_glass: {glass}");
     assert_eq!(glass["sound"]["ref"].as_array().unwrap().len(), 3, "3 clink variants");

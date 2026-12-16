@@ -85,9 +85,9 @@ their bodies, and the physics world is synced.
   then moved on to where the editor's check finds it clear too, so it can be moved and turned at
   once (`box_clear: false` when there was no such spot near). It becomes the selection.
 - `editor.duplicate {entity?}`: the same kind, turned the same, beside the original (a selected
-  machine: the whole machine, below). A part or a tool item only (a connector is refused: "is not a part or tool"); the inspector's
-  Duplicate button is on only when the selection is one (`ed.selected.what` is `part` or
-  `tool`: it was on for a selected weld and always refused, stage 4's review).
+  machine: the whole machine, below). A part, a tool or an item only (a connector is refused: "is not a part, tool or item"); the inspector's
+  Duplicate button is on only when the selection is one (`ed.selected.what` is `part`, `tool`
+  or `item`: it was on for a selected weld and always refused, stage 4's review).
 - `editor.delete {entity?}`: a part with its pins and fasteners, or a connector of any kind (a
   slide or a spring to the board takes its board point along) (`build.delete`); clears the
   selection.
@@ -185,7 +185,9 @@ hand action, [tool.md](tool.md)). Until stage 7 these were called the editor's *
   for the next click.
 - A refused click changes nothing and the status line says why ("nothing there", "it is fixed
   to 9v0 (screw 12v0): it could not turn", joint.make's own refusals...); the first point of a
-  slide or a spring stays laid for another try.
+  slide or a spring stays laid for another try. That holds for `editor.mode {mode, strength,
+  click}` in one call too: refused, the mode and the strength are what they were (stage 7
+  review: they were switched, and the slide's first point dropped).
 - Once made, the editor treats bolts, slides and springs as it treats a screw: a click picks
   pins, ropes and parts, not a fastener's mark (that is so for screws and welds too), so
   `editor.select {entity}` selects one; the inspector of a part says how it is held and to what
@@ -194,9 +196,11 @@ hand action, [tool.md](tool.md)). Until stage 7 these were called the editor's *
 - Escape or a right click drops what was begun (the rope being laid, a slide's or a spring's
   first point: "slide dropped"); with nothing begun, it goes back to Select; then it deselects.
 - Agents can click too: `editor.mode {mode?, click: [sx, sy], shift}` (normalized screen
-  position), or `editor.mode {mode?, at: [x, y], layer, shift}`: a click where that world point
-  of that layer's plane is drawn, landing on whatever is drawn there nearest the camera, as the
-  mouse's would. The reply says where it `clicked` (screen). `editor.pick {screen}` says what a
+  position, [0, 1] both ways: a click off the screen is INVALID_PARAMS), or `editor.mode {mode?,
+  at: [x, y], layer, shift}`: a click where that world point of that layer's plane is drawn,
+  landing on whatever is drawn there nearest the camera, as the mouse's would (`layer` one of
+  the board's 0..=7, INVALID_PARAMS otherwise; a point drawn off the screen or behind the
+  camera is "not in view", BAD_STATE). The reply says where it `clicked` (screen). `editor.pick {screen}` says what a
   click there would hit, the world point (`at`) and, with a mode on, what the mode would do
   there (`aim`); `editor.pick {pos, layer}` says what is at a world point and where it is on
   screen. Or call `build.*` and `joint.make` with world points.
@@ -258,7 +262,7 @@ Saves live in `.gravivarg/saves/` natively (or `$GV_DATA_DIR`), IndexedDB on the
 
 | Method | Flags | What |
 |---|---|---|
-| `editor.state {viewport?}` | host | Mode, paused, tick, time, timescale, the selection (kind, what, layer, pos, rot, deg, `set`: how many move with it, `set_cut`: more than the cap are joined to it; `axles` `[{pin, part, host, pos, motor}]` for a part or pin, `fixed` `[{entity, kind, how, to}]` for a part (its fasteners by entity; `how`: "Screwed", "Welded", "Bolted", "On a slide", "On a spring", "Docked"; `to`: the other body, or "the board") and `ropes`; `kind`, `bodies` and `travel` + `sprung`, or `rest_length` + `stiffness` + `damping`, for a selected fastener; `ties`, `length`, `hang`, `drum` for a rope), checkpoint, check, spawn layer, note, blocked_by, dragging, pointer, `edit_mode`, `edit_mode_help`, `strength` (N, or null: never breaks), `points` (laid: a rope's, a slide's or a spring's first), `hover` `{part, pin, layer, at, snap}`, `undo` / `redo` counts, `scale`; with `viewport: [w, h]` (points) the overlay shapes |
+| `editor.state {viewport?}` | host | Mode, paused, tick, time, timescale, the selection (kind, what, layer, pos, rot, deg, `set`: how many move with it, `set_cut`: more than the cap are joined to it; `axles` `[{pin, part, host, pos, motor}]` for a part or pin, `fixed` `[{entity, kind, how, to}]` for a part (its fasteners by entity; `how`: "Screwed", "Welded", "Bolted", "On a slide", "On a spring", "Docked"; `to`: the other body, or "the board") and `ropes`; `kind`, `bodies` and `travel` + `sprung`, or `rest_length` + `stiffness` + `damping`, for a selected fastener; `ties`, `length`, `hang`, `drum` for a rope), checkpoint, check, spawn layer, note, blocked_by, dragging, pointer, `edit_mode`, `edit_mode_help`, `strength` (N, or null: never breaks), `points` (laid: a rope's, a slide's or a spring's first), `hover` `{part, pin, layer, at, snap}`, `undo` / `redo` counts, `scale`, `tool_note` (what the tool in the local player's hand says, "torch: no weld rod loaded", or ""; the status line shows it); with `viewport: [w, h]` (points) the overlay shapes |
 | `editor.start` / `editor.pause` / `editor.reset` | mutates, no_rollback, control_only | Modes (above) |
 | `editor.select {entity \| null}` | mutates, no_rollback, host | Select a part, a pin, a rope or a fastener of any kind but a rope's own links (or nothing) |
 | `editor.pick {pos, layer} \| {screen}` | host | What is under a world point on a layer (`{hit, screen}`), or under a normalized screen point, topmost (`{hit, at: {pos, layer}, mode, aim}`) |
@@ -306,7 +310,11 @@ order that a delete does not change, undo after deletes, and a part moved and tu
 with its slide and its spring. Also: mode clicks aimed with world
 points (`editor.mode {at, layer}`, `editor.pick`), the overlay's round outlines and the rope
 outline as drawn, a note going 180 ticks into a run, and a parked motor's part turned by a move
-in stasis holding its new angle when the run starts.
+in stasis holding its new angle when the run starts. From stage 7's review: hostile
+`editor.mode` calls (unknown modes and fields, strengths out of range, layers at the ends of
+i32, points and clicks far off the screen, refused clicks in another mode) refused with a hint,
+the world, the mode, the strength and a slide's first point as they were; a world point drawn
+nowhere on the screen not in view.
 
 ## Known limits
 

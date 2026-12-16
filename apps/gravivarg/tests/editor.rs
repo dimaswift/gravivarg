@@ -650,7 +650,7 @@ fn the_editor_panels_load_clean_and_drive_the_editor() {
 }
 
 /// The inspector's Duplicate button is on for a part and a tool only: `editor.duplicate`
-/// refuses every fastener ("is not a part or tool"), and a button that is on and always
+/// refuses every fastener ("is not a part, tool or item"), and a button that is on and always
 /// refuses is the inspector lying to the player (stage 4 review: it was on for a weld). With a
 /// weld selected the button is off and pressing it is refused, nothing made; with a part
 /// selected it is on.

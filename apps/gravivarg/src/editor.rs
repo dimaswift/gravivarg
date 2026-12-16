@@ -91,6 +91,7 @@ struct History {
     frames: u32,
 }
 
+#[derive(Clone)]
 struct Drag {
     root: Entity,
     /// It drags the selected machine: `offset` is its pivot minus the grabbed point.
@@ -176,15 +177,22 @@ fn mode_name(app: &App) -> &'static str {
 
 // ------------------------------------------------------------------------------------ what is what
 
-/// What an entity is to the editor: "part", "tool", "pin", a fastener by its kind ("screw",
-/// "weld", "bolt", "slide", "spring", "dock"), "rope" or None (not editable: hands, the bench,
-/// rope links).
+/// What an entity is to the editor: "part", "tool" (a body a hand works: `tool.Tool`, the
+/// torch, the screwdriver), "item" (an anchor or a motor item, used up where a hand uses it),
+/// "pin", a fastener by its kind ("screw", "weld", "bolt", "slide", "spring", "dock"), "rope"
+/// or None (not editable: hands, the bench, rope links).
 pub fn what(world: &World, e: Entity) -> Option<&'static str> {
     if world.has::<Cable>(e) {
         return Some("rope");
     }
     if world.has::<Part>(e) {
-        return Some(if build::is_tool(world, e) { "tool" } else { "part" });
+        return Some(if build::is_tool(world, e) {
+            "item"
+        } else if world.has::<crate::tool::Tool>(e) {
+            "tool"
+        } else {
+            "part"
+        });
     }
     if world.has::<build::Anchor>(e) {
         return Some("pin");
@@ -538,7 +546,7 @@ pub fn move_root(app: &mut App, root: Entity, to: Transform2D, check: Check, sli
             .hint("editor.pause first; in hand mode the hands move things"));
     }
     if what(&app.world, root).is_none() {
-        return Err(ApiError::bad_state(format!("{root} is not a part, pin or tool"))
+        return Err(ApiError::bad_state(format!("{root} is not a part, tool, item or pin"))
             .hint("editor.state lists the selection; build.state lists parts and pins"));
     }
     if !(to.pos[0].is_finite() && to.pos[1].is_finite() && to.rot.is_finite()) {
@@ -674,6 +682,11 @@ pub fn screen_to_layer(world: &World, screen: [f32; 2], aspect: f32, layer: i32)
     let (_, view) = active_camera_view(world)?;
     let p = view.screen_to_plane_z(screen, aspect, layer_z(layer));
     (p[0].is_finite() && p[1].is_finite()).then_some(p)
+}
+
+/// Is normalized screen position `s` on the screen ([0, 1] both ways)?
+fn on_screen(s: [f32; 2]) -> bool {
+    s.iter().all(|x| (0.0..=1.0).contains(x))
 }
 
 /// Where world point `p` of layer `layer`'s plane appears: a normalized screen position
@@ -1052,7 +1065,7 @@ fn duplicate(app: &mut App, e: Entity) -> Result<Value, ApiError> {
         return duplicate_machine(app, e);
     }
     let Some(kind) = app.world.get::<Part>(e).map(|p| p.kind.clone()) else {
-        return Err(ApiError::bad_state(format!("editor.duplicate: {e} is not a part or tool"))
+        return Err(ApiError::bad_state(format!("editor.duplicate: {e} is not a part, tool or item"))
             .hint("pins and fasteners are made in the edit modes (editor.mode), with build.axle / build.fix or joint.make"));
     };
     let t = build::pose(&app.world, e).unwrap_or_default();
@@ -1842,12 +1855,25 @@ fn state(app: &mut App, p: StateParams) -> Result<Value, ApiError> {
         "undo": ed.history.undo.len(),
         "redo": ed.history.redo.len(),
         "scale": app.world.resource::<connect::Workshop>().scale,
+        "tool_note": held_tool_note(&app.world),
     });
     drop(ed);
     if let Some(vp) = p.viewport {
         v["overlay"] = json!(overlay(app, vp));
     }
     Ok(v)
+}
+
+/// What the tool the local player's hand holds says, for the status line: "torch: no weld rod
+/// loaded" (its `tool.Tool.note`, why its last tick of work did nothing), "" when the hand holds
+/// no tool or the tool has nothing to say.
+fn held_tool_note(world: &World) -> String {
+    let local = world.runtime::<gv_engine::players::PlayerBinding>().map_or(1, |b| b.local);
+    let held = world.store::<crate::hand::Hand>().iter().find(|(_, h)| h.player == local).and_then(|(_, h)| h.grip).map(|g| g.target);
+    match held.and_then(|e| world.get::<crate::tool::Tool>(e).map(|t| (t.def.clone(), t.note.clone()))) {
+        Some((def, note)) if !note.is_empty() => format!("{}: {note}", crate::tool::spoken(&def)),
+        _ => String::new(),
+    }
 }
 
 fn register_api(app: &mut App) {
@@ -2013,8 +2039,12 @@ fn register_api(app: &mut App) {
                     if !(at[0].is_finite() && at[1].is_finite()) {
                         return Err(ApiError::invalid(format!("{M}: at must be finite")).hint("[x, y] in metres, with layer"));
                     }
+                    if !(MIN_LAYER..=MAX_LAYER).contains(&layer) {
+                        return Err(ApiError::invalid(format!("{M}: layer {layer} is not one of the board's {MIN_LAYER}..={MAX_LAYER}"))
+                            .hint("the layer of the point's plane, as editor.state's layers say"));
+                    }
                     let aspect = aspect(app);
-                    let s = layer_to_screen(&app.world, at, aspect, layer).ok_or_else(|| {
+                    let s = layer_to_screen(&app.world, at, aspect, layer).filter(|s| on_screen(*s)).ok_or_else(|| {
                         ApiError::bad_state(format!("{M}: {at:?} on layer {layer} is not in view")).hint("move the camera, or click a point in view")
                     })?;
                     p.click = Some(s);
@@ -2046,10 +2076,17 @@ fn register_api(app: &mut App) {
                 if !stasis(app) {
                     return Err(ApiError::bad_state(format!("{M}: the edit modes work in stasis")).hint("editor.pause first"));
                 }
-                if !(s[0].is_finite() && s[1].is_finite()) {
-                    return Err(ApiError::invalid(format!("{M}: click must be finite")).hint("a normalized screen position [0..1, 0..1]"));
+                if !on_screen(s) {
+                    return Err(ApiError::invalid(format!("{M}: click {s:?} is not on the screen"))
+                        .hint("a normalized screen position [0..1, 0..1] (top-left origin), or at a world point with its layer"));
                 }
             }
+            // A refused click changes nothing: the mode, the strength and the points laid are
+            // put back as they were.
+            let was = {
+                let ed = editor(app);
+                (ed.mode, ed.strength, ed.points.clone(), ed.drag.clone(), ed.note.clone())
+            };
             if let Some(m) = p.mode
                 && m != editor(app).mode
             {
@@ -2060,7 +2097,14 @@ fn register_api(app: &mut App) {
             }
             if let Some(s) = p.click {
                 let strength = editor(app).strength;
-                let done = modes::click(app, mode, s, p.shift, strength)?;
+                let done = match modes::click(app, mode, s, p.shift, strength) {
+                    Ok(done) => done,
+                    Err(err) => {
+                        let mut ed = editor(app);
+                        (ed.mode, ed.strength, ed.points, ed.drag, ed.note) = was;
+                        return Err(err);
+                    }
+                };
                 sync_world(&mut app.world);
                 let mut ed = editor(app);
                 if done.select.is_some() {

@@ -385,21 +385,23 @@ fn session(r: &mut Rec) -> Made {
 /// and the lamp's base is drawn 21 mm wide (its `render.Visual`). And by stage 7: the workshop
 /// has a tool shelf with the kit on it (the torch, the screwdriver and what they use up), so
 /// the world holds tools and the packages' `tool.Kit` (from tick 50: 474462cb4111c520,
-/// a1bcc8fec49460fb, ... 16784de005b8533b before).
+/// a1bcc8fec49460fb, ... 16784de005b8533b before). And by stage 7's review: the kit's table,
+/// which the `tool.Kit` holds, gave the torch's load a point and the screwdriver's verbs an
+/// effect (0d8254734d8ad87f, 5c1c90690a1719dd, ... 1fb0790bc1da88b9 before).
 const GOLDEN: &[(u64, &str)] = &[
-    (50, "0d8254734d8ad87f"),
-    (100, "5c1c90690a1719dd"),
-    (150, "919a39a36db59ffa"),
-    (200, "8c76a340e2761e44"),
-    (250, "9c771c8efd2aca1b"),
-    (300, "ec2988e0f22e7ef4"),
-    (350, "ace3ae48fc17c8ad"),
-    (400, "0931281414fba585"),
-    (450, "dfc26ce741800c7a"),
-    (500, "a708c37cabd8527d"),
-    (550, "089ce6d4df0b9fbd"),
-    (600, "428c8928e23edb0a"),
-    (650, "1fb0790bc1da88b9"),
+    (50, "3d79d6b4534410cd"),
+    (100, "8a83f507b8d3e51b"),
+    (150, "1e625395dba1bfb8"),
+    (200, "1be9f9539dbdae82"),
+    (250, "5c63a8f5fd7cea91"),
+    (300, "2d28a7dfd2db05f2"),
+    (350, "24112fbb7140efab"),
+    (400, "c045915219eaf8e3"),
+    (450, "5e4716b5346a6838"),
+    (500, "25ff8577dc7c2e3b"),
+    (550, "272430a2b8b2e9fb"),
+    (600, "a80a769796088fc8"),
+    (650, "bbf67483de6ac57f"),
 ];
 
 /// The session gives the same state hash at every tick with a frame after each tick and

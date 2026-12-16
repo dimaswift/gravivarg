@@ -392,6 +392,71 @@ fn one_sagging_weld_reads_its_side_not_the_world() {
     assert!(own < 0.25, "joint.stress {own:.4} ms a tick");
 }
 
+/// One sagging weld among `bodies` resting bodies ([`sag_among`]) and, with `hand`, player 1's
+/// solid hand pressing down on a post of its own 5 m away (a player leaning on something):
+/// `joint.stress`'s own time and the whole tick, ms (the least of three medians of 60 frames),
+/// and how far the weld sagged meanwhile, rad.
+fn sag_with_a_hand(bodies: usize, hand: bool) -> (f64, f64, f32) {
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let (mut e, weld) = sag_among(bodies);
+    let app = &mut e.app;
+    if hand {
+        let p = post_at(app, [5.0, 9.0]);
+        let top = pos(app, p)[1] + 0.01;
+        call(app, "hand.move", json!({"player": 1, "to": [5.0, top + 0.0065]}));
+        step(app, 1);
+        call(app, "hand.materialize", json!({"player": 1, "on": true}));
+        step(app, 2);
+        call(app, "hand.move", json!({"player": 1, "to": [5.0, top - 0.05]}));
+        step(app, 5);
+        let h = call(app, "hand.state", json!({"player": 1}))["hands"][0].clone();
+        assert!(f(&h["pos"][1]) > top + 0.004 && h["solid"] == json!(true), "the hand presses on the post, short of its cursor: {h}");
+    }
+    let before = bent(&e.app, weld);
+    call(&mut e.app, "sim.resume", json!({}));
+    for _ in 0..3 {
+        frame(&mut e);
+    }
+    let (mut own, mut all) = (f64::MAX, f64::MAX);
+    for _ in 0..3 {
+        let (mut o, mut a) = (Vec::new(), Vec::new());
+        for _ in 0..60 {
+            frame(&mut e);
+            o.push(e.app.perf.systems.get("joint.stress").map_or(0.0, |p| p.last_ms));
+            a.push(e.app.perf.systems.values().map(|p| p.last_ms).sum::<f64>());
+        }
+        (own, all) = (own.min(median(o)), all.min(median(a)));
+    }
+    (own, all, bent(&e.app, weld) - before)
+}
+
+/// One sagging weld costs its side, not the world, with a solid hand pressing on something
+/// anywhere too: a hand's touches are found near the hand, not over every body of the world
+/// (`layers::touching`, read in every tick some weld wants to bend). Kept from stage 7's
+/// review (it held there). The bound is the one of [`one_sagging_weld_reads_its_side_not_the_world`],
+/// 0.25 ms a tick of `joint.stress`'s own (per-system clock, the test profile).
+#[test]
+fn one_sagging_weld_costs_its_side_with_a_hand_pressing_elsewhere() {
+    let mut rows = Vec::new();
+    for (bodies, hand) in [(0usize, false), (0, true), (2000, false), (2000, true)] {
+        let (own, all, sagged) = sag_with_a_hand(bodies, hand);
+        eprintln!(
+            "COST one sagging weld among {bodies} resting bodies, a hand pressing elsewhere: {hand}: joint.stress {own:.4} ms of a tick of \
+             {all:.3} ms (sagged {sagged:.4} rad)"
+        );
+        assert!(sagged < -0.002, "it sagged: {sagged}");
+        rows.push(own);
+    }
+    let (quiet, pressed) = (rows[2], rows[3]);
+    assert!(
+        pressed < 0.25,
+        "among 2 000 bodies with a hand pressing elsewhere: joint.stress {pressed:.4} ms a tick (without it {quiet:.4} ms)"
+    );
+}
+
 /// The numbers of one sagging weld among resting bodies (docs/systems/joint.md): `cargo test
 /// -p gravivarg --test joint_series -- --ignored measure_sag --nocapture`.
 #[test]

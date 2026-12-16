@@ -935,6 +935,7 @@ fn all_versions(app: &App) -> Vec<(&'static str, u64)> {
         ("tool.Tool", w.store_version::<gravivarg::tool::Tool>()),
         ("tool.Spent", w.store_version::<gravivarg::tool::Spent>()),
         ("tool.Shown", w.store_version::<gravivarg::tool::Shown>()),
+        ("tool.Steady", w.store_version::<gravivarg::tool::Steady>()),
     ]
 }
 
