@@ -429,6 +429,9 @@ pub struct BodyInfo {
     pub look: String,
     /// The tags of its material, sorted.
     pub tags: Vec<String>,
+    /// The effects its material plays, by event ("impact", "destroy"...): how it sounds when it
+    /// is hit and when it breaks up (`effect.info` names what each is).
+    pub effects: BTreeMap<String, String>,
     /// What it states itself instead of taking it from its material or its weight: volume,
     /// friction, restitution, look, impact_threshold.
     pub overrides: Vec<String>,
@@ -999,6 +1002,11 @@ pub struct StressShown {
     pub bent: f32,
     /// Its last solved tick made a step: it is bending now.
     pub bending: bool,
+    /// How near it is to breaking, as a share of the limit it is nearest (0..; 1 is a limit):
+    /// the largest of load.force / break_force, load.torque / break_torque (where the torque
+    /// counts) and |bent| / max_bend. 0 without limits. The inspector's gauge and the hint
+    /// drawn on a strained connector read it.
+    pub strain: f32,
 }
 
 /// What `joint.set` left on the connector.
@@ -1203,6 +1211,9 @@ pub struct MachineMember {
     pub body: bool,
     /// The script it runs (`script.Script.src`), when it has one.
     pub script: Option<String>,
+    /// Why that script was stopped (`script.Script.error`: an error or a hook over its budget;
+    /// null while it runs, and for a body).
+    pub error: Option<String>,
 }
 
 /// The members of a machine (`machine.members`).

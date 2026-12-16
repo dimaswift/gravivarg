@@ -547,7 +547,7 @@ fn the_editor_panels_load_clean_and_drive_the_editor() {
     let l = call(app, "ui.list", json!({}));
     let mut names: Vec<&str> = l["panels"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
     names.sort();
-    assert_eq!(names, ["dialogs", "inspector", "menu", "motors", "overlay", "parts", "status", "toolbar"], "{l}");
+    assert_eq!(names, ["dialogs", "hand", "inspector", "menu", "motors", "overlay", "parts", "status", "toolbar"], "{l}");
     assert_eq!(l["problems"], json!([]), "{l}");
     for (path, f) in l["files"].as_object().unwrap() {
         assert!(f["error"].is_null(), "{path}: {f}");

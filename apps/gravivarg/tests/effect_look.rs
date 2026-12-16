@@ -12,6 +12,8 @@
 //!   rewrites the goldens (look at them before committing).
 //! - `the_toolbar_keeps_clear_of_the_panels_in_every_edit_mode`: the toolbar's window and the
 //!   Parts and Inspector windows beside it do not meet, in every edit mode.
+//!   (The inspector's own layout test, at its busiest, needs no GPU: ImGui lays out on the CPU,
+//!   so it runs natively and in wasm, in tests/readouts.rs.)
 //! - `look_at_hits` (ignored: a tool) throws six kinds of parts at the bench and writes what
 //!   their hits look like at the workshop's camera and close up.
 //! - `look_at_every_effect` (ignored: a tool, not a test) writes a sheet for every shipped

@@ -616,6 +616,24 @@ fn default_storage_under_node_is_the_host_disk() {
     assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| e.file_name() != ".gv_host_probe"), "probe removed");
 }
 
+/// Asking for the default storage under node creates nothing until something is written: an
+/// engine that never saves (every test's) left an empty `.gravivarg/` in the crate it ran in
+/// (apps/gravivarg, crates/gv_engine: the probe made the folder to look at it). The folder
+/// comes when the first file is written.
+#[cfg(target_os = "emscripten")]
+#[test]
+fn default_storage_under_node_makes_no_folder_until_it_writes() {
+    let base = tmp_dir("node_lazy");
+    let dir = base.join("data").join("deeper");
+    let mut s = gv_persist::default_storage(Some(dir.clone()));
+    assert_eq!(s.name(), "dir");
+    assert!(s.take_warnings().is_empty(), "the host disk: nothing to warn of");
+    assert!(!base.join("data").exists(), "asked for, not written: no folder left behind");
+    assert!(std::fs::read_dir(&base).unwrap().next().is_none(), "nothing else either");
+    s.write("saves/a.gvsave", b"z").unwrap();
+    assert_eq!(std::fs::read(dir.join("saves/a.gvsave")).unwrap(), b"z", "made when it writes");
+}
+
 /// gap2-12, gap2-15: a save whose component layout changed is refused naming the column (not a
 /// rapier guess) and keeps the current state; unknown resources are kept and reported.
 #[test]

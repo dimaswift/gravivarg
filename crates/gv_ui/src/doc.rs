@@ -84,6 +84,11 @@ pub const KINDS: &[Kind] = &[
             ),
             p("offset", "[x, y]", "distance from the anchor (default [8, 8]); for a floating window, its first position"),
             p("size", "[w, h]", "size in points; 0 on an axis fits the content (default [0, 0])"),
+            p(
+                "max_size",
+                "[w, h]",
+                "the most it grows to on each axis, points; 0: no limit; negative: the viewport less that much (a window that fits its content scrolls past it)",
+            ),
             p("fill", "\"width\" | \"height\"", "an anchored window spans the viewport on that axis"),
             p("title_bar", "bool", "show the title bar (default: true for floating windows, false for anchored ones)"),
             p("resizable", "bool", "the user can resize it (default false)"),
@@ -240,6 +245,11 @@ pub const KINDS: &[Kind] = &[
             p("small", "bool", "no padding (fits in a line of text)"),
             p("style", "\"default\" | \"primary\" | \"danger\" | \"flat\"", "theme role (default: default)"),
             p("active", "bool", "drawn pressed (a mode that is on)"),
+            p(
+                "align",
+                "\"left\" | \"center\" | \"right\"",
+                "where a label narrower than the button goes (with a `width`; default center); a longer one is cut at its edge",
+            ),
         ],
         events: &["click"],
         value: false,
@@ -331,6 +341,11 @@ pub const KINDS: &[Kind] = &[
         props: &[
             p("value", "number", "0..1"),
             p("text", "text", "text on the bar (default: the percentage)"),
+            p(
+                "color",
+                "role | colour",
+                "the bar's fill: a role (ok, warn, danger...) or a colour, a little see-through so its text reads; default the theme's",
+            ),
             WIDTH,
             p("height", "number", "height in points"),
         ],

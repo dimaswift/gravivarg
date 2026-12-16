@@ -587,26 +587,37 @@ mod idbfs {
     /// Under node, make `dir` live on the host disk: it is when the emscripten FS shows the host
     /// there (NODERAWFS test binaries, or the engine's NODEFS mount of the working directory);
     /// otherwise mount it with NODEFS. Returns false if it stays in memory (MEMFS).
+    /// The folders it makes only to look are taken away again (`tidy`): an engine that never
+    /// writes leaves no empty `.gravivarg/` behind, and [`DirStorage`] makes them when it first
+    /// writes.
     pub(super) fn node_host_dir(dir: &Path) -> bool {
-        let visible = |dir: &Path| {
+        let visible = |dir: &Path, tidy: bool| {
+            let made: Vec<PathBuf> =
+                dir.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
             let probe = dir.join(".gv_host_probe");
-            if std::fs::create_dir_all(dir).is_err() || std::fs::write(&probe, b"1").is_err() {
-                return false;
-            }
-            let Ok(js_path) = serde_json::to_string(&probe.display().to_string()) else { return false };
-            let r =
-                run_int(&format!("(function(){{try{{return require('fs').existsSync({js_path}) ? 1 : 0;}}catch(e){{return 0;}}}})()")) == 1;
+            let r = std::fs::create_dir_all(dir).is_ok() && std::fs::write(&probe, b"1").is_ok() && {
+                serde_json::to_string(&probe.display().to_string()).is_ok_and(|js_path| {
+                    run_int(&format!("(function(){{try{{return require('fs').existsSync({js_path}) ? 1 : 0;}}catch(e){{return 0;}}}})()"))
+                        == 1
+                })
+            };
             let _ = std::fs::remove_file(&probe);
+            if tidy {
+                // Deepest first; a folder something else wrote into meanwhile stays.
+                for d in &made {
+                    let _ = std::fs::remove_dir(d);
+                }
+            }
             r
         };
-        if visible(dir) {
+        if visible(dir, true) {
             return true;
         }
         let Ok(js_dir) = serde_json::to_string(&dir.display().to_string()) else { return false };
         let mounted = run_int(&format!(
             "(function(){{try{{if (typeof NODEFS == 'undefined') return 0; var p = {js_dir}; require('fs').mkdirSync(p, {{recursive: true}}); try {{ FS.mkdirTree(p); }} catch (e) {{}} FS.mount(NODEFS, {{root: p}}, p); return 1;}}catch(e){{return 0;}}}})()"
         )) == 1;
-        mounted && visible(dir)
+        mounted && visible(dir, false)
     }
 
     fn js_string(script: &str) -> String {

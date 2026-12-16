@@ -265,7 +265,10 @@ other plug was not given, a wire longer than 1 m or a cable too short for the se
 workshop (a wire takes 3 connectors, 2 with its own cable given, and, spawned, 2 parts), a kind
 that makes no plug of the sockets' tag (the hint lists the kinds of the catalog that do: the
 stage 6 review found that `power.wire` refused every kind the core package ships, the `wire`
-being a whole wire and no plug kind). Nothing changes the world before every check has passed. `build.motor`
+being a whole wire and no plug kind). Nothing changes the world before every check has passed. The
+inspector shows `power.info` as it is for a selected battery (volts, current, a charge bar), lamp
+(a brightness bar: volts over rated), motor pin (volts, current, speed, throttle), switch, wire
+or plug, and each one's net (editor.md, "Read-outs"). `build.motor`
 on a powered pin with `on`/`speed`/`max_torque`, a throttle on a self-powered pin and a
 `build.axle` that would take a powered pin's drive are refused with the way to do it.
 

@@ -521,7 +521,10 @@ fn the_editor_selects_describes_and_deletes_every_kind() {
     // The shipped inspector shows those words.
     call(app, "editor.select", json!({"entity": beside}));
     let tree = call(app, "ui.tree", json!({})).to_string();
-    assert!(tree.contains("On a slide to the board") && tree.contains(&format!("Welded to {front}")), "the inspector's rows");
+    assert!(tree.contains("On a slide to the board") && tree.contains(&format!("Welded to rod_7 {front}")), "the inspector's rows");
+    // What it holds to, by its kind (the bench, a body without a kind, by its name).
+    let kinds: Vec<Value> = select(app, beside)["fixed"].as_array().unwrap().iter().map(|r| r["to_kind"].clone()).collect();
+    assert_eq!(kinds, [json!("rod_7"), Value::Null], "a weld to a rod_7; a slide to the board");
     // A fastener stands where its bodies stand: it is not moved by itself.
     let err = refused(app, "editor.move", json!({"entity": spring, "by": [0.01, 0.0]}), codes::BAD_STATE);
     assert!(err.message.contains("goes where its bodies go") || err.message.contains("not a body"), "{err:?}");

@@ -500,3 +500,153 @@ fn kinds_and_discovery() {
     let e = app.call("ui.define", json!({"doc": {"name": "x", "root": {"type": "window", "children": [{"type": "buton"}]}}})).unwrap_err();
     assert!(e.message.contains("root.children[0]") && e.message.contains("button"), "{e}");
 }
+
+/// The UI font says which characters it draws: ImGui draws a character its font lacks as '?'
+/// (the inspector wrote "66.5 ?" for an electric motor's ohms: stage 8). Latin-1 is in it
+/// (the middle dot and the degree sign that panels use), the Greek capital omega is not.
+#[test]
+fn the_ui_font_says_what_it_draws() {
+    let b = gv_ui::imgui::ImguiBackend::new().expect("an ImGui context (no GPU needed)");
+    for c in ['A', 'z', '0', '·', '°', '×', 'é'] {
+        assert!(b.draws(c), "the UI font draws {c:?}");
+    }
+    for c in ['Ω', '→', '≤', '\u{1F600}'] {
+        assert!(!b.draws(c), "the UI font has no {c:?} (U+{:04X}): it would show as '?'", c as u32);
+    }
+}
+
+/// `max_size` stops a window that fits its content at a height (past it, the window scrolls):
+/// without it ImGui lets it grow to the viewport's height, over what is below it. Negative is
+/// the viewport less that much (stage 8: the inspector's read-outs above the status bar).
+#[test]
+fn a_window_that_fits_its_content_stops_at_its_max_size() {
+    let mut app = app(BackendKind::Imgui);
+    let lines: Vec<Value> = (0..80).map(|i| json!({"type": "text", "text": format!("line {i}")})).collect();
+    for (max, most) in [(json!([0, -100]), 500.0), (json!([0, 240]), 240.0), (json!([0, 0]), f64::MAX)] {
+        let doc = json!({"name": "long", "root": {"type": "window", "id": "long", "anchor": "top_right", "offset": [8, 8],
+            "size": [200, 0], "max_size": max, "children": lines}});
+        call(&mut app, "ui.define", json!({"doc": doc}));
+        frames(&mut app, 3);
+        let r = view(&mut app, "long")["rect"].clone();
+        let h = r[3].as_f64().unwrap() - r[1].as_f64().unwrap();
+        if most < f64::MAX {
+            assert!(h <= most + 0.5 && h > most - 40.0, "max_size {max}: {h} tall, at most {most}");
+        } else {
+            // 80 lines are taller than the viewport: ImGui stops a window that fits its content
+            // at the viewport's height, whatever stands above or below it.
+            assert!(h > 560.0 && h <= 600.0, "no limit: as tall as the viewport: {h}");
+        }
+        no_asserts(&mut app);
+    }
+}
+
+/// Panels that read the same method with the same params in one frame share one call (the
+/// game's panels read `editor.state` in seven places: stage 8 added an eighth, the hand's note):
+/// each panel still gets the reply, and a source with other params is its own call.
+#[test]
+fn panels_reading_the_same_source_share_one_call_a_frame() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    #[derive(serde::Deserialize, gv_core::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct Params {
+        #[serde(default)]
+        x: i64,
+    }
+    let mut app = app(BackendKind::None);
+    let calls = Rc::new(Cell::new(0u32));
+    let c = calls.clone();
+    app.api.add("test.count", gv_core::spec("test", "Counts its calls"), move |_, p: Params| {
+        c.set(c.get() + 1);
+        Ok(json!({"x": p.x, "calls": c.get()}))
+    });
+    for (name, params) in [("a", json!({})), ("b", json!({})), ("c", json!({"x": 0})), ("d", json!({"x": 2}))] {
+        let doc = json!({"name": name, "data": {"n": {"call": "test.count", "params": params}},
+            "root": {"type": "window", "children": [{"type": "text", "id": format!("{name}.x"), "text": "{n.x}"}]}});
+        call(&mut app, "ui.define", json!({"doc": doc}));
+    }
+    let before = calls.get();
+    call(&mut app, "ui.tree", json!({}));
+    // {} and {} are one call; {"x": 0} is other params (the same reply, but asked for otherwise);
+    // {"x": 2} is a third.
+    assert_eq!(calls.get() - before, 3, "four sources, three different reads");
+    for (id, x) in [("a.x", 0), ("b.x", 0), ("c.x", 0), ("d.x", 2)] {
+        assert_eq!(view(&mut app, id)["text"], x, "{id}");
+    }
+    // Without a drawing backend every ui.tree is a UI frame.
+    let before = calls.get();
+    for _ in 0..5 {
+        call(&mut app, "ui.tree", json!({}));
+    }
+    assert_eq!(calls.get() - before, 5 * 3, "every frame, the same");
+}
+
+/// A progress bar's `color` fills it in a role's colour (a gauge read at a glance: the
+/// inspector's load gauges go from ok to warn to danger as a connector nears its limit, stage
+/// 8); without it, the theme's. A colour it does not know is the theme's too, and no problem.
+#[test]
+fn a_progress_bar_takes_a_fill_colour() {
+    let mut app = app(BackendKind::Imgui);
+    let fills = |app: &mut App, color: Value| -> Vec<u32> {
+        let mut bar = json!({"type": "progress", "id": "bar", "value": 1.0, "text": "", "width": 200});
+        if !color.is_null() {
+            bar["color"] = color;
+        }
+        let doc = json!({"name": "g", "root": {"type": "window", "id": "g", "anchor": "top_left", "children": [bar]}});
+        call(app, "ui.define", json!({"doc": doc}));
+        frames(app, 3);
+        let mut c: Vec<u32> = app.world.runtime::<UiDraw>().unwrap().vertices.iter().map(|v| v.color).collect();
+        c.sort_unstable();
+        c.dedup();
+        c
+    };
+    let plain = fills(&mut app, Value::Null);
+    let ok = fills(&mut app, json!("ok"));
+    let danger = fills(&mut app, json!("danger"));
+    assert_ne!(plain, ok, "the ok role fills it otherwise than the theme's");
+    assert_ne!(ok, danger, "ok and danger differ");
+    assert_eq!(fills(&mut app, json!("no such role")), plain, "an unknown colour: the theme's");
+    assert!(call(&mut app, "ui.kinds", json!({})).to_string().contains("the bar's fill"), "ui.kinds says so");
+    no_asserts(&mut app);
+}
+
+/// A button wider than its label (`width`) puts the label where `align` says: at its left (a
+/// row's label that keeps the controls after it in place), in the middle (the default) or at
+/// its right; a label too long for it is cut at its edge, not past it.
+#[test]
+fn a_wide_button_aligns_its_label() {
+    let mut app = app(BackendKind::Imgui);
+    // The glyphs of the label: what the frame draws with the label less what it draws without.
+    let glyphs = |app: &mut App, label: &str, align: Option<&str>| -> (f32, f32, [f32; 4]) {
+        let draw = |app: &mut App, label: &str| {
+            let mut b = json!({"type": "button", "id": "b", "label": label, "style": "flat", "width": 200});
+            if let Some(a) = align {
+                b["align"] = json!(a);
+            }
+            let doc = json!({"name": "g", "root": {"type": "window", "id": "g", "anchor": "top_left", "children": [b]}});
+            call(app, "ui.define", json!({"doc": doc}));
+            frames(app, 3);
+            let d = app.world.runtime::<UiDraw>().unwrap();
+            d.vertices.iter().map(|v| (v.pos[0].to_bits(), v.pos[1].to_bits(), v.color)).collect::<Vec<(u32, u32, u32)>>()
+        };
+        let blank: std::collections::BTreeSet<_> = draw(app, "").into_iter().collect();
+        let with = draw(app, label);
+        let xs: Vec<f32> = with.iter().filter(|v| !blank.contains(v)).map(|v| f32::from_bits(v.0)).collect();
+        assert!(!xs.is_empty(), "{label}: glyphs drawn");
+        let tree = call(app, "ui.tree", json!({"panel": "g"}));
+        let r: [f32; 4] = serde_json::from_value(tree["views"][0]["children"][0]["rect"].clone()).unwrap();
+        (xs.iter().copied().fold(f32::MAX, f32::min), xs.iter().copied().fold(f32::MIN, f32::max), r)
+    };
+    let (l0, l1, r) = glyphs(&mut app, "Left", Some("left"));
+    assert!((r[2] - r[0] - 200.0).abs() < 0.5, "as wide as it says: {r:?}");
+    let (c0, c1, _) = glyphs(&mut app, "Left", None);
+    let (r0, r1, _) = glyphs(&mut app, "Left", Some("right"));
+    assert!(l0 < r[0] + 12.0, "left: the label starts by the button's left edge: {l0} in {r:?}");
+    assert!(((c0 + c1) / 2.0 - (r[0] + r[2]) / 2.0).abs() < 2.0, "default: in the middle: {c0}..{c1} in {r:?}");
+    assert!(r1 > r[2] - 12.0, "right: the label ends by the button's right edge: {r1} in {r:?}");
+    assert!((l1 - l0 - (c1 - c0)).abs() < 0.5 && (r1 - r0 - (c1 - c0)).abs() < 0.5, "the same label, moved");
+    let (_, long1, r) = glyphs(&mut app, "a long label that does not fit in two hundred points", Some("left"));
+    assert!(long1 <= r[2] + 0.5, "a long label is cut at the button's edge: {long1} past {r:?}");
+    assert!(call(&mut app, "ui.kinds", json!({})).to_string().contains("where a label narrower than the button goes"), "ui.kinds says so");
+    no_asserts(&mut app);
+}

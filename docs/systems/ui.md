@@ -60,6 +60,9 @@ expression functions. Mistakes are reported when the panel is defined, with thei
   action (lists that change only when the user acts). A read-once source whose read failed is
   asked again every 30 frames until it answers: a panel that comes up while the content its
   source reads is still loading (`build.catalog` before the part kinds are in) fills in.
+  Sources due in the same frame that call the same method with the same params share one call
+  (the game's panels read `editor.state {}` in six places: one call a frame, not six;
+  `panels_reading_the_same_source_share_one_call_a_frame`).
 - `state`: defaults merged into the UI state when the panel is defined (existing values win).
   The state is shared by all panels (`state.dialog.kind` set in one is read in another).
 - `order`: panels draw in ascending order; later ones are in front.
@@ -69,18 +72,37 @@ Every node takes `id`, `if`, `each` (+ `as`, `index`, `key`), `enabled`, `toolti
 otherwise the copies get `#2`, `#3`… and `ui.list` reports a problem. Without `id`, a path of
 kinds and positions (and `key`) is used.
 
-Kinds (properties in `ui.kinds`): `window` (anchor, offset, size, fill, title_bar, resizable,
-collapsible, closable, background, scrollbar, menu_bar, inputs:false passes clicks through),
+Kinds (properties in `ui.kinds`): `window` (anchor, offset, size, max_size, fill, title_bar,
+resizable, collapsible, closable, background, scrollbar, menu_bar, inputs:false passes clicks
+through),
 `modal` (open), `panel`, `row`, `group`, `collapsing`, `tabs` / `tab`, `table`, `menu_bar`,
 `menu`, `menu_item` (shortcut, checked), `text` (style normal|dim|wrap|bullet, color, size),
-`heading`, `separator`, `spacer`, `button` (style default|primary|danger|flat, active, small),
+`heading`, `separator`, `spacer`, `button` (style default|primary|danger|flat, active, small;
+width, and align left|center|right for where a narrower label goes: a wider one is cut at the
+button's edge, so a row's label in a box of `width: -n` keeps the controls after it in the
+window; `a_wide_button_aligns_its_label`),
 `toggle`, `radio`, `item` (selectable line; click, double_click), `slider`, `number`, `input`
-(hint, lines, password, focus, max; change, submit), `combo` (options), `progress`, `swatch`,
+(hint, lines, password, focus, max; change, submit), `combo` (options), `progress` (value,
+text, color: the fill in a role's colour, 70 % opaque so its text reads on both parts;
+`a_progress_bar_takes_a_fill_colour`), `swatch`,
 `shapes` (lines, rects, circles and text in viewport points, in front of or behind the windows:
 selection outlines, guides).
 
 Value widgets take `value` (shown) and report `change` (and `commit` / `submit`), or `bind:
 "state.x"` (shows and writes that state value).
+
+A window whose `size` is 0 on an axis fits its content on it; ImGui lets such a window grow to
+the viewport's height, over what is below it. `max_size: [w, h]` stops it there (0: no limit;
+negative: the viewport less that much) and it scrolls past it: the inspector's `[0, -76]` keeps
+its read-outs above the status bar (`a_window_that_fits_its_content_stops_at_its_max_size`).
+
+Shapes take colours like the rest: a role (`warn`) or a theme colour by its ImGui name
+(`PopupBg`: the hand panel's band behind a tool's note), so `ui.theme` restyles them too.
+
+The UI font draws Latin-1 and a few symbols (`·`, `°`, `×`, `³`); a character it lacks shows as
+`?` (`Ω`, arrows, `≤`, emoji). `ImguiBackend::draws(c)` says which, and
+`the_panels_write_only_what_the_ui_font_draws` (apps/gravivarg/tests/readouts.rs) checks every
+shipped panel.
 
 ### Expressions
 
@@ -146,9 +168,10 @@ The engine hands every platform event to the UI first (`gv_engine::ui_input`):
 | `menu.ui.json` | Menu bar: Project (New, Open, Save, Save as, Rename, Delete), Simulation (Start/Pause, Step, Reset, Speed, World scale), Edit (Undo, Redo, Duplicate, Delete, Deselect, moves check), Modes (the editor's edit modes), View (panels, themes), Help |
 | `toolbar.ui.json` | Three rows: the mode badge, Start/Pause, Step, Reset, Undo/Redo, the time, then the time speed slider; the edit modes (Select, Axle, Motor, Fix, Bolt, Slide, Spring, Rope); the world scale, moves check and the strength field (in Fix, Bolt, Slide and Spring). At the game's 1280 x 720 it keeps clear of the Parts panel and the Inspector in every mode (`the_toolbar_keeps_clear_of_the_panels_in_every_edit_mode`, effect_look.rs) |
 | `parts.ui.json` | Parts browser: search, parts and the hands' tool items from `build.catalog`, spawn layer, Spawn (double-click spawns too) |
-| `inspector.ui.json` | The selection: position and angle fields, turn, layer; its axles (motor on/off, `<` / Stop / `>` / Free, speed, strength; an electric motor's volts, current and speed, `<` / Off / `>` and a throttle slider, its Motor toggle disabled: [power.md](power.md)), what it is fixed to (remove), a rope's length (shorter / longer); duplicate, delete, deselect |
+| `inspector.ui.json` | The selection: its read-outs (`editor.state {inspect: "{state.show.inspector == true}"}`: a hidden inspector asks for none; what each shows and the method an agent reads it with: [editor.md](editor.md#read-outs-the-inspector)), position and angle fields, turn, layer; its axles (motor on/off, `<` / Stop / `>` / Free, speed, strength; an electric motor's volts, current and speed, `<` / Off / `>` and a throttle slider, its Motor toggle disabled: [power.md](power.md)), what it is fixed to (a row per connector, "Welded to block 57v0", that selects it, in a box that leaves room for a gauge of how near it is to breaking and Remove (`×`): a long label is cut, its tooltip says it whole), a rope's length (shorter / longer); duplicate, delete, deselect. `max_size [0, -76]`: past the status bar it scrolls |
 | `motors.ui.json` | Every motor (`build.motors`), one compact row each, in both modes (the remote control of a running machine): `<` runs it back, Stop parks it (on, speed 0: it holds still, a brake), `>` runs it forward (3 rad/s from parked, else its speed's size), Free lets it turn (off); the item names the part, says winch for a drum's motor and shows the speed while it runs, and selects it. An electric motor's row has `<` / Off / `>` instead (throttle -1 / 0 / 1) and shows its volts and speed. With no motors it says how to make one |
-| `status.ui.json` | Project name, the editor's last note (gone 180 ticks into a run) or the error of the last refused action, what the tool in the player's hand says when it refuses (`ed.tool_note`, in the warning colour: "torch: no weld rod loaded"), how to use the edit mode on, key hints (when there is no note) |
+| `status.ui.json` | Project name, the editor's last note (gone 180 ticks into a run) or the error of the last refused action, what the tool in the player's hand says when it refuses (`ed.tool_note`, in the warning colour, after a `|` when there is a note: "running \| torch: no weld rod loaded"), how to use the edit mode on, key hints (when there is no note) |
+| `hand.ui.json` | `shapes` behind the windows: what the tool in the player's hand says when it refuses, written by the hand (`ed.tool_note` at `ed.tool_note_at`, in `warn` on a band of the theme's `PopupBg`), only while it has something to say and the hand is on the screen; its `editor.state {}` is the call the status line and the toolbar make (one call a frame for all of them) |
 | `overlay.ui.json` | `shapes` behind the windows: the selection's outlines, the edit mode's target and the rope (or a slide's or a spring's first point) being laid (`editor.state {viewport}`) |
 | `dialogs.ui.json` | One modal for Open / Save as / New / Rename / Delete project and Help (`state.dialog.kind`) |
 

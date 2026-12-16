@@ -11,6 +11,7 @@
       { "type": "text", "text": "|", "style": "dim" },
       { "type": "text", "id": "status.error", "if": "{state.error != ''}", "text": "{state.error}", "color": "danger" },
       { "type": "text", "id": "status.note", "if": "{state.error == ''}", "text": "{ed.note}", "style": "dim" },
+      { "type": "text", "id": "status.tool_sep", "if": "{state.error == '' && ed.note != '' && ed.tool_note != ''}", "text": "|", "style": "dim" },
       { "type": "text", "id": "status.tool", "if": "{state.error == '' && ed.tool_note != ''}", "text": "{ed.tool_note}", "color": "warn",
         "tooltip": "What the tool in your hand says: why its last tick of work did nothing" },
       { "type": "text", "id": "status.keys", "if": "{state.error == '' && ed.note == '' && ed.tool_note == ''}", "style": "dim",

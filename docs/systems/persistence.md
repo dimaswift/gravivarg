@@ -86,7 +86,10 @@ write is on durable storage).
 `process.env`) or `.gravivarg/` in the working directory. A probe file checks that the
 directory really is on the host (NODERAWFS test binaries, or the engine's NODEFS mount of the
 working directory); otherwise it is mounted with NODEFS. If that fails too, the saves stay in
-memory: `persistent` is false and a warning is logged once.
+memory: `persistent` is false and a warning is logged once. The probe makes no folder that
+stays: the folders it had to create (`.gravivarg/` itself) are removed again, so an engine
+that saves nothing leaves nothing (every wasm test that boots an engine used to leave an empty
+`.gravivarg/` in its crate's folder); the first save makes them for good.
 
 **Browser build.** Link with `-lidbfs.js` and keep `FS` reachable from `emscripten_run_script`:
 no Closure-compiled FS, and `DYNAMIC_EXECUTION` must stay enabled.
@@ -277,6 +280,8 @@ Reproduce with `cargo test -p gv_persist --release --test perf -- --ignored --no
   writes, listing and the flush call, and checks that the file reached the host directory.
 - `default_storage_under_node_is_the_host_disk` (wasm only): under node the default backend is
   `dir`, persistent, on the host disk.
+- `default_storage_under_node_makes_no_folder_until_it_writes` (wasm only): the probe leaves
+  no folder behind; the first write makes it.
   `build.rs` links the
   test binaries with `-sNODERAWFS=1`, so the dir backend uses the real host disk under node.
 

@@ -869,3 +869,38 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     where it is until the work ends (`tool.Steady`), and `tool_use_as_the_quick_start_says_welds_in_the_workshop`
     (tool_agent.rs) runs the quick start in the start scene. Lesson: a test fixture without
     gravity hides what the player's world does; one test per method in the game's world.
+159. **The panels wrote characters the UI font does not have** (editor, stage 8; fixed): the
+    inspector wrote an electric motor's resistance as "66.5 ?" since the power stage (14274bf):
+    its `Ω` is not in ImGui's default font, which draws a missing character as `?`, and no
+    test read the panels' characters (`ui.tree` gives the text as written, so every check of
+    the text passed). `ImguiBackend::draws(c)` says what the font draws, and
+    `the_panels_write_only_what_the_ui_font_draws` (readouts.rs) checks every shipped panel;
+    the inspector says "ohm". Lesson: a text check through `ui.tree` proves what is written,
+    not what is drawn; a picture or the font has to be asked.
+160. **A selected connector that broke took its own explanation with it** (editor, stage 8;
+    fixed): the inspector shows the selection, and a weld that breaks is gone, so the
+    selection was cleared in the same frame and the note of why it broke had nowhere to be
+    shown (`a_weld_gauge_rises_as_a_load_is_hung_on_it_and_the_note_says_why_it_broke` failed
+    with `broke: null`). The selection now moves to the part the connector held, which shows
+    the note; an agent reads it as `editor.state`'s `broke` (or the `joint_broke` signal).
+161. **Every wasm test that booted an engine left an empty `.gravivarg/` in the source tree**
+    (persist, stage 8; fixed): under node the default storage probes that its folder is on the
+    host disk, and the probe created `.gravivarg/` in the working directory (the crate's
+    folder under `cargo wtest`) and left it there, empty: `apps/gravivarg/.gravivarg` and
+    `crates/gv_engine/.gravivarg` came back after every wasm run, and looked like a native test
+    writing outside its temp folder. The probe now removes the folders it made
+    (`default_storage_under_node_makes_no_folder_until_it_writes`). Lesson: a probe is a
+    write; undo what it made.
+162. **The game's panels asked for the same `editor.state {}` six times a frame** (ui, stage 8;
+    fixed): each panel's data source is its own call, so the status line, the toolbar, the
+    menu, Parts, Motors and the hand's note each built the editor's whole state every frame.
+    Sources due in the same frame with the same method and params now share one call
+    (`panels_reading_the_same_source_share_one_call_a_frame`).
+163. **A layout test that checks only the windows misses a row cut at the edge** (editor, stage
+    8; fixed): the inspector stayed inside the viewport and apart from the other windows, and
+    still a fixed row's Remove button was half outside it once the row said what it holds to
+    ("Welded to block 57v0"): ImGui clips a window's content at its edge, so nothing failed.
+    `the_inspector_at_its_busiest_keeps_clear_of_the_other_panels` now asks every view's rect
+    (`ui.tree` gives them) to stay inside the window, and the row's label sits in a box of its
+    own (`button` `align`, `width: -n`) so the gauge and the button keep their place. Lesson:
+    ask `ui.tree` for the rects of what is in a window too, and look at a picture.

@@ -86,6 +86,7 @@ unsafe extern "C" {
     pub fn gvui_version() -> *const c_char;
     pub fn gvui_vertex_size() -> c_int;
     pub fn gvui_index_size() -> c_int;
+    pub fn gvui_has_glyph(u: *mut GvUi, c: c_uint) -> c_int;
 
     pub fn gvui_mouse_pos(x: f32, y: f32);
     pub fn gvui_mouse_leave();

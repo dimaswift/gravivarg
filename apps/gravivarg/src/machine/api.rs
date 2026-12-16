@@ -412,6 +412,7 @@ fn members_of(app: &mut App, p: MembersParams) -> Result<results::MachineMembers
             kind: w.get::<Part>(*e).map(|p| p.kind.clone()),
             body: is_body(w, *e),
             script: w.get::<gv_script::Script>(*e).map(|s| s.src.clone()),
+            error: w.get::<gv_script::Script>(*e).and_then(|s| s.error.clone()),
         })
         .collect();
     Ok(results::MachineMembers { root, count: members.len(), members })

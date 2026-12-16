@@ -137,6 +137,10 @@ one of 4 N (the test bounds it by 1.5 × 5 N).
 | `dock.unplug {plug \| socket}` | mutates | the pair's connector asked to break (as `joint.break` asks): the next tick breaks it, `undocked` why `asked`; a plug only asked in is no longer asked |
 | `dock.set {entity, on?, armed?, strength?}` | mutates | a socket's `on` (off lets its plug go in the next tick) and `strength` (the connector's Stress follows at once and its bodies wake: the next tick's load is judged), a plug's `armed` |
 
+The inspector shows `dock.info` for a selected plug (the socket and device it is docked in) and
+for the sockets of a selected part (the plug each holds, and a gauge of its pull against the
+socket's `strength`: editor.md, "Read-outs").
+
 Refusals name what to do: a plug too far (`bring it within 50 mm`), on another layer, in another
 socket (`dock.unplug` first), a taken or off socket, a wrong tag, a plug held by a hand (let go)
 or fastened to other bodies (`machine.move` what it is on). Any entity given to any method is

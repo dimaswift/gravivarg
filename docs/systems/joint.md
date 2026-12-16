@@ -980,7 +980,7 @@ weight on its screw.
 | `joint.make` | `strength?` (N, 1e-6..=1e6) or `stress? {break_force?, break_torque?, hold?, effect?, quiet?, yield_torque?, bend_rate?, max_bend?}` | every kind but a rope; `yield_torque` (N·m, 1e-9..=1e6) for a weld, a screw and a bolt only, `bend_rate` (1e-6..=5 rad/s, default 1) and `max_bend` (1e-6..=2π rad) only with it. Checked before anything is made; the reply has `stress` |
 | `joint.set` | `joint`, `strength?` \| `stress?`, `reset_peak?`, `bent?` | give a connector limits, change them, or take them away (`stress: null`: it never breaks or bends and its load is not kept). `stress` states every limit: what is left out is not a limit, and `stress: {}` is a **gauge** (load and peak are kept, nothing breaks it). `strength` keeps `hold` and `effect`. The count starts anew, what was read and how far it has bent stay, the bodies are woken. **`bent`** (rad, within a turn either way) puts a weld, a screw or a bolt that has a Stress where it says and turns what hangs on it there, 0 straightens it: under its `max_bend` (the one given in the same call, if any); refused when both of its sides are held, or the turn would push a body into another or tear it open → `{connector, kind, stress}` (`stress` null when taken away) |
 | `joint.break` | `joint` | the connector is over its limit as of now: **the next tick** breaks it (the count is state; it breaks asleep too, and with or without limits; `why: "asked"`) → `{connector, kind, over, hold}`. Refused for a rope, a link, and a pin with nothing on it |
-| `joint.info`, `joint.list` | | `stress: {break_force, break_torque, hold, effect, load {force, torque}, peak {force, torque}, over, quiet, yield_torque, bend_rate, max_bend, bent, bending}` on a connector that has a Stress (`bending`: it made a step in the last tick); **the key is left out when it has none** |
+| `joint.info`, `joint.list` | | `stress: {break_force, break_torque, hold, effect, load {force, torque}, peak {force, torque}, over, quiet, yield_torque, bend_rate, max_bend, bent, bending, strain}` on a connector that has a Stress (`bending`: it made a step in the last tick; `strain`: how near it is to breaking, below); **the key is left out when it has none** |
 
 ```
 call joint.make {kind: "weld", a: "3v0", b: "4v0", at: [0.115, 0.10], strength: 0.5}
@@ -1011,6 +1011,37 @@ call joint.set  {joint: "12v0", bent: 0}             # straighten it
   the item's own Stress read or bent). No shipped item states one. **A tool's join** makes its
   connector with the `strength` or the `stress` of its row (`makes`, tool.md): the core's torch
   welds at 10 N, the screwdriver screws at 16 N and bolts at 40 N, and those break.
+
+### How near it is to breaking: `strain` and the hint in the world
+
+`stress.strain` (`stress::strain`) is the largest share of a limit the connector has reached:
+its load against `break_force` and `break_torque` (a pin's and a hinge's force only, as they
+break), and for one that bends `|bent| / max_bend`; 0 without limits, 1 at a limit. The
+inspector draws it as the gauge of each row that holds a part (editor.md, "Read-outs"), and
+its gauges in full for a selected connector.
+
+**The hint** (`joint/hint.rs`, the Frame system `joint.strain`, order -12, before
+`render.extract`): a connector whose strain is at least `HINT_FROM` (0.5), or that is bending
+(it made a step in the last tick), is hinted where the camera sees it without being selected, at
+its point (a pin's point on its layer, a fastener's `joint_point` on the front one of its two
+bodies): a halo that covers what is behind it, 2.5 mm in front of the layer (behind a weld's
+bead, which shows on it; a part's face in front hides it, so it glows from the seam), amber at
+half a limit turning red at the limit, and an additive glow on the point 4.5 mm in front, both
+larger towards the limit (a bending connector at least half way). A hint, not a meter: the
+gauge is in the inspector. It is drawn, not kept (two sprites a connector, feeder
+`joint.strain`): it writes no state, and without a renderer (nogpu) nothing is computed. It
+costs a pass over the connectors that have a Stress in a frame in which something it reads was
+written (`hints(world, aspect)`: a strain of a few numbers each; those out of the active
+camera's view, with a 5 % margin, are left out), none in a world without limits. A frame in
+which nothing was (stasis, nobody editing, the camera still: the write versions of the seven
+columns it reads, the camera's view and the aspect are the last frame's) draws the last
+frame's hints again without looking (`joint::hint::current`, `HintCache`;
+`a_frame_at_rest_draws_the_last_hints_without_looking_again`). Measured
+(`perf_read_outs_and_hints_share_of_the_tick`, tests/perf.rs, debug with optimized
+dependencies): 0.3 µs per connector with limits, 1.3 µs per hinted one; 63 welds near their
+limit, all hinted, 0.081 ms a frame while it runs (0.5 % of a 60 Hz frame; 0.47 % of the
+at-rest tick per hinted connector, bounded at 1 %), 0.003 ms a frame at rest in stasis (0.04
+of looking anew, bounded at 0.2).
 
 ### What the system costs
 

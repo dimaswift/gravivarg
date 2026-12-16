@@ -275,6 +275,54 @@ fn a_refused_torch_says_why_where_the_player_looks() {
     assert!(shown, "the torch refuses ('{why}') and the screen does not say so; what the player reads: {texts:?}");
 }
 
+/// The torch refuses while the editor's note says something too ("running"): the status line
+/// keeps the two apart, and the note is written by the hand that holds the torch as well (the
+/// hand panel, at `editor.state`'s `tool_note_at`). Stage 7's review: the status line read
+/// "running torch: no weld rod loaded", one sentence of two.
+#[test]
+fn a_refused_torch_is_told_apart_from_the_note_and_by_the_hand() {
+    let mut e = shop();
+    let torch = tool_down(&mut e.app, 1, "torch");
+    let (_, _, seam) = rods_end_to_end(&mut e.app, 0.12, L);
+    tip_to(&mut e.app, 1, torch, [seam[0], seam[1] + 0.0005]);
+    let r = call(&mut e.app, "ui.act", json!({"id": "toolbar.run"}));
+    assert_eq!(r["ok"], true, "{r}");
+    call(&mut e.app, "input.press", json!({"key": WORK_KEY}));
+    for _ in 0..30 {
+        assert_eq!(e.frame(DT), Step::Continue);
+    }
+    let app = &mut e.app;
+    let st = call(app, "editor.state", json!({}));
+    assert_eq!((&st["note"], &st["tool_note"]), (&json!("running"), &json!("torch: no weld rod loaded")), "{st}");
+    // The status line as it reads, left to right.
+    let row = view(app, "status").unwrap()["children"][0]["children"].clone();
+    let line: Vec<&str> = row.as_array().unwrap().iter().filter_map(|v| v["text"].as_str()).collect();
+    let line = line.join(" ");
+    assert!(
+        line.contains("running | torch: no weld rod loaded"),
+        "the editor's note and the tool's run together: the status line reads '{line}'"
+    );
+    // By the hand: the hand panel writes it next to where the hand is drawn.
+    let hand = hand_of(app, 1);
+    let at = [f(&st["tool_note_at"][0]), f(&st["tool_note_at"][1])];
+    let hp = [f(&hand["pos"][0]), f(&hand["pos"][1])];
+    let layer = hand["layer"].as_i64().unwrap() as i32;
+    let back = gravivarg::editor::screen_to_layer(&app.world, at, gravivarg::editor::aspect(app), layer);
+    assert!(back.is_some_and(|b| dist(b, hp) < 1e-4), "tool_note_at {at:?} is where the hand {hp:?} is drawn: under it is {back:?}");
+    let shapes = view(app, "hand").expect("the hand panel is shown while the tool has something to say");
+    let size = call(app, "ui.tree", json!({"panel": "hand"}))["viewport"].clone();
+    let (w, h) = (f(&size["width"]), f(&size["height"]));
+    let note = shapes["items"].as_array().unwrap().iter().find(|i| i["text"] == "torch: no weld rod loaded").cloned();
+    let note = note.unwrap_or_else(|| panic!("the hand panel does not write the note: {shapes}"));
+    let (x, y) = (f(&note["at"][0]), f(&note["at"][1]));
+    assert!(
+        (x - at[0] * w).abs() < 40.0 && (y - at[1] * h).abs() < 40.0,
+        "the note is written at ({x}, {y}), the hand is at ({}, {})",
+        at[0] * w,
+        at[1] * h
+    );
+}
+
 /// The torch is empty and the player puts its jaw (the front end of the red body, where a rod
 /// is clamped and drawn) on a weld rod lying on the bench and presses F, as its kind doc says:
 /// the rod is clamped (its `load` takes at `at` [0.025, 0], the jaw). Stage 7's review: it

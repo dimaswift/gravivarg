@@ -937,3 +937,164 @@ fn perf_connected_set_on_a_welded_chain() {
     // against 0.19 ms); the bound is over twice that and is there to show a regression.
     assert!(per_member[3] * 2047.0 < 10_000.0, "connected_set of 1 024 welded parts: {:.0} µs", per_member[3] * 2047.0);
 }
+
+/// The most the read-outs of one entity may cost against the `editor.state` read the inspector
+/// makes every frame anyway ([`perf_read_outs_and_hints_share_of_the_tick`]): measured 0.48 (the
+/// rover's rod and its two pins) and 0.56 (a beam and its weld) of it per entity read; the
+/// bound is about twice that and is there to show a regression.
+const READ_PER_ENTITY_LIMIT: f64 = 1.2;
+/// The most one hinted connector may cost a frame, as a share of the tick: measured 0.45 to
+/// 0.47 % of the at-rest tick (1.3 µs in this profile); twice that is the bound.
+const HINT_PER_CONNECTOR_LIMIT: f64 = 0.01;
+/// The most a frame at rest may cost to draw the last frame's hints again, against looking for
+/// them anew (63 hinted welds): see the measurement for what it is; the bound is there to show
+/// that the cache is used.
+const HINTS_AT_REST_LIMIT: f64 = 0.2;
+
+/// What the inspector's read-outs and the strain hints cost (docs/systems/editor.md,
+/// "Read-outs"; joint.md, "The strain hint"), timed by the engine's own clock: a set of
+/// read-outs is built once a frame while the inspector is shown (`editor.state {inspect:
+/// true}`, the span `editor.inspect`), the hints once a frame with a renderer
+/// (`joint::hint::hints`, timed around it); the game runs a tick a frame, so each is asked once
+/// a tick here and stated as a share of the tick. A hidden inspector builds none and nogpu
+/// computes no hints (tests/readouts.rs): what is measured is what a shown inspector and a drawn
+/// world add. Scenes: the rover on the marble pile with its rod selected (its two motor pins),
+/// and 63 rods welded by one end to posts in front of the workshop's camera, at rest, every weld
+/// at about 60 % of the torque it breaks at (all of them hinted). Bounded per unit of work: per
+/// entity read against the `editor.state` read it comes with, per hinted connector against the
+/// tick.
+#[test]
+#[ignore]
+fn perf_read_outs_and_hints_share_of_the_tick() {
+    fn beams() -> Engine {
+        let mut e = engine(None);
+        let app = &mut e.app;
+        step(app, 30);
+        for layer in 1..8 {
+            for col in 0..3 {
+                for row in 0..3 {
+                    let at = [-0.2 + 0.15 * col as f32, 0.08 + 0.07 * row as f32];
+                    let post = spawn(app, "block", at, layer);
+                    call(
+                        app,
+                        "entity.patch",
+                        json!({"entity": post, "component": "physics.RigidBody", "pointer": "/kind", "value": "fixed"}),
+                    );
+                    let rod = spawn(app, "rod_11", [at[0] + 0.068, at[1]], layer);
+                    let seam = [at[0] + 0.0125, at[1]];
+                    call(app, "joint.make", json!({"kind": "weld", "a": post, "b": rod, "at": seam, "stress": {"break_torque": 0.0012}}));
+                }
+            }
+        }
+        step(app, 1);
+        e
+    }
+    // The busiest part: the one with the most pins and fasteners on it, a rope's links left out
+    // (the rover's rod), the first by entity among equals.
+    let busiest = |app: &App| -> Entity {
+        let w = &app.world;
+        let mut n: std::collections::BTreeMap<Entity, usize> = std::collections::BTreeMap::new();
+        for (_, a) in w.store::<gravivarg::build::Anchor>().iter() {
+            for e in a.host.into_iter().chain(a.lock.map(|l| l.part)) {
+                *n.entry(e).or_default() += 1;
+            }
+        }
+        for (j, f) in w.store::<gravivarg::build::Fastener>().iter() {
+            if let Some(jt) = w.get::<Joint>(j).filter(|_| f.kind != gravivarg::build::FastenerKind::Link) {
+                *n.entry(jt.a).or_default() += 1;
+                *n.entry(jt.b).or_default() += 1;
+            }
+        }
+        let most = n.iter().filter(|(e, _)| w.has::<gravivarg::build::Part>(**e)).map(|(_, c)| *c).max().expect("a part held");
+        *n.iter().find(|(e, c)| **c == most && w.has::<gravivarg::build::Part>(**e)).unwrap().0
+    };
+    let scenes: [(&str, &dyn Fn() -> Engine); 2] =
+        [("rover on the marble pile, its rod selected", &rover_scene), ("63 welded beams near their limit, a beam selected", &beams)];
+    let ticks = 300;
+    let mut over = Vec::new();
+    for (name, scene) in scenes {
+        let (mut reads, mut hints, mut per_read, mut per_hint, mut at_rest) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut line = String::new();
+        for _ in 0..5 {
+            let mut e = scene();
+            let app = &mut e.app;
+            step(app, 30);
+            let sel = busiest(app);
+            call(app, "editor.select", json!({"entity": sel}));
+            app.perf.reset();
+            let (mut hinted, mut hint_ms, mut entities, mut state_ms) = (0, 0.0, 0, 0.0);
+            for _ in 0..ticks {
+                step(app, 1);
+                // What the inspector read every frame before it had read-outs.
+                let t0 = gv_core::perf::now();
+                call(app, "editor.state", json!({}));
+                state_ms += (gv_core::perf::now() - t0) * 1000.0;
+                let i = call(app, "editor.state", json!({"inspect": true}));
+                entities = i["inspect"]["reads"].as_array().map_or(0, |r| r.len());
+                let t0 = gv_core::perf::now();
+                let h = gravivarg::joint::hint::hints(&app.world, gravivarg::editor::aspect(app));
+                hint_ms += (gv_core::perf::now() - t0) * 1000.0;
+                hinted = h.len();
+            }
+            let tick = app.perf.tick.clone();
+            let span = app.perf.spans.get("editor.inspect").expect("read-outs were built").clone();
+            assert_eq!((span.count, tick.count), (ticks, ticks));
+            reads.push(span.total_ms / tick.total_ms);
+            hints.push(hint_ms / tick.total_ms);
+            per_read.push(span.total_ms / state_ms / entities.max(1) as f64);
+            per_hint.push(if hinted > 0 { hint_ms / tick.total_ms / hinted as f64 } else { 0.0 });
+            let stressed = app.world.store::<gravivarg::joint::Stress>().len();
+            line = format!(
+                "read-outs of {entities} entities {:.4} ms (editor.state without them {:.4} ms), hints of {stressed} connectors ({hinted} hinted) {:.4} ms, of a {:.3} ms tick ({})",
+                span.total_ms / ticks as f64,
+                state_ms / ticks as f64,
+                hint_ms / ticks as f64,
+                tick.total_ms / ticks as f64,
+                scene_stats(app)
+            );
+            // At rest in stasis (frames, no ticks, nobody editing): the last frame's hints are
+            // drawn again without looking (`joint::hint::current`), against looking anew.
+            gravivarg::joint::hint::current(&mut e.app);
+            let mut rest_ms = 0.0;
+            for _ in 0..ticks {
+                assert_eq!(e.frame(DT), Step::Continue);
+                let t0 = gv_core::perf::now();
+                let h = gravivarg::joint::hint::current(&mut e.app);
+                rest_ms += (gv_core::perf::now() - t0) * 1000.0;
+                assert_eq!(h.len(), hinted, "the same hints at rest");
+            }
+            at_rest.push(rest_ms / hint_ms);
+            line = format!("{line}; at rest {:.4} ms a frame", rest_ms / ticks as f64);
+        }
+        for v in [&mut reads, &mut hints, &mut per_read, &mut per_hint, &mut at_rest] {
+            v.sort_by(f64::total_cmp);
+        }
+        eprintln!(
+            "PERF [debug (deps opt-level 3)] {name}, {ticks} ticks: {line}; read-outs {:.2} % of the tick (best of 5; median {:.2} %, worst {:.2} %), \
+             {:.2} of editor.state per entity read (median); hints {:.3} % of the tick (median {:.3} %, worst {:.3} %), {:.3} % per hinted connector (median); \
+             at rest {:.3} of looking anew (median)",
+            100.0 * reads[0],
+            100.0 * reads[2],
+            100.0 * reads[4],
+            per_read[2],
+            100.0 * hints[0],
+            100.0 * hints[2],
+            100.0 * hints[4],
+            100.0 * per_hint[2],
+            at_rest[2]
+        );
+        if per_read[2] >= READ_PER_ENTITY_LIMIT {
+            over.push(format!("{name}: an entity's read-outs cost {:.2} of editor.state (median of 5)", per_read[2]));
+        }
+        if per_hint[2] >= HINT_PER_CONNECTOR_LIMIT {
+            over.push(format!("{name}: a hinted connector costs {:.3} % of the tick (median of 5)", 100.0 * per_hint[2]));
+        }
+        if name.starts_with("63") && at_rest[2] >= HINTS_AT_REST_LIMIT {
+            over.push(format!("{name}: at rest the hints cost {:.3} of looking anew (median of 5)", at_rest[2]));
+        }
+        if name.starts_with("rover") && hints[2] >= HINT_PER_CONNECTOR_LIMIT {
+            over.push(format!("{name}: no connector is strained and the hints cost {:.3} % of the tick", 100.0 * hints[2]));
+        }
+    }
+    assert!(over.is_empty(), "{}", over.join("\n"));
+}

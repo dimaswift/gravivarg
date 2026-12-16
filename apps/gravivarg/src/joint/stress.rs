@@ -540,6 +540,31 @@ fn ratio(s: &Stress, load: Carried, torque_counts: bool) -> f32 {
     if r.is_finite() { r } else { 0.0 }
 }
 
+/// How near a connector of `kind` is to breaking, as a share of the limit it is nearest: the
+/// largest of load.force / break_force, load.torque / break_torque (where the torque counts for
+/// the kind) and |bent| / max_bend (a weld, a screw, a bolt). 0 without limits; 1 is a limit
+/// (over it for `hold` ticks, it breaks; at it bent, it breaks). Derived from the Stress as the
+/// last solved tick left it: what `joint.info` shows (`stress.strain`), the inspector's gauge
+/// and the hint drawn on a strained connector ([`super::hint`]) read the same number.
+pub fn strain(s: &Stress, kind: &str) -> f32 {
+    let load = ratio(s, s.load, counts(kind) == Counts::Both);
+    let bend = match s.max_bend {
+        Some(m) if bends(kind) => s.bent.abs() / m,
+        _ => 0.0,
+    };
+    let x = load.max(bend);
+    if x.is_finite() { x.max(0.0) } else { 0.0 }
+}
+
+/// The kind of connector `e` is to its Stress: a fastener's kind, "hinge" for a pin, "" else.
+pub(crate) fn kind_of(world: &World, e: Entity) -> &'static str {
+    match world.get::<Fastener>(e) {
+        Some(f) => f.kind.name(),
+        None if world.has::<Anchor>(e) => "hinge",
+        None => "",
+    }
+}
+
 /// A connector that breaks in this tick.
 struct Due {
     e: Entity,
@@ -1024,6 +1049,7 @@ pub(super) fn shown(world: &World, connector: Entity) -> Value {
             "max_bend": s.max_bend,
             "bent": s.bent,
             "bending": world.get::<Bending>(connector).is_some_and(|b| b.still == 0),
+            "strain": strain(&s, kind_of(world, connector)),
         }),
     }
 }

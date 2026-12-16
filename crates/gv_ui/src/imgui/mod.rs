@@ -127,6 +127,13 @@ impl ImguiBackend {
         }
     }
 
+    /// Does the UI font draw `c`? (A character it lacks is drawn as '?': a panel's text must
+    /// keep to what it has, e.g. "ohm" for the ohm sign.)
+    pub fn draws(&self, c: char) -> bool {
+        // SAFETY: the context is this backend's own and alive; the call restores the current one.
+        unsafe { gvui_has_glyph(self.ctx, c as c_uint) != 0 }
+    }
+
     fn color_index(&self, name: &str) -> c_int {
         self.colors.iter().position(|c| c == name).map_or(-1, |i| i as c_int)
     }
@@ -557,7 +564,21 @@ impl Walk<'_> {
                     let w = v.num("width").map_or(-f32::MIN_POSITIVE, |w| fin(w as f32, -MAX_COORD, MAX_COORD, 0.0));
                     let h = fin(v.num("height").unwrap_or(0.0) as f32, 0.0, MAX_COORD, 0.0);
                     let overlay = v.prop("text").map(|t| cs(&text(t)));
+                    // The fill in a role's colour, 70 % opaque over the frame: the text on the
+                    // bar (the theme's) reads on the filled and the empty part alike.
+                    let fill = v.prop("color").and_then(|c| self.theme.color(c)).map(|c| [c[0], c[1], c[2], c[3] * 0.7]);
+                    let slot = self.b.color_index("PlotHistogram");
+                    let pushed = match fill {
+                        Some(c) if slot >= 0 => {
+                            gvui_push_color(slot, c.as_ptr());
+                            true
+                        }
+                        _ => false,
+                    };
                     gvui_progress(fin(f, 0.0, 1.0, 0.0), w, h, overlay.as_ref().map_or(std::ptr::null(), |o| o.as_ptr()));
+                    if pushed {
+                        gvui_pop_color(1);
+                    }
                     v.rect = Some(rect());
                 }
                 "swatch" => {
@@ -649,6 +670,14 @@ impl Walk<'_> {
                 } else {
                     gvui_next_window_size(size[0], size[1], 0);
                 }
+            }
+            if let Some(m) = v.pair("max_size") {
+                // 0: no limit (the shim takes <= 0 as none); negative: the viewport less that.
+                let most = |x: f32, full: f32| match fin(x, -MAX_COORD, MAX_COORD, 0.0) {
+                    x if x < 0.0 => (full + x).max(32.0),
+                    x => x,
+                };
+                gvui_next_window_size_limits(0.0, 0.0, most(m[0], ww), most(m[1], wh));
             }
             if let Some(a) = v.num("background") {
                 gvui_next_window_bg_alpha(fin(a as f32, 0.0, 1.0, 1.0));
@@ -825,7 +854,23 @@ impl Walk<'_> {
             } else {
                 let w = v.num("width").map_or(0.0, |w| fin(w as f32, -MAX_COORD, MAX_COORD, 0.0));
                 let h = v.num("height").map_or(0.0, |h| fin(h as f32, 0.0, MAX_COORD, 0.0));
-                gvui_button(lbl.as_ptr(), w, h)
+                // The style's ButtonTextAlign for this button only (set back after it).
+                let align = match v.prop("align").and_then(Value::as_str) {
+                    Some("left") => Some(0.0),
+                    Some("right") => Some(1.0),
+                    _ => None,
+                };
+                let var = align.and_then(|_| self.b.vars.iter().position(|n| n == "ButtonTextAlign")).map(|i| i as c_int);
+                let mut was = [0.5f32, 0.5];
+                if let (Some(i), Some(x)) = (var, align) {
+                    gvui_style_var_get(i, was.as_mut_ptr());
+                    gvui_style_var_set(i, x, was[1]);
+                }
+                let clicked = gvui_button(lbl.as_ptr(), w, h);
+                if let Some(i) = var {
+                    gvui_style_var_set(i, was[0], was[1]);
+                }
+                clicked
             };
             v.rect = Some(rect());
             gvui_pop_color(pushed);

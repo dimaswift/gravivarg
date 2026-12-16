@@ -30,6 +30,7 @@ use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, Plugin, Serialize,
 use gv_physics::{Collider, Joint, JointKind, Motor, MotorModel, PhysicsState, RigidBody};
 
 mod bend;
+pub mod hint;
 pub mod stress;
 pub use stress::{Bending, Carried, Limits, Stress};
 
@@ -929,6 +930,7 @@ impl Plugin for JointPlugin {
             "On a connector that bends: {still} solved ticks since its last step (0 while it bends); gone half a second after the bend ended. Written by joint.stress only.",
         );
         app.add_system(Stage::Tick, "joint.stress", STRESS_ORDER, stress::stress);
+        app.add_system(Stage::Frame, "joint.strain", hint::ORDER_HINT, hint::feed_system);
         register_api(app);
     }
 }

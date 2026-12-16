@@ -147,6 +147,18 @@ const char* gvui_version(void) { return IMGUI_VERSION; }
 int gvui_vertex_size(void) { return (int)sizeof(ImDrawVert); }
 int gvui_index_size(void) { return (int)sizeof(ImDrawIdx); }
 
+/// 1 when the UI font of `u` has a glyph for code point `c` (else ImGui draws its fallback,
+/// '?'). Works on `u`'s context whatever context is current.
+int gvui_has_glyph(GvUi* u, unsigned int c) {
+    if (!u || c > 0xFFFF) return 0;
+    ImGuiContext* prev = GvImGuiContext;
+    ImGui::SetCurrentContext(u->ctx);
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    int found = atlas->Fonts.Size > 0 && atlas->Fonts[0]->IsGlyphInFont((ImWchar)c) ? 1 : 0;
+    ImGui::SetCurrentContext(prev);
+    return found;
+}
+
 // ------------------------------------------------------------------------------------- input
 
 void gvui_mouse_pos(float x, float y) { ImGui::GetIO().AddMousePosEvent(x, y); }

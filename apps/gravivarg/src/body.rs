@@ -1326,6 +1326,7 @@ fn info_from(
         impact_threshold,
         look: world.get::<Visual>(e).map(|v| v.material.clone()).unwrap_or_default(),
         tags: r.material.tags.iter().cloned().collect(),
+        effects: r.material.effects.clone(),
         overrides,
         destroying: world.has::<Destroy>(e),
         problem: body.as_ref().and_then(|b| plan(world, table, e, b).problem),

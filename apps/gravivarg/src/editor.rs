@@ -35,8 +35,11 @@ use gv_engine::view::{active_camera_view, sane_aspect};
 use gv_physics::layers;
 use gv_physics::{BodyKind, Collider, DepthLayer, PhysicsState, RigidBody, Shape, sync_world};
 use gv_platform::{InputEvent, MouseButton, TouchPhase};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+mod readout;
+pub use readout::{COMPONENTS, MAX_ATTACHED, READS, Read, Readouts};
 
 /// A move may not push a body's box (or shape) deeper into another's than this (m), or deeper
 /// than it already is: parts resting on each other sink a fraction of a millimetre.
@@ -141,6 +144,20 @@ pub struct Editor {
     /// What the pointer is over, for the edit mode.
     hover: Option<Aim>,
     history: History,
+    /// The last `joint_broke` of the selection or of a connector that held it, while that is
+    /// still the selection (`editor.state`'s `broke`).
+    broke: Option<Broke>,
+    /// The limits the last read-outs showed, by connector (a broken connector is gone, and its
+    /// note compares the load with them).
+    limits: BTreeMap<Entity, Value>,
+}
+
+/// A break the inspector tells of: what `joint_broke` said, when, about which selection.
+struct Broke {
+    selection: Entity,
+    tick: u64,
+    data: Value,
+    limits: Value,
 }
 
 fn editor(app: &App) -> std::cell::RefMut<'_, Editor> {
@@ -261,7 +278,11 @@ pub fn describe(world: &World, e: Entity) -> Value {
                 // A slide or a spring to the board: its other end is a point made for it.
                 let to = if a == e { b } else { a };
                 let board = build::is_board_point(world, to);
-                json!({"entity": j, "kind": k.name(), "how": held_how(k), "to": if board { json!("the board") } else { json!(to) }})
+                // What it holds to, as a player reads it: its kind ("block"), else its name ("bench").
+                let to_kind = (!board)
+                    .then(|| world.get::<Part>(to).map(|p| p.kind.clone()).or_else(|| world.get::<gv_core::Name>(to).map(|n| n.0.clone())))
+                    .flatten();
+                json!({"entity": j, "kind": k.name(), "how": held_how(k), "to": if board { json!("the board") } else { json!(to) }, "to_kind": to_kind})
             })
             .collect();
         v["axles"] = json!(axles);
@@ -672,7 +693,7 @@ fn names(world: &World, es: &[Entity]) -> String {
 // ------------------------------------------------------------------------------------ picking
 
 /// The aspect ratio of the scene's view (framebuffer width / height).
-pub(crate) fn aspect(app: &App) -> f32 {
+pub fn aspect(app: &App) -> f32 {
     let v = app.world.runtime::<InputView>().map_or([1280.0, 720.0], |v| v.viewport);
     sane_aspect(v[0] / v[1])
 }
@@ -1121,6 +1142,8 @@ pub(crate) fn forget(app: &App) {
     ed.points.clear();
     ed.hover = None;
     ed.history = History::default();
+    ed.broke = None;
+    ed.limits.clear();
 }
 
 // ------------------------------------------------------------------------------------ undo
@@ -1643,6 +1666,11 @@ struct StateParams {
     /// shapes outlining the selection for a gv_ui `shapes` node.
     #[serde(default)]
     viewport: Option<[f32; 2]>,
+    /// The reply has `inspect`: the read-outs of the selection (each a plugin's own reply, by
+    /// the components it has: docs/systems/editor.md, "Read-outs"). The inspector asks while it
+    /// is shown; default false (nothing is read).
+    #[serde(default)]
+    inspect: bool,
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
@@ -1855,32 +1883,122 @@ fn state(app: &mut App, p: StateParams) -> Result<Value, ApiError> {
         "undo": ed.history.undo.len(),
         "redo": ed.history.redo.len(),
         "scale": app.world.resource::<connect::Workshop>().scale,
-        "tool_note": held_tool_note(&app.world),
+        "broke": broke_json(&app.world, &ed),
     });
+    let machine = ed.machine;
     drop(ed);
+    let (note, at) = held_tool_note(app);
+    v["tool_note"] = json!(note);
+    v["tool_note_at"] = json!(at);
     if let Some(vp) = p.viewport {
         v["overlay"] = json!(overlay(app, vp));
+    }
+    if p.inspect {
+        let inspect = readout::inspect(app, sel, machine);
+        editor(app).limits = readout::limits_seen(&inspect).into_iter().collect();
+        v["inspect"] = inspect;
     }
     Ok(v)
 }
 
 /// What the tool the local player's hand holds says, for the status line: "torch: no weld rod
 /// loaded" (its `tool.Tool.note`, why its last tick of work did nothing), "" when the hand holds
-/// no tool or the tool has nothing to say.
-fn held_tool_note(world: &World) -> String {
+/// no tool or the tool has nothing to say; and where that hand is on the screen (normalized,
+/// [0, 1] both ways, top-left origin; null when it says nothing or is off the screen), where
+/// the hand panel writes the note too.
+fn held_tool_note(app: &App) -> (String, Option<[f32; 2]>) {
+    let world = &app.world;
     let local = world.runtime::<gv_engine::players::PlayerBinding>().map_or(1, |b| b.local);
-    let held = world.store::<crate::hand::Hand>().iter().find(|(_, h)| h.player == local).and_then(|(_, h)| h.grip).map(|g| g.target);
-    match held.and_then(|e| world.get::<crate::tool::Tool>(e).map(|t| (t.def.clone(), t.note.clone()))) {
-        Some((def, note)) if !note.is_empty() => format!("{}: {note}", crate::tool::spoken(&def)),
-        _ => String::new(),
+    let hand = world.store::<crate::hand::Hand>().iter().find(|(_, h)| h.player == local).map(|(e, h)| (e, h.layer, h.grip));
+    let Some((hand, layer, Some(grip))) = hand else { return (String::new(), None) };
+    let Some((def, note)) = world.get::<crate::tool::Tool>(grip.target).map(|t| (t.def.clone(), t.note.clone())) else {
+        return (String::new(), None);
+    };
+    if note.is_empty() {
+        return (String::new(), None);
     }
+    let at = world.get::<Transform2D>(hand).and_then(|t| layer_to_screen(world, t.pos, aspect(app), layer)).filter(|s| on_screen(*s));
+    (format!("{}: {note}", crate::tool::spoken(&def)), at)
 }
+
+/// `editor.state`'s `broke`: the last `joint_broke` of the selection or of a connector that
+/// held it (the signal's data with `tick` and the `limits` the inspector last showed), while
+/// that part or connector is selected, the world has not gone back to before it, and the
+/// connector has not been made again. Null otherwise.
+fn broke_json(world: &World, ed: &Editor) -> Value {
+    let Some(b) = ed.broke.as_ref() else { return Value::Null };
+    if ed.selected != Some(b.selection) || world.tick < b.tick || !still_broken(world, &b.data) {
+        return Value::Null;
+    }
+    let mut d = b.data.clone();
+    d["tick"] = json!(b.tick);
+    d["limits"] = b.limits.clone();
+    d
+}
+
+/// The connector of a `joint_broke` has not come back: a pin holds nothing, or another part; a
+/// fastener is gone and no other fastener joins its two bodies now.
+fn still_broken(world: &World, data: &Value) -> bool {
+    let Some(c) = entity_in(&data["joint"]) else { return true };
+    if let Some(a) = world.get::<build::Anchor>(c) {
+        return a.lock.is_none_or(|l| Some(l.part) != entity_in(&data["b"]));
+    }
+    if world.has::<Fastener>(c) {
+        return false;
+    }
+    let (Some(a), Some(b)) = (entity_in(&data["a"]), entity_in(&data["b"])) else { return true };
+    !world
+        .store::<Fastener>()
+        .iter()
+        .any(|(f, _)| world.get::<gv_physics::Joint>(f).is_some_and(|j| (j.a == a && j.b == b) || (j.a == b && j.b == a)))
+}
+
+fn entity_in(v: &Value) -> Option<Entity> {
+    serde_json::from_value(v.clone()).ok()
+}
+
+/// PostTick [`BREAKS_ORDER`]: keeps the last `joint_broke` of the selection (the connector
+/// itself, or a part it held) for the inspector. A selected fastener that broke is gone: the
+/// selection moves to the part it held (`b`, else `a`), which shows the note. Nothing
+/// selected: nothing is looked at.
+fn breaks(app: &mut App) {
+    let Some(sel) = app.world.runtime::<Editor>().and_then(|ed| ed.selected) else { return };
+    let data = app
+        .events::<gv_core::Signal>()
+        .iter()
+        .rfind(|s| s.name == "joint_broke" && ["joint", "a", "b"].iter().any(|k| entity_in(&s.data[*k]) == Some(sel)))
+        .map(|s| s.data.clone());
+    let Some(data) = data else { return };
+    let world = &app.world;
+    let mut selection = sel;
+    if entity_in(&data["joint"]) == Some(sel) && !world.has::<build::Anchor>(sel) {
+        let part = ["b", "a"].iter().filter_map(|k| entity_in(&data[*k])).find(|p| world.is_alive(*p) && world.has::<build::Part>(*p));
+        selection = part.unwrap_or(sel);
+    }
+    let tick = world.tick;
+    let mut ed = editor(app);
+    let limits = entity_in(&data["joint"]).and_then(|c| ed.limits.get(&c).cloned()).unwrap_or(Value::Null);
+    if selection != sel {
+        ed.selected = Some(selection);
+        ed.machine = false;
+    }
+    ed.broke = Some(Broke { selection, tick, data, limits });
+}
+
+/// PostTick order of [`breaks`]: after the signals are delivered (`script.signals`, 900),
+/// before the tick's events are cleared.
+pub const BREAKS_ORDER: i32 = 950;
 
 fn register_api(app: &mut App) {
     let api = &mut app.api;
     api.add(
         "editor.state",
-        spec("editor", "Mode (hand / stasis), tick, speed, the selection, the checkpoint, the move check, the last note").host(),
+        spec(
+            "editor",
+            "Mode (hand / stasis), tick, speed, the selection, the checkpoint, the move check, the last note; inspect: true adds the selection's read-outs",
+        )
+        .host()
+        .example(json!({"inspect": true})),
         state,
     );
     api.add(
@@ -2165,7 +2283,9 @@ impl Plugin for EditorPlugin {
     }
     fn build(&self, app: &mut App) {
         app.world.insert_runtime(Editor::default());
+        app.world.insert_runtime(Readouts::default());
         register_api(app);
         app.add_system(Stage::Frame, "editor.scene", SCENE_ORDER, scene);
+        app.add_system(Stage::PostTick, "editor.breaks", BREAKS_ORDER, breaks);
     }
 }

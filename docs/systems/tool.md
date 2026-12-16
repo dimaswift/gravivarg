@@ -307,6 +307,12 @@ tools (`editor.tool`).
 | `tool.kit` | | | `{tools: this world's kit, packaged: the packages' names, files {tool: file}, skipped [{file, reason}]}` |
 | `hand.work` | host, mutates, no_rollback | `player?`, `on` (true) | hold / release `work` |
 
+The inspector shows `tool.info` for a selected tool (its verbs, a bar per consumable it holds
+against what it can hold, a bar of its work while it works, its `note` in the warning colour)
+and what a connector it made spent (`tool.Spent`); the note of the tool in the local player's
+hand is also written by the hand (the `hand` panel) and on the status line (editor.md,
+"Read-outs").
+
 ## Signals
 
 To the tool: its own script hears them (`on_<name>(self, data)`), and through the relay

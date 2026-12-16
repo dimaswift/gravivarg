@@ -413,10 +413,20 @@ pub(crate) fn refresh(app: &mut App, draw: bool) -> Vec<UiEvent> {
         ui.dirty = false;
         jobs
     };
-    // 2. read them (no UI borrow held: the method runs against the whole app)
+    // 2. read them (no UI borrow held: the method runs against the whole app). Sources of the
+    // same method with the same params share one call a frame: the methods only read, and the
+    // game's panels read `editor.state {}` in six places.
     let mut results = Vec::with_capacity(jobs.len());
+    let mut read_now: Vec<(String, Value, Result<Value, ApiError>)> = Vec::new();
     for (panel, name, method, params) in jobs {
-        let r = read(app, &method, params.clone());
+        let r = match read_now.iter().find(|(m, p, _)| *m == method && *p == params) {
+            Some((_, _, r)) => r.clone(),
+            None => {
+                let r = read(app, &method, params.clone());
+                read_now.push((method.clone(), params.clone(), r.clone()));
+                r
+            }
+        };
         results.push((panel, name, method, params, r));
     }
     // 3. store, expand, draw

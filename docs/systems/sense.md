@@ -90,6 +90,10 @@ watch says nothing until the value crosses.
 | `sense.list {limit?}` | | the watches by entity (default 256, 1..=2048), `count`, and how many are `on` |
 | `sense.clear {entity}` | mutates | take the watch away; answers it as it was |
 
+The inspector shows `sense.info` for a selected watch, and for the watch of a slide that holds
+the selected part (the button's cap): what it watches, its reading against its value, on or off
+(editor.md, "Read-outs").
+
 Refusals name what to do: a component the world does not know (with `similar`), one the
 entity does not have, a pointer at no number (or, for `sets`, at no boolean), an entity that is
 no joint for a joint source, a watch on itself (`source` or `sets` the watch), a hold or a

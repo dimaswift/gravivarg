@@ -1022,7 +1022,7 @@ fn the_editor_selects_and_edits_a_machine() {
         "{sel}"
     );
     let text = view(&mut e.app, "inspector.machine.what").unwrap()["text"].clone();
-    assert!(text.as_str().unwrap().contains("cart: 5 members (4 parts, 1 scripts), root"), "{text}");
+    assert!(text.as_str().unwrap().contains("cart: 5 members (4 parts, 1 script), root"), "{text}");
     let o = call(&mut e.app, "editor.state", json!({"viewport": [1280, 720]}))["overlay"].clone();
     let circles = o.as_array().unwrap().iter().filter(|x| x.get("circle").is_some()).count();
     let lines = o.as_array().unwrap().iter().filter(|x| x.get("line").is_some()).count();
