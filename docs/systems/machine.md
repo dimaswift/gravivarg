@@ -377,7 +377,10 @@ the board, or it reaches farther than a kind may.
   refusal spawns nothing.
   Every body becomes a `build.Part` (the part kind its look is, with that kind's sockets; else
   the machine kind) on `layer` + its relative layer; the root is of the kind (`name` names it);
-  the reply adds `root`. The scripts start at the next tick.
+  the reply adds `root`, and `names`: its entities by role (`core.Name` → the first entity of
+  that name in `entities`, e.g. a saved stand's `cap`, `slide`, `crank`, `pin`; two of one role,
+  as two `housing`s of a motor and a button, give the first: `machine.members {name}` lists
+  all of them). The scripts start at the next tick.
 - **The parts panel** lists machine kinds under "Machines" (tooltip: its doc, how many parts on
   how many layers); a double click (or Spawn) makes one in the editor, selected as a machine.
   The panel reads the catalog once and again after a UI action, so a kind saved through the

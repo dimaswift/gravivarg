@@ -187,3 +187,41 @@ fn power_wire_of_a_whole_wire_between_ticks_restores_to_the_same_hashes() {
         assert_eq!(app.state_hash_hex(), h1, "{p}: called again from the snapshot before");
     }
 }
+
+/// A seat that another body covers is refused, naming that body, before anything changes:
+/// the plug put there would be pushed out of the socket in the first tick and never dock.
+/// (Stage 8, the agent session over the use cases: a battery's terminal under the motor it
+/// was to drive; the wire was made, its plug was knocked out at once, and `dock.info` said only
+/// that it "came out".) With the body taken away the same call wires, and both plugs dock.
+#[test]
+fn power_wire_refuses_a_seat_another_body_covers_and_says_which() {
+    let mut e = engine(Rig::Workshop);
+    let app = &mut e.app;
+    floor(app, -1.0, 1.0, 0.0);
+    let (_, bulb, t, base) = battery_and_lamp(app, 0.1);
+    // A rod lying across the battery's top, over its terminal (the seat is 3 mm above the
+    // battery, and the plug 6 mm long, across it).
+    let top = 0.0161 + 0.016;
+    let rod = spawn(app, "rod_7", [0.0, top + 0.0055 + 0.0004], 2);
+    step(app, 10);
+    let err = refused(app, "power.wire", json!({"a": t, "b": base, "kind": "wire"}), 1002);
+    eprintln!("REFUSED {} ({})", err.message, err.data["hint"]);
+    assert!(err.message.contains("inside") && err.message.contains(&rod.to_string()), "{}", err.message);
+    assert_eq!(err.data["blocked_by"], json!([rod]), "{err:?}");
+    assert_eq!(err.data["socket"], json!(t), "{err:?}");
+    // The plugs of a free wire: the same.
+    let free = ents(&call(app, "build.spawn", json!({"kind": "wire", "pos": [0.05, 0.1], "layer": 1}))["entities"]);
+    let plugs = [named(app, &free, "plug_a"), named(app, &free, "plug_b")];
+    step(app, 10);
+    let err = refused(app, "power.wire", json!({"a": t, "b": base, "plugs": plugs}), 1002);
+    assert_eq!(err.data["blocked_by"], json!([rod]), "{err:?}");
+
+    // The rod taken away, the same call wires.
+    call(app, "build.delete", json!({"entity": rod}));
+    let r = call(app, "power.wire", json!({"a": t, "b": base, "kind": "wire"}));
+    let ps = [ent(&r["plugs"][0]), ent(&r["plugs"][1])];
+    step(app, 4);
+    assert_eq!((pair(app, t).0, pair(app, base).0), (Some(ps[0]), Some(ps[1])), "both plugs docked");
+    let l = load_of(app, bulb);
+    assert!(l.on && l.volts > 8.8, "the lamp is lit: {l:?}");
+}

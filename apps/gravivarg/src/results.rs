@@ -141,6 +141,12 @@ pub struct Spawned {
     /// A machine kind's root (left out for a part, and for a machine kind without one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<Entity>,
+    /// A machine kind's entities by role (`core.Name`): the first entity of each name in the
+    /// order of `entities`, e.g. a battery's `{"battery", "terminal"}`, an electric motor's
+    /// `{"housing", "pin", "socket"}`, a button's `{"housing", "cap", "slide", "in", "out"}`.
+    /// Left out for a part kind (a rope's segments share one name) and when none has a name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub names: Option<BTreeMap<String, Entity>>,
 }
 
 /// A pin (`build.Anchor`): `build.motor`, `build.state`.
@@ -281,7 +287,8 @@ pub struct State {
 pub struct Workshop {
     /// Parts behave as if this many times their size (null: gravity left alone).
     pub scale: Option<f32>,
-    /// The gravity now, m/s².
+    /// The gravity the steps run with, m/s²: 9.81 / scale with a scale (from the first tick on,
+    /// also when a scene set it and no tick has run yet), else `physics.set_gravity`'s.
     pub gravity: [f32; 2],
 }
 

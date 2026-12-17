@@ -86,7 +86,7 @@ it as `result`, `help("build")` in a program as Luau return types (the shapes af
 | `build.cable` | `cable`, `length?` \| `by?` | Reads a rope, or winds it in or out by hand (5 mm hanging at least, 1 m at most) |
 | `build.motor` | `anchor`, `on?`, `speed?`, `max_torque?`, `throttle?` | Reads or sets a motor; `anchor` may be the pin or the part it drives. An electric one (`power.Motor` on the pin, [power.md](power.md)) takes only `throttle` (−1..=1); a self-powered one refuses it |
 | `build.motors` | | Every motor: `{pin, part, kind, host, pos, motor, winds, power}` (`winds`: the ropes a drum winds; `power`: an electric motor's throttle, idle, k, resistance, rated, volts, current, speed, on, running; null for a self-powered one) |
-| `build.workshop` | `scale?` | Reads or sets the scale (below) → `{scale, gravity}` |
+| `build.workshop` | `scale?` | Reads or sets the scale (below) → `{scale, gravity}`: the gravity the steps run with (9.81 / scale with a scale, also at tick 0, before the first tick has applied a scene's scale) |
 | `build.delete` | `entity` | A part, or a connector of any kind (a pin, a screw, a bolt, a weld, a slide, a spring, a rope) → `{deleted}`: it, and the ropes, pins, fixings and board points that went with it |
 
 `build.fix`, `build.axle` and `build.rope` are the short forms of
@@ -938,6 +938,8 @@ loading gate is closed until the tools tables were read ([tool.md](tool.md)).
 - `apps/gravivarg/src/build.rs` (unit, native and wasm): the seat search on made-up depths
   (nearest clear turn, a dip between whole degrees, the fallbacks, the bound on turns tried).
 - `tools/agent/engine_e2e.py` (`cargo xtask test mcp`): the session above over MCP.
+- `tools/agent/workshop_e2e.py` (`cargo xtask test mcp`): the five use cases built in the
+  workshop through gv-mcp (agent.md, "Building the five use cases"), nogpu, node and headless.
 
 ## Known limits
 

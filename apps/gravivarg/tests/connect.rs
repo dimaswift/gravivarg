@@ -138,6 +138,11 @@ fn the_scale_makes_parts_fall_as_slowly_as_parts_that_big() {
     let mut e = engine(None);
     let w = call(&mut e.app, "build.workshop", json!({}));
     assert_eq!(w["scale"], json!(10.0));
+    // Before the first tick too: the gravity the steps will run with, not the physics
+    // world's default the scene's scale has not replaced yet (stage 8, the agent session over
+    // the use cases read "scale 10, gravity 9.81" at tick 0).
+    assert_eq!(e.app.world.tick, 0);
+    assert!((f(&w["gravity"][1]) + 0.981).abs() < 1e-4, "at tick 0: {w}");
     step(&mut e.app, 1);
     let w = call(&mut e.app, "build.workshop", json!({}));
     assert!((f(&w["gravity"][1]) + 0.981).abs() < 1e-4, "{w}");

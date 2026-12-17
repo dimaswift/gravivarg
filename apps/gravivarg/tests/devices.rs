@@ -264,14 +264,35 @@ fn the_five_devices_are_kinds_of_the_catalog() {
         assert_eq!(row["machine"]["root"], json!(false), "a device has no root: {row}");
     }
     // Each spawns whole (build.spawn {kind}) and comes to rest on the bench, unwired: the
-    // battery's net stands at its 9 V, no motor or lamp is powered.
+    // battery's net stands at its 9 V, no motor or lamp is powered. The reply says which of its
+    // entities is which (`names`; stage 8, the agent session over the use cases had to read
+    // every entity of a motor to find its pin).
     let mut x = -0.4;
     let mut all = Vec::new();
-    for (k, n) in [("battery", 2), ("electric_motor", 3), ("button", 5), ("lamp", 2), ("wire", 4)] {
-        let d = device(app, k, [x, 0.03], 0);
-        assert_eq!(d.entities.len(), n, "{k}: {:?}", d.entities);
+    let names = [
+        ("battery", vec!["battery", "terminal"]),
+        ("electric_motor", vec!["housing", "pin", "socket"]),
+        ("button", vec!["cap", "housing", "in", "out", "slide"]),
+        ("lamp", vec!["base", "lamp"]),
+        ("wire", vec!["cable", "cable_drawn", "plug_a", "plug_b"]),
+    ];
+    for (k, want) in names {
+        let r = call(app, "build.spawn", json!({"kind": k, "pos": [x, 0.03], "layer": 0}));
+        let d = Device { entities: ents(&r["entities"]) };
+        assert_eq!(d.entities.len(), want.len(), "{k}: {:?}", d.entities);
+        let got = r["names"].as_object().unwrap_or_else(|| panic!("{k}: no names in {r}"));
+        assert_eq!(got.keys().collect::<Vec<_>>(), want.iter().collect::<Vec<_>>(), "{k}: {r}");
+        for n in &want {
+            assert_eq!(ent(&got[*n]), d.named(app, n), "{k}: {n}");
+        }
         x += 0.15;
         all.push(d);
+    }
+    // A part kind has no roles to tell apart: one body, or a rope's segments of one name (and
+    // its reply is the one tests/data/kinds_v0.json recorded).
+    for (k, at) in [("gear_20", [0.4, 0.1]), ("rope", [0.3, 0.2])] {
+        let r = call(app, "build.spawn", json!({"kind": k, "pos": at, "layer": 3}));
+        assert!(r.get("names").is_none(), "{k}: {r}");
     }
     step(app, 60);
     let nets = call(app, "power.nets", json!({}));

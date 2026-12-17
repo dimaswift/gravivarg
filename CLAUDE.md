@@ -12,7 +12,8 @@ cargo xtask check              # fmt + clippy + all native + wasm tests: run bef
 cargo run -p gravivarg         # windowed game
 cargo run -p gravivarg -- --mode=nogpu --ticks=600 --print-hash
 cargo xtask web --serve        # browser build (dist/web) + local server (`--open` opens it)
-cargo xtask test mcp           # agent sessions through gv-mcp vs the real engine (+ wasm/node)
+cargo xtask test mcp           # agent sessions through gv-mcp vs the real engine (+ wasm/node),
+                               # the five workshop use cases among them (tools/agent/workshop_e2e.py)
 cargo xtask cook check         # cooked parts up to date? `cook cook`: SolidCraft → packages/
 cargo xtask help               # everything else
 ```

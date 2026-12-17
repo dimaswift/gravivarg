@@ -904,3 +904,80 @@ What got in the way while building bundles (docs/systems/bundles.md) and the clo
     (`ui.tree` gives them) to stay inside the window, and the row's label sits in a box of its
     own (`button` `align`, `width: -n`) so the gauge and the button keep their place. Lesson:
     ask `ui.tree` for the rects of what is in a window too, and look at a picture.
+
+## The five use cases through gv-mcp (stage 8 B, December 2026)
+
+One agent session, cold, through the gv-mcp tools (`rpc.discover`, `help()`, the system docs),
+building ADR 0009's five use cases in the workshop on a headless engine; then the same steps
+fixed as `tools/agent/workshop_e2e.py` (nogpu, node, headless: the same hashes) and written up
+in agent.md, "Building the five use cases". What it cost: about 70 tool calls (most of them
+`run`s) for what the fixed session does in 6; most of the extra ones were the guesses below.
+
+164. **`build.spawn` said which entities it made but not which was which** (build, stage 8 B;
+    fixed): an electric motor came back as `entities: [57v0, 58v0, 59v0]`, and the agent read
+    each with `entity.get` to find the pin and the socket; once it took the crank for the
+    battery (counting ids) and patched the wrong entity. A machine kind's reply has `names`
+    (role → entity, the first of each name), declared in results.rs
+    (`the_five_devices_are_kinds_of_the_catalog`).
+165. **`build.workshop` said gravity 9.81 at tick 0 with scale 10** (workshop, stage 8 B;
+    fixed): the scene's scale is applied by the first tick, and the read gave the physics
+    world's value until then, so the agent's first look at the workshop showed the wrong
+    gravity. It now gives 9.81 / scale whenever a scale is set
+    (`the_scale_makes_parts_fall_as_slowly_as_parts_that_big`).
+166. **`power.wire` put a plug inside another body, and nothing said why it never docked**
+    (power, stage 8 B; fixed): a battery under the motor it was to drive had its terminal's seat
+    4 mm inside the motor's housing; the wire was made, the plug was pushed out in the first
+    tick, and `dock.info` said only "plug 75v0 came out of 60v0 and docks again once it has
+    been farther than its reach". It took `physics.overlaps` to see it. `power.wire` now refuses
+    a seat another body covers, with `blocked_by` and `socket`
+    (`power_wire_refuses_a_seat_another_body_covers_and_says_which`). Still open: `dock.info`
+    could say what pushed a plug out (the body it overlapped when it left).
+167. **A part spawned over a pin does not go on it** (build, stage 8 B; doc): the crank spawned
+    on the motor pin's layer at the pin stayed loose; `build.axle {at: pin, part}` puts it on
+    the pin (`made: "motor"`); a part locks onto a pin only when it arrives on the pin's
+    layer from another (a hop, a layer move). agent.md's worked example now shows it. Proposal: `build.spawn` notes a free pin under the new part's socket.
+168. **Welds are soft under a stalled motor's torque** (joint/physics, stage 8 B; open): the
+    motor first stood on two blocks welded with `build.fix` (no `strength`), and with a hand
+    holding the crank (0.14 N·m) the block-on-block weld gave 32°, springing back when let go:
+    the workshop solves with one iteration (`num_solver_iterations: 1`). Two axles through the
+    housing into the board held it within 1.6°. Proposal: more solver iterations, or a stiffer
+    joint for fixed sets; either changes every golden of the workshop, so not here.
+169. **A part resting exactly on the bench is refused** (build, stage 8 B; open): `rod_7` at
+    y 5.5 mm (its half-width) touches the bench and is "no room", `blocked_by: [bench]`; the
+    hint is right, and 0.5 mm higher works. A box kind may rest on what it touches
+    (`SPAWN_TOUCH`); a rod's room is circles with no such allowance. Proposal: the same touch
+    allowance for every room shape.
+170. **`gv.step_until` right after `hand.work {on: true}` is met at once** (hand, stage 8 B;
+    doc): a hand's input takes effect at the next tick, so `tool.info.working` is still false
+    when the condition is first checked, and no weld was made. Step one tick first (agent.md
+    "Building the five use cases", `press`; tool.md's agent line says it now).
+171. **A solid hand moved through parts throws them** (hand, stage 8 B; doc): moving the
+    still-solid hand up under rod B flung it into the ceiling and broke the weld. Make it a
+    ghost first (`hand.materialize {on: false}`). Agent.md says so; the spring is physical.
+172. **A hand pushing at a fixed x slid off a sagging rod** (stage 8 B; the agent's error): at
+    136 mm from the weld the end bent away under the hand at 0.4 rad and the torque fell to the
+    rod's own weight: no snap. At 60 mm it sagged at its yield torque and snapped at 0.5 rad.
+173. **`joint.info` takes `joint`, the other reads take `entity`** (joint, stage 8 B; guessed
+    wrong once): the error named the field and its schema, one retry. No change.
+174. **`machine.save` writes into the source tree by default** (machine, stage 8 B; open): the
+    default package is the boot scene's (`core`), so an agent exploring the repo wrote
+    `packages/core/prefabs/kinds/agent_crank_stand.prefab.json` (removed by hand). The fixed
+    session runs each engine with `--packages=<a temp copy>`. Proposal: refuse the default when
+    the package is the repo's `core` and no `package` was given, with a hint naming `package`,
+    `dry_run` and `--packages`.
+175. **The catalog says less than it could about machine kinds** (catalog, stage 8 B; open):
+    `build.catalog`'s `sockets` lists pin sockets only, so a battery and a motor show `[]` (no
+    power socket), and a saved machine's `machine.bodies` counts its plugs (12) where
+    `machine.save` said 8 bodies. Proposal: list dock sockets with their tag, and count plugs
+    apart.
+176. **A saved machine of two devices has two `housing`s** (machine, stage 8 B; open): the
+    motor's and the button's housing keep their role name, so `names` (164) gives the first;
+    `machine.members {name}` lists both. Proposal: `machine.save` prefixes roles that clash
+    with the device's kind (`electric_motor.housing`), as it numbers parts.
+177. **A torch left by `tool.use` falls onto the work once the weld is made** (tool, stage 8
+    B; open): `tool.Steady` holds it only while it works; the session deleted it. Proposal:
+    `tool.use {keep: true}` holds it until `tool.use {tool, release: true}`.
+178. **A marble "rolled onto" the button meets its housing, not its cap** (stage 8 B; open):
+    the cap (14 mm) sits on a 12 mm housing, so a marble rolled along the bench hits the side.
+    The session dropped it on the cap. Proposal: a ramp kind, or a flush button kind, for a
+    rolled marble.

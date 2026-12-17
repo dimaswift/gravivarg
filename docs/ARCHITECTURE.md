@@ -59,7 +59,8 @@ apps/gravivarg          the game binary (native + web): `body` (what things are 
 apps/gv-mcp             MCP server for agents (stdio) + engine launcher/bridge
 tools/xtask             `cargo xtask …`: bootstrap check fmt test web serve cook golden mcp ci
 tools/gv_cook           SolidCraft designs → cooked meshes/colliders/parts (native-only tool)
-tools/agent             scripted MCP agent sessions (Python stdlib): engine_e2e.py, mcp_e2e.py
+tools/agent             scripted MCP agent sessions (Python stdlib): engine_e2e.py, mcp_e2e.py,
+                        bundle_e2e.py, workshop_e2e.py
 tools/bin               pinned binaries (sokol-shdc), gitignored, fetched by `cargo xtask bootstrap`
 packages/core           the base game package (assets, scripts, scenes, parts); mods are siblings
 packages/test_mod       example mod (disabled by default): dependency, overrides, a demo scene
@@ -477,7 +478,7 @@ under wasm/node; changing it on purpose is called out in the commit message.
 | cooked assets | `cargo xtask cook check` | committed meshes/colliders/parts match their designs and cook settings |
 | engine e2e | `cargo xtask test e2e` | gv-mcp bridge e2e, nogpu replay hashes, echo engine parity |
 | web smoke | `cargo xtask web --smoke [--smoke-args ".." --expect ..]` | wasm build boots in headless Chrome with no uncaught error, abort, panic or `console.error`, and prints `--expect`; `ci` runs it twice: `mode=nogpu ticks=600 print-hash` against the native hash, and the windowed start scene (`: spawned `). It saves a screenshot but does not compare it |
-| agent e2e | `cargo xtask test mcp` | scripted MCP sessions: the echo engine (bridge mechanics, web launch) and the real engine through gv-mcp (`tools/agent/engine_e2e.py`: discover, inspect, physics, step/step_until, snapshots, Lua, saves, logs, perf, errors, headless screenshot decoded, a two-player hands-and-gears session, nogpu == headless == node hashes, latency) |
+| agent e2e | `cargo xtask test mcp` | scripted MCP sessions: the echo engine (bridge mechanics, web launch) and the real engine through gv-mcp (`tools/agent/engine_e2e.py`: discover, inspect, physics, step/step_until, snapshots, Lua, saves, logs, perf, errors, headless screenshot decoded, a two-player hands-and-gears session, nogpu == headless == node hashes, latency), asset bundles (`bundle_e2e.py`) and the five workshop use cases (`workshop_e2e.py`: one program each, nogpu == node == headless hashes after each, a picture each) |
 | everything | `cargo xtask ci` | check + test e2e + test mcp + web --smoke |
 
 ## 16. Web specifics

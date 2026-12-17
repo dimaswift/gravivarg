@@ -166,7 +166,9 @@ a drive of two inputs, speed for the pitch and current for the volume, would cha
 Stage 6 C (ADR 0009 §7): five kinds in `packages/core/prefabs/kinds/`, all data, listed in the
 parts panel among the parts (after the rope: by their `meta.kind.order`, 180 to 220, after the motor item's 160 and before the torch's 230 in `build.catalog`; the hand tools come last in the panel), spawned whole by
 `build.spawn {kind}`, the catalog and the panel. Each is a rootless machine kind (several
-bodies, or sockets: machine.md, "Machine kinds"); no Rust names one.
+bodies, or sockets: machine.md, "Machine kinds"); no Rust names one. `build.spawn`'s reply
+says which entity is which by the names below (`names`: `{"battery", "terminal"}`, a motor's
+`pin` and `socket`, a button's `in`, `out`, `cap` and `slide`, a lamp's `base`).
 
 | Kind | Order | What it is (its file) |
 |---|---|---|
@@ -265,7 +267,13 @@ other plug was not given, a wire longer than 1 m or a cable too short for the se
 workshop (a wire takes 3 connectors, 2 with its own cable given, and, spawned, 2 parts), a kind
 that makes no plug of the sockets' tag (the hint lists the kinds of the catalog that do: the
 stage 6 review found that `power.wire` refused every kind the core package ships, the `wire`
-being a whole wire and no plug kind). Nothing changes the world before every check has passed. The
+being a whole wire and no plug kind), and a seat another body covers: a body of the socket's
+layer (or of every layer, the bench) reaching more than 0.5 mm into the plug put there, other
+than the socket's host, the plugs given and ropes, is named in `data.blocked_by` (with
+`socket`): that plug would be pushed out in the first tick and never dock (stage 8, the agent
+session over the use cases: a battery's terminal under the motor it was to drive;
+`power_wire_refuses_a_seat_another_body_covers_and_says_which`). Nothing changes the world
+before every check has passed. The
 inspector shows `power.info` as it is for a selected battery (volts, current, a charge bar), lamp
 (a brightness bar: volts over rated), motor pin (volts, current, speed, throttle), switch, wire
 or plug, and each one's net (editor.md, "Read-outs"). `build.motor`

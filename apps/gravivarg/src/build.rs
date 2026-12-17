@@ -2678,6 +2678,20 @@ fn register_api(app: &mut App) {
             if let Some(r) = es.iter().find(|e| app.world.has::<crate::machine::Machine>(**e)) {
                 reply["root"] = json!(r);
             }
+            // A machine kind: which entity is which, by name (the agent session over the use
+            // cases had to read every entity of an electric motor to find its pin). A part
+            // kind's entities share one name (a rope's segments): nothing to tell apart.
+            if kind(app, "build.spawn", &p.kind).is_ok_and(|k| k.machine.is_some()) {
+                let mut names = BTreeMap::new();
+                for e in &es {
+                    if let Some(n) = app.world.get::<gv_core::Name>(*e) {
+                        names.entry(n.0.clone()).or_insert(*e);
+                    }
+                }
+                if !names.is_empty() {
+                    reply["names"] = json!(names);
+                }
+            }
             Ok(reply)
         }),
     );

@@ -359,6 +359,51 @@ enum Way {
     Whole(String, f32),
 }
 
+/// How deep another body may reach into a plug at its seat before `power.wire` refuses it, m: a
+/// touch and the slop of contacts do not count.
+const SEAT_DEPTH: f32 = 0.0005;
+
+/// Half extents of a plug from a collider shape (`physics.Collider.shape` as JSON): a box, or a
+/// circle as its square. None for other shapes: the seat is not checked.
+fn half_of_shape(shape: &gv_core::Value) -> Option<[f32; 2]> {
+    let num = |v: &gv_core::Value| v.as_f64().map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0);
+    if let Some(h) = shape.get("cuboid").and_then(|c| c.get("half_extents")) {
+        return Some([num(h.get(0)?)?, num(h.get(1)?)?]);
+    }
+    let r = num(shape.get("circle")?.get("radius")?)?;
+    Some([r, r])
+}
+
+/// Half extents of the plug `power.wire` puts at seat `i` (0: a, 1: b).
+fn plug_half(app: &App, way: &Way, i: usize) -> Option<[f32; 2]> {
+    let of_kind = |kind: &str, i: usize| {
+        let k = build::kind(app, "power.wire", kind).ok()?;
+        let crate::catalog::Source::Prefab { prefab, .. } = &k.source else { return None };
+        let plugs: Vec<&gv_assets::scene::ResolvedEntity> =
+            prefab.entities.iter().filter(|e| e.components.contains_key(Plug::NAME)).collect();
+        let e = plugs.get(i.min(plugs.len().saturating_sub(1)))?;
+        half_of_shape(e.components.get("physics.Collider")?.get("shape")?)
+    };
+    match way {
+        Way::Loose(pl) | Way::Own(pl, ..) => {
+            let shape = serde_json::to_value(&app.world.get::<gv_physics::Collider>(pl[i])?.shape).ok()?;
+            half_of_shape(&shape)
+        }
+        Way::Spawn(kind) => of_kind(kind, 0),
+        Way::Whole(kind, _) => of_kind(kind, i),
+    }
+}
+
+/// Bodies that reach more than [`SEAT_DEPTH`] into a plug of half extents `half` put at
+/// `seat` (point, angle, layer), but those in `exclude` and ropes (they give way), in entity
+/// order.
+fn seat_blockers(app: &mut App, (at, rot, layer): ([f32; 2], f32, i32), half: [f32; 2], exclude: &[Entity]) -> Vec<Entity> {
+    sync_world(&mut app.world);
+    let st = app.world.resource::<PhysicsState>();
+    let q = gv_physics::layers::CircleQuery { layer: Some(layer), layered_only: false, mask: Some(!2), exclude, sensors: false };
+    gv_physics::layers::box_hits(&st, at, half, rot, SEAT_DEPTH, &q)
+}
+
 /// `power.wire`: two plugs at the seats of sockets `a` and `b`, a rope between them with a
 /// `power.Wire` on it, the plugs asked in: the next tick docks them (`docked`, the effect).
 fn wire(app: &mut App, p: WireParams) -> Result<results::PowerWire, ApiError> {
@@ -495,6 +540,33 @@ fn wire(app: &mut App, p: WireParams) -> Result<results::PowerWire, ApiError> {
             build::MAX_CONNECTORS
         ))
         .hint("delete connectors first (build.delete)"));
+    }
+    // A plug put at a seat that a body of its layer covers is pushed out of the socket in the
+    // first tick and never docks: refused, as a spawn without room is (the agent session over
+    // the use cases wired a battery whose terminal the motor it stood under covered).
+    for (i, (seat, s, x)) in [(seat_a, p.a, &sa), (seat_b, p.b, &sb)].into_iter().enumerate() {
+        let Some(half) = plug_half(app, &way, i) else { continue };
+        let mut exclude = vec![x.host];
+        if let Way::Loose(pl) | Way::Own(pl, ..) = &way {
+            exclude.extend(pl);
+        }
+        let blocked_by = seat_blockers(app, seat, half, &exclude);
+        if !blocked_by.is_empty() {
+            let names: Vec<String> = blocked_by
+                .iter()
+                .map(|e| app.world.get::<gv_core::Name>(*e).map_or_else(|| e.to_string(), |n| format!("{} {e}", n.0)))
+                .collect();
+            return Err(ApiError::bad_state(format!(
+                "{M}: the seat of socket {s} is inside {} on layer {}: a plug there would be pushed out at once and never dock",
+                names.join(", "),
+                seat.2
+            ))
+            .hint(format!(
+                "move what covers the socket (blocked_by) or the device of socket {s} (machine.move, editor.move), then wire again"
+            ))
+            .with("blocked_by", json!(blocked_by))
+            .with("socket", json!(s)));
+        }
     }
     // Made only now: nothing above changed the world.
     let (pa, pb, spawned, cable, length) = match way {

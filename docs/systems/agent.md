@@ -227,6 +227,82 @@ Failures are `SCRIPT_ERROR` (1004):
   blocks after the JSON. In the JSON each screenshot becomes a caption with its `path`.
 - `discover {luau: true, group?|method?}` returns the declarations as plain text.
 
+## Building the five use cases
+
+What an agent sent, cold, to build ADR 0009's five use cases in the workshop (stage 8; the
+same steps, fixed, are `tools/agent/workshop_e2e.py`). Each use case is one `run` from the
+workshop as it boots (`snapshot.save {slot: "start"}` once, `snapshot.load` first in each).
+Positions are metres, the bench top is y = 0, layer 0 holds the kit and the shelf. Helpers
+(globals): `go(to, n)` = `hand.move` + `gv.step(n)`; `to_layer(l)` hops one layer a tick;
+`spin(e, n)` is the mean `physics.body{entity = e}.angvel` over n ticks; `press(tool, n)` holds
+F until `tool.info.working` ends.
+
+**What each call returns that the next one needs.** `build.spawn` → `entity` (the first body)
+and, for a machine kind (a device, a saved machine), `names` (role → entity: a motor's `pin` and `socket`, a
+battery's `terminal`, a button's `in`, `out`, `cap`, `slide`, a lamp's `base`, a saved
+machine's parts). `build.axle` → `pin` (and `made: "motor"` on a motor pin). `power.wire` →
+`plugs`, `wire`. `joint.list {entity}` → `connectors[i].connector`, the id `joint.info
+{joint}` reads (its `stress`: `load.torque`, `bent`, `yield_torque`, `max_bend`).
+`machine.copy` → `map` (pairs [original, copy]). `tool.use` → `ticks`.
+
+1. **Battery, motor, crank** (6.00 rad/s at 9.00 V; 3.1 rad/s at 48 mA held by a hand; 5.10
+   rad/s at 7.65 V run down to a tenth):
+   ```lua
+   local m = build.spawn{kind = "electric_motor", pos = {-0.10, 0.075}, layer = 1}
+   build.axle{at = {-0.118, 0.075}, part = m.entity}      -- two axles hold the housing still
+   build.axle{at = {-0.104, 0.075}, part = m.entity}
+   local p = gv.get(m.names.pin, "core.Transform2D").pos   -- 14 mm right, one layer in front
+   local crank = build.spawn{kind = "crank", pos = p, layer = 2, rot = math.pi / 2}.entity
+   build.axle{at = p, part = crank}                        -- onto the motor's pin: made "motor"
+   local bat = build.spawn{kind = "battery", pos = {-0.17, 0.016}, layer = 1}
+   power.wire{a = bat.names.terminal, b = m.names.socket, kind = "wire"}
+   gv.step(120); local w = spin(crank, 60)                 -- volts / k = 9 / 1.5
+   ```
+   The load is a solid hand gripping the crank's arm (`hand.materialize`, `go` 4 mm over the
+   arm, `hand.grab`) while `build.motor {anchor: pin, throttle: 1}`: the 40 g weights of the
+   kit slow it by about 1 % at the workshop's gravity. The battery's charge
+   (`power.Source.charge`) falls by the current; "a tenth left" is
+   `entity.patch {entity: bat.entity, component: "power.Source", pointer: "/charge", value: 180}`.
+2. **Button and lamp** (the hand closes it in 5 ticks: 8.90 V, 99 mA; a marble dropped on the
+   cap closes it in 15): battery, `button` at (0.045, 0.006) and `lamp` on layer 1, two
+   `power.wire` (terminal → `in`, `out` → `base`); the hand on layer 1, materialized above the
+   cap, `hand.move` to y 0.012 and `gv.step_until(function() return gv.get(btn.names.slide,
+   "power.Switch").closed end, 120)`; then `build.spawn {kind: "marble", pos: [0.045, 0.045]}`.
+3. **Torch weld, sag, snap** (welded in 40 ticks; sags at its yield torque 0.0275 N·m, snaps
+   bent 0.5 rad, `break_weld`): two `rod_11` end to end on layer 1 at y 0.16 (A on two axles, B
+   on one); the hand takes `gv.find("torch")[1]` by its grip (12 mm left of its origin),
+   `hand.turn {steps: -6}` (tip down, 67 mm below the hand), F over `weld_rod_c` on the shelf
+   loads one, `to_layer(1)`, the tip at the seam (0.0307, 0.16), `press(torch, 60)`. The torch
+   is carried away and let go; `build.delete` B's pin; B hangs on the weld; the solid hand
+   pushes B down 60 mm from the weld, 0.2 mm every 3 ticks, `pcall(joint.info, {joint = weld})`
+   failing once it snapped.
+4. **Screwdriver** (a screw in 30 ticks, the bolt with its nut in 40, the screw out in 20, back
+   in the screwdriver): `rod_7` on layers 1 and 2 overlapping at x 0..0.03; the hand takes the
+   screwdriver, tip down (40 mm below); F over `screw_c`, `bolt_b`, `nut_a` on the shelf loads
+   them; the tip over the overlap from layer 3 (the two parts on the two layers behind it), F:
+   screwed (a loaded bolt and nut go first: screw before loading them); F held at the screw
+   takes it out.
+5. **The machine** (bodies 8, 4 plugs docked, no overlap; 6.00 rad/s through the button, and
+   so do its copy and the kind spawned again: three motors at 9.0 V, 6.0): a `rod_11` and a
+   `rod_5` end to end, a `rod_7` upright `build.fix`ed on the first; battery, motor (on top of
+   the post) and button `build.fix`ed to it; a torch spawned at the seam of the base rods turned
+   tip down, `tool.load {kind: "weld_rod"}` + `tool.use` (it works where it is, held still),
+   `gv.step(ticks + 1)`, then `build.delete` it (it falls onto the work once done); crank on the
+   motor's pin; wires battery → `in`, `out` → motor `socket`; `machine.name {entity, name,
+   kind}`; a marble on the cap. `machine.copy {entity, by: [0.17, 0]}`, the copy's cap from
+   `map`; `machine.save {entity, name: "agent_crank_stand"}` (into the boot package: run the
+   engine with `--packages=<a copy>`, or `dry_run: true`), `build.catalog` lists it,
+   `build.spawn {kind: "agent_crank_stand", layer: 3}` → `names.cap`, `names.slide`,
+   `names.crank`.
+
+**Traps met on the way** (docs/agent-friction.md 164-178): a `hand.*` call takes effect at the
+next tick, so `gv.step_until(...)` right after `hand.work {on: true}` is met before the work
+starts (step one tick first, as `press` does); a solid hand moved through parts throws them
+(`hand.materialize {on: false}` before moving away); a hand pushing at a fixed x slides off a
+sagging rod's end (push near the weld); a part spawned resting exactly on the bench touches it
+and is refused (0.5 mm above); a part spawned over a pin does not go on it, `build.axle {at:
+pin, part}` puts it there; `power.wire` refuses a socket a body covers (`blocked_by`).
+
 ## Tests
 
 - `crates/gv_script/tests/agent.rs` (native and `cargo wtest`) covers:
@@ -268,6 +344,11 @@ Failures are `SCRIPT_ERROR` (1004):
   state hashes as the call-by-call session:
   - by calls: 279 requests and 222 KB of replies;
   - by `run`: 1 request and 380 bytes of reply (0.22 s natively, 0.56 s in wasm).
+- `tools/agent/workshop_e2e.py` (`cargo xtask test mcp`): the five use cases above, one `run`
+  each, on nogpu, the wasm engine under node and headless; their numbers checked, the same state
+  hash after every use case on all three, and one picture each on headless (not blank, not the
+  start; kept in `target/workshop-e2e-shots/`). About 1 s on nogpu, 2 s under node, 6 s on
+  headless with its pictures (launches included).
 
 ## Known limits
 

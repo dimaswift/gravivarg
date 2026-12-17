@@ -191,14 +191,44 @@ fn gravivarg_native_hash() -> Result<String, Fail> {
 }
 
 /// Scripted agent sessions through the real gv-mcp binary: the echo engine
-/// (tools/agent/mcp_e2e.py: bridge mechanics, crashes, Chrome) and the real game
-/// (tools/agent/engine_e2e.py: nogpu + headless + wasm under node, same hashes).
+/// (tools/agent/mcp_e2e.py: bridge mechanics, crashes, Chrome), the real game
+/// (tools/agent/engine_e2e.py: nogpu + headless + wasm under node, same hashes), asset bundles
+/// and the five workshop use cases (tools/agent/workshop_e2e.py).
 fn mcp_e2e(no_web: bool) -> Result<(), Fail> {
     let mut s = Steps::new();
     s.run("echo engine session", || echo_session(no_web));
     s.run("real engine session", engine_session);
     s.run("bundle session", bundle_session);
+    s.run("workshop session", workshop_session);
     s.finish("test mcp")
+}
+
+/// The five use cases of ADR 0009 built in the workshop through gv-mcp
+/// (tools/agent/workshop_e2e.py, docs/systems/agent.md "Building the five use cases"): one
+/// program each on nogpu, the wasm build under node and headless, the same state hash after
+/// every use case, a picture each on headless (kept in target/workshop-e2e-shots).
+fn workshop_session() -> Result<(), Fail> {
+    util::run(util::cargo_cmd().args(["build", "-p", "gv-mcp"]))?;
+    util::run(util::cargo_cmd().args(["build", "-p", "gravivarg"]))?;
+    util::run(util::cargo_cmd().args(["build", "--target", web::TARGET, "--profile", "web-dev", "-p", "gravivarg"]))?;
+    let t = target_dir();
+    let root = util::root();
+    let mut c = Command::new("python3");
+    c.current_dir(&root)
+        .arg(root.join("tools/agent/workshop_e2e.py"))
+        .arg("--gv-mcp")
+        .arg(t.join("debug/gv-mcp"))
+        .arg("--engine-bin")
+        .arg(t.join("debug/gravivarg"))
+        .arg("--node-js")
+        .arg(t.join(format!("{}/web-dev/gravivarg.js", web::TARGET)))
+        .arg("--target-dir")
+        .arg(&t)
+        .arg("--packages")
+        .arg(root.join("packages"))
+        .arg("--shots")
+        .arg(t.join("workshop-e2e-shots"));
+    util::run(&mut c)
 }
 
 /// Asset bundles through gv-mcp (tools/agent/bundle_e2e.py): an engine drafts and exports the

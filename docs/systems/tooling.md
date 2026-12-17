@@ -241,6 +241,8 @@ with GvMcp(["target/debug/gv-mcp", "--port", "0"], env={...}) as m:
 errors.
 
 `tools/agent/engine_e2e.py` drives the real engine (see [mcp.md](mcp.md#tests)).
+`tools/agent/workshop_e2e.py` builds the five use cases of ADR 0009 in the workshop through it
+(agent.md, "Building the five use cases").
 `tools/agent/mcp_e2e.py` is the echo-engine session behind `cargo xtask test mcp`, with 18 checks:
 
 - initialize, the instructions and the tool schemas;

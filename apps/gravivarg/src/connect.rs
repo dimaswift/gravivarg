@@ -1052,8 +1052,15 @@ pub(crate) fn register(app: &mut App) {
                 app.world.resource_mut::<Workshop>().scale = Some(s);
                 apply_scale(app);
             }
+            // With a scale, the gravity every step runs with is the scale's: tick 180 applies it
+            // before the step. A scene's scale is not applied before the first tick, so the
+            // physics world's own value would say 9.81 at tick 0 of the workshop (the agent
+            // session over the use cases read "scale 10, gravity 9.81" there).
             let scale = app.world.resource::<Workshop>().scale;
-            let gravity = app.world.resource::<PhysicsState>().gravity();
+            let gravity = match scale {
+                Some(s) => gravity_for(s),
+                None => app.world.resource::<PhysicsState>().gravity(),
+            };
             Ok(json!({"scale": scale, "gravity": gravity}))
         }),
     );

@@ -283,7 +283,10 @@ skips the system at once.
 - **A grab takes a tool by its grip**: the tool is put so that its grip point is on the hand,
   turned by the grip's angle, so the tip is where the player expects. Where that pose is taken
   by something other than the hand, the hand holds the tool where it touched it.
-- Agents: `hand.work {player, on}` holds and releases `work` (queued input, as every `hand.*`).
+- Agents: `hand.work {player, on}` holds and releases `work` (queued input, as every `hand.*`:
+  it takes effect at the next tick, so `tool.info` says `working: false` until a tick has run;
+  a `gv.step_until` waiting for the work to end must step one tick first, agent.md "Building
+  the five use cases").
 
 ## What a tool is not
 
