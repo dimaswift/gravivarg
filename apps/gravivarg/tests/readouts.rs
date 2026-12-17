@@ -278,10 +278,14 @@ fn a_weld_gauge_rises_as_a_load_is_hung_on_it_and_the_note_says_why_it_broke() {
     let note = call(app, "ui.tree", json!({"panel": "inspector"})).to_string();
     let words = format!("weld {weld} broke: a twist of ");
     assert!(note.contains(&words) && note.contains("over its"), "the inspector says why: {note}");
-    // Another selection: the note was about the rod. Back on the rod, it says it again, until
-    // the weld is made again.
-    select(app, post);
+    // Another selection: a part the weld did not hold says nothing; the post it held to says
+    // why too (it was one of the weld's two parts). Back on the rod, it says it again, until the
+    // weld is made again.
+    let other = spawn(app, "block", [0.1, 0.17], 1);
+    select(app, other);
     assert_eq!(call(app, "editor.state", json!({}))["broke"], Value::Null);
+    select(app, post);
+    assert_eq!(call(app, "editor.state", json!({}))["broke"]["joint"], json!(weld), "the post it held to");
     select(app, rod);
     assert_eq!(call(app, "editor.state", json!({}))["broke"]["joint"], json!(weld));
     make(app, json!({"kind": "weld", "a": post, "b": rod, "at": [-0.0675, 0.17]}));
@@ -787,4 +791,312 @@ fn the_panels_write_only_what_the_ui_font_draws() {
         }
     }
     assert!(missing.is_empty(), "the UI font does not draw these (they show as '?'):\n{}", missing.join("\n"));
+}
+
+// ------------------------------------------------------------------------------------ the player
+
+/// A few frames: a window that fits its content takes a frame to grow to it.
+fn frames(e: &mut Engine, n: usize) {
+    for _ in 0..n {
+        assert_eq!(e.frame(DT), Step::Continue);
+    }
+}
+
+/// The first view of `panel` (its window, or the hand's shapes).
+fn root(app: &mut App, panel: &str) -> Value {
+    call(app, "ui.tree", json!({"panel": panel}))["views"][0].clone()
+}
+
+fn rect_of(v: &Value) -> Option<[f64; 4]> {
+    serde_json::from_value(v["rect"].clone()).ok()
+}
+
+fn apart(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]
+}
+
+/// Every text and label the inspector shows now, by view id.
+fn texts(app: &mut App) -> Vec<(String, String)> {
+    fn walk(v: &Value, out: &mut Vec<(String, String)>) {
+        for k in ["text", "label"] {
+            if let Some(s) = v[k].as_str() {
+                out.push((v["id"].as_str().unwrap_or("").to_string(), s.to_string()));
+            }
+        }
+        for k in ["views", "children"] {
+            for c in v[k].as_array().into_iter().flatten() {
+                walk(c, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&call(app, "ui.tree", json!({"panel": "inspector"})), &mut out);
+    out
+}
+
+fn hand_of(app: &mut App) -> Value {
+    call(app, "hand.state", json!({"player": 1}))["hands"][0].clone()
+}
+
+/// Player 1's cursor to `to`, then `n` ticks (a hand's input takes effect at the next tick).
+fn go(app: &mut App, to: [f32; 2], n: u64) {
+    call(app, "hand.move", json!({"player": 1, "to": to}));
+    step(app, n);
+}
+
+fn to_layer(app: &mut App, layer: i64) {
+    for _ in 0..8 {
+        let now = hand_of(app)["layer"].as_i64().unwrap();
+        if now == layer {
+            return;
+        }
+        call(app, "hand.hop", json!({"player": 1, "delta": (layer - now).signum()}));
+        step(app, 1);
+    }
+    panic!("the hand did not reach layer {layer}: {}", hand_of(app));
+}
+
+// ------------------------------------------------------------------------------------ the hand
+
+/// The player takes the torch from the shelf (where the kit lies, under the inspector's side of
+/// the screen), turns it tip down, selects it to read its loads, and presses F with nothing at
+/// its tip. The torch says why by the hand (the hand panel, on the `back` layer behind the
+/// windows) and the note must be readable there: inside the screen and clear of the inspector
+/// (`ui.windows.inspector`: the band goes left of it). Stage 8's review: the band ran under the
+/// inspector window and was cut ("torch: nothing at the t").
+#[test]
+fn the_tool_note_by_the_hand_is_not_hidden_under_the_inspector() {
+    let mut e = game(&[]);
+    laid_out(&mut e);
+    let app = &mut e.app;
+    let torch = app.world.find_by_name("torch")[0];
+    let t = pos(app, torch);
+    let gx = t[0] - 0.012;
+    go(app, [gx, 0.14], 1);
+    to_layer(app, 0);
+    call(app, "hand.materialize", json!({"player": 1, "on": true}));
+    step(app, 2);
+    go(app, [gx, t[1] + 0.0115], 30);
+    call(app, "hand.grab", json!({"player": 1, "on": true}));
+    step(app, 2);
+    assert_eq!(hand_of(app)["grip"]["target"], json!(torch), "the hand takes the torch: {}", hand_of(app));
+    go(app, [gx, 0.17], 30);
+    call(app, "hand.turn", json!({"player": 1, "steps": -6}));
+    step(app, 30);
+    select(app, torch);
+    call(app, "hand.work", json!({"player": 1, "on": true}));
+    step(app, 3);
+    let st = call(app, "editor.state", json!({}));
+    assert_eq!(st["tool_note"], "torch: nothing at the tip", "{st}");
+    frames(&mut e, 3);
+    let app = &mut e.app;
+    let shapes = root(app, "hand");
+    let band = shapes["items"].as_array().and_then(|i| i.iter().find(|i| i["fill"] == true)).and_then(rect_of);
+    let band = band.unwrap_or_else(|| panic!("the hand panel draws the note on a band: {shapes}"));
+    let ins = rect_of(&root(app, "inspector")).expect("the inspector window");
+    eprintln!("the note's band {band:?}, the inspector {ins:?}");
+    assert!(band[0] >= 0.0 && band[2] <= 1280.0 && band[1] >= 0.0 && band[3] <= 720.0, "the note {band:?} runs off the screen");
+    assert!(apart(band, ins), "the note by the hand {band:?} runs under the inspector {ins:?}: the player reads it cut");
+}
+
+// ------------------------------------------------------------------------------------ connectors
+
+/// A rope tied to the board, a spring to the board and a slide on the board: each says what it
+/// joins ("joins the board and weight 59v0, layer 1": joint.info's `board` and `kinds`), as the
+/// part's own row calls that end "the board"; a block welded to the bench by the Fix mode
+/// (`build.fix`) names the bench. Stage 8's review: the board end had no layer and was named by
+/// an invisible board point ("joins 58v0 and 57v1, layers  and 1"), the bench's layer was blank
+/// ("joins 57v1 and 0v0, layers 2 and": the bench is on every layer).
+#[test]
+fn a_connector_to_the_board_or_the_bench_says_what_it_joins() {
+    let mut e = game(&[]);
+    let app = &mut e.app;
+    // The Fix mode on a block standing on the bench: a weld to the bench.
+    let standing = spawn(app, "block", [-0.2, 0.0121], 2);
+    call(app, "build.fix", json!({"at": [-0.2, 0.0005], "part": standing}));
+    let to_bench = ent(&call(app, "joint.list", json!({"entity": standing}))["connectors"][0]["connector"]);
+    step(app, 5);
+    select(app, to_bench);
+    let id = format!("inspector.read.{to_bench}.joins");
+    let joins = view(app, &id).and_then(|v| v["text"].as_str().map(str::to_string)).unwrap_or_default();
+    eprintln!("weld to the bench: '{joins}' (joint.info layers {})", info(app, to_bench)["layers"]);
+    let blank = joins.trim_end().ends_with(" and") || joins.contains("layers  and") || joins.contains("null");
+    let mut wrong = Vec::new();
+    if joins.is_empty() || blank {
+        wrong.push(format!("weld to the bench {to_bench}: '{joins}' (the bench's layer is blank)"));
+    }
+    let bench = app.world.find_by_name("bench")[0];
+    assert_eq!(joins, format!("joins block {standing} and bench {bench}, layer 2"), "joint.info {}", info(app, to_bench));
+    let weight = spawn(app, "weight", [-0.1, 0.15], 1);
+    let rope = ent(&call(app, "build.rope", json!({"from": [-0.1, 0.22], "to": [-0.1, 0.158]}))["cable"]);
+    let hung = spawn(app, "weight", [-0.05, 0.17], 1);
+    let spring = make(
+        app,
+        json!({"kind": "spring", "a": hung, "at": [-0.05, 0.178], "at_b": [-0.05, 0.22], "stiffness": 20.0, "damping": 0.1, "strength": 1.0}),
+    );
+    let block = spawn(app, "block", [-0.15, 0.2], 1);
+    let slide =
+        make(app, json!({"kind": "slide", "a": block, "at": [-0.15, 0.2], "axis": [1.0, 0.0], "travel": [-0.02, 0.02], "strength": 5.0}));
+    step(app, 30);
+    // The part's row says "the board" for that end.
+    select(app, block);
+    let row = call(app, "editor.state", json!({}))["selected"]["fixed"][0].clone();
+    assert_eq!((&row["entity"], &row["to"]), (&json!(slide), &json!("the board")), "{row}");
+    for (what, c, part) in [("rope", rope, weight), ("spring", spring, hung), ("slide", slide, block)] {
+        let ji = info(app, c);
+        let board = if ji["a"] == json!(part) { ji["b"].clone() } else { ji["a"].clone() };
+        select(app, c);
+        let id = format!("inspector.read.{c}.joins");
+        let joins = view(app, &id).and_then(|v| v["text"].as_str().map(str::to_string)).unwrap_or_default();
+        eprintln!("{what}: '{joins}' (joint.info a {} b {} layers {})", ji["a"], ji["b"], ji["layers"]);
+        let blank_layer = joins.contains("layers  and") || joins.trim_end().ends_with(" and") || joins.contains("null");
+        let names_point = board.as_str().is_some_and(|b| joins.contains(b));
+        if joins.is_empty() || blank_layer || names_point || !joins.contains("the board") {
+            wrong.push(format!("{what} {c}: '{joins}'"));
+        }
+        // In the joint's order: `a` first.
+        let kind = app.world.get::<gravivarg::build::Part>(part).unwrap().kind.clone();
+        let want = if ji["a"] == json!(part) {
+            format!("joins {kind} {part} and the board, layer 1")
+        } else {
+            format!("joins the board and {kind} {part}, layer 1")
+        };
+        assert_eq!(joins, want, "{what}: joint.info {ji}");
+    }
+    assert!(wrong.is_empty(), "a connector to the board or the bench does not say what it joins: {wrong:?}");
+}
+
+// ------------------------------------------------------------------------------------ docks
+
+/// A wire's plug left next to a battery's terminal, not in it: the player selects the plug to
+/// see why it does not dock. `dock.info` says why (`nearest.why`: how far it is from the seat
+/// and the reach it docks within), and the inspector shows it under "Plug (power): not docked".
+/// Stage 8's review: the read-out carried it but nothing on the screen said it.
+#[test]
+fn a_plug_that_does_not_dock_says_why() {
+    let mut e = game(&[]);
+    let app = &mut e.app;
+    let cell = call(app, "build.spawn", json!({"kind": "battery", "pos": [-0.05, 0.016], "layer": 1}));
+    let wire = call(app, "build.spawn", json!({"kind": "wire", "pos": [0.05, 0.1], "layer": 1}));
+    step(app, 30);
+    let terminal = ent(&cell["names"]["terminal"]);
+    let plug = ent(&wire["names"]["plug_a"]);
+    let t = pos(app, terminal);
+    call(app, "entity.set", json!({"entity": plug, "components": {"core.Transform2D": {"pos": [t[0] + 0.006, t[1] + 0.012], "rot": 1.0}}}));
+    step(app, 5);
+    let d = call(app, "dock.info", json!({"entity": plug}));
+    assert!(d["plug"]["socket"].is_null(), "it is not docked: {d}");
+    let why = d["nearest"]["why"].as_str().unwrap_or_else(|| panic!("dock.info says why: {d}")).to_string();
+    select(app, plug);
+    let shown = texts(app);
+    let plug_line = shown.iter().find(|(id, _)| id == &format!("inspector.read.{plug}.plug")).map(|(_, t)| t.clone());
+    assert_eq!(plug_line.as_deref(), Some("Plug (power): not docked"), "{shown:?}");
+    assert!(
+        shown.iter().any(|(_, t)| t.contains(&why)),
+        "dock.info says why the plug does not dock ('{why}'); the inspector does not: {shown:?}"
+    );
+}
+
+// ------------------------------------------------------------------------------------ breaks
+
+/// A weld loaded until it breaks while the player has nothing selected (in hand mode nothing
+/// can be selected: a click grabs). Afterwards the player pauses and selects the rod that fell
+/// to read why it broke: the editor keeps every break by the connector and its bodies, so
+/// `editor.state`'s `broke` and the inspector's note say why whatever was selected when it broke.
+/// Stage 8's review: they were kept only when that very part or connector was selected at the
+/// tick it broke.
+#[test]
+fn a_part_selected_after_its_weld_broke_says_why() {
+    let mut e = game(&[]);
+    let app = &mut e.app;
+    // A rod welded to a fixed block, the weld weaker than the rod's own weight's twist: it
+    // breaks in its first counted ticks. `before`: the rod is selected while it breaks.
+    let weak_weld = |app: &mut App, y: f32, before: bool| -> (Entity, Entity, u64) {
+        let post = spawn(app, "block", [-0.08, y], 1);
+        call(app, "entity.patch", json!({"entity": post, "component": "physics.RigidBody", "pointer": "/kind", "value": "fixed"}));
+        let rod = spawn(app, "rod_11", [-0.012, y], 1);
+        let weld = make(app, json!({"kind": "weld", "a": post, "b": rod, "at": [-0.0675, y], "stress": {"break_torque": 0.0008}}));
+        call(app, "editor.select", json!({"entity": if before { json!(rod) } else { Value::Null }}));
+        let mut t = 0;
+        while alive(app, weld) && app.world.has::<gravivarg::build::Fastener>(weld) {
+            step(app, 1);
+            t += 1;
+            assert!(t < 600, "the weld breaks under the rod: {}", info(app, weld));
+        }
+        step(app, 10);
+        (rod, weld, t)
+    };
+    let said = |app: &mut App| -> (Value, Option<String>) {
+        let broke = call(app, "editor.state", json!({"inspect": true}))["broke"].clone();
+        (broke, view(app, "inspector.broke").and_then(|v| v["text"].as_str().map(str::to_string)))
+    };
+    // The control: selected while it breaks, the rod says why (the inspector's note).
+    let (rod, weld, _) = weak_weld(app, 0.17, true);
+    assert_eq!(call(app, "editor.state", json!({}))["selected"]["entity"], json!(rod));
+    let (broke, note) = said(app);
+    assert!(!broke.is_null() && note.as_deref().is_some_and(|n| n.contains("broke")), "control: weld {weld}: {broke} {note:?}");
+    // Nothing selected while it breaks; the player selects the rod afterwards.
+    let (rod, weld, t) = weak_weld(app, 0.21, false);
+    select(app, rod);
+    let (broke, note) = said(app);
+    assert!(
+        !broke.is_null() && note.is_some(),
+        "the rod's weld {weld} broke {t} ticks in; selected afterwards, the rod says nothing of why (broke {broke}, note {note:?})"
+    );
+}
+
+// ------------------------------------------------------------------------------------ panels
+
+/// Ten motors in the workshop: the Motors panel lists them (each with its controls and, for an
+/// electric one, its volts and speed) and stays clear of the Parts panel above it: past its
+/// `max_size` it scrolls. Stage 8's review: it grew upward under the Parts window, its title and
+/// first row hidden. (The Motors panel is older than stage 8.)
+#[test]
+fn the_motors_panel_with_ten_motors_keeps_clear_of_the_parts_panel() {
+    let mut e = game(&[]);
+    let app = &mut e.app;
+    for i in 0..10 {
+        let x = -0.2 + 0.045 * i as f32;
+        let w = spawn(app, "wheel", [x, 0.22], 1);
+        call(app, "build.axle", json!({"at": [x, 0.22], "part": w, "motor": true}));
+    }
+    step(app, 2);
+    assert_eq!(call(app, "build.motors", json!({}))["motors"].as_array().map(Vec::len), Some(10));
+    laid_out(&mut e);
+    frames(&mut e, 3);
+    let app = &mut e.app;
+    let motors = rect_of(&root(app, "motors")).expect("the Motors window");
+    let parts = rect_of(&root(app, "parts")).expect("the Parts window");
+    eprintln!("motors {motors:?}, parts {parts:?}");
+    assert!(apart(motors, parts), "the Motors panel {motors:?} runs under the Parts panel {parts:?}");
+}
+
+/// A wheel on a motor that has turned for ten seconds: the inspector's angle is the wheel's
+/// angle, within a turn (-180..=180). Stage 8's review: it counted every turn ("12462.4°" for a
+/// crank on an electric motor), so a player could not read which way it points. (The angle field
+/// is older than stage 8.)
+#[test]
+fn a_part_that_turned_many_times_reads_its_angle_within_a_turn() {
+    let mut e = game(&[]);
+    let app = &mut e.app;
+    let wheel = spawn(app, "wheel", [0.0, 0.15], 1);
+    let pin = ent(&call(app, "build.axle", json!({"at": [0.0, 0.15], "part": wheel, "motor": true}))["pin"]);
+    call(app, "build.motor", json!({"anchor": pin, "on": true, "speed": 6.0}));
+    step(app, 600);
+    select(app, wheel);
+    let angle = view(app, "inspector.angle").expect("the angle field");
+    let deg = angle["value"].as_f64().unwrap_or_else(|| panic!("{angle}"));
+    eprintln!("after 10 s at 6 rad/s the inspector reads {deg}°");
+    assert!((-180.0..=180.0).contains(&deg), "the inspector reads the angle as {deg}°");
+    let rot = tf(app, wheel).rot as f64;
+    assert!(rot > 30.0, "it turned many times: {rot} rad");
+    let turns = (rot.to_degrees() / 360.0).round();
+    assert!((deg - (rot.to_degrees() - 360.0 * turns)).abs() < 0.06, "{deg}° is {rot} rad within a turn");
+    // A value typed there turns it the shortest way to that angle.
+    let r = call(app, "ui.act", json!({"id": "inspector.angle", "event": "commit", "value": 30.0}));
+    assert_eq!(r["ok"], true, "{r}");
+    let now = tf(app, wheel).rot as f64;
+    assert!((now - rot).abs() <= std::f64::consts::PI + 1e-3, "turned the shortest way: {rot} to {now} rad ({r})");
+    let shown = view(app, "inspector.angle").unwrap()["value"].as_f64().unwrap();
+    assert!((shown - 30.0).abs() < 0.06, "it reads 30°: {shown}");
 }

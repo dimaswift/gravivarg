@@ -440,7 +440,10 @@ relative to the page, mounted by fetching `<root>/index.json` (written by `cargo
 then `package.toml`s, scenes and meshes over HTTP. The loading gate holds the first tick until
 the mount and the start scene are done, so the browser runs the same ticks as native. Under
 node the host working directory is mounted with NODEFS and the sync `std::fs` backend is used
-instead (`node gravivarg.js --mode=nogpu --ticks=600 --print-hash` from the repo root).
+instead (`node gravivarg.js --mode=nogpu --ticks=600 --print-hash` from the repo root); so is
+every `--packages` root outside it, at the same path (`gv_platform::web::mount_host_dir`), so a
+copy of the packages anywhere boots and takes saves under node as natively
+(tools/agent/workshop_e2e.py runs every engine on one).
 
 `web/smoke.mjs` (Node ≥ 22, Chrome) is the web smoke test:
 

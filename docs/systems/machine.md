@@ -221,7 +221,7 @@ else the first body's origin. The editor calls the same functions (`machine::who
 | `machine.shift` | `entity`, `delta` (-7..=7, not 0) | `{root, moved, pins, layers [lowest, highest], locked, released}` |
 | `machine.copy` | `entity`, `at` \| `by` (where the copy's pivot goes), `turn?` (more than the original's), `layer?` (the copy's lowest) | `{root, of, bodies, map [[original, copy]...], board, pos, rot, layer, left, dropped}` |
 | `machine.delete` | `entity` | `{root, bodies, with, connectors, already}` |
-| `machine.save` (host) | `entity`, `name`, `package?` (a folder package's id), `doc?`, `dry_run?` | `{kind, path, written, bodies, connectors, scripts, left, file}` |
+| `machine.save` (host) | `entity`, `name`, `package?` (a folder package's id), `doc?`, `dry_run?`, `replace?` | `{kind, path, written, bodies, connectors, scripts, left, replaced, file}` |
 
 - **Move** is rigid about the pivot. Its bodies go where the move takes them; the pins they
   host and the marks of its fasteners follow; **a pin of the board** a part of it turns on and
@@ -321,8 +321,12 @@ else the first body's origin. The editor calls the same functions (`machine::who
   draft, an archive) adds no kinds to the catalog, so a save into one is refused (`BAD_STATE`,
   hint: a folder package natively, or `dry_run`); `dry_run: true` returns the file only, to keep.
   It writes a file, not the world: no simulation state changes, it is `host` (refused from
-  script hooks) and `no_rollback` (a restore does not take the file back). Refused: a name that
-  is a part kind or not a kind name, a machine held to the ground (a pin of the board, a point
+  script hooks) and `no_rollback` (a restore does not take the file back). **It never replaces a
+  kind by chance**: a name the catalog has as a machine kind already (one saved before, or a
+  device a package ships: `battery`) is refused (`BAD_STATE`, `data.kind`, `data.source`: its
+  file), the dry run too, unless `replace: true`; then `replaced` names the file it wrote over
+  (null when it replaced nothing). Refused: a name that is a part kind (with `replace` too) or
+  not a kind name, a machine held to the ground (a pin of the board, a point
   of the board, the bench: a kind stands on its own, `data.held_by`), two roots in the set. The
   file lists the pivot body first and the rest in the order of their ids (as a copy makes them),
   the bodies named by kind (`rod_11`, `wheel_1`, `wheel_2`...), positions relative to the pivot,
@@ -583,8 +587,10 @@ measured again in December 2026, wasm the last measurement). "The five": `machin
 - **A sliding move at the edge** names its own parts that would leave as what stopped it
   (`blocked_by`, as a part's drag does); a move without slide names them in `outside`.
 - **`machine.save` without `package` writes into the package of the booted scene**: natively
-  that is `packages/core` of the source tree, so an agent's save lands in the repository.
-  Give `package` (a mod of your own, or a `--packages` copy), or `dry_run: true`
+  that is `packages/core` of the source tree, so an agent's save of a new kind lands in the
+  repository (one the catalog has already, such as the core `battery`, is refused without
+  `replace: true`). Give `package` (a mod of your own, or a `--packages` copy, a folder
+  anywhere: the node engine mounts it too), or `dry_run: true`
   ([agent-friction.md](../agent-friction.md) 174; the proposal: refuse the default without an
   explicit package).
 - **Two entities of one role in a saved kind** (two devices' `housing`s) are named apart in the

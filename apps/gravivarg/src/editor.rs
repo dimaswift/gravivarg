@@ -144,21 +144,27 @@ pub struct Editor {
     /// What the pointer is over, for the edit mode.
     hover: Option<Aim>,
     history: History,
-    /// The last `joint_broke` of the selection or of a connector that held it, while that is
-    /// still the selection (`editor.state`'s `broke`).
-    broke: Option<Broke>,
+    /// The last `joint_broke` of each part, pin and connector it named (`joint`, `a`, `b`),
+    /// whatever was selected then: `editor.state`'s `broke` is the selection's, so a part
+    /// selected after its weld broke still says why. At most [`MAX_BREAKS`], the oldest go.
+    breaks: BTreeMap<Entity, Broke>,
     /// The limits the last read-outs showed, by connector (a broken connector is gone, and its
     /// note compares the load with them).
     limits: BTreeMap<Entity, Value>,
 }
 
-/// A break the inspector tells of: what `joint_broke` said, when, about which selection.
+/// A break the inspector tells of: what `joint_broke` said, when, and the limits the
+/// inspector last showed for the connector.
+#[derive(Clone)]
 struct Broke {
-    selection: Entity,
     tick: u64,
     data: Value,
     limits: Value,
 }
+
+/// The most breaks the editor keeps for `editor.state`'s `broke` (each under the entities its
+/// signal names): past it, the oldest are forgotten.
+pub const MAX_BREAKS: usize = 256;
 
 fn editor(app: &App) -> std::cell::RefMut<'_, Editor> {
     app.world.runtime_mut::<Editor>().expect("the editor plugin inserts its state")
@@ -1142,7 +1148,7 @@ pub(crate) fn forget(app: &App) {
     ed.points.clear();
     ed.hover = None;
     ed.history = History::default();
-    ed.broke = None;
+    ed.breaks.clear();
     ed.limits.clear();
 }
 
@@ -1922,12 +1928,12 @@ fn held_tool_note(app: &App) -> (String, Option<[f32; 2]>) {
 }
 
 /// `editor.state`'s `broke`: the last `joint_broke` of the selection or of a connector that
-/// held it (the signal's data with `tick` and the `limits` the inspector last showed), while
-/// that part or connector is selected, the world has not gone back to before it, and the
-/// connector has not been made again. Null otherwise.
+/// held it (the signal's data with `tick` and the `limits` the inspector last showed), whether
+/// or not it was selected when it broke, while the world has not gone back to before it and
+/// the connector has not been made again. Null otherwise.
 fn broke_json(world: &World, ed: &Editor) -> Value {
-    let Some(b) = ed.broke.as_ref() else { return Value::Null };
-    if ed.selected != Some(b.selection) || world.tick < b.tick || !still_broken(world, &b.data) {
+    let Some(b) = ed.selected.and_then(|s| ed.breaks.get(&s)) else { return Value::Null };
+    if world.tick < b.tick || !still_broken(world, &b.data) {
         return Value::Null;
     }
     let mut d = b.data.clone();
@@ -1957,32 +1963,49 @@ fn entity_in(v: &Value) -> Option<Entity> {
     serde_json::from_value(v.clone()).ok()
 }
 
-/// PostTick [`BREAKS_ORDER`]: keeps the last `joint_broke` of the selection (the connector
-/// itself, or a part it held) for the inspector. A selected fastener that broke is gone: the
-/// selection moves to the part it held (`b`, else `a`), which shows the note. Nothing
-/// selected: nothing is looked at.
+/// PostTick [`BREAKS_ORDER`]: keeps the last `joint_broke` of every part, pin and connector
+/// its signal names, for the inspector to say why when one is selected, now or later. A
+/// selected fastener that broke is gone: the selection moves to the part it held (`b`, else
+/// `a`), which shows the note. Costs only on a tick with a break (nothing at rest).
 fn breaks(app: &mut App) {
-    let Some(sel) = app.world.runtime::<Editor>().and_then(|ed| ed.selected) else { return };
-    let data = app
-        .events::<gv_core::Signal>()
-        .iter()
-        .rfind(|s| s.name == "joint_broke" && ["joint", "a", "b"].iter().any(|k| entity_in(&s.data[*k]) == Some(sel)))
-        .map(|s| s.data.clone());
-    let Some(data) = data else { return };
-    let world = &app.world;
-    let mut selection = sel;
-    if entity_in(&data["joint"]) == Some(sel) && !world.has::<build::Anchor>(sel) {
-        let part = ["b", "a"].iter().filter_map(|k| entity_in(&data[*k])).find(|p| world.is_alive(*p) && world.has::<build::Part>(*p));
-        selection = part.unwrap_or(sel);
+    let broke: Vec<Value> = app.events::<gv_core::Signal>().iter().filter(|s| s.name == "joint_broke").map(|s| s.data.clone()).collect();
+    if broke.is_empty() || !app.world.has_runtime::<Editor>() {
+        return;
     }
+    let world = &app.world;
     let tick = world.tick;
     let mut ed = editor(app);
-    let limits = entity_in(&data["joint"]).and_then(|c| ed.limits.get(&c).cloned()).unwrap_or(Value::Null);
-    if selection != sel {
-        ed.selected = Some(selection);
-        ed.machine = false;
+    for data in broke {
+        let joint = entity_in(&data["joint"]);
+        if let Some(sel) = ed.selected
+            && joint == Some(sel)
+            && !world.has::<build::Anchor>(sel)
+        {
+            let part = ["b", "a"].iter().filter_map(|k| entity_in(&data[*k])).find(|p| world.is_alive(*p) && world.has::<build::Part>(*p));
+            if let Some(part) = part {
+                ed.selected = Some(part);
+                ed.machine = false;
+            }
+        }
+        let limits = joint.and_then(|c| ed.limits.get(&c).cloned()).unwrap_or(Value::Null);
+        let b = Broke { tick, data, limits };
+        for k in ["joint", "a", "b"] {
+            if let Some(e) = entity_in(&b.data[k])
+                && world.is_alive(e)
+            {
+                ed.breaks.insert(e, b.clone());
+            }
+        }
     }
-    ed.broke = Some(Broke { selection, tick, data, limits });
+    // The oldest go past the cap (and those of entities gone).
+    ed.breaks.retain(|e, _| world.is_alive(*e));
+    while ed.breaks.len() > MAX_BREAKS {
+        let oldest = ed.breaks.iter().min_by_key(|(e, b)| (b.tick, **e)).map(|(e, _)| *e);
+        match oldest {
+            Some(e) => ed.breaks.remove(&e),
+            None => break,
+        };
+    }
 }
 
 /// PostTick order of [`breaks`]: after the signals are delivered (`script.signals`, 900),
@@ -1998,6 +2021,7 @@ fn register_api(app: &mut App) {
             "Mode (hand / stasis), tick, speed, the selection, the checkpoint, the move check, the last note; inspect: true adds the selection's read-outs",
         )
         .host()
+        .returns::<crate::results::EditorState>()
         .example(json!({"inspect": true})),
         state,
     );

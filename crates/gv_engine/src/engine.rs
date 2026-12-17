@@ -266,6 +266,16 @@ impl Engine {
         if node && !gv_platform::web::mount_host_cwd() {
             log::warn!(target: "engine", "could not mount the host working directory; packages will be missing");
         }
+        // ... and the package roots outside it (`--packages=<a copy elsewhere>`), at their own
+        // paths: an agent's copy in a temp folder reads and saves as natively.
+        if node {
+            for root in &cfg.package_roots {
+                let dir = root.to_string_lossy();
+                if !gv_platform::web::mount_host_dir(&dir) {
+                    log::warn!(target: "engine", "could not mount package root '{dir}' from the host");
+                }
+            }
+        }
         // browser: build_app installs the HTTP fetch backend (packages/index.json)
         let mut app = crate::build_app(&cfg);
         if let Some(mut c) = app.world.runtime_mut::<EngineCtl>() {

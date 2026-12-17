@@ -594,9 +594,13 @@ fn machine_session(app: &mut App) -> Vec<(u64, Action)> {
         let l = call(app, "machine.list", json!({"name": "cart"}));
         l["machines"].as_array().unwrap().iter().map(|m| ent(&m["root"])).filter(|r| *r != cr).collect()
     };
+    // `replace`: the session is run again from its images (and from tick 0 with frames), and
+    // each run saves over the kind the first one wrote.
     plan.push((
         5,
-        Box::new(move |app: &mut App| drop(call(app, "machine.save", json!({"entity": chassis, "name": "rvcart", "package": "rvs"})))),
+        Box::new(move |app: &mut App| {
+            drop(call(app, "machine.save", json!({"entity": chassis, "name": "rvcart", "package": "rvs", "replace": true})))
+        }),
     ));
     plan.push((10, Box::new(|app: &mut App| drop(call(app, "build.spawn", json!({"kind": "rvcart", "pos": [0.4, 0.15], "layer": 5}))))));
     plan.push((

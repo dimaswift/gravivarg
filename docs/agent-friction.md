@@ -13,9 +13,9 @@ Every item opened while ADR 0009 was built (stages 0 to 8) is marked where it st
 ones, the most helpful first (what an agent meets most often, what can corrupt a result or a
 repository, then what costs time in tests and tuning, then the rest):
 
-1. **174** `machine.save` writes into the source tree by default: refuse the default package
-   when it is the repository's `core` and no `package` was given (hint: `package`, `dry_run`,
-   `--packages`).
+1. **174** `machine.save` writes a new kind into the source tree by default (it no longer
+   replaces one without `replace: true`): refuse the default package when it is the
+   repository's `core` and no `package` was given (hint: `package`, `dry_run`, `--packages`).
 2. **60 / 92 / 106 / 117** screenshots carry the panels and cannot frame what matters:
    `render.screenshot {panels: false, frame: [entities]}` (no UI, the camera fitted to them).
 3. **125** a grab that grips nothing says nothing: `hand.state.last_grab {gripped, nearest:
@@ -1075,12 +1075,15 @@ in agent.md, "Building the five use cases". What it cost: about 70 tool calls (m
 173. [open] **`joint.info` takes `joint`, the other reads take `entity`** (joint, stage 8 B; guessed
     wrong once): the error named the field and its schema, one retry. Proposal: `joint.info`
     and `joint.set` take `entity` as another name for `joint`, as the other reads do.
-174. [open] **`machine.save` writes into the source tree by default** (machine, stage 8 B; open): the
-    default package is the boot scene's (`core`), so an agent exploring the repo wrote
-    `packages/core/prefabs/kinds/agent_crank_stand.prefab.json` (removed by hand). The fixed
-    session runs each engine with `--packages=<a temp copy>`. Proposal: refuse the default when
-    the package is the repo's `core` and no `package` was given, with a hint naming `package`,
-    `dry_run` and `--packages`.
+174. [partly fixed in stage 8's review fixes; open] **`machine.save` writes into the source tree by
+    default** (machine, stage 8 B): the default package is the boot scene's (`core`), so an
+    agent exploring the repo wrote `packages/core/prefabs/kinds/agent_crank_stand.prefab.json`
+    (removed by hand); stage 8's review saved a machine named `battery` over the core device.
+    Fixed: a name the catalog has as a machine kind is refused unless `replace: true` (the
+    reply's `replaced` names the file), so a save never replaces a device. The fixed session
+    runs each engine with `--packages=<a temp copy>` outside its working directory, under node
+    too (179). Open, the proposal: refuse the default when the package is the repo's `core` and
+    no `package` was given, with a hint naming `package`, `dry_run` and `--packages`.
 175. [open] **The catalog says less than it could about machine kinds** (catalog, stage 8 B; open):
     `build.catalog`'s `sockets` lists pin sockets only, so a battery and a motor show `[]` (no
     power socket), and a saved machine's `machine.bodies` counts its plugs (12) where
@@ -1097,3 +1100,46 @@ in agent.md, "Building the five use cases". What it cost: about 70 tool calls (m
     the cap (14 mm) sits on a 12 mm housing, so a marble rolled along the bench hits the side.
     The session dropped it on the cap. Proposal: a ramp kind, or a flush button kind, for a
     rolled marble.
+179. [fixed in stage 8's review fixes] **`--packages=<a folder>` outside the working directory did
+    not boot under node** (engine, stage 8 review): the wasm build mounts only its working
+    directory, so agent.md's advice (a copy of the packages anywhere) failed on the node engine.
+    The engine mounts each package root it is given (`gv_platform::web::mount_host_dir`);
+    `tools/agent/workshop_e2e.py` runs every engine on a copy outside its working directory.
+    Left as it was: a root emscripten's file system has as a folder already (`/tmp`, or a folder
+    above the working directory) counts as mounted and is not (the working directory's mount
+    has the same check); checking that the folder is on a NODEFS mount would close it.
+180. [fixed in stage 8's review fixes] **The torch's tip on a weld rod loads nothing, and nothing
+    said where it loads** (tool, stage 8 review): it takes a rod at its jaw, 30 mm behind the
+    tip; `tool.info` gave the tip only. `tool.info`'s `load_at` gives each loaded kind's point in
+    the world, and agent.md says it.
+181. [fixed in stage 8's review fixes] **`build.motor` refused an electric motor's housing**
+    (power, stage 8 review): `build.spawn`'s `entity` is the housing, and the hint sent the agent
+    to `build.axle {motor: true}`, a second, self-powered motor. The housing stands for its one
+    motor pin; a body with several is refused with them in `data.pins`.
+182. [fixed in stage 8's review fixes] **agent.md's worked example did not run as written**
+    (docs, stage 8 review): its block called `spin`, which only the prose described, and two
+    calls missed required fields. The helpers are a block of their own, and
+    `tests/tool_agent.rs` runs the blocks and checks every inline call's fields.
+183. [open] **Steel rods on the upper board barely show in pictures** (render, stage 8 review;
+    older than stage 8): a perforated steel rod anywhere in the upper two thirds of the board, on
+    any layer, draws at nearly the board's tone under the key light's bright band; its holes,
+    pins and shadow show, its body hardly (an agent judging UC3 by picture cannot see the rods
+    it welded). A tint on the rods (`render.Visual.tint` [0.55, 0.6, 0.68]) makes layers 1 to 3
+    read and leaves layer 0 pale in the bright band. Proposal: give the board and the steel parts
+    contrasting finishes (a painted or darker board, or a zinc or blued finish on the parts'
+    cooked material) and soften the key light's band on the upper board, held by a headless
+    picture test of the rod-to-board contrast at several heights and layers; it changes the
+    workshop's look and its world goldens (tests/golden/weld_bent_workshop.png,
+    effects_seen_workshop.png), so it is a design change of its own.
+184. [open] **`perf_effect_systems_share_of_the_tick` is over its bound** (effect, found running
+    the perf tests for stage 8's review fixes): on the rover scene the five effect systems take a
+    median 1.76 to 1.86 % of the tick in four runs (the bound is 1.5 %), the rope scene 0.48 to
+    0.50 % (effect.md "Cost": 1.24 % and 0.23 % medians). Against effect.md's table the
+    systems take 44 % (rover) and 146 % (ropes) longer while the tick takes 12 to 14 % longer;
+    `effect.destroyed`, the one that does next to nothing, takes what it did, so it is not the
+    cost of running a system. The effect code has not changed in a tick since then (970dbd8 only
+    added a frame's glow), and nothing in the fixes runs in those scenes' ticks but
+    `editor.breaks`, which adds to the tick. Measured with another program using about two cores
+    throughout; whether the machine or stages 5 to 8 moved it takes a run of an older commit on
+    a quiet machine. Then: find what slowed `effect.motion` with no body awake (1.2 to 3 µs),
+    or measure again and say why the bound moves.

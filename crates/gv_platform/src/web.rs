@@ -88,6 +88,7 @@ mod imp {
         fn gv_platform_page_visible() -> i32;
         fn gv_platform_is_node() -> i32;
         fn gv_platform_mount_host_cwd() -> i32;
+        fn gv_platform_mount_host_dir(ptr: *const u8, len: usize) -> i32;
         fn gv_platform_set_status(ptr: *const u8, len: usize);
         fn gv_platform_set_progress(p: f64);
         fn gv_platform_ready();
@@ -140,6 +141,10 @@ mod imp {
     pub fn mount_host_cwd() -> bool {
         // SAFETY: plain JS call.
         unsafe { gv_platform_mount_host_cwd() != 0 }
+    }
+    pub fn mount_host_dir(dir: &str) -> bool {
+        // SAFETY: ptr/len describe a valid UTF-8 buffer for the call.
+        unsafe { gv_platform_mount_host_dir(dir.as_ptr(), dir.len()) != 0 }
     }
     pub fn set_status(s: &str) {
         // SAFETY: ptr/len describe a valid UTF-8 buffer for the call.
@@ -206,6 +211,9 @@ mod imp {
     pub fn mount_host_cwd() -> bool {
         true
     }
+    pub fn mount_host_dir(_: &str) -> bool {
+        true
+    }
     pub fn set_status(_: &str) {}
     pub fn set_progress(_: f32) {}
     pub fn notify_ready() {}
@@ -267,6 +275,13 @@ pub fn import_node_env() -> Vec<String> {
 /// there (NODEFS), so relative paths behave like natively. Native: no-op. Browser: false.
 pub fn mount_host_cwd() -> bool {
     imp::mount_host_cwd()
+}
+/// Node: expose host directory `dir` (relative to the working directory, or absolute) at the
+/// same absolute path in emscripten's FS when it lies outside the working directory's mount
+/// (NODEFS), so a package root anywhere on the host reads like natively. Native: no-op (true).
+/// Browser, or no such directory: false.
+pub fn mount_host_dir(dir: &str) -> bool {
+    imp::mount_host_dir(dir)
 }
 /// Web: `document.visibilityState != "hidden"`. Native: always true.
 pub fn page_visible() -> bool {

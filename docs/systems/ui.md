@@ -95,6 +95,8 @@ A window whose `size` is 0 on an axis fits its content on it; ImGui lets such a 
 the viewport's height, over what is below it. `max_size: [w, h]` stops it there (0: no limit;
 negative: the viewport less that much) and it scrolls past it: the inspector's `[0, -76]` keeps
 its read-outs above the status bar (`a_window_that_fits_its_content_stops_at_its_max_size`).
+`max_size` takes expressions: the Motors window, anchored bottom left under Parts, stops below
+Parts (`-(ui.windows.parts[3] + 42)`), so ten motors scroll instead of running under it.
 
 Shapes take colours like the rest: a role (`warn`) or a theme colour by its ImGui name
 (`PopupBg`: the hand panel's band behind a tool's note), so `ui.theme` restyles them too.
@@ -115,7 +117,9 @@ starts_with ends_with join keys values has get default range find where pluck in
 Evaluation never fails: a missing value is `null` (data may not have arrived yet).
 
 Scope: the data sources by name, `state`, `ui` (`width`, `height` in points, `scale`, `frame`,
-`theme`, `mouse`, `capture`), loop variables, and in actions `value` (the event's value),
+`theme`, `mouse`, `capture`, `windows`: the rect `[x0, y0, x1, y1]` in points of every window
+drawn in the last frame, by panel id, so a panel can keep clear of another: the hand's note goes
+left of the inspector), loop variables, and in actions `value` (the event's value),
 `result` (after a call, in `then`) and `error` (`{code, message, data}`, in `else`).
 
 ### Actions
@@ -169,9 +173,9 @@ The engine hands every platform event to the UI first (`gv_engine::ui_input`):
 | `toolbar.ui.json` | Three rows: the mode badge, Start/Pause, Step, Reset, Undo/Redo, the time, then the time speed slider; the edit modes (Select, Axle, Motor, Fix, Bolt, Slide, Spring, Rope); the world scale, moves check and the strength field (in Fix, Bolt, Slide and Spring). At the game's 1280 x 720 it keeps clear of the Parts panel and the Inspector in every mode (`the_toolbar_keeps_clear_of_the_panels_in_every_edit_mode`, effect_look.rs) |
 | `parts.ui.json` | Parts browser: search, parts and the hands' tool items from `build.catalog`, spawn layer, Spawn (double-click spawns too) |
 | `inspector.ui.json` | The selection: its read-outs (`editor.state {inspect: "{state.show.inspector == true}"}`: a hidden inspector asks for none; what each shows and the method an agent reads it with: [editor.md](editor.md#read-outs-the-inspector)), position and angle fields, turn, layer; its axles (motor on/off, `<` / Stop / `>` / Free, speed, strength; an electric motor's volts, current and speed, `<` / Off / `>` and a throttle slider, its Motor toggle disabled: [power.md](power.md)), what it is fixed to (a row per connector, "Welded to block 57v0", that selects it, in a box that leaves room for a gauge of how near it is to breaking and Remove (`×`): a long label is cut, its tooltip says it whole), a rope's length (shorter / longer); duplicate, delete, deselect. `max_size [0, -76]`: past the status bar it scrolls |
-| `motors.ui.json` | Every motor (`build.motors`), one compact row each, in both modes (the remote control of a running machine): `<` runs it back, Stop parks it (on, speed 0: it holds still, a brake), `>` runs it forward (3 rad/s from parked, else its speed's size), Free lets it turn (off); the item names the part, says winch for a drum's motor and shows the speed while it runs, and selects it. An electric motor's row has `<` / Off / `>` instead (throttle -1 / 0 / 1) and shows its volts and speed. With no motors it says how to make one |
+| `motors.ui.json` | Every motor (`build.motors`), one compact row each, in both modes (the remote control of a running machine): `<` runs it back, Stop parks it (on, speed 0: it holds still, a brake), `>` runs it forward (3 rad/s from parked, else its speed's size), Free lets it turn (off); the item names the part, says winch for a drum's motor and shows the speed while it runs, and selects it. An electric motor's row has `<` / Off / `>` instead (throttle -1 / 0 / 1) and shows its volts and speed. With no motors it says how to make one. It stops below the Parts window (`max_size` from `ui.windows.parts`) and scrolls past it |
 | `status.ui.json` | Project name, the editor's last note (gone 180 ticks into a run) or the error of the last refused action, what the tool in the player's hand says when it refuses (`ed.tool_note`, in the warning colour, after a `|` when there is a note: "running \| torch: no weld rod loaded"), how to use the edit mode on, key hints (when there is no note) |
-| `hand.ui.json` | `shapes` behind the windows: what the tool in the player's hand says when it refuses, written by the hand (`ed.tool_note` at `ed.tool_note_at`, in `warn` on a band of the theme's `PopupBg`), only while it has something to say and the hand is on the screen; its `editor.state {}` is the call the status line and the toolbar make (one call a frame for all of them) |
+| `hand.ui.json` | `shapes` behind the windows: what the tool in the player's hand says when it refuses, written by the hand (`ed.tool_note` at `ed.tool_note_at`, in `warn` on a band of the theme's `PopupBg`), only while it has something to say and the hand is on the screen; right of the hand, or left of it where the band would run under the inspector (`ui.windows.inspector`) or off the screen; its `editor.state {}` is the call the status line and the toolbar make (one call a frame for all of them) |
 | `overlay.ui.json` | `shapes` behind the windows: the selection's outlines, the edit mode's target and the rope (or a slide's or a spring's first point) being laid (`editor.state {viewport}`) |
 | `dialogs.ui.json` | One modal for Open / Save as / New / Rename / Delete project and Help (`state.dialog.kind`) |
 

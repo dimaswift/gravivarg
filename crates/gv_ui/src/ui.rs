@@ -388,6 +388,7 @@ pub(crate) fn refresh(app: &mut App, draw: bool) -> Vec<UiEvent> {
             "frame": ui.frame, "theme": ui.theme,
             "mouse": ui.mouse,
             "capture": {"mouse": ui.capture.mouse, "keyboard": ui.capture.keyboard},
+            "windows": windows_drawn(&ui.views),
         });
         let mut jobs = Vec::new();
         for p in ui.shown() {
@@ -512,6 +513,21 @@ pub(crate) fn refresh(app: &mut App, draw: bool) -> Vec<UiEvent> {
         app.world.insert_runtime::<UiDraw>(d);
     }
     events
+}
+
+/// `ui.windows`: the windows the backend drew in the last frame, `{id: [x0, y0, x1, y1]}` in
+/// points (a panel drawn in the world keeps clear of them: the hand's note of the inspector).
+/// Empty before the first drawn frame and without a backend that lays views out.
+fn windows_drawn(views: &[View]) -> Value {
+    let mut out = Map::new();
+    for v in views {
+        if v.kind.name == "window"
+            && let Some(r) = v.rect
+        {
+            out.insert(v.id.clone(), json!(r));
+        }
+    }
+    Value::Object(out)
 }
 
 /// Call a data source's method: read-only methods only.

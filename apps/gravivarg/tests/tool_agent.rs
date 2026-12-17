@@ -2,7 +2,8 @@
 //! does: the quick start works in the game's world, the examples name what the game has, the
 //! docs describe the kit as it is, every method they name is one the engine has, every link
 //! between them lands on a file and a heading, ARCHITECTURE.md's table of systems is what the
-//! engine registers, and "tool" means one thing. Natively and as wasm under node
+//! engine registers, "tool" means one thing, agent.md's worked example runs as written, and the
+//! docs' API tables name the fields the methods declare. Natively and as wasm under node
 //! (`cargo wtest -p gravivarg --test tool_agent`).
 mod stress;
 mod tooling;
@@ -565,4 +566,238 @@ fn the_architecture_table_of_systems_is_what_the_engine_registers() {
     println!("{} systems in the table, {} event types cleared", documented.len(), events.len());
     assert!(missing.is_empty() && stale.is_empty(), "ARCHITECTURE.md §4's table: not in it {missing:?}; not registered {stale:?}");
     assert_eq!(cleared, events, "the event types the core row names");
+}
+
+// ------------------------------------------------------------------------------------ agent.md
+
+/// Run a Luau program as `agent.run` (MCP `run`) does, pumping engine frames until it replies.
+fn run(e: &mut Engine, code: &str) -> Result<Value, gv_core::ApiError> {
+    let tok = match e.app.dispatch("agent.run", json!({"code": code, "timeout_s": 600}), true) {
+        gv_core::Reply::Deferred(t) => t,
+        gv_core::Reply::Now(r) => return r,
+    };
+    for _ in 0..1_000_000 {
+        if let Some((_, r)) = e.app.api.take_completed().into_iter().find(|(t, _)| *t == tok) {
+            return r;
+        }
+        assert_eq!(e.frame(DT), Step::Continue);
+    }
+    panic!("the program never finished");
+}
+
+/// docs/systems/agent.md from "## Building the five use cases" to the next "## ".
+fn worked_example() -> String {
+    let text = doc("systems/agent.md");
+    let from = text.find("## Building the five use cases").expect("agent.md has the worked example");
+    let rest = &text[from + 3..];
+    let to = rest.find("\n## ").map(|i| i + 1).unwrap_or(rest.len());
+    rest[..to].to_string()
+}
+
+/// agent.md's worked example is code an agent pastes into `run`, block by block, on the
+/// workshop as it boots: the helpers (globals of the agent VM, which persist between programs),
+/// then use case 1, which runs the motor and returns the crank's speed (6 rad/s: 9 V over the
+/// motor's k of 1.5). Stage 8's review: the block called `spin`, a helper only the prose
+/// described: "attempt to call a nil value" at its last line.
+#[test]
+fn the_worked_examples_code_blocks_run_as_written() {
+    let section = worked_example();
+    let mut blocks = Vec::new();
+    let mut rest = section.as_str();
+    while let Some(start) = rest.find("```lua") {
+        let body = &rest[start + "```lua".len()..];
+        let end = body.find("```").expect("the block ends");
+        blocks.push(body[..end].lines().map(|l| l.trim_start()).collect::<Vec<_>>().join("\n"));
+        rest = &body[end + 3..];
+    }
+    assert_eq!(blocks.len(), 2, "the helpers and use case 1: {blocks:#?}");
+    assert!(blocks[0].contains("function spin") && blocks[1].contains("build.spawn"), "{blocks:#?}");
+    let mut e = shop();
+    let mut last = Value::Null;
+    for block in &blocks {
+        last = run(&mut e, block).unwrap_or_else(|err| {
+            panic!(
+                "agent.md's code block does not run as written: {} (line {}: {})\n{block}",
+                err.message, err.data["line"], err.data["source_lines"]
+            )
+        });
+    }
+    assert!(last["ticks_run"].as_u64().unwrap_or(0) >= 180, "use case 1 ran its steps: {last}");
+    let spin = last["result"].as_f64().unwrap_or_else(|| panic!("use case 1 returns the crank's speed: {last}"));
+    assert!((spin - 6.0).abs() < 0.1, "the crank turns at 9 V / 1.5: {spin} rad/s ({last})");
+}
+
+/// Every inline call agent.md's worked example writes as `group.verb {k: v, ...}` names every
+/// field its method requires (a bare `{entity, name}` names `entity` and `name`). Stage 8's
+/// review: `build.spawn {kind: "agent_crank_stand", layer: 3}` was refused ("missing field
+/// `pos`") and `tool.load {kind: "weld_rod"}` missed its `tool` (the cold agent sent them).
+#[test]
+fn every_call_the_worked_example_writes_names_its_required_fields() {
+    let section = worked_example();
+    let mut e = shop();
+    let mut missing = Vec::new();
+    let mut checked = 0;
+    let mut rest = section.as_str();
+    while let Some(i) = rest.find('`') {
+        let after = &rest[i + 1..];
+        let Some(j) = after.find('`') else { break };
+        let span = after[..j].split_whitespace().collect::<Vec<_>>().join(" ");
+        rest = &after[j + 1..];
+        let Some((method, args)) = span.split_once(" {") else { continue };
+        let is_method = method
+            .split_once('.')
+            .is_some_and(|(g, v)| !g.is_empty() && !v.is_empty() && method.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c == '.'));
+        if !is_method || !args.ends_with('}') {
+            continue;
+        }
+        let d = call(&mut e.app, "rpc.discover", json!({"method": method}));
+        let Some(schema) = d["methods"].as_array().and_then(|m| m.first()).map(|m| m["params"].clone()) else { continue };
+        // Top-level keys of `{k: v, k2, k3: [a, b]}`.
+        let inner = &args[..args.len() - 1];
+        let (mut depth, mut cur, mut keys) = (0, String::new(), Vec::new());
+        for c in inner.chars() {
+            match c {
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    keys.push(cur.split(':').next().unwrap().trim().to_string());
+                    cur.clear();
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(c);
+        }
+        keys.push(cur.split(':').next().unwrap().trim().to_string());
+        checked += 1;
+        for req in schema["required"].as_array().into_iter().flatten().filter_map(|r| r.as_str()) {
+            if !keys.iter().any(|k| k == req) {
+                missing.push(format!("`{span}`: no `{req}`"));
+            }
+        }
+    }
+    assert!(checked >= 8, "the worked example's inline calls were found ({checked})");
+    assert!(missing.is_empty(), "calls in agent.md's worked example miss required fields:\n{}", missing.join("\n"));
+}
+
+/// The cells of a docs table that state a method's params or result (`{a, b?, ...}`) name the
+/// fields the method declares (`rpc.discover`), and mark with `?` exactly the ones that may be
+/// left out. Stage 8's review: joint.md's new API table wrote `note?` for a field `joint.make`
+/// always returns.
+#[test]
+fn the_api_tables_of_the_docs_name_the_fields_the_methods_declare() {
+    let mut e = shop();
+    let app = &mut e.app;
+    /// The top-level fields of `{...}`: (name, marked optional).
+    fn fields(cell: &str) -> Option<Vec<(String, bool)>> {
+        let body = cell.strip_prefix("`{")?;
+        let mut depth = 0;
+        let mut end = None;
+        for (i, c) in body.char_indices() {
+            match c {
+                '{' | '[' | '(' => depth += 1,
+                ']' | ')' => depth -= 1,
+                '}' if depth == 0 => {
+                    end = Some(i);
+                    break;
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        let inner = &body[..end?];
+        let mut out = Vec::new();
+        let (mut d, mut start) = (0, 0);
+        let bytes: Vec<char> = inner.chars().collect();
+        let mut parts = Vec::new();
+        for (i, c) in bytes.iter().enumerate() {
+            match c {
+                '{' | '[' | '(' => d += 1,
+                '}' | ']' | ')' => d -= 1,
+                ',' if d == 0 => {
+                    parts.push(bytes[start..i].iter().collect::<String>());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(bytes[start..].iter().collect::<String>());
+        for p in parts {
+            // `a | b`: two fields when each is a bare name (`strength? | stress?`, `at | by`);
+            // after anything else the alternatives are values (`state playing | pending`).
+            for alt in p.split('|') {
+                let alt = alt.trim().trim_start_matches('\\').trim();
+                let name: String = alt.chars().take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_').collect();
+                if name.is_empty() {
+                    break;
+                }
+                let rest = alt[name.len()..].trim_start();
+                out.push((name.clone(), rest.starts_with('?')));
+                if !rest.trim_start_matches('?').trim().is_empty() {
+                    break;
+                }
+            }
+        }
+        Some(out)
+    }
+    /// A schema that takes null.
+    fn nullable(s: &Value) -> bool {
+        s["type"] == "null"
+            || s["type"].as_array().is_some_and(|t| t.iter().any(|x| x == "null"))
+            || ["anyOf", "oneOf"].iter().any(|k| s[*k].as_array().is_some_and(|a| a.iter().any(nullable)))
+    }
+    let dir = std::path::PathBuf::from(format!("{}/../../docs/systems", env!("CARGO_MANIFEST_DIR")));
+    let mut files: Vec<_> =
+        std::fs::read_dir(&dir).unwrap().map(|d| d.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+    files.sort();
+    let mut wrong = Vec::new();
+    let mut checked = 0;
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let mut header: Option<Vec<String>> = None;
+        for (n, line) in lines.iter().enumerate() {
+            if !line.starts_with('|') {
+                header = None;
+                continue;
+            }
+            let row = line.replace("\\|", "\u{1}");
+            let cells: Vec<String> = row.trim().trim_matches('|').split('|').map(|c| c.trim().replace('\u{1}', "|")).collect();
+            if lines.get(n + 1).is_some_and(|l| l.starts_with("|---")) {
+                header = Some(cells);
+                continue;
+            }
+            let Some(h) = &header else { continue };
+            let Some(method) = cells[0].strip_prefix('`').and_then(|c| c.strip_suffix('`')) else { continue };
+            let Some(info) = app.api.info(method) else { continue };
+            for (j, cell) in cells.iter().enumerate() {
+                let col = h.get(j).map(|c| c.to_lowercase()).unwrap_or_default();
+                let schema = if col.contains("param") {
+                    &info.params
+                } else if col.contains("result") || col.contains("answer") || col.contains("return") {
+                    &info.result
+                } else {
+                    continue;
+                };
+                let (Some(fs), Some(props)) = (fields(cell), schema["properties"].as_object()) else { continue };
+                let required: BTreeSet<&str> = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                checked += 1;
+                for (name, optional) in fs {
+                    let at = format!("{}:{}: {method} {col}", path.file_name().unwrap().to_string_lossy(), n + 1);
+                    if !props.contains_key(&name) {
+                        wrong.push(format!("{at}: `{name}` is no field of it ({:?})", props.keys().collect::<Vec<_>>()));
+                    } else if optional && required.contains(name.as_str()) && !nullable(&props[&name]) {
+                        // `?`: left out, or null. A field that is always there with a value is no `?`.
+                        wrong.push(format!("{at}: `{name}` is written `{name}?` but is always there and never null: {}", props[&name]));
+                    } else if !optional && !col.contains("param") && !required.contains(name.as_str()) {
+                        // A reply's field written without `?` is always there.
+                        wrong.push(format!("{at}: `{name}` is written as always there but may be left out"));
+                    }
+                }
+            }
+        }
+    }
+    println!("{checked} cells checked");
+    assert!(checked > 20, "{checked}");
+    assert!(wrong.is_empty(), "the docs' API tables say what the methods do not:\n  {}", wrong.join("\n  "));
 }

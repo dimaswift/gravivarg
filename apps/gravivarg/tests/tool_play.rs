@@ -354,6 +354,9 @@ fn an_empty_torch_takes_the_rod_its_jaw_is_put_on() {
     point_to(app, 1, torch, [0.025, 0.0], [pos(app, rod)[0], top + 0.001]);
     let jaw = on_tool(app, torch, [0.025, 0.0]);
     assert!(dist(jaw, [pos(app, rod)[0], top]) < 0.0015, "the jaw rests on the rod: {jaw:?}, its top {top}");
+    // tool.info says where it takes a rod (stage 8: an agent read only the tip's place).
+    let at = tool_info(app, torch)["load_at"]["weld_rod"].clone();
+    assert!(dist([f(&at[0]), f(&at[1])], jaw) < 1e-4, "tool.info's load_at.weld_rod {at} is the jaw {jaw:?}");
     call(app, "input.press", json!({"key": WORK_KEY, "ticks": 1}));
     step(app, 3);
     assert!(
@@ -362,6 +365,35 @@ fn an_empty_torch_takes_the_rod_its_jaw_is_put_on() {
         note(app, torch),
         tool_info(app, torch)["tip"]
     );
+}
+
+/// The empty torch held tip down with its tip right on a loose weld rod, worked (`tool.use`, as
+/// F held): nothing is loaded, because the torch takes a rod at its jaw, 30 mm behind the tip,
+/// and `tool.info` says where that is (`load_at.weld_rod`: the jaw, in the world). Stage 8's
+/// review: tool.info gave the tip's place but not the jaw's, the note said only "no weld rod
+/// loaded", and agent.md's worked example said "F over `weld_rod_c` loads one" right after
+/// saying where the tip is: the cold agent put the tip on the rod.
+#[test]
+fn an_empty_torch_with_its_tip_on_a_weld_rod_says_where_it_takes_one() {
+    let mut e = shop();
+    let app = &mut e.app;
+    spawn(app, "rod_11", [0.0, 0.006], 1);
+    let rod = spawn(app, "weld_rod", [0.0, 0.013], 1);
+    step(app, 20);
+    let [x, y] = pos(app, rod);
+    let torch = spawn_turned(app, "torch", [x, y + 0.055], 1, -std::f32::consts::FRAC_PI_2);
+    let info = tool_info(app, torch);
+    let tip = [f(&info["tip"][0]), f(&info["tip"][1])];
+    assert!(dist(tip, [x, y]) < 0.001, "the tip is on the weld rod: {tip:?}, the rod at {:?}", [x, y]);
+    let jaw = [f(&info["load_at"]["weld_rod"][0]), f(&info["load_at"]["weld_rod"][1])];
+    assert!(dist(jaw, [x, y + 0.030]) < 0.001, "the jaw is 30 mm behind the tip (above it): {jaw:?}: {info}");
+    assert!(dist(jaw, on_tool(app, torch, [0.025, 0.0])) < 1e-6, "load_at is the load verb's `at` in the world");
+    let ticks = u(&call(app, "tool.use", json!({"tool": torch}))["ticks"]);
+    step(app, ticks + 1);
+    let info = tool_info(app, torch);
+    assert_eq!(info["loaded"], json!({}), "nothing loaded: the rod is at the tip, not the jaw: {info}");
+    assert!(alive(app, rod));
+    assert_eq!(info["note"], "no weld rod loaded", "{info}");
 }
 
 /// A weld rod is a steel part: a player welds one into a frame (end to end with a rod_5, the

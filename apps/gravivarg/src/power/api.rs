@@ -529,7 +529,9 @@ fn wire(app: &mut App, p: WireParams) -> Result<results::PowerWire, ApiError> {
                 "{M}: its cable is {:.3} m and its ends would be {:.3} m apart at the sockets' seats",
                 length, reach
             ))
-            .hint("sockets nearer each other, or a plug kind or two loose plugs (a rope up to 1 m is made)"));
+            .hint("move the sockets nearer each other; or a longer wire: build.delete a wire's rope (build.spawn's names.cable) to free its two plugs, then power.wire {a, b, plugs: [names.plug_a, names.plug_b]} makes a rope up to 1 m between them (or kind: a plug kind, whose two plugs get such a rope)")
+            .with("length", json!(length))
+            .with("apart", json!(reach)));
         }
     }
     // A rope (made here or the whole wire's) and the two docks; a wire that is given has its rope.

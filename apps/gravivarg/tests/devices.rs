@@ -403,6 +403,45 @@ fn wired_by_hand_a_motor_turns_its_wheel_and_unplugged_it_holds() {
     assert_eq!(call(app, "build.motor", json!({"anchor": pin}))["power"]["running"], json!(false));
 }
 
+/// `build.spawn {kind: "electric_motor"}` answers with `entity`, the housing, and
+/// `build.motor` takes the housing for the one motor pin it hosts (as it takes the part a motor
+/// drives): the same reply as by the pin. A body that hosts two motor pins stands for neither
+/// and is refused with both named. Stage 8's review: the housing was refused with a hint that
+/// sent the agent to `build.axle {at, motor: true}`, which, followed on the housing, made a
+/// second, self-powered motor that turned the whole housing on the board.
+#[test]
+fn build_motor_takes_an_electric_motors_housing_for_its_pin() {
+    let mut e = workshop();
+    let app = &mut e.app;
+    let m = device(app, "electric_motor", [-0.10, 0.10], 1);
+    let (housing, pin) = (m.entities[0], m.named(app, "pin"));
+    assert!(!app.world.has::<gravivarg::build::Anchor>(housing));
+    let by_housing = call(app, "build.motor", json!({"anchor": housing, "throttle": 1.0}));
+    assert_eq!(by_housing["entity"], json!(pin), "the housing stands for its pin: {by_housing}");
+    assert_eq!(call(app, "build.motor", json!({"anchor": pin, "throttle": 1.0})), by_housing);
+    assert!((motor_of(app, pin).throttle - 1.0).abs() < 1e-6, "{:?}", motor_of(app, pin));
+    // A rod that hosts two motors (two wheels in front of it, each on a motor axle).
+    let rod = spawn(app, "rod_11", [0.1, 0.2], 1);
+    let pins: Vec<Value> = [0.07, 0.13]
+        .into_iter()
+        .map(|x| {
+            let wheel = spawn(app, "wheel", [x, 0.2], 2);
+            let r = call(app, "build.axle", json!({"at": [x, 0.2], "part": wheel, "motor": true}));
+            assert_eq!(r["host"], json!(rod), "on the rod: {r}");
+            r["pin"].clone()
+        })
+        .collect();
+    let err = refused(app, "build.motor", json!({"anchor": rod, "on": true}), gv_core::codes::BAD_STATE);
+    assert_eq!(err.data["pins"], json!(pins), "{err:?}");
+    for p in &pins {
+        assert!(err.message.contains(p.as_str().unwrap()), "{}", err.message);
+    }
+    // A body with no motor pin is refused as before, with the way to make one.
+    let block = spawn(app, "block", [0.1, 0.3], 1);
+    let err = refused(app, "build.motor", json!({"anchor": block, "on": true}), gv_core::codes::BAD_STATE);
+    assert!(err.message.contains("is not a motor pin"), "{}", err.message);
+}
+
 /// The button bench, from the parts panel on layer 2: a battery welded to the bench, a button
 /// and a lamp, wired by the hand (battery's terminal to the button's `in`, its `out` to the
 /// lamp's base) with two wires lying in front of them.

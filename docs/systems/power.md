@@ -148,7 +148,8 @@ electric motor of the kind files (idle `hold`) lights a lamp when a hand turns i
 (`a_held_motor_on_a_net_without_a_source_turns_as_a_generator`, and the generator flow of
 `tests/devices.rs`).
 
-**The throttle.** `build.motor {anchor, throttle}` (−1..=1; the part stands for its pin), the
+**The throttle.** `build.motor {anchor, throttle}` (−1..=1; the part it drives stands for its
+pin, and so does the motor's housing, `build.spawn`'s `entity`: the one body that hosts it), the
 Motors panel and the inspector (`<`, `Off`, `>`, a slider), a hand's `use` at the pin (forward
 → reversed → off → forward: t > 0 to −t, t < 0 to 0, 0 to 1).
 
@@ -256,7 +257,7 @@ further left, the wire with it.
 | `power.info {entity}` | | a battery, lamp, motor pin, switch, port, wire or wire plug: its power components, whether a watch sets its switch, its wire, the ports of its plugs, and its net solved now (`net`: volts, live, current drawn, nodes, sources, loads, motors, wires, closed switches) |
 | `power.nets {limit?}` | | every net solved now, by name (its lowest vertex), 1..=2048 (256), and the counts of each component |
 | `power.set {switch, closed}` | mutates | a switch closed or opened; the next tick solves and says `switched`; `was`, whether a watch sets it (it will write it again when it next flips), a note |
-| `power.wire {a, b, plugs? \| kind?, slack?}` | mutates | a wire between two free sockets that are on and have ports. `plugs`: two loose plugs of their tag (a rope is made between them) or the two plugs of a wire plugged in nowhere (its own cable, which must reach); `kind`: a plug kind (two are spawned, a rope made) or a whole-wire kind (two plug bodies and a cable with `power.Wire`, as the core package's `wire`: one is spawned, its cable kept). The plugs are put at the seats at rest and asked in: they dock in the next tick. A rope made here is taut + `slack` (0..=1 m, default 0.01; at most 1 m); `slack` with a cable of its own is refused |
+| `power.wire {a, b, plugs? \| kind?, slack?}` | mutates | a wire between two free sockets that are on and have ports. `plugs`: two loose plugs of their tag (a rope is made between them) or the two plugs of a wire plugged in nowhere (its own cable, which must reach); `kind`: a plug kind (two are spawned, a rope made) or a whole-wire kind (two plug bodies and a cable with `power.Wire`, as the core package's `wire`: one is spawned, its cable kept). The plugs are put at the seats at rest and asked in: they dock in the next tick. A rope made here is taut + `slack` (0..=1 m, default 0.01; at most 1 m); `slack` with a cable of its own is refused. Sockets farther apart than a whole wire's cable are refused with `data.length` and `data.apart` (m) and the way that works with the shipped content: `build.delete` a wire's rope (`names.cable`) and give its two plugs as `plugs` (a rope up to 1 m is made) |
 
 Refusals name what to do: no port on a socket (`entity.set power.Port {node}`), a taken or off
 socket, a plug docked, held by a hand, fastened, of another tag or the end of a wire whose

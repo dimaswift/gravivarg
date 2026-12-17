@@ -1072,6 +1072,12 @@ pub struct JointInfo {
     pub a: Option<Entity>,
     /// The second body (a hinge: the part on the pin, null = none; a slide: what slides).
     pub b: Option<Entity>,
+    /// Which of `a` and `b` is the board: a point of the board made for the connector (a
+    /// rope's, a slide's or a spring's end there), or a hinge's `a` when its pin is the board's.
+    pub board: [bool; 2],
+    /// What `a` and `b` are, as the inspector names them: the part kind ("block"), else the
+    /// body's name ("bench"); null for the board or no body.
+    pub kinds: [Option<String>; 2],
     /// Where it holds its first body now, [x, y] m (a hinge: the pin).
     pub pos: Option<[f32; 2]>,
     /// Depth layers of `a` and `b` (null: on every layer, or no body).
@@ -1411,6 +1417,9 @@ pub struct MachineSaved {
     /// Ropes tied to one of its bodies and to something that is not (a load, the board), and
     /// docks to plugs that are not of it: not in the kind.
     pub left: Vec<Entity>,
+    /// The kind file of that name it writes over (`replace: true`; with `dry_run`, would write
+    /// over); null: a new kind.
+    pub replaced: Option<String>,
     /// The file's content.
     pub file: serde_json::Value,
 }
@@ -1725,6 +1734,9 @@ pub struct ToolState {
     pub note: String,
     /// Where its tip is, world [x, y] m (null: no def or no pose).
     pub tip: Option<[f32; 2]>,
+    /// Where it takes each kind it loads, world [x, y] m: its load verb's `at` (a torch's jaw,
+    /// 30 mm behind the tip), else the tip. Empty: it loads nothing (or no def, no pose).
+    pub load_at: BTreeMap<String, [f32; 2]>,
     /// Its depth layer.
     pub layer: Option<i32>,
     /// The hand that holds it.
@@ -1784,4 +1796,358 @@ pub struct ToolLoaded {
     pub loaded: u32,
     /// How many it holds at most.
     pub holds: u32,
+}
+
+// ------------------------------------------------------------------------------------ editor
+
+/// `editor.state`: the editor as the panels read it, and with `inspect: true` the selection's
+/// read-outs (docs/systems/editor.md, "Read-outs").
+#[derive(JsonSchema)]
+pub struct EditorState {
+    /// "stasis" (paused: parts are moved, the edit modes work) or "hand" (the world runs).
+    pub mode: String,
+    /// The simulation is paused.
+    pub paused: bool,
+    /// The simulation tick.
+    pub tick: u64,
+    /// Simulated time, s (the tick times the step).
+    pub time: f64,
+    /// Simulation speed (1: real time).
+    pub timescale: f64,
+    /// The selection (null: nothing).
+    pub selected: Option<EditorSelected>,
+    /// What `editor.start` remembered and `editor.reset` goes back to (null: nothing).
+    pub checkpoint: Option<EditorCheckpoint>,
+    /// What stasis moves are checked against.
+    pub check: crate::editor::Check,
+    /// The layer `editor.spawn` uses when it is not given one.
+    pub layer: i32,
+    /// The lowest and the highest layer.
+    pub layers: [i32; 2],
+    /// Distance between two layers' planes, m (drawing only).
+    pub layer_spacing: f32,
+    /// Outcome of the last edit ("moved 3 bodies", "blocked by 9v0"); "" when none.
+    pub note: String,
+    /// What the last move was blocked by.
+    pub blocked_by: Vec<Entity>,
+    /// The root of what the pointer drags (null: nothing).
+    pub dragging: Option<Entity>,
+    /// The pointer over the scene, normalized [0, 1] from the top left (null: not over it).
+    pub pointer: Option<[f32; 2]>,
+    /// The edit mode: what a click on the scene does in stasis.
+    pub edit_mode: crate::modes::Mode,
+    /// How the edit mode is used, in a line.
+    pub edit_mode_help: String,
+    /// The force (N) what Fix, Bolt, Slide and Spring make breaks at (null: never).
+    pub strength: Option<f32>,
+    /// The points laid so far by a mode of two clicks or more (a rope's, a slide's or a
+    /// spring's first), world [x, y] m.
+    pub points: Vec<[f32; 2]>,
+    /// What the pointer is over, for the edit mode (null: nothing).
+    pub hover: Option<crate::modes::Aim>,
+    /// Edits that can be undone.
+    pub undo: usize,
+    /// Edits that can be redone.
+    pub redo: usize,
+    /// The workshop's scale (`build.workshop`; null: as the scene left it, 1).
+    pub scale: Option<f32>,
+    /// The last `joint_broke` of the selection or of a connector that held it, whether or not
+    /// it was selected then (null: none, or the connector is made again, or the world went back
+    /// to before it).
+    pub broke: Option<EditorBroke>,
+    /// What the tool in the local player's hand says ("torch: no weld rod loaded"; "" when it
+    /// holds no tool or the tool has nothing to say). The status line and the hand panel show it.
+    pub tool_note: String,
+    /// Where that hand is drawn, normalized [0, 1] from the top left (null: no note, or the
+    /// hand is off the screen).
+    pub tool_note_at: Option<[f32; 2]>,
+    /// With `viewport`: the overlay's shapes (the selection's outline, the edit mode's guides),
+    /// in viewport points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<Vec<serde_json::Value>>,
+    /// With `inspect: true`: the selection's read-outs (null: nothing is selected).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inspect: Option<Option<EditorInspect>>,
+}
+
+/// `editor.state`'s `checkpoint`.
+#[derive(JsonSchema)]
+pub struct EditorCheckpoint {
+    /// The tick it was taken at.
+    pub tick: u64,
+}
+
+/// The selection as `editor.state` describes it: a part, a tool, an item, a pin, a fastener, a
+/// rope or (`editor.select {machine: true}`) a machine. Fields that do not apply are left out.
+#[derive(JsonSchema)]
+pub struct EditorSelected {
+    /// The selected entity (a machine: the part it was selected by).
+    pub entity: Entity,
+    /// "part", "tool", "item", "pin", a fastener's kind ("screw", "weld", "bolt", "slide",
+    /// "spring", "dock"), "rope" or "machine".
+    pub what: Option<String>,
+    /// Its depth layer (a machine: its lowest; null: none).
+    pub layer: Option<i32>,
+    /// Where it is, world [x, y] m (a machine: its pivot).
+    pub pos: [f32; 2],
+    /// Its angle, rad, as the simulation has it (a part that turned keeps counting).
+    pub rot: f32,
+    /// The same in degrees.
+    pub deg: f32,
+    /// Its `core.Name` (null: none).
+    pub name: Option<String>,
+    /// A part's kind ("rod_11"), a fastener's kind; a machine's name, else its kind, else
+    /// "machine".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// A machine: the kind of the part it was selected by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// A pin: the body it is on (null: the board).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<Entity>,
+    /// A pin: its drive (null: an axle).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motor: Option<crate::build::PinMotor>,
+    /// A pin: the part locked on it (null: none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked: Option<Entity>,
+    /// A part: the pins it turns on; a pin: itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axles: Option<Vec<EditorAxle>>,
+    /// A part: the fasteners that hold it, by entity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed: Option<Vec<EditorFixed>>,
+    /// A part: the ropes tied to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ropes: Option<Vec<Entity>>,
+    /// A fastener: the two bodies of its joint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bodies: Option<[Entity; 2]>,
+    /// A slide: its travel [lo, hi] m (null: unlimited).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub travel: Option<[f32; 2]>,
+    /// A slide with a spring: {stiffness, damping, rest} (null: none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sprung: Option<EditorSprung>,
+    /// A spring: its rest length, m.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest_length: Option<f32>,
+    /// A spring: N/m.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stiffness: Option<f32>,
+    /// A spring: N·s/m.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub damping: Option<f32>,
+    /// A rope: where it is tied and runs over.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ties: Option<Vec<EditorTie>>,
+    /// A rope: its length, m.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub length: Option<f32>,
+    /// A rope: how much hangs from its last point, m.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hang: Option<f32>,
+    /// A rope on a drum: the drum's radius, m (null: no drum).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drum: Option<f32>,
+    /// A rope on a drum: the drum part (null: no drum).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drum_part: Option<Entity>,
+    /// How many bodies and pins move with it in stasis (itself included).
+    pub set: usize,
+    /// More than the cap are joined to it: it cannot be moved as one.
+    pub set_cut: bool,
+    /// The root of the machine it is a member of (null: none).
+    pub machine_root: Option<Entity>,
+    /// A machine: what it is made of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<EditorMachine>,
+}
+
+/// A pin as the inspector shows it: what turns on it, on what, and its drive.
+#[derive(JsonSchema)]
+pub struct EditorAxle {
+    /// The pin.
+    pub pin: Entity,
+    /// The part locked on it (null: none).
+    pub part: Option<Entity>,
+    /// The body it is on (null: the board).
+    pub host: Option<Entity>,
+    /// Where it is, world [x, y] m.
+    pub pos: Option<[f32; 2]>,
+    /// Its drive (null: an axle).
+    pub motor: Option<crate::build::PinMotor>,
+    /// An electric motor's: its throttle, volts, current, speed (null: not electric).
+    pub power: Option<PowerPin>,
+}
+
+/// A fastener that holds the selected part.
+#[derive(JsonSchema)]
+pub struct EditorFixed {
+    /// The fastener.
+    pub entity: Entity,
+    /// "screw", "weld", "bolt", "slide", "spring" or "dock".
+    pub kind: String,
+    /// How it holds, as the inspector says it: "Screwed", "Welded", "Bolted", "On a slide",
+    /// "On a spring", "Docked".
+    pub how: String,
+    /// The other body ("57v0"), or "the board".
+    pub to: String,
+    /// What that body is: its kind, else its name; null for the board.
+    pub to_kind: Option<String>,
+}
+
+/// A slide's spring.
+#[derive(JsonSchema)]
+pub struct EditorSprung {
+    /// N/m.
+    pub stiffness: f32,
+    /// N·s/m.
+    pub damping: f32,
+    /// Where it rests along the travel, m.
+    pub rest: f32,
+}
+
+/// Where a rope is tied or runs over.
+#[derive(JsonSchema)]
+pub struct EditorTie {
+    /// The body.
+    pub body: Entity,
+    /// The point, world [x, y] m (null: the body has no pose).
+    pub pos: Option<[f32; 2]>,
+    /// The body is a point of the board made for the rope.
+    pub board: bool,
+}
+
+/// A selected machine, as `editor.state` describes it.
+#[derive(JsonSchema)]
+pub struct EditorMachine {
+    /// Its root (null: none).
+    pub root: Option<Entity>,
+    /// Its name (null: none).
+    pub name: Option<String>,
+    /// Its kind (null: none).
+    pub kind: Option<String>,
+    /// Its bodies.
+    pub bodies: usize,
+    /// Its script entities.
+    pub scripts: usize,
+    /// Bodies and scripts.
+    pub members: usize,
+    /// Its connectors (fasteners, those to the board or the bench, pins).
+    pub connectors: usize,
+    /// The body it turns about.
+    pub pivot_body: Entity,
+}
+
+/// `editor.state`'s `broke`: the `joint_broke` signal's data, when, and the limits the
+/// inspector last showed for the connector.
+#[derive(JsonSchema)]
+pub struct EditorBroke {
+    /// The connector that broke (a fastener is gone; a hinge keeps its pin).
+    pub joint: Entity,
+    /// Its kind ("weld", "screw", "bolt", "hinge", "slide", "spring", "dock").
+    pub kind: String,
+    /// Where it was, world [x, y] m (null: no point).
+    pub pos: Option<[f32; 2]>,
+    /// Its first body (null: the board).
+    pub a: Option<Entity>,
+    /// Its second body (null: none).
+    pub b: Option<Entity>,
+    /// The force it carried, N.
+    pub force: f32,
+    /// The torque it carried, N·m.
+    pub torque: f32,
+    /// Why: "force", "torque", "bent" (it bent to its `max_bend`), or "asked" (`joint.break`).
+    pub why: String,
+    /// How far it had bent, rad.
+    pub bent: f32,
+    /// The tick it broke at.
+    pub tick: u64,
+    /// The limits the inspector last showed for it (null: it was not shown before it broke).
+    pub limits: Option<EditorLimits>,
+}
+
+/// A connector's limits as the inspector last showed them.
+#[derive(JsonSchema)]
+pub struct EditorLimits {
+    /// N (null: none).
+    pub break_force: Option<f32>,
+    /// N·m (null: none).
+    pub break_torque: Option<f32>,
+    /// rad (null: none).
+    pub max_bend: Option<f32>,
+}
+
+/// `editor.state`'s `inspect`: the selection's read-outs, each a plugin's own reply.
+#[derive(JsonSchema)]
+pub struct EditorInspect {
+    /// The selection they are of.
+    pub of: Entity,
+    /// The selection's (`role` "self"), then what is read with a part: its pins, sockets and
+    /// the connectors that hold it, by entity (at most `MAX_ATTACHED`). Empty for a machine.
+    pub reads: Vec<EditorRead>,
+    /// Pins, sockets and connectors of the part not read (past `MAX_ATTACHED`).
+    pub more: usize,
+    /// The rooted machine it is a member of (null: none).
+    pub member: Option<EditorMember>,
+    /// A selected machine's read-outs (null: the selection is no machine).
+    pub machine: Option<EditorMachineReads>,
+}
+
+/// One entity's read-outs: each key is there when the entity has a component that calls for
+/// it, and is that method's reply.
+#[derive(JsonSchema)]
+pub struct EditorRead {
+    /// The entity read.
+    pub entity: Entity,
+    /// "self" (the selection), "pin", "socket" or "fixed" (a connector that holds it).
+    pub role: String,
+    /// What the editor calls it ("part", "pin", "weld"...), "socket", or null.
+    pub what: Option<String>,
+    /// `body.info {entity}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<BodyInfo>,
+    /// `joint.info {joint}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joint: Option<JointInfo>,
+    /// `power.info {entity}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power: Option<PowerInfo>,
+    /// `dock.info {entity}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dock: Option<DockInfo>,
+    /// `tool.info {tool}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ToolState>,
+    /// `sense.info {entity}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<SenseWatch>,
+    /// Its `tool.Spent` (what the tool that made the connector used up).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spent: Option<crate::tool::Spent>,
+}
+
+/// The rooted machine a part is a member of.
+#[derive(JsonSchema)]
+pub struct EditorMember {
+    /// Its root.
+    pub root: Entity,
+    /// Its name (null: none).
+    pub name: Option<String>,
+    /// Its kind (null: none).
+    pub kind: Option<String>,
+}
+
+/// A selected machine's read-outs.
+#[derive(JsonSchema)]
+pub struct EditorMachineReads {
+    /// `machine.info {entity}` (null: refused).
+    pub info: Option<MachineInfo>,
+    /// `machine.bounds {entity}` (null: refused).
+    pub bounds: Option<MachineBounds>,
+    /// `machine.members {entity, with: ["script.Script"]}`'s `members`, each with its last
+    /// error (null: refused).
+    pub scripts: Option<Vec<MachineMember>>,
 }

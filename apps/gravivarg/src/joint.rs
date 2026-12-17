@@ -773,6 +773,20 @@ fn info(app: &mut App, p: InfoParams) -> Result<Value, ApiError> {
         None => ([0.0, 0.0], 0.0, false),
     };
     let layer = |e: Option<Entity>| e.filter(|e| w.is_alive(*e)).and_then(|e| build::layer_of(w, e));
+    // An end at the board: a point of the board made for it (a rope's, a slide's, a spring's),
+    // or no body at a hinge's pin of the board.
+    let cable = w.get::<Cable>(s.connector);
+    let board_point =
+        |e: Entity| build::is_board_point(w, e) || cable.as_ref().is_some_and(|c| c.ties.iter().any(|t| t.body == e && t.board));
+    let board = |i: usize, e: Option<Entity>| match e {
+        Some(e) => board_point(e),
+        None => i == 0 && s.kind == "hinge",
+    };
+    // What a body is, as a player reads it: its part kind, else its name (the bench).
+    let what = |e: Option<Entity>| {
+        e.filter(|e| w.is_alive(*e) && !board_point(*e))
+            .and_then(|e| w.get::<build::Part>(e).map(|p| p.kind.clone()).or_else(|| w.get::<gv_core::Name>(e).map(|n| n.0.clone())))
+    };
     let mut reply = json!({
         "connector": s.connector,
         "kind": s.kind,
@@ -780,6 +794,8 @@ fn info(app: &mut App, p: InfoParams) -> Result<Value, ApiError> {
         "physics": physics,
         "a": s.a,
         "b": s.b,
+        "board": [board(0, s.a), board(1, s.b)],
+        "kinds": [what(s.a), what(s.b)],
         "pos": s.pos.filter(|p| finite2(*p)),
         "layers": [layer(s.a), layer(s.b)],
         "load": {"force": force, "magnitude": clean((force[0] * force[0] + force[1] * force[1]).sqrt()), "torque": torque, "solved": solved},

@@ -1,5 +1,6 @@
 //! Every method of the groups agents use most (entity, physics, build, body, effect, audio,
-//! sim, snapshot, scene, dock, sense, power, machine, joint, tool), and `render.draw` and `render.stats` of the render group, declares its
+//! sim, snapshot, scene, dock, sense, power, machine, joint, tool), `render.draw` and
+//! `render.stats` of the render group, and `editor.state` (its read-outs), declares its
 //! result type (`MethodSpec::returns`: `rpc.discover` shows it as `result`, agent
 //! programs as the Luau return type), and returns exactly that: each method is called with its
 //! example on a small workshop, and the reply must fit the declared schema with every field
@@ -13,8 +14,9 @@ const GROUPS: [&str; 15] = [
     "audio", "body", "build", "dock", "effect", "entity", "joint", "machine", "physics", "power", "scene", "sense", "sim", "snapshot",
     "tool",
 ];
-/// Methods of other groups that declare their result (the rest of `render` does not yet).
-const METHODS: [&str; 2] = ["render.draw", "render.stats"];
+/// Methods of other groups that declare their result (the rest of `render` and `editor` do not
+/// yet; tests/readout_rules.rs holds `editor.state` for every kind of selection).
+const METHODS: [&str; 3] = ["render.draw", "render.stats", "editor.state"];
 
 fn packages() -> String {
     format!("{}/../../packages", env!("CARGO_MANIFEST_DIR"))

@@ -160,6 +160,44 @@ fn power_wire_refuses_a_cable_it_cannot_use_and_names_the_kinds_that_work() {
     }
 }
 
+/// Two sockets farther apart than the shipped wire's 150 mm cable: the refusal says how far
+/// (`data.length`, `data.apart`) and its hint names a way the shipped content has (the core
+/// package has no plug kind): `build.delete` a wire's rope, then `power.wire {plugs}` with its
+/// two plugs makes a rope up to 1 m between them. Followed as written, it wires the lamp, which
+/// lights. Stage 8's review: the hint said "a plug kind or two loose plugs", the core package has
+/// no plug kind, and nothing said how to get loose plugs.
+#[test]
+fn a_wire_too_short_hints_a_way_the_shipped_content_has() {
+    let mut e = engine(Rig::Workshop);
+    let app = &mut e.app;
+    let (_, bulb, t, base) = battery_and_lamp(app, 0.3);
+    let err = app.call("power.wire", json!({"a": t, "b": base, "kind": "wire"})).expect_err("the wire is too short");
+    let hint = err.data["hint"].as_str().unwrap_or("").to_string();
+    assert!((f(&err.data["length"]) - 0.15).abs() < 1e-4 && f(&err.data["apart"]) > 0.25, "{err:?}");
+    // No kind of the catalog but `wire` wires these sockets (each tried and taken back).
+    call(app, "snapshot.save", json!({"slot": "before"}));
+    let catalog = call(app, "build.catalog", json!({}));
+    let mut wiring = Vec::new();
+    for k in catalog["kinds"].as_array().unwrap() {
+        let kind = k["kind"].as_str().unwrap();
+        if app.call("power.wire", json!({"a": t, "b": base, "kind": kind})).is_ok() {
+            wiring.push(kind.to_string());
+            call(app, "snapshot.load", json!({"slot": "before"}));
+        }
+    }
+    assert!(wiring.is_empty(), "a kind wires them after all: {wiring:?}");
+    for says in ["build.delete", "names.cable", "plugs: [names.plug_a, names.plug_b]"] {
+        assert!(hint.contains(says), "the hint does not say `{says}`: {hint}");
+    }
+    // Followed as written.
+    let w = call(app, "build.spawn", json!({"kind": "wire", "pos": [0.15, 0.1], "layer": 2}));
+    call(app, "build.delete", json!({"entity": w["names"]["cable"]}));
+    call(app, "power.wire", json!({"a": t, "b": base, "plugs": [w["names"]["plug_a"], w["names"]["plug_b"]]}));
+    step(app, 5);
+    let l = load_of(app, bulb);
+    assert!(l.on && l.volts > 8.8, "the lamp is lit: {l:?}");
+}
+
 /// Principle 5 for the two new ways: `power.wire` of a whole-wire kind and of a free wire's two
 /// plugs, called between ticks; a snapshot; 30 ticks and a hash; restored, the same 30 ticks
 /// give the same hash; called again from the snapshot before the call, the same hash again.

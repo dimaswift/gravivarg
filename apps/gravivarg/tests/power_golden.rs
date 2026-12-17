@@ -356,7 +356,9 @@ fn session(r: &mut Rec) -> Made {
     r.call("machine.delete", json!({"entity": copied_chassis}));
     // 500: the cart saved; 510: spawned again on layer 2.
     r.until(500);
-    let saved = r.call("machine.save", json!({"entity": chassis, "name": "rcart", "package": "rv"}));
+    // `replace`: the session is run again from its images, each run saving over the kind the
+    // first one wrote.
+    let saved = r.call("machine.save", json!({"entity": chassis, "name": "rcart", "package": "rv", "replace": true}));
     eprintln!("SESSION saved: bodies {} left {}", saved["bodies"], saved["left"]);
     r.until(510);
     r.call("build.spawn", json!({"kind": "rcart", "pos": [0.0, AXLE_Y], "layer": 2}));

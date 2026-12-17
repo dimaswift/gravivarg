@@ -112,7 +112,7 @@ impl Mode {
 }
 
 /// What the pointer is over, for a mode.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
 pub struct Aim {
     /// The topmost part under the pointer.
     pub part: Option<Entity>,

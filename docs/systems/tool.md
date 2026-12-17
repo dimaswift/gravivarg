@@ -140,9 +140,10 @@ The tools are not buildable (below, "What a tool is not"); neither tool is a mac
 ]
 ```
 
-- F pressed with the **jaw** (the front end of its body, `at` [0.025, 0]) at a weld rod clamps
-  it there (`load`), where it is drawn (`tool.Shown`), sticking out 30 mm to the tip; one rod
-  at a time, one rod a weld. A rod welded into something (or on a pin, or in a hand) is not
+- F pressed with the **jaw** (the front end of its body, `at` [0.025, 0]; in the world,
+  `tool.info`'s `load_at.weld_rod`) at a weld rod clamps it there (`load`), where it is drawn
+  (`tool.Shown`), sticking out 30 mm to the tip; one rod at a time, one rod a weld. The tip put
+  on a loose rod takes nothing ("no weld rod loaded": the jaw is 30 mm behind it). A rod welded into something (or on a pin, or in a hand) is not
   taken: "the weld rod at the tip is joined to something: the tool takes a loose one".
 - F held with the tip at the seam of two parts that touch on the torch's layer: the arc burns
   (its stream on: a glow held at the tip, a puff of smoke and sparks at 60 emissions a second)
@@ -303,7 +304,7 @@ make at once through the same `joint.make`.
 |---|---|---|---|
 | `tool.use` | mutates | `tool`, `on?`, `ticks?` (1..=600; default the def's longest verb) | work the tool at its tip, as a hand holding F would; only on what includes `on`; a dynamic tool no hand holds is held still where it is until the work ends (`tool.Steady`). Writes the tool's state at once (principle 5: a snapshot right after holds it); the next tick works it; it stops sooner when a verb is done. Refused (BAD_STATE) for a body without `tool.Tool`, a def the kit does not have (`similar`, `defs`), a def without verbs → `{tool, def, ticks, on, note}` |
 | `tool.load` | mutates | `tool`, `kind`, `count?` (1..=999, 1) | put consumables in without bodies, up to what it holds (a scene's or an agent's set-up); a kind it does not hold is INVALID_PARAMS (`holds`, `similar`), no room is BAD_STATE (`loaded`, `holds`) → `{tool, kind, loaded, holds}` |
-| `tool.info` | | `tool` | `{tool, def, known, loaded, holds, working, progress, verb, ticks, target, left, on, note, tip, layer, holder, verbs}` |
+| `tool.info` | | `tool` | `{tool, def, known, loaded, holds, load_at, working, progress, verb, ticks, target, left, on, note, tip, layer, holder, verbs}`: `load_at` is where it takes each kind a `load` verb takes, world [x, y] m (a torch's jaw; the tip when the verb gives no `at`) |
 | `tool.list` | | `working?`, `limit?` (256, 1..=2048) | `{tools: [as tool.info], count}` |
 | `tool.kit` | | | `{tools: this world's kit (or, without one, the packages'), taken: whether this world has its kit, packaged: the packages' names, files {tool: file}, skipped [{file, reason}]}` |
 | `hand.work` | host, mutates, no_rollback | `player?`, `on` (true) | hold / release `work` |

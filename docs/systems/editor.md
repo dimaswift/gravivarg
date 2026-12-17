@@ -148,7 +148,9 @@ The Motors panel lists a powered pin with its net's volts and speed (`< Off >  p
 What a player reads about the core entities (bodies, connectors, machines, docks, watches,
 power, tools): what holds a part, what strains, what is powered, why a tool refuses. Every read-out is a plugin's own reply, so an agent reads the same
 by the same method; the inspector (`packages/core/ui/inspector.ui.json`) only says how it is
-shown. `editor.state {inspect: true}` gathers them for the selection (`editor/readout.rs`):
+shown. `editor.state {inspect: true}` gathers them for the selection (`editor/readout.rs`); its
+reply is declared (results.rs `EditorState`: `rpc.discover {method: "editor.state"}` shows it,
+code mode types it; `tests/readout_rules.rs` holds it strictly for every kind of selection):
 
 ```text
 inspect: {of, reads: [{entity, role, what, body?, joint?, power?, dock?, tool?, watch?, spent?}],
@@ -167,7 +169,7 @@ for it (`READS`); a method that refuses the entity gives no key.
 | A part: its machine ("in machine doorbell") | `machine.info {entity}` (`member` is `{root, name, kind}` of `machine.Member` / `machine.Machine`) |
 | A part: how it is held, a row per connector ("Welded to block 57v0": how, the kind or name of what it holds to, which) with a gauge of how near it is to breaking and a button that selects it | `editor.state`'s `selected.fixed` (`how`, `to`, `to_kind`); the gauge is `joint.info {joint}`'s `stress.strain` |
 | A connector: pull against the force it breaks at, twist against the torque, bend against the bend (`bent / max_bend`, "bending" while it yields), or "carries … ; no limits" / "it never breaks" | `joint.info {joint}` (`joint`: `stress.load`, `break_force`, `break_torque`, `bent`, `max_bend`, `bending`, `strain`; `load` when it has no Stress) |
-| A connector: what it joins, on which layers ("joins 57v0 and 58v0, layer 1") | `joint.info {joint}` (`a`, `b`, `layers`) |
+| A connector: what it joins, on which layers ("joins rod_11 57v0 and block 58v0, layer 1"; "joins the board and weight 59v0, layer 1" for a rope, a slide or a spring to the board; "joins block 57v0 and bench 0v0, layer 2", the bench on every layer) | `joint.info {joint}` (`a`, `b`, `board`: which end is the board, `kinds`: what each end is, `layers`) |
 | A connector: what the tool that made it spent ("made with 1 weld_rod") | `entity.get` of its `tool.Spent` (`spent`) |
 | A connector (or the part it held): the last `joint_broke`, "weld 59v0 broke: a twist of 5.40 mN·m over its 2.70 mN·m" | `editor.state`'s `broke` (the signal's data, `tick`, the `limits` the inspector last showed) |
 | A battery: volts (emf), current, a charge bar | `power.info {entity}` (`power`: `source`, `emf`) |
@@ -177,7 +179,7 @@ for it (`READS`); a method that refuses the entity gives no key.
 | A wire or its plug: the devices its plugs join, current | `power.info` (`wire`, `plug_ports`) |
 | The net of any of them: volts, current, how many sources, loads, motors (once: a battery's terminal is on the battery's net, and it is said on the battery) | `power.info` (`net`) or `power.nets` |
 | A socket: the plug it holds, what it takes, its pull against its hold (a gauge) | `dock.info {entity}` (`dock`: `socket` with `plug`, `accepts`, `load`, `strength`) |
-| A plug: the socket and the device it is docked in | `dock.info {entity}` (`plug`) |
+| A plug: the socket and the device it is docked in; undocked, why not ("plug 59v0 is 9.2 mm from the socket, and docks within 4.0 mm", or the tag or layer that differs, in the warning colour) | `dock.info {entity}` (`plug`; `nearest.why`) |
 | A tool: its verbs, what it holds against what it can hold (a bar per consumable), its work (a bar while it works), why it refuses (in the warning colour) | `tool.info {tool}` (`tool`: `verbs`, `loaded`, `holds`, `progress`, `ticks`, `note`) |
 | A watch: what it watches, its reading against its threshold, on or off | `sense.info {entity}` (`watch`) |
 | A machine: name, kind, members, pivot, bounds ("W × H mm, layers a to b", or "layer a"), each script with its last error (in the danger colour) | `machine.info`, `machine.bounds`, `machine.members {with: ["script.Script"]}` (`error`) |
@@ -203,11 +205,15 @@ running rover's 0.75 ms tick; a welded beam and its weld 0.089 ms, 34 % of a 0.2
 (the status line, the toolbar, the menu, Parts, Motors and the hand's note) are one call a
 frame: gv_ui shares a frame's reads of the same method and params (ui.md).
 
-A **selected connector that breaks** is gone: the selection moves to the part it held (its
-`b`, else `a`), which says why it broke (`editor.breaks`, PostTick 950, looks at the tick's
-`joint_broke` only while something is selected). The note stays while that part is selected
-and until the connector is made again (a pin locks the same part, or a fastener joins the two
-bodies again) or the world goes back to before it.
+**A break is kept by what it broke**: `editor.breaks` (PostTick 950) keeps the tick's every
+`joint_broke` (host-side, not state) under the connector and the two bodies it held, so a part
+selected afterwards says why it broke whatever was selected when it broke (in hand mode nothing
+is: a click grabs), the last break of each, at most `MAX_BREAKS` (256; the oldest go first,
+and those of despawned entities). A **selected connector that breaks** is gone: the selection
+moves to the part it held (its `b`, else `a`). The note shows while a part or connector of it
+is selected and until the connector is made again (a pin locks the same part, or a fastener
+joins the two bodies again) or the world goes back to before it; an unrelated part says
+nothing.
 
 **In the world**: a connector near its limit (`stress.strain` at least 0.5) or bending gets a
 hint where the camera sees it, without being selected: a halo round its point, amber at half a
@@ -216,9 +222,14 @@ is to breaking"). Chosen over tinting the connector's own mark: every connector 
 alike (a pin, a dock and a slide have no bead to tint), it reads on the bright board and on a
 dark part, and it costs sprites only for what is strained and on screen, without touching the
 marks' materials. **The tool in the hand** says why it refuses by the hand (the `hand` panel
-writes `editor.state`'s `tool_note` at `tool_note_at`, on a band of the theme's `PopupBg`) and
-on the status line, after a `|` when the editor has a note of its own ("running | torch: no
-weld rod loaded").
+writes `editor.state`'s `tool_note` at `tool_note_at`, on a band of the theme's `PopupBg`, to
+the right of the hand, or to its left where the band would run under the inspector window or
+off the screen: `ui.windows.inspector`, ui.md) and on the status line, after a `|` when the
+editor has a note of its own ("running | torch: no weld rod loaded").
+
+**The angle** a part's row shows is its angle within a turn (−180° to 180°: a crank that has
+turned for minutes points one way), and a value typed there turns it the shortest way to that
+angle (`editor.move {rot}` gets the simulation's angle, which keeps counting turns).
 
 ## Edit modes
 
@@ -339,7 +350,7 @@ Saves live in `.gravivarg/saves/` natively (or `$GV_DATA_DIR`), IndexedDB on the
 
 | Method | Flags | What |
 |---|---|---|
-| `editor.state {viewport?, inspect?}` | host | Mode, paused, tick, time, timescale, the selection (kind, what, layer, pos, rot, deg, `set`: how many move with it, `set_cut`: more than the cap are joined to it; `axles` `[{pin, part, host, pos, motor}]` for a part or pin, `fixed` `[{entity, kind, how, to, to_kind}]` for a part (its fasteners by entity; `how`: "Screwed", "Welded", "Bolted", "On a slide", "On a spring", "Docked"; `to`: the other body, or "the board"; `to_kind`: that body's kind, else its name, null for the board) and `ropes`; `kind`, `bodies` and `travel` + `sprung`, or `rest_length` + `stiffness` + `damping`, for a selected fastener; `ties`, `length`, `hang`, `drum` for a rope), checkpoint, check, spawn layer, note, blocked_by, dragging, pointer, `edit_mode`, `edit_mode_help`, `strength` (N, or null: never breaks), `points` (laid: a rope's, a slide's or a spring's first), `hover` `{part, pin, layer, at, snap}`, `undo` / `redo` counts, `scale`, `tool_note` (what the tool in the local player's hand says, "torch: no weld rod loaded", or ""; the status line shows it) and `tool_note_at` (where that hand is drawn, normalized [0, 1] from the top left, or null), `broke` (the last `joint_broke` of the selection, above, or null); with `viewport: [w, h]` (points) the overlay shapes; with `inspect: true` the selection's read-outs (above) |
+| `editor.state {viewport?, inspect?}` | host | Mode, paused, tick, time, timescale, the selection (kind, what, layer, pos, rot, deg, `set`: how many move with it, `set_cut`: more than the cap are joined to it; `axles` `[{pin, part, host, pos, motor}]` for a part or pin, `fixed` `[{entity, kind, how, to, to_kind}]` for a part (its fasteners by entity; `how`: "Screwed", "Welded", "Bolted", "On a slide", "On a spring", "Docked"; `to`: the other body, or "the board"; `to_kind`: that body's kind, else its name, null for the board) and `ropes`; `kind`, `bodies` and `travel` + `sprung`, or `rest_length` + `stiffness` + `damping`, for a selected fastener; `ties`, `length`, `hang`, `drum` for a rope), checkpoint, check, spawn layer, note, blocked_by, dragging, pointer, `edit_mode`, `edit_mode_help`, `strength` (N, or null: never breaks), `points` (laid: a rope's, a slide's or a spring's first), `hover` `{part, pin, layer, at, snap}`, `undo` / `redo` counts, `scale`, `tool_note` (what the tool in the local player's hand says, "torch: no weld rod loaded", or ""; the status line shows it) and `tool_note_at` (where that hand is drawn, normalized [0, 1] from the top left, or null), `broke` (the last `joint_broke` of the selection or of a connector that held it, kept whatever was selected when it broke, above, or null); with `viewport: [w, h]` (points) the overlay shapes; with `inspect: true` the selection's read-outs (above). Declared: results.rs `EditorState` |
 | `editor.start` / `editor.pause` / `editor.reset` | mutates, no_rollback, control_only | Modes (above) |
 | `editor.select {entity \| null}` | mutates, no_rollback, host | Select a part, a pin, a rope or a fastener of any kind but a rope's own links (or nothing) |
 | `editor.pick {pos, layer} \| {screen}` | host | What is under a world point on a layer (`{hit, screen}`), or under a normalized screen point, topmost (`{hit, at: {pos, layer}, mode, aim}`) |
@@ -400,8 +411,8 @@ through `editor.state {inspect}` (each the plugin's own reply) and on the panel:
 material and sounds, its machine, its rows (the kind of what each holds to) with their gauges
 and the button that selects a weld; a weld's gauges rising while a weight is hung on it in a
 run, their colour following (ok, then warn past half the limit), its bend while it yields,
-the note of why it broke (the selection moving to the rod, gone on another selection, back on
-the rod, gone when it is welded again); a battery's charge falling frame by frame while it
+the note of why it broke (the selection moving to the rod, gone on an unrelated part, said on
+the post it held to, back on the rod, gone when it is welded again); a battery's charge falling frame by frame while it
 lights a lamp, its net said once (not again on its terminal), the lamp's brightness, an
 electric motor's line through its housing, its pin and the wheel's axle, a wire's plug, a
 socket's hold; a button's switch and watch from its
@@ -415,6 +426,16 @@ x 720 (`the_inspector_at_its_busiest_keeps_clear_of_the_other_panels`: the panel
 ImGui without a GPU, which lays out on the CPU): the inspector of a wired motor, a battery, a
 wheel and a rod held by 19 screws inside the viewport, above the status bar (the rod's reaches
 its `max_size` and scrolls), apart from the toolbar, Parts and Motors and 300 points wide.
+What stage 8's review found a player reading, held there too: the torch's note by the hand
+clear of the inspector; a rope, a spring and a slide to the board and a weld to the bench saying
+what they join; an undocked plug saying why; a rod selected after its weld broke (nothing
+selected then) saying why; ten motors' panel clear of Parts; a wheel turned for ten seconds
+reading its angle within a turn. `tests/readout_rules.rs`: a long session (a weld bending to
+its break, batteries draining, a tool working, a button, a machine, a new selection every 25
+ticks) with every panel drawn hashes the same at every 50th tick as with no panel, restored
+mid-session too, natively and in wasm (`golden_…`); frames at rest with the inspector shown
+write no column; the read-outs reached from Lua as from MCP, their methods read-only; and
+`editor.state` returns what it declares for every kind of selection.
 `tests/tool_play.rs` (`a_refused_torch_is_told_apart_from_the_note_and_by_the_hand`): the
 status line and the hand panel.
 

@@ -5,10 +5,11 @@
   "data": {
     "ed": { "call": "editor.state" }
   },
-  "root": { "type": "shapes", "id": "hand", "layer": "back", "if": "{ed.tool_note != '' && ed.tool_note_at != null}", "items": [
-    { "rect": ["{ed.tool_note_at[0] * ui.width + 14}", "{ed.tool_note_at[1] * ui.height - 27}",
-               "{ed.tool_note_at[0] * ui.width + 26 + 8.2 * len(ed.tool_note)}", "{ed.tool_note_at[1] * ui.height - 7}"],
-      "color": "PopupBg", "fill": true, "rounding": 3 },
-    { "text": "{ed.tool_note}", "at": ["{ed.tool_note_at[0] * ui.width + 20}", "{ed.tool_note_at[1] * ui.height - 25}"], "color": "warn" }
+  "root": { "type": "shapes", "id": "hand", "layer": "back", "if": "{ed.tool_note != '' && ed.tool_note_at != null}",
+    "each": "{[[ed.tool_note_at[0] * ui.width + 14 + 12 + 8.2 * len(ed.tool_note) <= (ui.windows.inspector != null && ui.windows.inspector[1] < ed.tool_note_at[1] * ui.height - 7 && ui.windows.inspector[3] > ed.tool_note_at[1] * ui.height - 27 ? ui.windows.inspector[0] - 4 : ui.width - 4) ? ed.tool_note_at[0] * ui.width + 14 : max(4, min(ed.tool_note_at[0] * ui.width - 14, ui.windows.inspector != null && ui.windows.inspector[1] < ed.tool_note_at[1] * ui.height - 7 && ui.windows.inspector[3] > ed.tool_note_at[1] * ui.height - 27 ? ui.windows.inspector[0] - 4 : ui.width - 4) - 12 - 8.2 * len(ed.tool_note)), ed.tool_note_at[1] * ui.height, 12 + 8.2 * len(ed.tool_note)]]}",
+    "as": "band",
+    "items": [
+    { "rect": ["{band[0]}", "{band[1] - 27}", "{band[0] + band[2]}", "{band[1] - 7}"], "color": "PopupBg", "fill": true, "rounding": 3 },
+    { "text": "{ed.tool_note}", "at": ["{band[0] + 6}", "{band[1] - 25}"], "color": "warn" }
   ] }
 }

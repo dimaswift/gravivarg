@@ -116,6 +116,28 @@ addToLibrary({
     }
   },
 
+  // Node only: make a host directory (a package root given as --packages=DIR) visible at the
+  // same absolute path when it lies outside the working directory mounted above, so the engine
+  // reads and writes it as the native binary does. No-op (returns 1) when it is visible already
+  // (inside the working directory; NODERAWFS test binaries). Returns 0 in a browser, when the
+  // host has no such directory, or on failure (the error is printed).
+  gv_platform_mount_host_dir__deps: ['$FS', '$NODEFS', '$UTF8ToString'],
+  gv_platform_mount_host_dir: (ptr, len) => {
+    if (!((typeof ENVIRONMENT_IS_NODE != 'undefined') && ENVIRONMENT_IS_NODE)) return 0;
+    try {
+      const dir = require('path').resolve(UTF8ToString(ptr, len)).replace(/\\/g, '/');
+      if (FS.analyzePath(dir).exists) return 1;
+      const fs = require('fs');
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return 0;
+      FS.mkdirTree(dir);
+      FS.mount(NODEFS, { root: dir }, dir);
+      return 1;
+    } catch (e) {
+      console.error('gv_platform_mount_host_dir:', e);
+      return 0;
+    }
+  },
+
   gv_platform_page_visible: () =>
     (typeof document == 'undefined' || document.visibilityState != 'hidden') ? 1 : 0,
 

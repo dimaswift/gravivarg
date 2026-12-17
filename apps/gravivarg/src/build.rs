@@ -2555,7 +2555,8 @@ struct SnapParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct MotorParams {
-    /// A motor pin (`build.Anchor` with a motor), or the part it drives.
+    /// A motor pin (`build.Anchor` with a motor), the part it drives, or the body it is on when
+    /// that body hosts one motor pin (an electric motor's housing: `build.spawn`'s `entity`).
     anchor: Entity,
     /// Run it or let the part turn freely.
     #[serde(default)]
@@ -2740,19 +2741,32 @@ fn register_api(app: &mut App) {
             .example(json!({"anchor": "12v0", "speed": -2.0})),
         settled(|app, mut p: MotorParams| {
             alive(app, "build.motor", p.anchor)?;
-            // The part a motor drives stands for its pin.
+            // The part a motor drives stands for its pin; else a body that hosts one motor pin
+            // (an electric motor's housing) stands for that one.
+            let mut hosted: Vec<Entity> = Vec::new();
             if !app.world.has::<Anchor>(p.anchor) {
-                let driving: Vec<Entity> = anchors(&app.world)
-                    .into_iter()
-                    .filter(|(_, a)| a.motor.is_some() && a.lock.is_some_and(|l| l.part == p.anchor))
-                    .map(|(e, _)| e)
-                    .collect();
-                if let [one] = driving[..] {
-                    p.anchor = one;
+                let motors = anchors(&app.world).into_iter().filter(|(_, a)| a.motor.is_some());
+                let (driving, on): (Vec<_>, Vec<_>) = motors
+                    .filter(|(_, a)| a.lock.is_some_and(|l| l.part == p.anchor) || a.host == Some(p.anchor))
+                    .partition(|(_, a)| a.lock.is_some_and(|l| l.part == p.anchor));
+                hosted = on.into_iter().map(|(e, _)| e).collect();
+                match (&driving[..], &hosted[..]) {
+                    ([(one, _)], _) | ([], [one]) => p.anchor = *one,
+                    _ => {}
                 }
             }
             let Some(mut m) = app.world.get::<Anchor>(p.anchor).and_then(|a| a.motor) else {
-                return Err(ApiError::bad_state(format!("build.motor: {} is not a motor pin (or a part on one)", p.anchor))
+                if hosted.len() > 1 {
+                    return Err(ApiError::bad_state(format!(
+                        "build.motor: {} hosts {} motor pins ({}): name one",
+                        p.anchor,
+                        hosted.len(),
+                        hosted.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", ")
+                    ))
+                    .hint("give one of them as anchor (build.state lists the anchors with their host)")
+                    .with("pins", json!(hosted)));
+                }
+                return Err(ApiError::bad_state(format!("build.motor: {} is not a motor pin (or a part on one, or a body that hosts one)", p.anchor))
                     .hint("build.state lists anchors; motor pins have a `motor` value. build.axle {at, motor: true} makes one"));
             };
             if p.speed.is_some_and(|s| !(s.is_finite() && s.abs() <= 100.0))

@@ -744,6 +744,55 @@ fn a_saved_machine_is_a_kind_that_spawns_whole() {
     refused(app, "machine.save", json!({"entity": gear, "name": "geared", "package": "mtest"}), codes::BAD_STATE);
 }
 
+/// A save never replaces a kind by chance: a name the catalog has as a machine kind already (a
+/// device a package ships, such as the core package's `battery`; a machine saved before) is
+/// refused, with the kind and its file, unless `replace: true`; then the reply says what it
+/// replaced. A part kind's name is refused either way. Stage 8's review: `machine.save {name:
+/// "battery"}` wrote over the core package's battery device (the boot scene's package, the
+/// source tree), and `build.spawn {kind: "battery"}` then made the agent's machine.
+#[test]
+fn a_save_replaces_a_machine_kind_only_when_asked() {
+    let root = tmp("machine_save_replace");
+    package(&root, "mtest", &[]);
+    let shipped = packages().join("core/prefabs/kinds/battery.prefab.json");
+    let before_file = std::fs::read_to_string(&shipped).unwrap();
+    let mut e = space_over(&[&root]);
+    let app = &mut e.app;
+    let rod = spawn(app, "rod_5", [0.0, 0.1], 1);
+    let written = |name: &str| root.join(format!("mtest/prefabs/kinds/{name}.prefab.json"));
+    // A device the core package ships: refused, the dry run too; nothing written.
+    for dry in [false, true] {
+        let err =
+            refused(app, "machine.save", json!({"entity": rod, "name": "battery", "package": "mtest", "dry_run": dry}), codes::BAD_STATE);
+        assert!(err.message.contains("is a machine kind already"), "{}", err.message);
+        assert_eq!(
+            (err.data["kind"].clone(), err.data["source"].clone()),
+            (json!("battery"), json!("core:/prefabs/kinds/battery.prefab.json"))
+        );
+        assert!(err.data["hint"].as_str().unwrap().contains("replace: true"), "{err:?}");
+    }
+    assert!(!written("battery").exists());
+    // A new name: written, nothing replaced.
+    let r = call(app, "machine.save", json!({"entity": rod, "name": "mypost", "package": "mtest"}));
+    assert_eq!((r["written"].clone(), r["replaced"].clone()), (json!(true), Value::Null), "{r}");
+    // Saved again: refused, unless replace: true, which says what it replaced.
+    let err = refused(app, "machine.save", json!({"entity": rod, "name": "mypost", "package": "mtest"}), codes::BAD_STATE);
+    assert_eq!(err.data["source"], json!("mtest:/prefabs/kinds/mypost.prefab.json"));
+    call(app, "entity.set", json!({"entity": rod, "components": {"core.Transform2D": {"pos": [0.0, 0.1], "rot": 1.0}}}));
+    let r = call(app, "machine.save", json!({"entity": rod, "name": "mypost", "package": "mtest", "replace": true}));
+    assert_eq!((r["written"].clone(), r["replaced"].clone()), (json!(true), json!("mtest:/prefabs/kinds/mypost.prefab.json")), "{r}");
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(written("mypost")).unwrap()).unwrap();
+    assert_eq!(file, r["file"], "the file is the new save");
+    // A part kind's name: refused even with replace.
+    refused(app, "machine.save", json!({"entity": rod, "name": "gear_20", "package": "mtest", "replace": true}), codes::BAD_STATE);
+    // replace: true over the core's battery writes this package's, which the catalog takes
+    // (the topmost package's file); the core package's file is as it was.
+    let r = call(app, "machine.save", json!({"entity": rod, "name": "battery", "package": "mtest", "replace": true}));
+    assert_eq!(r["replaced"], json!("core:/prefabs/kinds/battery.prefab.json"), "{r}");
+    assert!(written("battery").exists());
+    assert_eq!(std::fs::read_to_string(&shipped).unwrap(), before_file, "the core package's battery is untouched");
+}
+
 // ------------------------------------------------------------------------------------ the script
 
 /// core:/scripts/machine_spare.lua copies the member named `part` when its machine hears
@@ -813,9 +862,11 @@ fn every_whole_machine_method_between_ticks_is_state() {
         call(app, "machine.script", json!({"entity": c.chassis, "src": "core:/scripts/machine_impacts.lua", "listen": ["impact"]}));
         spawn(app, "block", [0.0, 0.2], 0);
         step(app, 12);
-        call(app, "machine.save", json!({"entity": c.chassis, "name": "p5cart", "package": "mtest"}));
+        // Each case saves it again into the same package: over its last save.
+        call(app, "machine.save", json!({"entity": c.chassis, "name": "p5cart", "package": "mtest", "replace": true}));
         let before = app.state_hash_hex();
-        for (m, p) in [("machine.save", json!({"entity": c.chassis, "name": "p5cart", "package": "mtest"})), ("build.catalog", json!({}))] {
+        let again = json!({"entity": c.chassis, "name": "p5cart", "package": "mtest", "replace": true});
+        for (m, p) in [("machine.save", again), ("build.catalog", json!({}))] {
             call(app, m, p);
             assert_eq!(app.state_hash_hex(), before, "{m} wrote something");
         }

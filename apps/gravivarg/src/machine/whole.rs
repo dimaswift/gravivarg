@@ -404,6 +404,11 @@ struct SaveParams {
     /// Return the file without writing it (works everywhere, the browser too).
     #[serde(default)]
     dry_run: bool,
+    /// Write over a machine kind of that name the catalog has already (one saved before, or
+    /// one a package ships: a device such as `battery`). Without it such a name is refused, so
+    /// a save never replaces a kind by chance. A part kind's name is refused either way.
+    #[serde(default)]
+    replace: bool,
 }
 
 // ------------------------------------------------------------------------------------ move
@@ -1258,11 +1263,23 @@ fn save(app: &mut App, p: SaveParams) -> Result<results::MachineSaved, ApiError>
     };
     target_package(app, M, &package, p.dry_run)?;
     let cat = crate::catalog::catalog(app, M)?;
-    if let Some(k) = cat.get(&p.name)
-        && k.machine.is_none()
-    {
-        return Err(ApiError::bad_state(format!("{M}: '{}' is a part kind already ({})", p.name, k.source_path()))
-            .hint("give the machine another name: build.catalog lists the kinds"));
+    let mut replaced = None;
+    if let Some(k) = cat.get(&p.name) {
+        if k.machine.is_none() {
+            return Err(ApiError::bad_state(format!("{M}: '{}' is a part kind already ({})", p.name, k.source_path()))
+                .hint("give the machine another name: build.catalog lists the kinds"));
+        }
+        if !p.replace {
+            return Err(ApiError::bad_state(format!(
+                "{M}: '{}' is a machine kind already ({}): a save would replace it",
+                p.name,
+                k.source_path()
+            ))
+            .hint("give the machine another name (build.catalog lists the kinds), or replace: true to write over that kind (one you saved before; a package's own kind, a device, is better left as it is)")
+            .with("kind", json!(p.name))
+            .with("source", json!(k.source_path())));
+        }
+        replaced = Some(k.source_path().to_string());
     }
     let w = whole(app, M, p.entity)?;
     let (file, connectors) = kind_file(app, M, &w, &p.name, p.doc.as_deref())?;
@@ -1290,6 +1307,7 @@ fn save(app: &mut App, p: SaveParams) -> Result<results::MachineSaved, ApiError>
         connectors,
         scripts: w.scripts.len(),
         left: w.left(),
+        replaced,
         file,
     })
 }

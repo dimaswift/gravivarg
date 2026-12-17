@@ -6,7 +6,8 @@
     "m": { "call": "build.motors" }
   },
   "root": { "type": "window", "id": "motors", "if": "{state.show.motors}", "title": "Motors", "title_bar": true,
-    "anchor": "bottom_left", "offset": [8, 34], "size": [330, 0], "children": [
+    "anchor": "bottom_left", "offset": [8, 34], "size": [330, 0],
+    "max_size": [0, "{ui.windows.parts == null ? -76 : -(ui.windows.parts[3] + 42)}"], "children": [
     { "type": "text", "id": "motors.none", "if": "{len(m.motors) == 0}", "style": "wrap",
       "text": "No motors yet. In stasis pick the Motor mode (M) and click a part: a wheel, a gear, a drum. A new motor holds still until you run it here." },
     { "type": "row", "id": "motors.{d.pin}", "each": "{m.motors}", "as": "d", "key": "{d.pin}", "children": [

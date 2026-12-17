@@ -1,7 +1,7 @@
 //! The `tool.*` methods (docs/systems/tool.md, "API"). The reads answer from the components and
 //! the kit; `tool.use` and `tool.load` write state only (principle 5): the next tick works the
 //! tool and draws what it holds.
-use super::{Kit, MAX_CAPACITY, MAX_TICKS, Registry, Tool, def_of, holders, spoken};
+use super::{Kit, MAX_CAPACITY, MAX_TICKS, Registry, Tool, def_of, holders, spoken, verb::Verb};
 use crate::build;
 use crate::results;
 use gv_core::{ApiError, App, Deserialize, Entity, JsonSchema, World, json, spec};
@@ -105,6 +105,20 @@ pub(super) fn state(w: &World, e: Entity, t: &Tool, holder: Option<Entity>) -> r
         tip: match (&def, pose) {
             (Some(d), Some(p)) => Some(build::to_world(&p, d.tip)),
             _ => None,
+        },
+        load_at: match (&def, pose) {
+            (Some(d), Some(p)) => {
+                let mut at = BTreeMap::new();
+                for v in &d.verbs.0 {
+                    if let Verb::Load(l) = v {
+                        for k in &l.kinds {
+                            at.entry(k.clone()).or_insert_with(|| build::to_world(&p, l.at.unwrap_or(d.tip)));
+                        }
+                    }
+                }
+                at
+            }
+            _ => BTreeMap::new(),
         },
         layer: build::layer_of(w, e),
         holder,

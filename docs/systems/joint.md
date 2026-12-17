@@ -30,8 +30,8 @@ Six methods (`rpc.discover {"group": "joint"}`); results declared in
 
 | Method | Flags | Params | Result | Where |
 |---|---|---|---|---|
-| `joint.make` | mutates | `{kind, a, b?, at, at_b?, via?, axis?, travel?, spring?, stiffness?, damping?, rest_length?, slack?, motor?, speed?, max_torque?, strength? \| stress?}` | `{connector, made, bodies, pos, note?, stress?}` | "Making", below |
-| `joint.info` | | `{joint}` | `{connector, kind, joint, physics, a, b, pos, layers, load, stress?}` | "Reading" |
+| `joint.make` | mutates | `{kind, a, b?, at, at_b?, via?, axis?, travel?, spring?, stiffness?, damping?, rest_length?, slack?, motor?, speed?, max_torque?, strength? \| stress?}` | `{connector, made, bodies, pos, note, stress?}` | "Making", below |
+| `joint.info` | | `{joint}` | `{connector, kind, joint, physics, a, b, board, kinds, pos, layers, load, stress?}` | "Reading" |
 | `joint.list` | | `{entity?}` | `{connectors, count, max}` | "Reading" |
 | `joint.connected` | | `{entity, rule}` | `{rule, bodies, connectors, cut, max}` | "One connectivity rule" |
 | `joint.set` | mutates | `{joint, strength? \| stress?, reset_peak?, bent?}` | `{connector, kind, stress}` | "Stress", "API" |
@@ -176,7 +176,7 @@ call joint.make {kind: "rope", a: "3v0", at: [0.10, 0.106], at_b: [0.10, 0.30], 
 
 | Method | Returns |
 |---|---|
-| `joint.info {joint}` | `{connector, kind, joint, physics, a, b, pos, layers: [a's, b's], load: {force: [x, y], magnitude, torque, solved}, stress?}` |
+| `joint.info {joint}` | `{connector, kind, joint, physics, a, b, board: [a's, b's], kinds: [a's, b's], pos, layers: [a's, b's], load: {force: [x, y], magnitude, torque, solved}, stress?}` |
 | `joint.list {entity?}` | `{connectors: [{connector, kind, a, b, pos, stress?}], count, max}`: every connector, or those on one body; pins first, then fasteners, then ropes, each by entity (the order does not change when another connector is deleted); links are not listed |
 | `joint.connected {entity, rule}` | `{rule, bodies, connectors, cut, max}` (below) |
 
@@ -187,7 +187,12 @@ call joint.make {kind: "rope", a: "3v0", at: [0.10, 0.106], at_b: [0.10, 0.30], 
 - `a` and `b` are the physics joint's two bodies: for a hinge the host (null: the board) and
   the part; for a screw or a bolt the one behind and the one in front; for a slide the
   carrier (a board point: its `layers` entry is null) and the slider; for a rope and for a
-  rope listed by `joint.list`, what its two ends are tied to (null: a point of the board).
+  rope listed by `joint.list`, what its two ends are tied to (a point of the board where an
+  end is tied to the board). `board` says which end is the board: a point of the board made
+  for the connector (a rope's, a slide's, a spring's) or a hinge's null host; `kinds` what each
+  end is as the inspector names it (the part's kind, else the body's name: "bench"; null for
+  the board), so a connector to the board reads "joins the board and weight 59v0, layer 1" and
+  a weld to the bench "joins block 57v0 and bench 0v0, layer 2" (the bench is on every layer).
 - `load` is what the joint carried in the last tick (`PhysicsState::joint_load`,
   [physics.md](physics.md#joint-load-the-force-and-torque-a-joint-carries)): the force in N
   it put on its second body, `magnitude` its length, the torque in N·m about its anchor

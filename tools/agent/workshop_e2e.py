@@ -25,8 +25,10 @@ The program returns the numbers; this script checks them. The same programs run 
 each use case must be the same on all three. On headless one picture per use case is taken
 (MCP `screenshot`) and must not be blank (`--shots DIR` keeps them).
 
-Each engine reads its own copy of packages/ in a temp root (`--packages=`), so the kind UC5
-saves goes there and never into the repo, and every engine boots the same catalog. Nothing here
+Each engine reads its own copy of packages/ in a temp folder outside gv-mcp's root, the engine's
+working directory (`--packages=<absolute path>`, as agent.md tells an agent: under node the
+engine mounts that folder), so the kind UC5 saves goes there, on every engine, and never into the
+repo, and every engine boots the same catalog. Nothing here
 depends on wall-clock time: programs advance by ticks only (the timeouts are generous bounds).
 Python stdlib only.
 """
@@ -406,7 +408,7 @@ CHECKS = {"uc1_motor_crank": check_uc1, "uc2_button_lamp": check_uc2, "uc3_weld_
 # ----------------------------------------------------------------------------- the session
 
 def launch(m, a, mode):
-    args = {"mode": mode, "timeout_s": a.launch_timeout, "args": [f"--packages=pk_{mode}"]}
+    args = {"mode": mode, "timeout_s": a.launch_timeout, "args": [f"--packages={os.path.join(a.copies, f'pk_{mode}')}"]}
     if mode in ("nogpu", "headless"):
         args["bin"] = os.path.abspath(a.engine_bin)
     if mode == "node" and a.node_js:
@@ -469,6 +471,8 @@ def session(m, a, shots):
             assert got[mode][0] == ref, f"{mode} {got[mode][0]} != nogpu {ref}"
     if "node" not in modes:
         SKIPPED.append("node (--no-node)")
+    if "headless" not in modes:
+        SKIPPED.append("headless (--no-headless)")
     r = got["nogpu"][1]
     print("       UC1 {:.2f} rad/s at {:.2f} V; held {:.2f} rad/s at {:.0f} mA; a tenth charged {:.2f} rad/s at {:.2f} V"
           .format(r["uc1_motor_crank"]["free"], r["uc1_motor_crank"]["free_volts"], r["uc1_motor_crank"]["loaded"],
@@ -481,6 +485,7 @@ def session(m, a, shots):
     print(f"       UC4 screw {u4['screwed']} ticks, bolt {u4['bolted']}, out {u4['out']}; "
           f"UC5 {u5['built']}, {u5['w1'][0]:.2f} rad/s, copy {u5['w2'][1]:.2f}, spawned {u5['w3'][2]:.2f}")
     print(f"       hashes: {json.dumps(ref)}", flush=True)
+    return modes
 
 
 def main():
@@ -500,8 +505,11 @@ def main():
 
     work = tempfile.mkdtemp(prefix="gv-workshop-e2e-")
     root = os.path.join(work, "root")
+    os.makedirs(root)
+    # The copies are outside the root (the engines' working directory).
+    a.copies = os.path.join(work, "copies")
     for mode in ("nogpu", "node", "headless"):
-        shutil.copytree(os.path.abspath(a.packages), os.path.join(root, f"pk_{mode}"))
+        shutil.copytree(os.path.abspath(a.packages), os.path.join(a.copies, f"pk_{mode}"))
     shots = os.path.abspath(a.shots) if a.shots else None
     if shots:
         os.makedirs(shots, exist_ok=True)
@@ -518,8 +526,11 @@ def main():
     kind_file = os.path.join("core", "prefabs", "kinds", "agent_crank_stand.prefab.json")
     try:
         m.initialize()
-        session(m, a, shots)
-        assert os.path.isfile(os.path.join(root, "pk_nogpu", kind_file)), "machine.save wrote into the engine's packages"
+        modes = session(m, a, shots)
+        for mode in modes:
+            @step(f"{mode}: machine.save wrote into its packages, a folder outside the engine's working directory")
+            def saved():
+                assert os.path.isfile(os.path.join(a.copies, f"pk_{mode}", kind_file)), f"{mode}: {kind_file} not in its copy"
         assert not os.path.exists(os.path.join(os.path.abspath(a.packages), kind_file)), "nothing saved into the source tree"
         assert m.close() == 0, "gv-mcp exits cleanly"
     except Exception:
