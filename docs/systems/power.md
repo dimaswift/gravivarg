@@ -6,9 +6,9 @@ A **net** is everything plugged together: sockets joined by wires and closed swi
 device on a net stands between its node and one common return (a wire carries both poles), so
 the devices of a net are in parallel and the net has one voltage. A battery lights a lamp, runs
 a motor and drains; a motor turned by hand is a generator and charges a battery; a switch opens
-a circuit; a wire pulled out stops what it fed. This is stage 6 of
-[ADR 0009](../adr/0009-core-entities.md) (§7), part B, on top of docks and watches
-([dock.md](dock.md), [sense.md](sense.md)).
+a circuit; a wire pulled out stops what it fed. Designed in
+[ADR 0009](../adr/0009-core-entities.md) §7, on top of docks and watches ([dock.md](dock.md),
+[sense.md](sense.md)).
 
 - `apps/gravivarg/src/power.rs`: the `power` plugin: six components, the systems `power.solve`
   (Tick 210, before the step) and `power.book` (Tick 515, after it), the hand's `use` on switches and electric motors (`use_near`), what machines do
@@ -25,7 +25,7 @@ a circuit; a wire pulled out stops what it fed. This is stage 6 of
 motor a motor pin with `power.Motor`; a button a sprung slide with `power.Switch` and a
 `sense.Watch` that sets it; a fuse a switch whose watch reads its own current. The tests make
 every one of them from plain parts with components put on them (`tests/powers/mod.rs`); the
-core package has five of them as kind files (part C, below: "The devices, as files").
+core package has five of them as kind files (below: "The devices, as files").
 
 **Looked at** (headless, the workshop scene at its own camera): a battery block and a lamp block
 on layer 1, each a socket with a port on its top edge, two marbles made plugs and wired by
@@ -143,10 +143,10 @@ motor idles: `hold` (the default) holds its part where it is (a parked lock: a w
 load when its wire is pulled out), `free` lets it turn. A `hold` motor on a net with a battery
 too weak to power it holds too. On a net with no battery but something that conducts (a lamp)
 either motor is a generator: turned by hand it gives current and brakes as it does (the drive
-towards 0 that its load makes). Part B held a `hold` motor there, so the electric motor of the
-kind files (idle `hold`) could not light a lamp; stage 6 C holds it only on a net with a source
+towards 0 that its load makes): a `hold` motor holds only on a net with a source, so the
+electric motor of the kind files (idle `hold`) lights a lamp when a hand turns it
 (`a_held_motor_on_a_net_without_a_source_turns_as_a_generator`, and the generator flow of
-`tests/devices.rs`, which fails without it: 0.018 rad/s).
+`tests/devices.rs`).
 
 **The throttle.** `build.motor {anchor, throttle}` (−1..=1; the part stands for its pin), the
 Motors panel and the inspector (`<`, `Off`, `>`, a slider), a hand's `use` at the pin (forward
@@ -156,15 +156,13 @@ Motors panel and the inspector (`<`, `Off`, `>`, a slider), a hand's `use` at th
 `/speed` (`an_electric_motor_hums_by_its_speed`: scale 1/6, the level is 1 running, 0.5 at half
 throttle, 0 held). The hum is the sound of turning: a motor powered but stalled (its part held
 by a brake or a load it cannot lift) is silent, as a stalled DC motor on DC is; the Motors
-panel and the inspector show it powered and drawing current. (The stage 6 review asked for a
-stall to be heard. Not done: a stream has one drive, and the hum's pitch follows the speed;
-a drive of two inputs, speed for the pitch and current for the volume, would change the
-`effect.Stream` schema and the hash of every world with a driven stream, power or not.)
+panel and the inspector show it powered and drawing current (Known limits).
 
 ## The devices, as files
 
-Stage 6 C (ADR 0009 §7): five kinds in `packages/core/prefabs/kinds/`, all data, listed in the
-parts panel among the parts (after the rope: by their `meta.kind.order`, 180 to 220, after the motor item's 160 and before the torch's 230 in `build.catalog`; the hand tools come last in the panel), spawned whole by
+Five kinds in `packages/core/prefabs/kinds/`, all data, listed in the parts panel among the
+parts (after the rope: by their `meta.kind.order`, 180 to 220, after the motor item's 160 and
+before the torch's 230 in `build.catalog`; the hand tools come last in the panel), spawned whole by
 `build.spawn {kind}`, the catalog and the panel. Each is a rootless machine kind (several
 bodies, or sockets: machine.md, "Machine kinds"); no Rust names one. `build.spawn`'s reply
 says which entity is which by the names below (`names`: `{"battery", "terminal"}`, a motor's
@@ -220,9 +218,8 @@ the glass on the left, where its socket is; the wire a red cable lying on the be
 two brass plugs. Wired: a socket with a plug in it is drawn green (the battery's terminal,
 the motor's stub, the lamp's base), the cable a straight red line from plug to plug; the
 plug in the lamp's base has its front half inside the green base, as the one in the
-battery's terminal does (stage 6 review: the base was 12 mm under the bulb and the plug hung
-3 mm off it; `tests/device_looks.rs` measures every socket's drawn box against its plug's
-tip). A battery wired to a lamp by `power.wire {kind: "wire"}`: the red cable from the
+battery's terminal does (`tests/device_looks.rs` measures every socket's drawn box against
+its plug's tip). A battery wired to a lamp by `power.wire {kind: "wire"}`: the red cable from the
 terminal down to the lamp's green base, the bulb a white core in a warm halo. A battery
 wired to the motor on two blocks: its wheel (a plain black disc, so its turn does not show)
 and, in its place, a crank, which stands up-left in one frame and down-left a sixth of a
@@ -265,13 +262,11 @@ Refusals name what to do: no port on a socket (`entity.set power.Port {node}`), 
 socket, a plug docked, held by a hand, fastened, of another tag or the end of a wire whose
 other plug was not given, a wire longer than 1 m or a cable too short for the seats, a full
 workshop (a wire takes 3 connectors, 2 with its own cable given, and, spawned, 2 parts), a kind
-that makes no plug of the sockets' tag (the hint lists the kinds of the catalog that do: the
-stage 6 review found that `power.wire` refused every kind the core package ships, the `wire`
-being a whole wire and no plug kind), and a seat another body covers: a body of the socket's
-layer (or of every layer, the bench) reaching more than 0.5 mm into the plug put there, other
-than the socket's host, the plugs given and ropes, is named in `data.blocked_by` (with
-`socket`): that plug would be pushed out in the first tick and never dock (stage 8, the agent
-session over the use cases: a battery's terminal under the motor it was to drive;
+that makes no plug of the sockets' tag (the hint lists the kinds of the catalog that do), and a
+seat another body covers: a body of the socket's layer (or of every layer, the bench) reaching
+more than 0.5 mm (`SEAT_DEPTH`) into the plug put there, other than the socket's host, the
+plugs given and ropes, is named in `data.blocked_by` (with `socket`): that plug would be pushed
+out in the first tick and never dock (a battery's terminal under the motor it was to drive:
 `power_wire_refuses_a_seat_another_body_covers_and_says_which`). Nothing changes the world
 before every check has passed. The
 inspector shows `power.info` as it is for a selected battery (volts, current, a charge bar), lamp
@@ -337,19 +332,21 @@ version: the first tick after it derives the nets again.
 ## Cost
 
 By the per-system clock, the test profile (gravivarg at opt-level 0), lowest of three runs of
-60 frames (`what_power_costs_a_tick`), the two passes together, native / wasm under node:
+60 frames (`what_power_costs_a_tick`), the two passes together, native (December 2026) / wasm
+under node (the last measurement):
 
 | World | `power.solve` + `power.book` |
 |---|---|
-| no power component (100 blocks) | 0.0016 / 0.0024 ms |
-| 100 nets of a battery wired to a hub, a switch to a lamp, open (at rest) | 0.011 / 0.010 ms |
-| the same, closed (lit: solved twice every tick, the nets kept) | 0.35 / 0.41 ms |
-| one net of 1000 devices (a battery, 999 lamps, 999 closed switches in a chain) | 1.09 / 1.21 ms |
-| the same, its last switch flipped every tick (the big net derived anew) | 1.87 / 1.89 ms |
-| 100 lit nets, every switch flipped every tick (the nets derived anew, signals, clicks) | 0.87 / 1.02 ms |
+| no power component (100 blocks) | 0.0015 / 0.0024 ms |
+| 100 nets of a battery wired to a hub, a switch to a lamp, open (at rest) | 0.010 / 0.010 ms |
+| the same, closed (lit: solved twice every tick, the nets kept) | 0.32 / 0.41 ms |
+| one net of 1000 devices (a battery, 999 lamps, 999 closed switches in a chain) | 1.05 / 1.21 ms |
+| the same, its last switch flipped every tick (the big net derived anew) | 1.80 / 1.89 ms |
+| 100 lit nets, every switch flipped every tick (the nets derived anew, signals, clicks) | 0.83 / 1.02 ms |
 
-Before the stage 6 review the one pass cost about half of the lit rows (0.22 / 0.27 ms for 100
-lit nets): `power.book` solves the nets a second time, after the step (energy not created).
+The lit rows pay for two solves a tick: `power.book` solves the nets a second time, after the
+step, so that energy is never created (one pass alone cost about half: 0.22 / 0.27 ms for 100
+lit nets).
 At rest each pass reads the columns' versions and stops there (0.006 ms each with 100 nets;
 `tests/circuit_cost.rs` measures them at rest while a machine runs elsewhere).
 
@@ -372,13 +369,13 @@ these (`tests/powers/mod.rs`).
 - `tests/power_state.rs`: principle 5 for `power.set`, `power.wire` (both forms), `build.motor
   {throttle}` and `dock.unplug`; the session restored at every tick and through a project, with
   frames and without; machines copied and saved; at rest writes nothing; cost.
-- `tests/modes.rs` (`tests/tools.rs` until stage 7): the Motors panel and the inspector drive an electric motor by its throttle.
+- `tests/modes.rs`: the Motors panel and the inspector drive an electric motor by its throttle.
 - `tests/devices.rs`: the five kinds of the catalog; the player's flows above; the cart (one
   machine plus a wire, copied with its wire, saved and spawned running, moved with its wire);
   the devices' session the same with frames and without, after a restore at every tick and
   through a project.
 - `tests/api_results.rs`: every `power.*` reply fits its declared result.
-- From the stage 6 review: `tests/power_wire.rs` (`power.wire` with the shipped `wire`, as a
+- `tests/power_wire.rs` (`power.wire` with the shipped `wire`, as a
   kind and as a free wire's plugs; its refusals; principle 5 for both); `tests/power_numbers.rs`
   (nets as Millman says, extreme nets, energy not created by a generator spun and let go or a
   motor flicked past its speed); `tests/power_hostile.rs` (counts at their largest, huge
@@ -386,7 +383,7 @@ these (`tests/powers/mod.rs`).
   (every dock, watch and power method between ticks in the snapshot; at rest nothing written,
   a steady current only what it changes); `tests/circuit_cost.rs` (the systems at rest while a
   machine runs elsewhere, while currents change, in the rover and rope scenes; worlds without
-  docks, watches or power hash the same with the stage and without); `tests/power_golden.rs`
+  docks, watches or power hash the same with those plugins and without); `tests/power_golden.rs`
   (a workshop session's golden hashes, with frames and without, natively and in wasm, after a
   restore at every tick and through a project); `tests/device_looks.rs` (a docked plug touches
   what is drawn of its socket); `tests/machine_riders.rs` (machine.md).
@@ -406,12 +403,19 @@ these (`tests/powers/mod.rs`).
   the step took from the rotor would need the impulse the drive gave (rapier's, not read).
 - **The workshop's drum winds without being pulled back by its rope** (workshop.md, "A drum
   winds"): a winch runs at its no-load speed whatever it lifts and draws what it draws unloaded
-  (the stage 6 review: an electric winch lifting a load draws no more than one lifting
-  nothing); a load on a motor is a torque on its part (a brake, gears, a lever). Open: the
-  rope's tension as a torque T·r on the drum, which changes the stage 1 winch of a self-powered
-  motor too (its goldens).
+  (an electric winch lifting a load draws no more than one lifting nothing); a load on a motor
+  is a torque on its part (a brake, gears, a lever). Open: the rope's tension as a torque T·r
+  on the drum, which changes the winch of a self-powered motor too (its goldens).
 - A motor's `speed` is its part's against the pin's host as the step ended (booked); the
   drive of the next step is decided with it.
 - A switch's watch reads the current of the tick before; a fuse is self-resetting.
 - **A wire's cable is a rope**: it limits how far its plugs part and is drawn as a straight
   line between them, slack or taut; it does not sag or lie on things.
+- **A stalled motor is silent**: the hum follows the speed (a stream has one drive), so a motor
+  powered but held still says nothing; the Motors panel and the inspector show it drawing
+  current. A drive of two inputs (speed for the pitch, current for the volume) would change the
+  `effect.Stream` schema and the hash of every world with a driven stream.
+- **A free-running motor draws almost nothing**: the current is (t·V_o − k·ω)/R, and an
+  unloaded motor runs at its no-load speed, so a read-out shows current only under a load.
+- **One socket a battery**: a battery feeds one device; a battery, a motor and a lamp cannot
+  share a net ("Why these numbers"). A hub kind with several sockets on one node would.

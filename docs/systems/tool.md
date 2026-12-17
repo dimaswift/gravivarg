@@ -73,10 +73,9 @@ without a kit the packages' tools it would take (`taken: false`). Every write of
 
 **The kit is left out of images while it is empty** (`Resource::SPARSE`, docs/ARCHITECTURE.md
 §8), and a world gets the packages' kit only with its first tool: a world that holds no tool
-hashes as it did before there were tools, although the core package ships two (every golden
-without a tool kept its hash in stage 7). The start scene holds both on its shelf, so its
-hashes changed then (engine.md, "the game hash"). Restored from an image without a kit, a
-world that holds a tool gets the packages' one again.
+hashes as it did before there were tools, although the core package ships two. The start
+scene holds both on its shelf, so its kit is in its hash (engine.md, "the game hash").
+Restored from an image without a kit, a world that holds a tool gets the packages' one again.
 
 ## The table: `tables/tools.json`
 
@@ -127,7 +126,7 @@ no Rust names either of them, a weld rod, a screw, a bolt or a nut.
 
 The consumables are ordinary parts (`build.Part`, a body of steel, a box room): they lie on a
 shelf, fall, are carried, and are spawned with their key at the hand or from the Parts panel.
-The tools are not buildable (above, "What a tool is not"); neither tool is a machine.
+The tools are not buildable (below, "What a tool is not"); neither tool is a machine.
 
 **The torch** (`tip` 55 mm from its middle, the far end of a clamped rod, 30 mm past its jaw;
 `reach` 5 mm; held 13 mm in front of its back end, `grip.at` [-0.012, 0]):
@@ -195,9 +194,9 @@ The tools are not buildable (above, "What a tool is not"); neither tool is a mac
 **The starter kit**: the workshop's start scene has a fixed shelf on layer 0 above the bench
 (its top at 95 mm, from x 40 to 250 mm) with the torch, the screwdriver, three weld rods, four
 screws, two bolts and two nuts on it (`build.Kit` placeholders, made into parts in stasis).
-The old `welder` and `screw` items went in stage 7: a scene or a project that names a
-`welder` loads with a warning (the catalog's unknown kind) and the rest of it; a `screw` is
-the consumable now.
+The `welder` and `screw` items of earlier builds are retired: a scene or a project that names
+a `welder` loads with a warning (the catalog's unknown kind) and the rest of it; a `screw` is
+the consumable.
 
 ## Verbs
 
@@ -296,8 +295,7 @@ take a tool, a pin, a connector or the board as a part.
 
 A tool is not the editor's **edit mode** either: Select, Axle, Motor, Fix, Bolt, Slide,
 Spring and Rope (`editor.mode`, editor.md) are what a click does in stasis, and make what they
-make at once through the same `joint.make`; before stage 7 they were called the editor's
-tools (`editor.tool`).
+make at once through the same `joint.make`.
 
 ## API
 
@@ -307,7 +305,7 @@ tools (`editor.tool`).
 | `tool.load` | mutates | `tool`, `kind`, `count?` (1..=999, 1) | put consumables in without bodies, up to what it holds (a scene's or an agent's set-up); a kind it does not hold is INVALID_PARAMS (`holds`, `similar`), no room is BAD_STATE (`loaded`, `holds`) → `{tool, kind, loaded, holds}` |
 | `tool.info` | | `tool` | `{tool, def, known, loaded, holds, working, progress, verb, ticks, target, left, on, note, tip, layer, holder, verbs}` |
 | `tool.list` | | `working?`, `limit?` (256, 1..=2048) | `{tools: [as tool.info], count}` |
-| `tool.kit` | | | `{tools: this world's kit, packaged: the packages' names, files {tool: file}, skipped [{file, reason}]}` |
+| `tool.kit` | | | `{tools: this world's kit (or, without one, the packages'), taken: whether this world has its kit, packaged: the packages' names, files {tool: file}, skipped [{file, reason}]}` |
 | `hand.work` | host, mutates, no_rollback | `player?`, `on` (true) | hold / release `work` |
 
 The inspector shows `tool.info` for a selected tool (its verbs, a bar per consumable it holds
@@ -352,10 +350,8 @@ To the tool: its own script hears them (`on_<name>(self, data)`), and through th
   the welder held again at its own weld (refused before it starts: "the two parts are already
   fixed together here") and dropped. The same hashes and signals with frames, after a restore
   at every one of its 140 ticks, and through `project.save` / `project.open` every 10th tick;
-  its last hash is the same natively and in wasm (`e2e073bc3aaddc38`; `708000afab394b18` until
-  the core package shipped its tools, which are in that world's kit too, and
-  `a2721d95820cc8c9` until stage 7's review changed the kit's table, held a worked tool still
-  and refused that second weld up front).
+  its last hash is the same natively and in wasm (`e2e073bc3aaddc38`: the core package's
+  tools are in that world's kit too).
 - The start scene's kit at rest (`hand_tools.rs`, `the_starter_kit_at_rest_writes_nothing`):
   once the tools and consumables sleep on the shelf, 600 ticks write no `tool.Tool`,
   `tool.Shown`, `tool.Spent`, `tool.Kit`, `effect.Stream` or fastener.
@@ -377,31 +373,32 @@ Nothing an agent sends makes a tool panic.
 ## Cost
 
 By the per-system clock, the test profile (gravivarg at opt-level 0), lowest of three runs of
-60 frames (`what_tools_cost_a_tick`), native / wasm under node:
+60 frames (`what_tools_cost_a_tick`), native (December 2026) / wasm under node (the last
+measurement):
 
 | World | `tool.work` | `tool.follow` |
 |---|---|---|
-| no tool (100 blocks) | 0.0002 / 0.0004 ms | 0.0002 / 0.0006 ms |
-| ten players, each holding a driver over two stacked plates with F held, pressed again whenever a verb ends: a screw driven in (20 ticks) and taken out (10), in every tick of every tool | 0.31 / 0.43 ms | 0.005 / 0.007 ms |
+| no tool (100 blocks) | 0.0001 / 0.0004 ms | 0.0002 / 0.0006 ms |
+| ten players, each holding a driver over two stacked plates with F held, pressed again whenever a verb ends: a screw driven in (20 ticks) and taken out (10), in every tick of every tool | 0.18 / 0.43 ms | 0.005 / 0.007 ms |
 
-The second is 55 % of that small world's tick (0.57 / 0.79 ms): each worked tool asks each of
-its verbs for its targets every tick (circle queries at the tip), about 31 µs a tool at
-opt-level 0. The test asserts about ten times the larger number (4.5 ms, 0.1 ms; the clock's
+The second is 42 % of that small world's tick natively (0.46 ms; 0.79 ms in wasm): each
+worked tool asks each of its verbs for its targets every tick (circle queries at the tip),
+about 18 µs a tool at opt-level 0. The test asserts about ten times the larger number (4.5 ms, 0.1 ms; the clock's
 floor, 0.01 ms, with no tool) and that the work was done: 11 or 12 verbs done by each tool in
 the 179 or 180 ticks measured, none refused. A tool that is not worked costs nothing.
 
-A worked tool costs what is near its tip, not the world (stage 7's review): the screwdriver
-of the core kit worked by `tool.use` over nothing it can work, natively
+A worked tool costs what is near its tip, not the world: the screwdriver
+of the core kit worked by `tool.use` over nothing it can work, natively, December 2026
 (`a_worked_tool_costs_what_is_at_its_tip_not_the_world`, tests/tool_kit_state.rs):
 
 | `tool.work` | among no bodies | among 1 000 resting blocks |
 |---|---|---|
-| one screwdriver | 0.016 ms | 0.021 ms (0.5 % of a 3.8 ms tick) |
-| ten screwdrivers | 0.125 ms | 0.138 ms (3.5 % of a 4.0 ms tick) |
+| one screwdriver | 0.016 ms | 0.020 ms (0.6 % of a 3.6 ms tick) |
+| ten screwdrivers | 0.128 ms | 0.142 ms (3.7 % of a 3.8 ms tick) |
 
-Before the review every verb synced the physics world and asked every body (nine passes over
-the world a tick for the torch and the screwdriver): ten screwdrivers among the 1 000 blocks
-took 9.32 ms, 71 % of a 13.1 ms tick. The work now keeps the bodies' boxes up to date with the
+A verb that synced the physics world and asked every body (nine passes over the world a tick
+for the torch and the screwdriver, as the first build did) took 9.32 ms for ten screwdrivers
+among the 1 000 blocks, 71 % of a 13.1 ms tick. The work keeps the bodies' boxes up to date with the
 bodies that moved since it last looked (`Near`, runtime: the moves log of the physics world)
 and asks only the bodies whose boxes are near the tip. The test asserts ten times the share
 of the tick (35 %) and five times the cost among no bodies (measured 1.11 times).
@@ -443,8 +440,7 @@ held through `input.press`:
   and a screw item) load with a warning; the old screw is loaded as a consumable;
 - the kit at rest writes nothing.
 
-What stage 7's review found, each a test that failed before its fix (natively and as wasm
-under node):
+Regression tests, each of which failed before its fix (natively and as wasm under node):
 
 - `tool_play.rs`, the kit as a player drives it in the start scene: a refused torch says why on
   the status line; the empty torch loads the rod its jaw is put on; a weld rod welded into a
@@ -454,7 +450,10 @@ under node):
 - `tool_agent.rs`, what a cold agent reads: the quick start's `tool.use` welds in the workshop's
   gravity; `tool.load`'s example loads what a tool holds; tool.md says where the tools are
   held; workshop.md's Tools section and its links; "tool" means one thing in the API
-  (`build.catalog`'s `item`, the editor's `what`);
+  (`build.catalog`'s `item`, the editor's `what`); every `<group>.<verb>` the system docs and
+  ARCHITECTURE.md name is a method the engine has (or a system, or a listed gauge, field or
+  retired name), every link between the docs lands on a heading, and ARCHITECTURE.md's
+  table of the plugins' systems is what the engine registers (stage, name, order);
 - `tool_kit_state.rs`: a long session of the core kit among bends under a hand and a motor and
   the editor's modes (its hashes pinned natively and in wasm, `golden_...`), restored at every
   tick and saved as a project; hostile tables, scripts, calls and `tool.Tool` data; what a
@@ -480,8 +479,7 @@ of range) and in the refusals.
   as the weld's bead and "Welded" in the inspector, whatever the tool. A glue gun as a row of
   the table (ADR 0009 §6) glues wood with welds of its strength; a def cannot name what its
   join is called or how it looks. That needs connectors described by data (a `makes {kind,
-  look?, name?}` the joint plugin draws and names, or new connector kinds), not a row: open
-  (stage 7's review).
+  look?, name?}` the joint plugin draws and names, or new connector kinds), not a row: open.
 - The consumables of the core kit are real steel parts of 0.4 to 1.7 g: a hand pushing one
   at the bench or slamming onto it squeezes it up to a few millimetres until it lets go
   (workshop.md, Known limits). The tools themselves (5.5 and 6 g) are held off like any part.

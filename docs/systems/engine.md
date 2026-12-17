@@ -331,14 +331,15 @@ or buttons add `similar` suggestions. Recording is capped at 32 768 ticks, about
 | PostRestore | 0 | `engine.restore_before_boot` |
 | Frame | -10 | `engine.physics_overlay`: while `render.debug {"physics": true}` is on, asks `physics.debug_shapes` (read-only) and puts the outlines in gv_render's `OverlayLines` before `render.extract` (0); empties it when off (`debug_overlay.rs`). The engine calls `run_stage(Frame)` during loading and in fast batches too. |
 
-The game adds `build.prepare` (Tick 180), `body.apply` (Tick 185), `hand.update` (Tick 200),
-`build.top_speed` (Tick 495), `build.follow` (Tick 520), `joint.stress` (Tick 530, see
-[joint.md](joint.md#the-system-jointstress-tick-530)), `body.announce` / `body.remove` (PostTick 890 / 910, around
-`script.signals`), and the effect systems (`effect.motion` Tick 496; `effect.impacts`
-PostTick 880, `effect.destroyed` 895, `effect.streams` 920, `effect.collect` last;
-`effect.sounds` Frame -950, `effect.loops` -940, `effect.particles` -10, before
-`render.extract`), see [workshop.md](workshop.md#systems), [body.md](body.md) and
-[effect.md](effect.md). The sandbox adds these:
+The game's systems (body, effect, build, joint, machine, dock, sense, power, hand, tool,
+editor) are in the table of every plugin and its orders in
+[ARCHITECTURE.md §4](../ARCHITECTURE.md#4-core-model-gv_core) (taken from the registrations,
+and a test holds it to them; `app.systems` lists them at run time), and each in its plugin's
+doc. Those that sit between the engine's own are `body.announce` / `body.remove` (PostTick
+890 / 910, around `script.signals`) and the effect systems (`effect.motion` Tick 496;
+`effect.impacts` PostTick 880, `effect.destroyed` 895, `effect.streams` 920, `effect.collect`
+last; `effect.sounds` Frame -950, `effect.loops` -940, `effect.particles` -10, before
+`render.extract`), see [effect.md](effect.md). The sandbox adds these:
 
 | Stage | Order | System |
 |---|---|---|
@@ -406,9 +407,8 @@ The sandbox components are `sandbox.Spinner {speed}` and `sandbox.Player {speed,
     corrupt collider that opens the gate with collider status `error`. Natively and under node.
 - **Game:** `gravivarg --mode=nogpu --ticks=600 --print-hash` (the workshop scene) gives
   `{"tick":600,"hash":"ecd45cb717923e76"}` natively, under node, and in Chrome (packages
-  fetched over HTTP; it was `e088bc4fc1fcad92` until stage 7 laid the torch, the screwdriver
-  and what they use on the start scene's shelf, and `0309e6f0a56ea230` until stage 7's review
-  changed the kit's table, which every world holds as its `tool.Kit`); with
+  fetched over HTTP; the start scene's shelf holds the core kit, and every world its
+  `tool.Kit`, so the kit's table is in that hash); with
   `--scene=core:/scenes/sandbox.scene.json` (the showcase) it gives `35190131dc6c1745`. 1200
   ticks and the showcase's physical checks: physics.md "Showcase".
 

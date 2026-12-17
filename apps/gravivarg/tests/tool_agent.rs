@@ -1,12 +1,14 @@
-//! What a cold agent reads (`rpc.discover`, tool.md, workshop.md, editor.md, ADR 0009 §6)
-//! against what the engine does: the quick start works in the game's world, the examples name
-//! what the game has, the docs describe the kit as it is and their links land, and "tool" means
-//! one thing. Each test holds a defect stage 7's review found (the rules lens). Natively and as
-//! wasm under node (`cargo wtest -p gravivarg --test tool_agent`).
+//! What a cold agent reads (`rpc.discover`, the system docs, ADR 0009) against what the engine
+//! does: the quick start works in the game's world, the examples name what the game has, the
+//! docs describe the kit as it is, every method they name is one the engine has, every link
+//! between them lands on a file and a heading, ARCHITECTURE.md's table of systems is what the
+//! engine registers, and "tool" means one thing. Natively and as wasm under node
+//! (`cargo wtest -p gravivarg --test tool_agent`).
 mod stress;
 mod tooling;
 use gv_core::{App, Value, json};
 use gv_engine::{Engine, EngineConfig, Step};
+use std::collections::BTreeSet;
 use std::f32::consts::FRAC_PI_2;
 use stress::*;
 use tooling::*;
@@ -284,4 +286,283 @@ fn the_docs_describe_the_kit_as_it_is() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The docs an agent reads to learn the API: every system doc and the architecture.
+fn api_docs() -> Vec<(String, String)> {
+    let dir = format!("{}/../../docs/systems", env!("CARGO_MANIFEST_DIR"));
+    let mut files: Vec<_> =
+        std::fs::read_dir(&dir).unwrap().map(|d| d.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+    files.sort();
+    let mut docs: Vec<(String, String)> = files
+        .iter()
+        .map(|p| (format!("systems/{}", p.file_name().unwrap().to_string_lossy()), std::fs::read_to_string(p).unwrap()))
+        .collect();
+    docs.push(("ARCHITECTURE.md".to_string(), doc("ARCHITECTURE.md")));
+    docs
+}
+
+/// Every `<word>.<word>` of a text whose first word is `groups`' (an API group), with its line:
+/// not a file name (`effect.md`, `tools.json`), not a longer path (`app.world.insert`), not a
+/// Rust call or path (`app.call(`, `world.tick::`).
+fn dotted_names(text: &str, groups: &BTreeSet<String>) -> Vec<(usize, String)> {
+    const FILES: [&str; 21] = [
+        "md", "json", "rs", "toml", "lua", "luau", "png", "wav", "glb", "py", "glsl", "js", "mjs", "html", "txt", "ui", "theme", "scene",
+        "prefab", "gvpk", "log",
+    ];
+    let word = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let b: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < b.len() {
+            let before_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || "_./:-".contains(b[i - 1]));
+            if !(before_ok && b[i].is_ascii_lowercase()) {
+                i += 1;
+                continue;
+            }
+            let g0 = i;
+            while i < b.len() && (b[i].is_ascii_lowercase() || b[i] == '_') {
+                i += 1;
+            }
+            if i + 1 >= b.len() || b[i] != '.' || !b[i + 1].is_ascii_lowercase() {
+                continue;
+            }
+            let group: String = b[g0..i].iter().collect();
+            let v0 = i + 1;
+            let mut j = v0;
+            while j < b.len() && word(b[j]) {
+                j += 1;
+            }
+            let verb: String = b[v0..j].iter().collect();
+            let longer = j + 1 < b.len() && b[j] == '.' && b[j + 1].is_ascii_alphanumeric();
+            let rust = j < b.len() && (b[j] == '(' || (b[j] == ':' && b.get(j + 1) == Some(&':')));
+            i = j;
+            if groups.contains(&group) && !FILES.contains(&verb.as_str()) && !longer && !rust {
+                out.push((n + 1, format!("{group}.{verb}")));
+            }
+        }
+    }
+    out
+}
+
+/// What the names in the docs that look like methods but are none are. Each must not be a
+/// method (or the doc means the method) and must still be named by a doc (or it goes).
+const NOT_METHODS: [(&str, &str); 26] = [
+    ("app.call", "Rust: App::call, how a test calls a method"),
+    ("assets.bytes_cached", "a perf.stats gauge"),
+    ("assets.decode_ms", "a perf.stats gauge"),
+    ("assets.in_flight", "a perf.stats gauge"),
+    ("assets.queued", "a perf.stats gauge"),
+    ("assets.sim_pending", "a perf.stats gauge"),
+    ("audio.master_volume", "a settings key (settings.get / settings.set)"),
+    ("body.rename", "a SolidCraft command (cooking.md)"),
+    ("control.pump", "the frame's phase in which the control hub serves requests (gv_control::Hub::pump)"),
+    ("editor.inspect", "a perf.stats span: the inspector's read-outs"),
+    ("engine.hello", "the control link's first notification (control.md)"),
+    ("joint.bend_boxes_refreshed", "a perf.stats gauge"),
+    ("joint.bend_sync_all", "a perf.stats gauge"),
+    ("joint.bends_alone", "a perf.stats gauge"),
+    ("joint.bends_in_series", "a perf.stats gauge"),
+    ("joint.series_one_by_one", "a perf.stats gauge"),
+    ("physics.bodies", "a perf.stats gauge"),
+    ("render.sprites", "a perf.stats gauge"),
+    ("sim.paused", "a field of a panel's data source `sim` (sim.status), in ui.md's example"),
+    ("sim.run", "the id of a button in ui.md's example panel"),
+    ("sim.timescale", "a field of a panel's data source `sim` (sim.status), in ui.md's example"),
+    ("world.take_runtime", "Rust: World::take_runtime"),
+    ("world.tick", "Rust: the tick of the world (World::tick)"),
+    ("control.log_push", "the control plane's own method (gv_control, only with --control)"),
+    ("control.quit", "the control plane's own method (gv_control, only with --control)"),
+    ("control.status", "the control plane's own method (gv_control, only with --control)"),
+];
+
+/// Methods that are gone, which the docs still name for an agent that knows the old name; each
+/// answers METHOD_NOT_FOUND with the new one in `data.similar`.
+const RETIRED: [(&str, &str); 1] = [("editor.tool", "editor.mode")];
+
+/// Every `<group>.<verb>` the system docs and the architecture name is a method of the game's
+/// API (`rpc.discover`, its built-ins included), a system (`app.systems`), or listed above as
+/// what it is or as retired. A renamed or removed method is a doc that sends an agent to a
+/// method that does not exist. (It caught `build.shift` in editor.md, the Rust function
+/// `build::shift` written as if it were a method, and `power.source` / `power.load` /
+/// `power.motor` / `power.switch` / `power.net` / `dock.socket` in editor.md's read-outs table,
+/// fields of `power.info` and `dock.info` written as if they were methods.)
+#[test]
+fn every_method_the_docs_name_is_one_the_engine_has() {
+    let mut e = shop();
+    let app = &mut e.app;
+    let mut known: BTreeSet<String> = app.api.infos().map(|i| i.name.to_string()).collect();
+    let builtins = call(app, "rpc.discover", json!({"group": "rpc"}));
+    for m in builtins["methods"].as_array().unwrap() {
+        known.insert(m["name"].as_str().unwrap().to_string());
+    }
+    assert!(known.contains("rpc.discover") && known.contains("rpc.batch"), "the built-ins: {builtins}");
+    let systems: BTreeSet<String> = app.systems().iter().map(|s| s.name.clone()).collect();
+    let mut groups: BTreeSet<String> = known.iter().map(|m| m.split('.').next().unwrap().to_string()).collect();
+    groups.insert("control".to_string());
+    let listed: BTreeSet<&str> = NOT_METHODS.iter().chain(RETIRED.iter()).map(|(n, _)| *n).collect();
+    let mut wrong = Vec::new();
+    let mut named = BTreeSet::new();
+    for (file, text) in api_docs() {
+        for (line, name) in dotted_names(&text, &groups) {
+            named.insert(name.clone());
+            if !known.contains(&name) && !systems.contains(&name) && !listed.contains(name.as_str()) {
+                wrong.push(format!("{file}:{line}: `{name}` is no method, system or listed name"));
+            }
+        }
+    }
+    for (name, what) in NOT_METHODS {
+        if known.contains(name) {
+            wrong.push(format!("`{name}` is listed as {what}, but it is a method"));
+        }
+        if !named.contains(name) {
+            wrong.push(format!("`{name}` ({what}) is named by no doc any more: take it off the list"));
+        }
+    }
+    for (old, new) in RETIRED {
+        if !named.contains(old) {
+            wrong.push(format!("retired `{old}` is named by no doc any more"));
+        }
+        match app.call(old, json!({})) {
+            Ok(r) => wrong.push(format!("retired `{old}` answers: {r}")),
+            Err(err) => {
+                let similar = err.data["similar"].to_string();
+                if err.code != gv_core::codes::METHOD_NOT_FOUND || !similar.contains(new) {
+                    wrong.push(format!("retired `{old}` does not point to `{new}`: {err:?}"));
+                }
+            }
+        }
+    }
+    println!("{} names checked, {} methods known", named.len(), known.len());
+    assert!(wrong.is_empty(), "the docs name methods the engine does not have:\n  {}", wrong.join("\n  "));
+}
+
+/// Every relative link of the system docs, the architecture and the ADRs lands on a file, and
+/// one with `#anchor` into a doc on one of its headings (GitHub's anchors). It caught joint.md's
+/// link to effect.md's "Levels", a heading effect.md no longer has.
+#[test]
+fn every_link_between_the_docs_lands_on_a_heading() {
+    fn slug(h: &str) -> String {
+        h.trim()
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == ' ' || *c == '_')
+            .collect::<String>()
+            .replace(' ', "-")
+    }
+    fn headings(text: &str) -> Vec<String> {
+        let mut fence = false;
+        let mut out = Vec::new();
+        for l in text.lines() {
+            if l.starts_with("```") {
+                fence = !fence;
+            }
+            if !fence && l.starts_with('#') {
+                out.push(slug(l.trim_start_matches('#')));
+            }
+        }
+        out
+    }
+    let root = std::path::PathBuf::from(format!("{}/../../docs", env!("CARGO_MANIFEST_DIR")));
+    let mut files = Vec::new();
+    for dir in ["", "systems", "adr"] {
+        let mut here: Vec<_> = std::fs::read_dir(root.join(dir))
+            .unwrap()
+            .map(|d| d.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "md"))
+            .collect();
+        here.sort();
+        files.extend(here);
+    }
+    let mut bad = Vec::new();
+    let mut links = 0;
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap();
+        let name = path.strip_prefix(&root).unwrap().display().to_string();
+        for (n, line) in text.lines().enumerate() {
+            let mut rest = line;
+            while let Some(at) = rest.find("](") {
+                let target: String = rest[at + 2..].chars().take_while(|c| *c != ')' && !c.is_whitespace()).collect();
+                rest = &rest[at + 2..];
+                if target.starts_with("http") || target.contains("...") || target.is_empty() {
+                    continue;
+                }
+                links += 1;
+                let (file, anchor) = target.split_once('#').map_or((target.as_str(), None), |(f, a)| (f, Some(a)));
+                let to = if file.is_empty() { path.clone() } else { path.parent().unwrap().join(file) };
+                let Ok(body) = std::fs::read_to_string(&to) else {
+                    if !to.exists() {
+                        bad.push(format!("{name}:{}: {target}: no such file", n + 1));
+                    }
+                    continue;
+                };
+                if let Some(a) = anchor
+                    && file.ends_with(".md") | file.is_empty()
+                    && !headings(&body).contains(&a.to_string())
+                {
+                    bad.push(format!("{name}:{}: {target}: no such heading", n + 1));
+                }
+            }
+        }
+    }
+    println!("{links} links in {} docs", files.len());
+    assert!(bad.is_empty(), "links that land nowhere:\n  {}", bad.join("\n  "));
+}
+
+/// docs/ARCHITECTURE.md §4 has one table of every plugin's systems with their stages and
+/// orders, taken from the registrations: it is what `app.systems()` lists, no more and no
+/// less (the event-clearing systems of gv_core as one row, one per event type).
+#[test]
+fn the_architecture_table_of_systems_is_what_the_engine_registers() {
+    let e = shop();
+    let arch = doc("ARCHITECTURE.md");
+    let start =
+        arch.find("| Plugin | Crate | Startup / PreTick |").expect("ARCHITECTURE.md §4 has the table of the plugins and their systems");
+    let order = |t: &str| -> i32 {
+        match t {
+            "MIN" => i32::MIN,
+            "MAX" => i32::MAX,
+            t => match t.strip_prefix("MAX-") {
+                Some(n) => i32::MAX - n.parse::<i32>().unwrap_or_else(|_| panic!("an order: {t}")),
+                None => t.parse().unwrap_or_else(|_| panic!("an order: {t}")),
+            },
+        }
+    };
+    let ticked = |t: &str| t.trim().trim_matches('`').to_string();
+    let mut documented = BTreeSet::new();
+    let mut events = BTreeSet::new();
+    for row in arch[start..].lines().skip(2).take_while(|l| l.starts_with('|')) {
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        assert_eq!(cells.len(), 9, "a row of 7 columns: {row}");
+        if cells[1] == "(core)" {
+            let (name, types) = cells[5].split_once(" one per event type ").expect("the core row names its event types");
+            assert_eq!(name, "`core.clear_events<…>` MAX,", "{row}");
+            events.extend(types.trim_matches(['(', ')']).split(',').map(ticked));
+            continue;
+        }
+        for (col, stage) in [(3, "PreTick"), (4, "Tick"), (5, "PostTick"), (6, "Frame"), (7, "PostRestore")] {
+            for part in cells[col].split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+                let (stage, part) = part.strip_prefix("Startup ").map_or((stage, part), |p| ("Startup", p));
+                let (name, at) = part.rsplit_once(' ').unwrap_or_else(|| panic!("`name` order: {part} ({row})"));
+                documented.insert((stage.to_string(), ticked(name), order(at)));
+            }
+        }
+    }
+    let mut registered = BTreeSet::new();
+    let mut cleared = BTreeSet::new();
+    for s in e.app.systems() {
+        let stage = format!("{:?}", s.stage);
+        if let Some(of) = s.name.strip_prefix("core.clear_events<") {
+            assert_eq!((stage.as_str(), s.order), ("PostTick", i32::MAX), "{}", s.name);
+            cleared.insert(of.trim_end_matches('>').rsplit("::").next().unwrap_or(of).to_string());
+        } else {
+            registered.insert((stage, s.name, s.order));
+        }
+    }
+    let missing: Vec<_> = registered.difference(&documented).collect();
+    let stale: Vec<_> = documented.difference(&registered).collect();
+    println!("{} systems in the table, {} event types cleared", documented.len(), events.len());
+    assert!(missing.is_empty() && stale.is_empty(), "ARCHITECTURE.md §4's table: not in it {missing:?}; not registered {stale:?}");
+    assert_eq!(cleared, events, "the event types the core row names");
 }

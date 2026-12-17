@@ -117,6 +117,14 @@ they talk through `core::Signal`s, components by NAME, and the API). Only gv_gfx
 gv_platform touch sokol. Only gv_engine knows every plugin. gv-mcp knows nothing but JSON.
 gv_gfx draws what gv_render extracts and what gv_ui lays out; gv_ui knows nothing of the GPU.
 
+The game (apps/gravivarg) is one crate of plugins on top of gv_engine (§18). Its plugins call
+each other's functions where one entity's rule needs another's (the workshop's `build::spawn`
+applies `body::apply`; a tool's join is `joint.make`'s maker; power reads docks), but the
+engine crates name none of them (gv_physics, gv_script and gv_assets are scanned for the
+game's system and component names: `the_engine_crates_of_the_stage_name_no_game_system`,
+tests/machine_rules.rs); what the game needed of them became engine primitives with their own
+tests and docs (physics.md: `sync_written`, `agreement`, `Moves`, `copy_blockers_at`).
+
 ## 4. Core model (gv_core)
 
 **World** — entities (generational `Entity`, `"12v3"` in JSON) + components in sparse sets
@@ -135,16 +143,47 @@ skip work whose result would be the same.
 **App** — World + ordered systems + the API registry + `SimControl` + perf.
 Stages per fixed tick: `PreTick → Tick → PostTick`; per frame: `Frame` (must not mutate sim
 state); `Startup` once; `PostRestore` after a snapshot restore (rebuild runtime caches).
-Within a stage systems run by `(order, registration)`. Conventional `Tick` orders: input 0,
-scripts 100, game logic 200, physics sync 490 / step 500 / write-back 510, post-physics 600.
-The game's systems around the step: the hand 200, `tool.work` 202 (the tools worked do a tick
-of work), `dock.update` 205 (plugs dock),
-`sense.update` 207 (watches flip), `power.solve` 210 (the nets solved, electric motor pins
-driven, devices powered), then `power.book` 515 (what flowed in the step booked with the speeds
-it ended at, batteries drained), `build.follow` 520, `tool.follow` 521 (what a tool holds drawn
-on it), `joint.stress` 530 (what is overloaded breaks), `dock.out` 531 (plugs that came out),
-`machine.track` 532, `machine.follow` 540 (docs/systems/dock.md, sense.md, power.md, tool.md,
-joint.md, machine.md).
+Within a stage systems run by `(order, registration)`.
+
+**The plugins and their systems** (the game build, from the registrations: `app.systems`
+lists them at run time; `MIN` / `MAX` are `i32::MIN` / `i32::MAX`). Registered in this order:
+the engine's plugins by gv_engine, then the game's (`gravivarg::add_plugins_for`).
+
+| Plugin | Crate | Startup / PreTick | Tick | PostTick | Frame | PostRestore |
+|---|---|---|---|---|---|---|
+| (core) | gv_core | | | `core.clear_events<…>` MAX, one per event type (`Signal`, `Impact`, `Announced`, `Burst`) | | |
+| assets | gv_assets | `assets.gate_check` MIN | | | `assets.poll` -1000 | `assets.drop_pending_scenes` 0 |
+| persist | gv_persist | | | | `persist.frame` 900 | |
+| input | gv_engine | `input.apply` -1000 | | | | `input.restore` 0 |
+| physics | gv_physics | | `physics.sync` 490, `physics.step` 500, `physics.writeback` 510 | | | `physics.post_restore` 0 |
+| script | gv_script | | `script.tick` 100 | `script.signals` 900 | | `script.ensure_resources` 0, `script.reset_vm` 1 |
+| audio | gv_audio | | | `audio.emitters` MAX-100 | `audio.update` -900 | `audio.release_held` 0 |
+| render | gv_render | Startup `render.prims` 0; `render.capture_prev` -1000000 | | | `render.extract` 0 | `render.invalidate_prev` 0 |
+| ui | gv_ui | | | | `ui.frame` 800 | |
+| engine | gv_engine | | | | `engine.physics_overlay` -10 | `engine.restore_before_boot` 0 |
+| sandbox | apps/gravivarg | Startup `sandbox.setup` 0 | `sandbox.player` 200, `sandbox.spin` 210 | | | |
+| body | apps/gravivarg | | `body.apply` 185 | `body.announce` 890, `body.remove` 910 | | |
+| effect | apps/gravivarg | | `effect.motion` 496 | `effect.impacts` 880, `effect.destroyed` 895, `effect.streams` 920, `effect.collect` MAX-50 | `effect.sounds` -950, `effect.loops` -940, `effect.particles` -10 | `effect.forget` 0 |
+| build | apps/gravivarg | | `build.prepare` 180, `build.top_speed` 495, `build.follow` 520 | | | |
+| joint | apps/gravivarg | | `joint.stress` 530 | | `joint.strain` -12 | |
+| machine | apps/gravivarg | | `machine.track` 532, `machine.follow` 540 | | | |
+| dock | apps/gravivarg | | `dock.update` 205, `dock.out` 531 | | | |
+| sense | apps/gravivarg | | `sense.update` 207 | | | |
+| power | apps/gravivarg | | `power.solve` 210, `power.book` 515 | | | |
+| hand | apps/gravivarg | | `hand.update` 200 | | | |
+| tool | apps/gravivarg | | `tool.work` 202, `tool.follow` 521 | | | |
+| editor | apps/gravivarg | | | `editor.breaks` 950 | `editor.scene` 700 | |
+| project | apps/gravivarg | | | | | |
+
+So a tick runs: input; scripts (100); the workshop's housekeeping (`build.prepare` 180) and the
+bodies made what they say (185); hands (200), tools at work (202), docks (205), watches (207),
+the circuits solved and motors driven (210); the physics sync, the top speed, the motion the
+effects remember, the step and the write-back (490..510); what flowed booked (515), looks
+placed (520, 521), overloads broken (530), plugs out (531), machines' members and roots (532,
+540); then PostTick: hits, destructions announced and played, the scripts' signals, bodies
+removed, streams, the editor's notes of breaks, sounds, and the events cleared. Each game
+plugin's doc is `docs/systems/<plugin>.md` (the hand, build and sandbox: workshop.md; project:
+editor.md and persistence.md).
 A panicking system pauses the sim and records `last_panic` (agents see it in `sim.status`).
 Release web builds (`web-size`) abort on panic instead (docs/systems/platform.md).
 
@@ -191,9 +230,11 @@ the generic entity-targeted event (physics contacts → scripts, script ↔ scri
 - Results are typed too: `MethodSpec::returns::<R>()` (R: `JsonSchema`, serialize-mode schema)
   puts `result` beside `params` in `rpc.discover {method}`, and code mode turns it into the Luau
   return type. A typed handler must return that R (checked at registration); one that builds
-  JSON is checked against it in debug builds (`gv_core::conform`, an error in the log). The
-  entity, sim, snapshot, physics, scene, build and body groups declare theirs; `apps/gravivarg/
-  tests/api_results.rs` calls each with its example and checks the reply fits, field for field.
+  JSON is checked against it in debug builds (`gv_core::conform`, an error in the log). Every
+  method of the audio, body, build, dock, effect, entity, joint, machine, physics, power,
+  scene, sense, sim, snapshot and tool groups, and `render.draw` and `render.stats`, declares
+  its own (the game's are in `apps/gravivarg/src/results.rs`); `apps/gravivarg/tests/
+  api_results.rs` calls each with its example and checks the reply fits, field for field.
 
 Built-in groups (gv_core): `engine.info`, `app.systems`, `sim.status|pause|resume|step|
 step_until|set|seed`, `world.stats|schemas|resource|set_resource|query`, `entity.spawn|despawn|
@@ -505,3 +546,26 @@ callback. URL `?key=value` params become `--key=value` args. Audio starts on fir
 - Errors say what was expected and what to do next. Never panic on user/agent input.
 - Each subsystem documents itself in `docs/systems/<name>.md`: purpose, components, API,
   systems/orders, determinism notes, tests, known limits.
+
+## 18. The game's core entities (ADR 0009)
+
+The workshop is built from a few entities that every feature shares
+([ADR 0009](adr/0009-core-entities.md)): **bodies** of a material
+([body.md](systems/body.md)), **connectors** of one vocabulary that carry a load, bend and
+break ([joint.md](systems/joint.md)), **effects** that are heard and seen
+([effect.md](systems/effect.md)), **machines**, the bound sets that are named, scripted,
+copied and saved as one ([machine.md](systems/machine.md)), **docks**, **watches** and
+**power** ([dock.md](systems/dock.md), [sense.md](systems/sense.md),
+[power.md](systems/power.md)), and **tools** whose verbs are data
+([tool.md](systems/tool.md)); the editor reads all of them out
+([editor.md](systems/editor.md#read-outs-the-inspector)). The five use cases the design was
+judged by are built cold by an agent through gv-mcp, one Luau program each
+([agent.md](systems/agent.md#building-the-five-use-cases); `tools/agent/workshop_e2e.py`,
+`cargo xtask test mcp`): a battery drives a motor that turns a crank, slower under a hand and
+as the battery runs down ([power.md](systems/power.md)); a button pushed by a hand or a marble
+lights a lamp ([sense.md](systems/sense.md)); a torch welds two rods, and the weld sags and
+snaps under a push ([tool.md](systems/tool.md), [joint.md](systems/joint.md#bending-a-weld-sags-before-it-snaps));
+a screwdriver drives a screw and a bolt with its nut and takes the screw out again
+([tool.md](systems/tool.md)); and a machine built of all of them runs, is copied, saved as a
+kind and spawned again, each copy running on its own battery
+([machine.md](systems/machine.md#a-machine-as-a-whole)).

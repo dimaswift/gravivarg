@@ -5,17 +5,17 @@
 A **watch** reads one value of an entity in every tick and, when a comparison has come out the
 other way for long enough, flips: it sends its entity a named signal and can write the result
 into a boolean of the entity. A button (a cap pushed in on its slide), a pressure plate, a fuse
-(a joint's force) and a battery-low lamp are watches, not code. This is stage 6 of
-[ADR 0009](../adr/0009-core-entities.md) (§7), part A.
+(a joint's force) and a battery-low lamp are watches, not code. Designed in
+[ADR 0009](../adr/0009-core-entities.md) §7, with docks and power.
 
-**With power** ([power.md](power.md), part B): a watch whose `sets` is `power.Switch /closed`
+**With power** ([power.md](power.md)): a watch whose `sets` is `power.Switch /closed`
 on a switch's entity makes the switch the watch's: a button (a watch on its slide's position:
 `pressed` / `released`, wired or not), a fuse (a watch on the switch's own `/current`: over
 its limit it opens, `blown`). A hand's `use` leaves such a switch alone; `power.set` writes it
 and says the watch will write it again when it next flips. The watch runs before the solve
 (207 < 210): it reads the current of the tick before.
 
-**Worked example: the button** (`packages/core/prefabs/kinds/button.prefab.json`, stage 6 C).
+**Worked example: the button** (`packages/core/prefabs/kinds/button.prefab.json`).
 Its `slide` (a prismatic joint between housing and cap, limits −4..0 mm, a spring towards
 +2 mm) carries `power.Switch {a: "@housing", b: "@cap"}` and
 

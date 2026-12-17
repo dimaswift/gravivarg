@@ -1,8 +1,56 @@
 # ADR 0009: Core entities: bodies, machines, joints, effects, tools, power
 
-Status: accepted for building (2026-12-09), after a review by four critics against the code
-(§11 lists what the review changed). Built in the stages of §9; each stage turns its section
-into `docs/systems/<name>.md` and this record stays as the reasoning.
+Status: **accepted / implemented** (accepted 2026-12-09 after a review by four critics
+against the code, §11; built in the nine stages of §9, done 2026-12-17). The system docs are
+the reference for what the code does (`docs/systems/<name>.md`); this record stays as the
+reasoning and the history.
+
+**As built, in sum** (where the build differs from the design below, and why; each section's
+"As built" notes have the details):
+
+- [§2 Body and material](#2-body-and-material-body-plugin) → [body.md](../systems/body.md).
+  As designed, plus `body.Body.impact_threshold` (stage 2: a hit is heard by its weight) and a
+  `body.Destroy` mark announced and removed in PostTick (890, 910), so a destruction is state
+  between ticks. `body.copy` came with machines (stage 5), sharing their capture. The bodies
+  changed no motion (kinds_v0.json) but every workshop hash.
+- [§3 Connectors](#3-connectors-joints-and-stress-joint-plugin-on-top-of-physicsjoint) →
+  [joint.md](../systems/joint.md). The vocabulary is `build.Fastener.kind` (seven kinds: screw,
+  weld, bolt, slide, spring, a rope's link and a dock) beside the pins, and `build.BoardPoint` for a slide or spring held to the board (one
+  component more than designed). `joint.Stress` carries two more fields (`quiet`, a hinge's
+  `joint`) for the rule against false breaks, and `joint.Bending` beside it; a bend turns
+  what hangs on the connector in the same tick (not left to the solver, which pushed parts
+  into each other), and since stage 7 C it is paid by the work of weights, springs and hands,
+  not only downhill. A weld made with `strength` gives at half its break torque.
+- [§4 Effect](#4-effect-effect-plugin-sprites-in-gv_rendergv_gfx-loops-in-gv_audio) →
+  [effect.md](../systems/effect.md). The impact system weighs the whole hit
+  (`effect.motion` remembers how the bodies moved), which costs the effect systems 1.2 % of
+  the tick against a 1 % budget (§10). Particles are records drawn in closed form, never
+  state; `effect.Stream` is the one component. 27 effects ship.
+- [§5 Machine](#5-machine-machine-plugin) → [machine.md](../systems/machine.md). A machine
+  is the `bound` set, and `bound` no longer goes through the ground (two machines welded to
+  the bench stay two). A pass of the tracker is the whole world's but runs only in a tick that
+  binds or unbinds; at rest nothing runs. Riders (a wire with both plugs in a machine's
+  sockets) go with it; a save writes a machine kind into a folder package (not a browser
+  bundle: §10).
+- [§6 Tool](#6-tool-tool-plugin) → [tool.md](../systems/tool.md). Tools are rows of
+  `tables/tools.json` (verbs as data), not code; `tool.Tool` has `left` and `on` more, and
+  `tool.Steady` holds a tool `tool.use` works so the quick start works in the game's gravity.
+  The old welder and screw items are retired; the editor's tools became edit modes
+  (`editor.mode`), so "tool" means one thing.
+- [§7 Docks, senses and power](#7-docks-senses-and-power-dock-sense-power-plugins) →
+  [dock.md](../systems/dock.md), [sense.md](../systems/sense.md),
+  [power.md](../systems/power.md). As designed, with one bus a net (Millman), the nets
+  derived and kept as runtime, and `power.book` after the step solving again so that energy
+  is never created (two solves a tick when lit). One motor a net is exact; several see each
+  other's back-EMF a tick late. The devices are rootless machine kinds (files, no Rust).
+- [§8 The use cases](#8-the-use-cases-composed): all five are built cold by an agent through
+  gv-mcp, one program each ([agent.md](../systems/agent.md#building-the-five-use-cases),
+  `tools/agent/workshop_e2e.py`, the same hashes natively, under node and headless), and a
+  machine of all of them is copied, saved and spawned running.
+- [§9 Stages](#9-stages-each-tests-natively-and-in-wasm-docs-cargo-xtask-check-a-commit): done,
+  in 41 commits after this record's (b16f063), review fixes and test repairs included;
+  [§10 Costs](#10-costs-accepted) are the measured ones (December 2026);
+  [§11](#11-what-the-review-changed) stays as the review record.
 
 The premise of the game is that everything a player touches is **physical and tactile**: a
 thing has weight, a surface and a sound, a connection can be overloaded, a tool works on what
@@ -1198,98 +1246,124 @@ None of them is a line of Rust of its own.
    rule of a bend's step and added no component, system, method or event, and changed no
    golden.
 8. Inspector read-outs, an agent session through gv-mcp over the five use cases, the system
-   docs.
+   docs. **Done, in three commits.** Part A (c679909, the read-outs: what holds, strains, is
+   powered, and why a tool refuses; editor.md "Read-outs") added no component or method of
+   the simulation: the read-outs are derived in `editor.state`, the hints in the world are a
+   Frame system (`joint.strain`), and `editor.breaks` (PostTick 950) keeps the selection's
+   last break in the editor's runtime, not in the state; it changed no golden. Part B (2176fec, the five
+   use cases through gv-mcp; agent.md) added `names` to a machine kind's `build.spawn` reply,
+   fixed what the session ran into (agent-friction.md 164 to 178) and changed no golden.
+   Part C (the system docs as built, this record's status and sums, ARCHITECTURE.md's table
+   of plugins and orders, the friction log's open items in order; a docs test that every
+   `<group>.<verb>` the system docs name is a method the engine has, or a listed name, that
+   every link between the docs lands on a heading, and that ARCHITECTURE.md's table is what
+   the engine registers) changed no code of the game and no golden. **ADR 0009 is implemented.**
 
 ## 10. Costs accepted
 
+Measured again for the record in December 2026 (stage 8), in the test profile (the game's own
+code at opt-level 0, its dependencies at 3), by the engine's per-system clock, natively; the
+tests named hold bounds several times these, and the wasm numbers are in the system docs.
+
 - Saves and snapshots made before this do not load (new components on every part, a new
-  joint kind, physics state format 5). Every workshop golden hash changes, each time on
-  purpose and said so in the commit.
+  joint kind, physics state format 5). Every workshop golden hash changed, each time on
+  purpose and said so in the commit; the game's hash is `ecd45cb717923e76`.
 - rapier is vendored (`third_party/rapier2d`, one patch, recorded like sokol's).
 - A threshold on every dynamic body (stage 2: a part that hits something is heard) costs
-  about 5 % of `physics.step` (3.0 to 6.8 % measured on the rover scene, 4.6 to 5.4 % with 85
-  ropes falling; the stage's budget was 3 %). `perf_the_thresholds_of_the_bodies` holds it
-  under 8 %. The way to get it back is in the vendored rapier: keep a pair's threshold with
-  the pair and add up its impulses only when a manifold carried one (agent-friction.md 79).
-- The effect systems take 1.2 % of the tick on the rover scene, measured with the game's own
-  code unoptimized (the stage's budget was 1 %; `perf_effect_systems_share_of_the_tick` holds
-  it under 1.5 %). The 0.3 % that was added is the memory of how the bodies moved when the
+  about 5 % of `physics.step`: 4.4 % on the rover scene and 4.8 % with 85 ropes falling
+  (medians; earlier runs 3.0 to 6.8 % and 4.6 to 5.4 %), against a budget of 3 %.
+  `perf_the_thresholds_of_the_bodies` holds it under 8 %. The way to get it back is in the
+  vendored rapier: keep a pair's threshold with the pair and add up its impulses only when a
+  manifold carried one (agent-friction.md 79).
+- The effect systems take 1.17 % of the rover scene's tick (best of five; median 1.24 %) and
+  0.20 % with 85 ropes, against a budget of 1 %; `perf_effect_systems_share_of_the_tick`
+  holds the median under 1.5 %. What is over is the memory of how the bodies moved when the
   tick began, which the whole-hit rule needs; it goes when gv_physics reports the speed a
-  pair closed at (effect.md, "Cost"; agent-friction.md 80).
-- Streams and particles (stage 3), measured in the test profile with the game's own code
-  unoptimized (effect.md, "Cost"): a tick without streams costs what it did (1.2 % of the
-  rover scene's tick for all effect systems; `effect.streams` finds out in 0.3 µs that none
-  is on); fifty streams at 60 a second add 0.05 ms to a tick (1 µs a burst, 6.6 to 7.1 % of
-  that scene's tick; no budget was set, the test holds it under 0.1 ms); 4 096 particles
-  take 1.3 ms of a frame; 32 driven loops 0.043 ms of a frame.
-- Twenty loops at their level budget with the loudest heap of stage 2 on top peak at 0.710,
-  0.04 under the knee of the limiter: the budgets of the one-shots (0.9 a frame) and of the
-  loops (0.75) are separate, and their sum is left to the limiter.
+  pair closed at (effect.md, "Cost"; agent-friction.md 80, 86).
+- Streams, particles and loops (effect.md, "Cost"): fifty streams at 60 a second add
+  0.047 ms to the rover's tick (0.94 µs a burst, 6.6 % of that tick; no budget was set, the
+  test holds it under 0.1 ms); 4 096 particles take 1.34 ms of a frame (0.33 µs a particle);
+  32 loops 0.023 ms and 32 driven loops 0.033 ms of a frame (a drive 0.30 µs).
+- Twenty loops at their level budget with the loudest heap of hits on top peak at 0.729, 0.02
+  under the knee of the limiter: the budgets of the one-shots (0.9 a frame) and of the loops
+  (0.75) are separate, and their sum is left to the limiter.
+- `body.apply` takes 0.11 % of the rover's tick and 0.07 % with 85 ropes (the write versions
+  let it skip a pass that would write nothing).
 - The hop changes for a held host: its pins and what sits on them come along. As built
   (stage 4) every layer change does this, also `build.snap` and `editor.layer`.
 - `connected_set` (stage 4) builds an index of every connector of the world for each
-  question: 3.6 ms for a chain of 1 024 welded parts in the test profile (1.4 to 1.7 µs a
-  member; half of what `group_of` and `rigid_set` took there), and more than they took for a
-  small set in a large world (0.36 against 0.19 ms at 128). No system asks it every tick; an
-  index kept between questions is the way to take it down when machines (stage 5) do.
-- `joint.stress` (stage 4): with 500 stressed welds awake 0.09 ms of a 6.6 ms tick (1.3 %)
-  in the test profile, 0.05 ms asleep, 0.0005 ms in a world without a Stress (0.10, 0.05 and
-  0.001 ms in wasm under node); a test holds ten times that. No budget was set.
-- Machines (stage 5, part B): a world without a root costs the track a look at eight store
-  versions (0.002 ms, 0.003 in wasm); at rest the follow looks at each root (0.009 ms for 100
-  roots, 0.011 in wasm) and nothing is written. A pass is the whole world's, about 3 µs a
-  member in the test profile: 100 machines of ten blocks whose middle welds break and are made
-  again by turns in every tick (500 bodies leave or join a tick) add 3.4 ms a tick (3.5 in
-  wasm), a machine of 1 024 blocks cut in two and made whole by turns 2.8 ms (2.8); a test
-  holds ten times that. No budget was set; an incremental pass (only the sets whose
-  connectors changed) is the way down if many large machines change often.
+  question: 3.49 ms for a chain of 1 024 welded parts (1.36 to 1.70 µs a member; 47 % of what
+  `group_of` took there, 7.44 ms), and more than the old functions for a small set in a large
+  world (0.35 against 0.18 ms at 128). No system asks it every tick; machines keep their own
+  graph (`machine::Graph`).
+- `joint.stress`: with 500 stressed welds awake 0.126 ms of a 6.4 ms tick (2.0 %), asleep
+  0.049 ms, 0.0003 ms in a world without a Stress (`the_stress_system_costs_a_small_part_of_the_tick`).
+  No budget was set.
+- Machines (stage 5): a world without a root costs the track a look at its store versions
+  (0.001 ms); at rest the follow looks at each root (0.008 ms for 100 roots) and nothing is
+  written. A pass is the whole world's, about 3 µs a member: 100 machines of ten blocks whose
+  middle welds break and are made again by turns in every tick (500 bodies leave or join a
+  tick) add 3.4 ms a tick, a machine of 1 024 blocks cut in two and made whole by turns
+  2.7 ms. No budget was set; an incremental pass (only the sets whose connectors changed) is
+  the way down if many large machines change often (machine.md, "Cost").
 - A new connector that is overloaded breaks four ticks later than it could (the quiet ticks
   of the rule against false breaks), and a blow of up to twice a limit passes (`hold: 2`).
-- Bending (stage 4): 500 welds that all bend in every tick take 0.33 ms in `joint.stress`
-  against 0.12 ms held under their yield torque, and add 0.15 to 0.2 ms to a tick of 7 ms
-  (2 to 3 %) in the test profile (0.39 to 0.52 against 0.13 to 0.16 ms in wasm under node,
-  0.4 to 0.8 ms of a tick of 8 to 10 ms); a test holds several times that. No budget was
-  set.
-- Bends in series (before stage 5): the bends of a tick whose sides hold one another (a chain
-  hanging on welds that all yield) are planned together and each body is moved once, by the
-  turns above it composed, and checked once; what would push something into something is made
-  one by one as before. A chain of n blocks bending in every tick costs `joint.stress` 5 to 6 µs
-  a block in the test profile: 0.17, 0.34, 0.74, 1.50 and 3.02 ms at 32, 64, 128, 256 and 512
-  (0.47 to 0.59 and 1.83 to 2.06 ms at 64 and 256 in wasm under node), where stage 4 took 0.75 ms at 32,
-  10.4 at 128 and 39 at 256 (a tick of 42 ms). One sagging weld among 2 000 bodies at rest costs
-  0.035 ms (0.04 to 0.05 in wasm), 0.016 in an empty world, where it cost 0.51 ms (the whole
-  physics world synced after the bend and the groups of welds found from every fastener, every
-  tick). A test holds the 256 chain under 8 times the 64 chain and under 10 ms, and the sagging
-  weld under 0.25 ms. What the bends keep for this (the joints by body, the groups, the boxes,
-  the agreement of the physics world) is runtime only, built again after a restore. Bends that
-  close a loop, or two that would turn the same piece, are made alone at the cost of before
-  (joint.md, "Known limits"). The 512-block chain is the longest power of two the workshop holds
-  as it swings to the gravity (577 blocks at most at 45°; a part past 10 m is removed).
+- Bending: 500 welds that all bend in every tick take 2.41 ms of `joint.stress` (a tick of
+  8.8 ms, 27 %) against 0.12 ms held under their yield torque (a tick of 6.6 ms): each step
+  finds the side that turns, keeps it out of everything near it and writes the poses
+  (4.8 µs a bending weld). `bending_costs_a_small_part_of_the_tick` holds 12 ms and 30 % of
+  the tick (the share is the bound that does not move with the machine's load,
+  agent-friction.md 142). No budget was set.
+- Bends in series: the bends of a tick whose sides hold one another (a chain hanging on welds
+  that all yield) are planned together and each body is moved once and checked once; what
+  would push something into something is made one by one. A chain of n blocks bending in
+  every tick costs `joint.stress` 5 to 6 µs a block: 0.34 and 1.50 ms at 64 and 256 blocks
+  (turned side by side it was 10.4 ms at 128 and 39 ms at 256). One sagging weld among 2 000
+  bodies at rest costs 0.029 ms (0.064 ms with a solid hand pressing 5 m away), 0.016 ms in
+  an empty world. A test holds the 256 chain under 8 times the 64 chain and under 10 ms, and
+  the sagging weld under 0.25 ms. What the bends keep for this (the joints by body, the
+  groups, the boxes, the agreement of the physics world) is runtime only, built again after
+  a restore. Bends that close a loop, or two that would turn the same piece, are made alone
+  at the sum of their sides (joint.md, "Known limits"). The 512-block chain is the longest
+  power of two the workshop holds as it swings to the gravity (577 blocks at most at 45°; a
+  part past 10 m is removed).
 - Bends paid by work (stage 7, part C): a tick in which a weld asks to bend reads what each
-  solid hand touches (every collider's box against the hand's, then the shapes near it) and
-  works out each step that would lift a side from the springs and hands on it, halved up to
-  four times. 100 brackets bending up under their springs in every tick, a hand pushing
-  another among them, cost `joint.stress` 0.94 ms of a tick of 2.19 ms (43 %) in the test
-  profile, 1.2 times the same 100 welds bending downhill (0.82 ms of 1.71 ms); a test holds
-  the share under 70 % and the ratio under 3. No budget was set. A world in which no weld asks
-  to bend pays nothing for it.
-- A weld made with `strength` gives at half its break torque (it held up to all of it in
-  part B): between half and 0.57 of it, it sags and holds; from there it sags for about a
-  second and snaps. A weld that is to hold to its limit states `stress {break_force,
-  break_torque}`. A blow over the yield torque dents a weld (no `hold` for bending). A weld
-  just over its yield torque keeps its island awake while it creeps to rest: 8 s for one
-  that ends at 60°, 50 s for one that ends at 14°, at 1 rad/s (joint.md, "Known limits").
+  solid hand touches and works out each step that would lift a side from the springs and
+  hands on it, halved up to four times. 100 brackets bending up under their springs in every
+  tick, a hand pushing another among them, cost `joint.stress` 0.97 ms of a tick of 2.27 ms
+  (43 %), 1.2 times the same 100 welds bending downhill (0.83 ms of 1.74 ms); a test holds
+  the share under 70 % and the ratio under 3. A world in which no weld asks to bend pays
+  nothing for it.
+- A weld made with `strength` gives at half its break torque: between half and 0.57 of it,
+  it sags and holds; from there it sags for about a second and snaps. A weld that is to hold
+  to its limit states `stress {break_force, break_torque}`. A blow over the yield torque
+  dents a weld (no `hold` for bending). A weld just over its yield torque keeps its island
+  awake while it creeps to rest: 8 s for one that ends at 60°, 50 s for one that ends at 14°,
+  at 1 rad/s (joint.md, "Known limits").
 - A chain of more than sixteen connectors in series made in one go (more than four with
   rapier's default solver) carries up to twice its static load while it settles, and breaks
   if its limits are within that: the author gives it limits of more than twice its load,
-  states `quiet`, or sets the limits once it hangs still (joint.md, "Known limits").
-- Power (stage 6, part B): `power.solve` costs nothing measurable without a power component
-  (0.0007 ms in the test profile), 0.005 ms for 100 nets at rest (open switches: the skip),
-  0.22 ms for 100 lit nets solved every tick, 0.7 ms for one net of 1000 devices and for 100
-  nets whose switches all flip every tick, 1.4 ms for the net of 1000 derived anew every tick
-  (0.27 to 1.42 ms in wasm under node); a test holds
-  about ten times that. No budget was set. Several motors on one net see each other's
-  back-EMF a tick late (exact for one motor a net).
+  states `quiet`, or sets the limits once it hangs still (joint.md, "Known limits"). A copy
+  of a chain at rest carries its load from its first tick.
+- Docks and watches (stage 6): no socket costs `dock.update` 0.0002 ms; 100 docked pairs, 100
+  free sockets and 100 free plugs asleep 0.026 ms, and 1.14 ms with 50 plugged and 50
+  unplugged every tick; 200 watches at rest 0.12 ms of `sense.update` (no watch read), 0.16 ms
+  with 100 more crossing every tick. Nothing is written at rest (dock.md, sense.md).
+- Power (stage 6): `power.solve` + `power.book` cost 0.0015 ms without a power component,
+  0.010 ms for 100 nets at rest (open switches: the skip), 0.32 ms for 100 lit nets (solved
+  twice a tick, so that energy is never created), 1.05 ms for one net of 1 000 devices, 0.83
+  ms for 100 nets whose switches all flip every tick and 1.80 ms for the net of 1 000
+  derived anew every tick; a test holds about ten times that. No budget was set. Several
+  motors on one net see each other's back-EMF a tick late (exact for one motor a net).
+- Tools (stage 7): ten tools worked in every tick cost `tool.work` 0.18 ms (42 % of that
+  small world's 0.46 ms tick: each verb asks for its targets at the tip, about 18 µs a tool);
+  a tool that is not worked costs nothing, and a worked one what is near its tip, not the
+  world (tool.md, "Cost").
+- Read-outs (stage 8): the inspector's read-outs of a selected rod of the rover cost
+  0.098 ms a frame (13 % of the 0.75 ms tick; half of `editor.state` for each entity read),
+  the world's hints for 63 welded beams near their limits 0.080 ms (0.49 % of the tick for
+  each hinted connector), and a world at rest 0.0022 ms a frame for the hints (0.03 of looking
+  anew): they are derived each frame from the state, never stored (editor.md, "Read-outs").
 - Left for later, with the seam in place: bounce (restitution above 0), ropes that part,
   sockets that take bodies (magnets), a linear `power.Motor` (solenoid), a moving collider
   surface (conveyor belt), latching switches, series circuits, particle effects that scale

@@ -1,5 +1,7 @@
 # Scripting (gv_script)
 
+## Purpose
+
 Luau (mlua `=0.12.3`, features `luau` + `serde`) for game logic and mods. One VM per `App`,
 sandboxed, budgeted, deterministic across native and wasm. Scripts reach the engine through the
 same API agents use (`gv.call`) plus fast-path accessors. ADR: docs/adr/0008-luau-sandbox.md.
@@ -369,7 +371,7 @@ Example scripts used by the tests: `packages/core/scripts/{spinner,echo,wanderer
 
 `apps/gravivarg/tests/showcase.rs` checks the reversal count and direction through `entity.get`.
 
-## Limits and known gaps
+## Known limits
 
 - `script.reload` first re-reads script files that changed on disk since they were loaded
   (`Assets::refresh_if_changed`, sync backends: native and wasm/node) and loads again files that

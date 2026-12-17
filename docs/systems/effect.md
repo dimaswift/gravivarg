@@ -155,7 +155,7 @@ effect::emit(app, Emit { effect: "impact_metal", pos, layer, strength, dir, pitc
 - **Inside a tick** it queues a tick-local event `effect::Burst` (`app.events::<Burst>()`).
   A tick keeps **64** bursts: the emissions of streams give way first (a hit is never dropped
   for them), then the weakest (ties in the order they were emitted); the rest is counted
-  `dropped`. A tick without streams is cut as it was in stage 2.
+  `dropped`. In a tick without streams that is the 64 strongest.
 - **Between ticks** (an agent's `effect.emit`, a tool) it goes straight to the presentation
   pool: nothing is queued that a snapshot would miss. 64 wait there at most, the strongest.
 - An **unknown effect name is ordinary input**: counted (`unknown`), plays nothing, and the
@@ -418,7 +418,7 @@ pitch  = loop pitch × the stream's pitch × the drive's pitch
   nowhere or to something that is not a number: level 0, counted (`drive_faults`), **one
   warning** per (component, pointer) in the log, and the reason in `effect.streams`
   (`drive.fault`).
-- **The glow follows the drive** (stage 6 C): the opacity of a stream's held sprites (its
+- **The glow follows the drive**: the opacity of a stream's held sprites (its
   effect's `held` recipes) is multiplied by the drive's volume factor at its level (0..4, 1
   without a drive; `drive.glow` in `effect.streams`), read in the frame that draws them. A lamp
   (`lamp_glow`, silent, driven by its `power.Load /volts`, scale 1/9, volume [0, 1]) glows full
@@ -469,8 +469,7 @@ pitch = (pitch_mass / mass) ^ pitch_power, within 0.88..1.14  10 g sounds at pit
   on layer 0 under a part that fell in front. Both have the strength of the hit and one
   direction, **the way the hit throws things**: along the normal, out of the heavier of the two
   towards the lighter (what has no known mass, the bench, is the heaviest; between equals from
-  a to b). So the glints of a marble and the dust of the bench both fly up, out of the bench.
-  (Stage 2 gave each burst its own way along the normal; nothing read the direction then.) An
+  a to b). So the glints of a marble and the dust of the bench both fly up, out of the bench. An
   entity without a `body.Body` is made of the default material; a hand emits nothing of its
   own; a material that names no `impact` effect is mute.
 - **Chatter.** A pair that made a burst fewer than `refractory_ticks` (6) ticks ago makes
@@ -478,7 +477,7 @@ pitch = (pitch_mass / mass) ^ pitch_power, within 0.88..1.14  10 g sounds at pit
 - **A loaded scene settles in silence.** The hits of the `settle_ticks` (30) ticks after the
   control plane loaded a scene between ticks (the start scene, `scene.load`, `project.new`)
   are listed and counted as `settling` and no frame plays them: the workshop's start is 34
-  bursts in ticks 4..21 (38 before stage 7 changed its kit). Only hits are muted: `effect.emit` and a destroyed body are heard in
+  bursts in ticks 4..21. Only hits are muted: `effect.emit` and a destroyed body are heard in
   those ticks too. A restore starts no such window and ends a running one: it puts back a
   world as it was, and a part the player lets go right after it must be heard. The setting
   is no state (the hashes with 0 and with 30 are the same).
@@ -548,8 +547,7 @@ signal (900) and the body is removed (910). `build.delete` announces nothing and
 
 Every one of these has three variants (seeds and a few percent of frequency apart) and a
 jitter of 0.04..0.07. Three more effects run (`effect.Stream`) and have a loop instead of a
-sound: `arc`, `motor_hum` and `screw_drive` (the screwdriver at work, stage 7's review: a dry
-ratchet tick of its blade in the head and now and then a fleck of steel at its tip).
+sound: `arc`, `motor_hum` and `screw_drive` (the screwdriver at work: a dry ratchet tick of its blade in the head and now and then a fleck of steel at its tip).
 
 Seven more are what a **connector that breaks** plays (`joint.Stress`,
 [joint.md](joint.md#stress-a-connector-carries-a-load-and-breaks-jointstress)): the effect its
@@ -675,8 +673,7 @@ as a screw takes (20 or 30 ticks).
   | at strength 0.45 | +7.2 dB | +4.9 | +3.9 | +9.2 | +7.8 | +1.5 |
   | what it adds under a running arc, strength 1 / 0.45 | 13.0 / 6.8 dB | 11.2 / 5.3 | 8.4 / 3.4 | 15.2 / 8.8 | 13.3 / 7.1 | 8.2 / 3.1 |
 
-  (With the arc's loop at volume 0.5 and the hum's at 0.3, as stage 3 first had them, the
-  arc was as loud as the hits: rms 0.049 against a loudest 50 ms of 0.042 for glass at full
+  (With the arc's loop at volume 0.5 and the hum's at 0.3, the arc was as loud as the hits: rms 0.049 against a loudest 50 ms of 0.042 for glass at full
   strength, which rose 1.7 dB under it. Both loops were turned down by the same factor,
   0.32, so their balance, and everything that is held at the budget, is what it was.)
 - **The start sound** (a defined effect `weld` with the arc's loop and a steel clank, both at
@@ -699,11 +696,7 @@ as a screw takes (20 or 30 ticks).
   0.571, no sample clipped. Thirty mixed parts dropped at once under twenty streams peak at
   0.549 (alone, in the same test: 0.492); thirty weights one after the other at **0.729**
   (alone 0.656): 0.02 under the knee of the limiter (0.75), which is where twenty loops at
-  their budget and the loudest heap end up ("Known limits"). (This page gave 0.469, 0.563
-  and 0.710 before the review. The code as it is measures 0.571, 0.549 and 0.729 with the
-  loops at their old volumes as well, and the review changed nothing that is heard at the
-  budget, so the old numbers were most likely out of date; they could not be measured
-  again.)
+  their budget and the loudest heap end up ("Known limits").
 - `golden_render_of_running_streams`: a second and a half of the workshop with an arc
   switched on at frame 10 and off at frame 60 and a hum whose drive rises from frame 20; a
   frame and 1/60 s of the offline mixer each. The hash over the 90 renders
@@ -959,11 +952,10 @@ Typed params and results (`rpc.discover {group: "effect"}`); results are declare
   that draws a marker in every tick, and keeps what it was told, has one state with a frame
   after every tick and with none (`a_script_that_draws_sprites_lives_with_and_without_frames`,
   tests/effect_bounds.rs; before, 200 ticks without a frame switched such a script off).
-- **What stage 3 added to the state**: the component type `effect.Stream`, on no shipped
-  part or scene. **No golden hash changed**: the registry recording
-  (tests/data/registry_v1.txt) holds the catalog and the materials, not the component
-  types, and every golden of a world (tests/workshop.rs, body_state.rs, kinds.rs,
-  effect.rs, effect_state.rs) is what it was.
+- **`effect.Stream` is state only where it is**: a world without one hashes as it did
+  before streams (the registry recording, tests/data/registry_v1.txt, holds the catalog and
+  the materials, not the component types); the shipped devices that hum or glow (the motor,
+  the lamp) and the tools carry one.
 - **A method called between ticks queues nothing a snapshot would miss**
   (`an_emit_between_ticks_queues_nothing_a_snapshot_would_miss`,
   `a_script_emits_inside_a_tick`): "emit, snapshot, step" ends where "restore, step" ends.
@@ -971,11 +963,11 @@ Typed params and results (`rpc.discover {group: "effect"}`); results are declare
   in emission order, variant and jitter come from (tick, place) by integer mixing, the pitch
   of a mass from `libm::powf`, the synths from gv_audio's `dmath`. The counts, strengths and
   render hashes pinned in tests/effect.rs are the same natively and in wasm.
-- **What this stage added to the state**: the materials name their effects (`body.Materials`),
+- **What impacts add to the state**: the materials name their effects (`body.Materials`),
   `body.Body` has the field `impact_threshold`, and the collider of every dynamic body with a
   known mass carries its threshold (`physics.Collider`, and with it the bytes of
-  `physics.World`). So every golden hash of the workshop changed, and **no behaviour did**.
-  The proof: with a temporary hook in `World::state_hash`, every state hash any test of the
+  `physics.World`). That changed every golden hash of the workshop when it came, and **no
+  behaviour**. The proof: with a temporary hook in `World::state_hash`, every state hash any test of the
   game takes (12 094) and the four documented runs of the game binary were digested before
   and after, in parts: *motion* (`core.Transform2D` + `physics.Velocity`), the collider
   column without `impact_threshold`, and *rest* (everything else except `body.*`,
@@ -987,63 +979,53 @@ Typed params and results (`rpc.discover {group: "effect"}`); results are declare
   `effect` out of what they copy, rest is bit-equal for 328 of the 335 (the other 7 belong to
   three tests that assert on the copied effect name and stop there); in a run with the
   materials naming no effects and the scripts leaving `impact_threshold` out, all 335 are.
-  No golden constant lives in those seven tests. tests/kinds.rs keeps comparing every kind with the recording of before stage 1
-  (tests/data/kinds_v0.json), now after removing `body.Body` and the collider's
-  `impact_threshold` and nothing else.
+  No golden constant lives in those seven tests. tests/kinds.rs keeps comparing every kind
+  with the recording of the catalog before bodies (tests/data/kinds_v0.json), after removing
+  `body.Body` and the collider's `impact_threshold` and nothing else.
 
 ## Cost
 
 Measured by `tests/perf.rs` (`cargo test -p gravivarg --test perf -- --ignored --nocapture
 perf_effect perf_the_thresholds`; test profile: the game's own code unoptimized, dependencies
-at opt-level 3; Apple M-series):
+at opt-level 3; Apple M-series; December 2026, the best of five runs):
 
 | Scene | Tick | `effect.motion` + `.impacts` + `.destroyed` + `.streams` + `.collect` | Share of the tick |
 |---|---|---|---|
-| rover on the marble pile, 300 ticks (392 bursts, 89 bodies awake) | 0.716..0.724 ms | 0.0021 + 0.0038 + 0.0002 + 0.0003 + 0.0022 ms | 1.12..1.23 % over two runs of five, medians 1.20 % and 1.18 % |
-| 85 ropes on a floor (1021 bodies, falling asleep) | 1.40..1.42 ms | 0.0014 + 0.0006 + 0.0002 + 0.0004 + 0.0008 ms | 0.24..0.29 %, medians 0.28 % and 0.26 % |
+| rover on the marble pile, 300 ticks (392 bursts, 89 bodies awake) | 0.745 ms | 0.0022 + 0.0042 + 0.0002 + 0.0014 + 0.0022 ms | 1.17 % (median 1.24 %, worst 1.36 %) |
+| 85 ropes on a floor (1021 bodies, asleep) | 1.17 ms | 0.0012 + 0.0003 + 0.0002 + 0.0003 + 0.0006 ms | 0.20 % (median 0.23 %, worst 0.24 %) |
 
-(Stage 2, without `effect.streams` and without particle records: 0.0024 + 0.0042 + 0.0002 +
-0.0019 ms, medians 1.19 % and 1.17 % on the rover scene. **A tick without streams costs
-what it did**: `effect.streams` finds out in 0.3..0.4 µs that no stream is on, and
-`effect.collect` keeps a record for the 43 of the 392 bursts that make particles.)
+A tick without streams pays `effect.streams` a microsecond or so to find that no stream is
+on, and `effect.collect` keeps a record for the 43 of the 392 bursts that make particles.
 
 **The limit is 1.5 % of the tick in this profile** (`perf_effect_systems_share_of_the_tick`
-asserts it for the median of five runs, with `effect.streams` counted in since stage 3). It
-was 1 % when stage 2 was planned, and the rover
-scene is over that: the limit was moved, on purpose, when the hits came to be weighed whole,
-because the number is judged with the game's own code unoptimized against an optimized
-physics step (agent-friction.md 86) and the whole tick got faster in the same change. Where
-it stands: before the whole-hit rule the three systems took 0.90..0.96 % of a 0.775 ms tick
-(7.1 µs). The rule needs how the bodies moved when the tick
-began, which nothing keeps, so `effect.motion` walks the awake bodies in every tick: with it
-the four took 1.87 %. Since then the lookups of the world by type got a hasher that does not
-hash a `TypeId` again (every system of every tick is faster: the tick went from 0.775 to
-0.737 ms), the motion is one store a body (24 ns), a tick's impact bursts are queued in one
-go, and a burst costs one lookup by name less in each of three places: 8.7 µs for the four,
-1.17..1.19 %. What is left is 2.4 µs for the memory and 4 µs for a hit from the impact to the
+asserts it for the median of five runs, `effect.streams` counted in). ADR 0009 §10 planned
+1 %, and the rover scene is over that: the number is judged with the game's own code
+unoptimized against an optimized physics step (agent-friction.md 86). The whole-hit rule needs
+how the bodies moved when the tick began, which nothing keeps, so `effect.motion` walks the
+awake bodies in every tick (one store a body, 24 ns); a tick's impact bursts are queued in one
+go. What is left is about 2.2 µs for the memory and 4 µs for a hit from the impact to the
 queue, in unoptimised game code. The way back under 1 % is not here: gv_physics has the speed a
 pair closes at in hand when their contact starts (before the solver brakes them), and would
 have to report it with the impact; then nothing is walked in every tick (an estimate: the
 four without the memory are 6.3 µs, 0.85 %).
 
-**Streams, particles and loops** (stage 3; the same profile, `perf_fifty_streams_on_the_rover_scene`,
+**Streams, particles and loops** (the same profile, `perf_fifty_streams_on_the_rover_scene`,
 `perf_particles_of_a_frame`, `perf_loops_of_a_frame`, and the fast-forward of
-tests/effect_seen.rs):
+tests/effect_seen.rs; the rows marked * measured again in December 2026):
 
 | What | Measured | Of what |
 |---|---|---|
-| 50 streams at 60 a second on the rover scene (3 000 bursts a second; 64 of the tick's 100 are kept, the streams' half of the pool is full) | +0.048..0.051 ms a tick over five runs (`effect.streams` 0.031..0.033 ms, `effect.collect` 0.020 ms): **0.96..1.02 µs a burst** | 6.6..7.2 % of the scene's 0.71..0.75 ms tick; 0.3 % of a frame of 16.7 ms |
+| 50 streams at 60 a second on the rover scene (3 000 bursts a second; 64 of the tick's 100 are kept, the streams' half of the pool is full)* | +0.047 ms a tick (`effect.streams` 0.030 ms, `effect.collect` 0.020 ms): **0.94 µs a burst** | 6.6 % of the scene's 0.71 ms tick (all the effect systems with them: 7.4 %); 0.3 % of a frame of 16.7 ms |
 | 10 000 ticks without frames, two arcs at 60 a second and a shatter stream at 6 | 57..62 µs a tick with the table's particle recipes, 52.5..52.7 µs with the recipes taken out | 2 to 4.5 µs for each of the 2.1 records a tick; nothing per particle |
-| `effect.particles`, 4 096 particles alive in 16 records of 256 sparks (`slide`, stretched) | 1.26..1.31 ms a frame | **0.31..0.32 µs a particle**; 8 % of a frame, in unoptimized game code |
-| the same in 1 024 records of 4 (both halves of the pool full) | 1.38..1.44 ms a frame | |
-| 131 072 alive in 512 records, thinned to 4 096 | 1.34..1.42 ms a frame | the cap holds the cost |
-| `effect.loops`, 32 loops held (16 voices) | 0.022..0.023 ms a frame | 0.7 µs a loop |
-| the same with a drive each (`physics.Velocity`, `/angvel`) | 0.031..0.032 ms a frame | **a drive costs 0.27..0.28 µs** a frame (`World::get_json_at`: the number at the pointer and nothing else of the component is written out; 0.63 µs when the whole component was) |
-| 500 streams with drives (32 are read) | 0.143 ms a frame | 0.24 µs for a stream that is only ranked |
-| 32 whose drive reads `/vars/x` of a `script.Script` that keeps a megabyte beside it in `vars` | 0.044..0.046 ms a frame | 0.4 µs more a drive than `/angvel` of a velocity (another component, a longer pointer) and nothing for the megabyte: the same component with and without it costs 0.050 and 0.051 ms a frame (`the_cost_of_a_drive_does_not_grow_with_what_else_the_component_holds`, tests/effect_bounds.rs). Written out whole it was 32 megabytes of JSON a frame |
+| `effect.particles`, 4 096 particles alive in 16 records of 256 sparks (`slide`, stretched)* | 1.34 ms a frame | **0.33 µs a particle**; 8 % of a frame, in unoptimized game code |
+| the same in 1 024 records of 4 (both halves of the pool full)* | 1.47 ms a frame | |
+| 131 072 alive in 512 records, thinned to 4 096* | 1.40 ms a frame | the cap holds the cost |
+| `effect.loops`, 32 loops held (16 voices)* | 0.023 ms a frame | 0.7 µs a loop |
+| the same with a drive each (`physics.Velocity`, `/angvel`)* | 0.033 ms a frame | **a drive costs 0.30 µs** a frame (`World::get_json_at`: the number at the pointer and nothing else of the component is written out; 0.63 µs when the whole component is) |
+| 500 streams with drives (32 are read)* | 0.142 ms a frame | 0.23 µs for a stream that is only ranked |
+| 32 whose drive reads `/vars/x` of a `script.Script` that keeps a megabyte beside it in `vars`* | 0.045 ms a frame | 0.4 µs more a drive than `/angvel` of a velocity (another component, a longer pointer) and nothing for the megabyte: the same component with and without it costs 0.050 and 0.051 ms a frame (`the_cost_of_a_drive_does_not_grow_with_what_else_the_component_holds`, tests/effect_bounds.rs). Written out whole it would be 32 megabytes of JSON a frame |
 
-- No budget was set for fifty streams before it was measured; the test holds what was
-  measured with a margin of two (under 0.1 ms a tick) and says so. Where the microsecond a
+- No budget was set for fifty streams; the test holds what was measured with a margin of two (under 0.1 ms a tick) and says so. Where the microsecond a
   burst goes: a `Burst` owns the name of its effect (one allocation), is counted by name
   and ranked with the tick's other bursts, and 36 of every 100 are then dropped by the
   tick's cap. A stream system that did not queue what the cap will drop would be cheaper;
@@ -1056,18 +1038,17 @@ tests/effect_seen.rs):
   of particles, 0.1 ms a tick for fifty streams; 0.1, 0.35 and 0.12 ms for the three rows
   of driven loops) and are there to show a regression, not to state a budget.
 
-**The thresholds cost more than the brief allowed** (3 %): with a threshold on every dynamic
-body, `physics.step` takes about 5 % longer, and `perf_the_thresholds_of_the_bodies` asserts
-it stays under 8 % (the median step with the thresholds against the mean of the medians of
-two runs without; two runs of the same scene without differ by up to 1.3 %):
+**The thresholds cost more than ADR 0009 §10 allowed** (3 %): with a threshold on every
+dynamic body, `physics.step` takes about 5 % longer, and `perf_the_thresholds_of_the_bodies`
+asserts it stays under 8 % (the median step with the thresholds against the mean of the
+medians of two runs without; two runs of the same scene without differ by up to 1.3 %):
 
-| Scene | Without thresholds (twice) | With | More (medians), five runs of the test |
+| Scene | Without thresholds (twice) | With | More (medians) |
 |---|---|---|---|
-| rover on the marble pile, 120 ticks | 0.619, 0.618 ms | 0.651 ms | +3.0, +4.3, +5.2, +5.9, +6.8 % |
-| 85 ropes falling, 60 ticks | 2.871, 2.891 ms | 3.028 ms | +4.6, +5.1, +5.2, +5.4, +5.4 % |
+| rover on the marble pile, 120 ticks | 0.605, 0.607 ms | 0.632 ms | +4.4 % (December 2026; earlier runs +3.0 to +6.8 %) |
+| 85 ropes falling, 60 ticks | 2.745, 2.744 ms | 2.876 ms | +4.8 % (earlier runs +4.6 to +5.4 %) |
 
-(The times are those of the +5.2 % and +5.1 % runs; the machine was busy with other builds
-during all five. Measured before the review at +4.2..+5.8 %.) The time
+The time
 goes into rapier's walk over the contact pairs that ask for force events, once per substep
 (8 in the workshop): two collider lookups and a sum of the pair's impulses for every touching
 pair, whether or not anything is over a threshold. It is not patched here: the fix belongs in
@@ -1304,7 +1285,7 @@ later and each part close up.
   like one louder loop. The level budget bounds the sum; a different `pitch` on each makes
   them a chorus.
 - **The loop budget is not the limiter.** Twenty loops at their budget (0.75) with the
-  loudest heap of stage 2 on top peak at 0.729, 0.02 under the knee; anything louder on
+  loudest heap of hits (thirty weights one after the other) on top peak at 0.729, 0.02 under the knee; anything louder on
   top of twenty loops is left to the limiter.
 - **More than 16 loops in earshot**: the quietest are not heard at all (`capped`), and the
   drive is read for the 32 loudest before their drives only, so a loop that its drive
@@ -1320,7 +1301,7 @@ later and each part close up.
   60 a second) lose the rest, counted `dropped`; hits are kept first.
 - **Seven arcs fill the streams' half of the pool** (512 records; an arc's smoke lives
   1.3 s): with more, the oldest smoke goes early.
-- **At most 64 `effect.emit` calls between two frames are taken** (stage 2's rule for
+- **At most 64 `effect.emit` calls between two frames are taken** (the rule for
   bursts emitted between ticks): an agent that floods a paused engine sees 64 bursts and
   the rest counted `dropped` until a frame lets the next ones in.
 - **Tuned by looking at stills.** Every effect was judged on headless renders at three

@@ -4,12 +4,11 @@
 
 A **machine** is a set of bodies bound together: three rods welded together are one, and
 nobody has to group them. It is the unit a player and an agent name, script, move, copy,
-delete and save as a whole. This is stage 5 of [ADR 0009](../adr/0009-core-entities.md) (§5).
-Part A built the groundwork (the relay, `capture_entities`, `body.copy`); part B what a machine
-is, its root, membership that follows connectivity, scripts that hear every member, and the
-methods that read and name machines; part C a machine as a whole: `machine.move`, `shift`,
-`copy`, `delete` and `save`, machine kinds in the catalog, the editor's machine selection and
-the hop that takes a machine.
+delete and save as a whole. Designed in [ADR 0009](../adr/0009-core-entities.md) §5: what a
+machine is, its root, membership that follows connectivity, scripts that hear every member
+(through gv_script's relay), the methods that read and name machines, a machine as a whole
+(`machine.move`, `shift`, `copy`, `delete`, `save`, on gv_assets' `capture_entities`), machine
+kinds in the catalog, the editor's machine selection and the hop that takes a machine.
 
 - `apps/gravivarg/src/machine.rs`: the `machine` plugin: the components, the member index,
   the relay, the root's follow (Tick 540).
@@ -194,6 +193,9 @@ machine are refused with what to give instead.
 | `machine.name` | `entity`, `name?`, `kind?` (one at least; `""` takes it away) | `{root, rooted, name, kind}` |
 | `machine.script` | `entity`, `src`, `vars?` (an object), `name?`, `listen?` | `{root, rooted, script, src, name, listen}` |
 
+`machine.move`, `machine.shift`, `machine.copy`, `machine.delete` and `machine.save` take a
+machine as a whole: "A machine as a whole", below.
+
 `rooted: true`: the machine had no root and got one (pivot: its lowest body's origin). The
 four that change a machine mutate and are allowed in scripts and programs; the reads change
 nothing (`every_machine_method_between_ticks_is_state` checks both).
@@ -255,7 +257,7 @@ else the first body's origin. The editor calls the same functions (`machine::who
   the copy's layers; the copied crane's boom stays up), a root of the same
   name, kind, pivot and `listen`, and its **script entities afresh**: the same `src` and `vars`,
   no other state (no error, no counters a script keeps beyond its vars; `on_spawn` runs at the
-  next tick). The joints are **preloaded** as `body.copy`'s are (stage 4): a copy of a loaded
+  next tick). The joints are **preloaded** (joint.md, "A copy carries its load"): a copy of a loaded
   machine at rest carries its load from its first tick. Velocities are not copied: the copy
   stands still. Its entities are made **in the order of the original's ids**, so the solver
   (which solves joints one after another) meets the copy's joints in the order it meets the
@@ -281,25 +283,23 @@ else the first body's origin. The editor calls the same functions (`machine::who
   (no dock, no request: the tick docks what is in reach); a dock to a plug that is not of it
   is listed in `left`. `machine.move` carries the plugs docked into it, and `machine.save`
   writes its sockets free ([dock.md](dock.md#machines)).
-- **Riders** (stage 6 C, `whole::riders_of`): plugs docked in its sockets that are bound to
+- **Riders** (`whole::riders_of`): plugs docked in its sockets that are bound to
   nothing (a body alone: no fastener, no pin), are on a rope, and whose ropes tie only its
   bodies and such plugs, none the board: **a wire with both plugs in its sockets** (a cart's
   battery wired to its motor). A plug on no rope (a device of its own plugged in) is no rider:
-  its dock is `left`, as part A decided. They are no members (`machine.Member`), bind nothing and are not counted in
+  its dock is `left`. They are no members (`machine.Member`), bind nothing and are not counted in
   `bodies`; `machine.info` lists them (`riders`). **Decided**: a copy takes its riders with
   their ropes (the copy's wire: its plugs free at their seats, docked in the copy's sockets in
   the next tick: the copy runs on its own battery), and `machine.save` writes them (the plugs
   standing at the sockets: the kind is one tied thing, and spawns wired, powered and running).
   A wire with one plug elsewhere (in another machine's or a free battery's socket) rides with
-  neither: its dock in the machine's socket is `left`, as before. `machine.move` carries riders
+  neither: its dock in the machine's socket is `left`. `machine.move` carries riders
   (the tied set), and so does a shift of a whole machine (`machine.shift`, the hand's and the
   editor's hop of its pivot body: `build::shift_by` with `Rule::Bound` adds them to the group,
-  and refuses the hop if one does not fit). Stage 6 review: the shift used to leave them, so a
-  hopped cart drove with its wire docked across layers, its plugs caught on what stood on the
-  layer it left, and a copy or a save of it put the plugs on their own (old) layer, where the
-  copy's sockets could not reach them and the catalog skipped the saved kind. A copy and a save
-  now put each rider on the layer of the host of the socket it is docked in (a plug docked
-  across layers by an edit included). `machine.delete` leaves them (a deleted socket's plug
+  and refuses the hop if one does not fit), so a hopped cart does not leave its wire docked
+  across layers, caught on what stands on the layer it left. A copy and a save put each rider
+  on the layer of the host of the socket it is docked in (a plug docked across layers by an
+  edit included), where the copy's sockets reach it. `machine.delete` leaves them (a deleted socket's plug
   comes out in the next tick, `deleted`).
   `tests/devices.rs`: `a_copy_of_the_cart_takes_its_wire_when_both_plugs_are_in_its_sockets`,
   `a_saved_cart_spawns_wired_powered_and_running` (both fail without riders);
@@ -443,55 +443,56 @@ the board, or it reaches farther than a kind may.
   `build.catalog` change no hash), and a session that moves, copies, shifts and deletes carts
   while they run under gravity gives the uninterrupted run's hashes when restored at every
   tick (`a_session_of_whole_machine_edits_is_the_same_after_a_restore_at_every_tick`), natively
-  and in wasm. Part C changed no golden.
-- **Goldens.** Adding the components changed no golden (a snapshot skips empty columns). The
-  `bound` rule changed (the ground) and with it the digest of `connected_set` against the old
-  functions (`CONNECTED_DIGEST`, joint.md); no system asks `bound`, so no motion changed.
+  and in wasm.
+- **A world without machines hashes as it did before the plugin**: a snapshot skips empty
+  columns. The `bound` rule does not go through the ground, which the digest of
+  `connected_set` against the old grouping functions records (`CONNECTED_DIGEST`, joint.md);
+  no system asks `bound`, so no motion depends on it.
 
 ## Cost
 
 Measured in the test profile (the game's own code unoptimized) with the engine's per-system
-clock, the mean over 60 frames, lowest of three runs (`what_machines_cost_a_tick`). "The
-five": `machine.track`, `machine.follow`, and what a pass adds to `build.prepare`,
-`joint.stress` and `script.signals`.
+clock, the mean over 60 frames, lowest of three runs (`what_machines_cost_a_tick`; native
+measured again in December 2026, wasm the last measurement). "The five": `machine.track`,
+`machine.follow`, and what a pass adds to `build.prepare`, `joint.stress` and
+`script.signals`.
 
 | World | native | wasm (node) | the bound the test holds |
 |---|---|---|---|
-| no machine: `machine.track` / `machine.follow` | 0.0019 / 0.0004 ms | 0.0027 / 0.0009 ms | 0.03 ms |
-| 100 machines of 10 blocks at rest: track / follow | 0.0015 / 0.0088 ms | 0.0027 / 0.0109 ms | 0.03 / 0.15 ms |
-| one machine of 1 024 blocks at rest: track / follow | 0.0017 / 0.0021 ms | 0.0021 / 0.0033 ms | 0.03 ms |
+| no machine: `machine.track` / `machine.follow` | 0.0010 / 0.0002 ms | 0.0027 / 0.0009 ms | 0.03 ms |
+| 100 machines of 10 blocks at rest: track / follow | 0.0008 / 0.0076 ms | 0.0027 / 0.0109 ms | 0.03 / 0.15 ms |
+| one machine of 1 024 blocks at rest: track / follow | 0.0009 / 0.0009 ms | 0.0021 / 0.0033 ms | 0.03 ms |
 | 100 machines whose middle welds break and are made by turns, every tick (500 bodies leave or join a tick): what the passes add | 3.4 ms a tick | 3.5 ms a tick | 35 ms |
-| 1 024 blocks, the middle weld broken and made by turns (512 leave or join a tick) | 2.8 ms a tick | 2.8 ms a tick | 30 ms |
+| 1 024 blocks, the middle weld broken and made by turns (512 leave or join a tick) | 2.7 ms a tick | 2.8 ms a tick | 30 ms |
 
 - **At rest nothing runs**: the track compares eight versions and returns; the follow looks at
   each root's pivot body and writes nothing. Over 600 ticks of 100 sleeping machines (ten with
   scripts listening for impacts) and of the 1 024-block machine, no store the track reads is
   written, no pass runs and no root moves (`machines_at_rest_write_nothing_and_run_no_pass`).
 - **A pass is the whole world's**: about 3 µs a member in the test profile (a pass over the
-  1 024-block machine alone, timed with `std::time` around `machine::track` while this was
-  built: 2.5 to 3.3 ms; it was 5 ms before the stores were borrowed once and the graph became
-  an adjacency list). It runs only in a tick in
+  1 024-block machine alone, timed with `std::time` around `machine::track`: 2.5 to 3.3 ms). It
+  runs only in a tick in
   which something was bound or unbound (or written as data), not while things move, bend, are
   gripped or driven. `connected_set` is not asked per body: one graph of the bound rule is
   built per pass (an adjacency list, the fasteners and pins once), and the search over it is
   one walk.
-- `build.follow` was not touched (it places the looks of connectors as before).
 - **A machine as a whole adds no system.** The five methods run between ticks; what they cost
   is the call (timed around `app.call`, outside the per-system clock) and the tick after it
   (the per-system clock), for a cart (4 bodies) and a machine of 500 welded blocks, test
-  profile, native / wasm under node (`what_whole_machine_edits_cost`; bounds asserted, about
-  fifteen times the largest measured: 20 ms and 1.5 s a call, 1.5 ms a tick at rest):
+  profile, native (December 2026) / wasm under node (the last measurement)
+  (`what_whole_machine_edits_cost`; bounds asserted, about fifteen times the largest
+  measured: 20 ms and 1.5 s a call, 1.5 ms a tick at rest):
 
   | Method | the call, cart | the call, 500 blocks | the tick after (500): the five / the whole tick, native; wasm |
   |---|---|---|---|
-  | `machine.move` (a turn, room checked with shapes) | 0.21 / 0.25 ms | 18.7 / 29.4 ms | 0.09 / 5.7 ms; 0.13 / 8.4 ms |
-  | `machine.shift` | 0.07 / 0.17 ms | 8.7 / 14.0 ms | 0.13 / 6.2 ms; 0.14 / 8.7 ms |
-  | `machine.copy` (capture, spawn, preload) | 0.98 / 1.32 ms | 68.7 / 96.4 ms | 2.46 / 14.1 ms; 5.36 / 22.7 ms (the pass that roots the copy runs in `build.prepare`) |
-  | `machine.delete` (a mark) | 0.04 / 0.10 ms | 3.3 / 5.6 ms | 0.21 / 31.6 ms; 0.24 / 47.0 ms (the 500 bodies leave the physics world) |
+  | `machine.move` (a turn, room checked with shapes) | 0.21 / 0.25 ms | 9.1 / 29.4 ms | 0.11 / 5.6 ms; 0.13 / 8.4 ms |
+  | `machine.shift` | 0.08 / 0.17 ms | 8.8 / 14.0 ms | 0.11 / 6.3 ms; 0.14 / 8.7 ms |
+  | `machine.copy` (capture, spawn, preload) | 0.85 / 1.32 ms | 83 / 96 ms | 2.43 / 14.2 ms; 5.36 / 22.7 ms (the pass that roots the copy runs in `build.prepare`) |
+  | `machine.delete` (a mark) | 0.04 / 0.10 ms | 3.6 / 5.6 ms | 0.20 / 33.1 ms; 0.24 / 47.0 ms (the 500 bodies leave the physics world) |
 
   Once the bodies sleep after the edits, 60 ticks at rest run no machine pass, write none of
-  the stores the pass reads and move nothing; the five cost at most 0.03 / 0.06 ms (cart) and
-  0.14 / 0.17 ms (500 blocks) a tick.
+  the stores the pass reads and move nothing; the five cost at most 0.009 / 0.06 ms (cart) and
+  0.11 / 0.17 ms (500 blocks) a tick.
 - **A sliding move costs what it moves** (`a_sliding_move_of_a_machine_costs_what_it_moves`,
   the editor's drag of a machine): each body is checked at each sample of the way against the
   bodies near it, from a grid of boxes built once a call with the machine's own left out
@@ -521,8 +522,7 @@ five": `machine.track`, `machine.follow`, and what a pass adds to `build.prepare
   whole, the `machine_spare.lua` script, every method between ticks, a session of moves,
   copies, shifts and deletes restored at every tick, the editor's machine selection (clicks,
   drag, buttons, Escape) and the saved cart in the parts panel, the cost.
-- `apps/gravivarg/tests/machine_play.rs` (18, native and wasm; a player and a builder, from
-  stage 5's review): a crane whose stay rope holds its boom up, copied, saved, shifted and
+- `apps/gravivarg/tests/machine_play.rs` (18, native and wasm; a player and a builder): a crane whose stay rope holds its boom up, copied, saved, shifted and
   moved with it; its load on a rope carried by a whole-machine drag as by a part drag; a kind
   spawned at the edge refused whole; a saved cart refused where it does not fit; a copy of a
   copy of a copy the same machine; scripts of copies; what belongs to what as a player builds
@@ -547,8 +547,8 @@ five": `machine.track`, `machine.follow`, and what a pass adds to `build.prepare
   frames (`golden_machine_session_is_the_same_with_and_without_frames`, digest pinned), after a
   restore at every tick and through `project.save` / `project.open`; 100 machines asleep write
   nothing a world without machines does not, and that world writes only `core.Transform2D`;
-  every kind of entity through a capture; a loaded chain's copy after a restore; the worlds of
-  before stage 5 unchanged; what 1 024 bodies cost to move and copy, the relay with fifty
+  every kind of entity through a capture; a loaded chain's copy after a restore; worlds without
+  machines unchanged by the plugin; what 1 024 bodies cost to move and copy, the relay with fifty
   scripts, a sliding move that costs what it moves.
 - `apps/gravivarg/tests/catalog.rs`: machine kinds refused (not bound, a reference to no
   entity of the file, a pin of the board); `kinds_data.rs`: two loose bodies are skipped as
@@ -582,3 +582,11 @@ five": `machine.track`, `machine.follow`, and what a pass adds to `build.prepare
   from its components; the solver's warm state is no component.
 - **A sliding move at the edge** names its own parts that would leave as what stopped it
   (`blocked_by`, as a part's drag does); a move without slide names them in `outside`.
+- **`machine.save` without `package` writes into the package of the booted scene**: natively
+  that is `packages/core` of the source tree, so an agent's save lands in the repository.
+  Give `package` (a mod of your own, or a `--packages` copy), or `dry_run: true`
+  ([agent-friction.md](../agent-friction.md) 174; the proposal: refuse the default without an
+  explicit package).
+- **Two entities of one role in a saved kind** (two devices' `housing`s) are named apart in the
+  file (`housing_3`, `housing_7`) and keep the role as `core.Name`; `build.spawn`'s `names` gives
+  the first of each role, `machine.members {name}` lists them all (agent-friction.md 176).

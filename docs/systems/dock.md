@@ -5,8 +5,8 @@
 A **socket** is a point on a part's edge that takes **plugs** of its tag; a plug brought
 within reach docks, held by a connector that a pull harder than the socket's strength breaks.
 It is how a wire is plugged into a battery, a lamp into a holder, a tool into a charger:
-data, not code. This is stage 6 of [ADR 0009](../adr/0009-core-entities.md) (§7), part A
-(power, part B, is on top of it: [power.md](power.md)). A socket with a `power.Port` is a
+data, not code. Designed in [ADR 0009](../adr/0009-core-entities.md) §7; power
+([power.md](power.md)) is built on it. A socket with a `power.Port` is a
 device's socket: a wire's plug docked in it joins the port's node to the wire's other end;
 `power.wire` makes a wire of two plugs and a rope and asks both plugs in; a plug pulled out of a
 port while its wire carried current sparks (`power_spark`).
@@ -24,8 +24,8 @@ port while its wire carried current sparks (`power_spark`).
 No Rust names a device: a battery's socket, a lamp's plug and a wire's two plugs are kind files
 with these components (principle 1).
 
-**Worked examples: the devices of the core package** (stage 6 C, [power.md](power.md), "The
-devices, as files"). Every power socket is a `dock.Socket` that `accepts: "power"`, with a `power.Port`
+**Worked examples: the devices of the core package** ([power.md](power.md), "The devices, as
+files"). Every power socket is a `dock.Socket` that `accepts: "power"`, with a `power.Port`
 naming its device's node, at its body's edge, facing out:
 
 | Kind file | Socket(s) | Plugs |
@@ -163,7 +163,7 @@ The machine relay brings them to the scripts of the host's machine (and of the p
   `left`. The tick docks what is in reach.
 - **`machine.move`** carries the plugs docked into it from outside (as a rope's load):
   `connected_set` with `Rule::Tied` when docks leave the machine, or when it has riders.
-- **Riders** (stage 6 C): plugs docked in its sockets, bound to nothing, on a rope that ties
+- **Riders**: plugs docked in its sockets, bound to nothing, on a rope that ties
   only it and such plugs (a wire with both ends in it) are copied and saved with the machine, cable and
   all; their docks are not `left`. The copy's plugs are free at their seats and dock in the
   next tick (machine.md, "Riders").
@@ -205,20 +205,20 @@ after it runs every pass once.
 connector's limits at its socket's strength), and it is written in every tick any loaded joint
 with a Stress moves: a running machine anywhere, docks or none. When it is the only column
 that moved and the watched poses are the same, the update checks only that every docked pair's
-connector still has its socket's limits and skips (stage 6 review: without that check it ran
-every pass in every tick a machine ran elsewhere, 0.4 ms in the test profile, above the
-bound below).
+connector still has its socket's limits and skips (without that check it would run every
+pass in every tick a machine ran elsewhere: 0.4 ms in the test profile, above the bound
+below).
 
 ## Cost
 
 By the per-system clock, the test profile (gravivarg at opt-level 0), lowest of three runs of
-60 frames (`what_docks_and_watches_cost_a_tick`):
+60 frames (`what_docks_and_watches_cost_a_tick`; native, December 2026):
 
 | World | `dock.update` | `dock.out` | `build.follow` (with the drawing) |
 |---|---|---|---|
-| no socket (100 blocks) | 0.0003 ms | 0.0001 ms | 0.027 ms |
-| 100 docked pairs, 100 free sockets, 100 free plugs, asleep | 0.026 ms | 0.0003 ms | 0.16 ms |
-| the same, 50 unplugged and 50 plugged every tick | 1.35 ms | 0.29 ms | 0.30 ms |
+| no socket (100 blocks) | 0.0002 ms | 0.0001 ms | 0.027 ms |
+| 100 docked pairs, 100 free sockets, 100 free plugs, asleep | 0.026 ms | 0.0004 ms | 0.16 ms |
+| the same, 50 unplugged and 50 plugged every tick | 1.14 ms | 0.29 ms | 0.29 ms |
 
 At rest nothing is written (`docks_and_watches_at_rest_write_nothing`: 600 ticks write no dock,
 fastener, joint, stress or visual column). The bounds the test asserts are about ten times
@@ -248,3 +248,8 @@ these, natively and in wasm.
 - A plug docked into a socket of another layer by `machine.shift` stays docked.
 - The hand's pull reads above its 5 N for a few ticks (its body's momentum), so a socket a
   little stronger than 5 N can still be pulled out by a jerk.
+- `dock.info` says why a free plug does not dock, but not what pushed a docked plug out of its
+  socket (a body over the seat, a pull): `undocked`'s `why` is `pulled` for both. `power.wire`
+  refuses a seat another body covers (`blocked_by`); a plug docked by hand or by `dock.plug`
+  over such a body is pushed out in its first tick ([agent-friction.md](../agent-friction.md)
+  166).

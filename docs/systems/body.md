@@ -4,17 +4,18 @@
 
 What a thing is made of. `body.Body` on an entity names its **material**; the world's table of
 materials (`body.Materials`) says what that material weighs, how it grips and bounces and what
-it looks like; `body::apply` writes that into the components physics and rendering read. Stage
-1 of [ADR 0009](../adr/0009-core-entities.md) §2: the part of the model every later feature
-(effects, joints that break, tools that weld what is weldable) asks "what is this made of?".
+it looks like; `body::apply` writes that into the components physics and rendering read.
+Designed in [ADR 0009](../adr/0009-core-entities.md) §2: the part of the model that effects,
+joints that break and tools that weld what is weldable ask "what is this made of?".
 
 `apps/gravivarg/src/body.rs`. Tests: `apps/gravivarg/tests/body.rs`, `tests/body_copy.rs`,
 `tests/kinds.rs`.
 
-**It changes no behaviour of the workshop.** Every part and fixture got a `body.Body` that
-gives it exactly the mass, inertia, centre, friction and restitution it had (tests/kinds.rs
-compares every kind and the room with a recording made before, bit for bit), so machines move
-as they did. State hashes changed, because the bodies and the table are state ("Determinism").
+**The bodies reproduce the masses the parts had before there were materials.** Every part
+and fixture has a `body.Body` that gives it exactly the mass, inertia, centre, friction and
+restitution of the old hard-coded catalog (tests/kinds.rs compares every kind and the room
+with a recording of it, bit for bit), so machines move as they did; the bodies and the table
+are state, so they are in the state hash ("Determinism").
 
 ## Quick start (what an agent sends)
 
@@ -201,14 +202,15 @@ Skipping is the same as passing and finding nothing to write, so it cannot chang
 tick; `the_tick_notices_every_way_of_writing` writes every way there is).
 
 Measured by `perf_body_apply_share_of_the_tick` (tests/perf.rs, `--ignored`; the engine's own
-per-system clock; test profile: dependencies optimized, the game crate not), median of 5 runs:
+per-system clock; test profile: dependencies optimized, the game crate not), median of 5 runs
+(December 2026):
 
 | Scene | Bodies | `body.apply` per tick | Tick | Share |
 |---|---|---|---|---|
-| the rover on the marble pile, 600 ticks | 121 | 0.0017 ms | 0.76 ms | 0.21 % |
-| the same with a look on every part | 121 | 0.0017 ms | 0.75 ms | 0.21 % |
-| 85 ropes on a floor (the part limit), 300 ticks | 1020 | 0.0023 ms | 1.81 ms | 0.13 % |
-| the same, every part made of copper (`body.set {material}`: a look on every part) | 1020 | 0.0027 ms | 1.85 ms | 0.13 % |
+| the rover on the marble pile, 600 ticks | 132 | 0.0008 ms | 0.71 ms | 0.11 % |
+| the same with a look on every part | 132 | 0.0008 ms | 0.72 ms | 0.11 % |
+| 85 ropes on a floor (the part limit), 300 ticks | 1020 | 0.0009 ms | 1.16 ms | 0.08 % |
+| the same, every part made of copper (`body.set {material}`: a look on every part) | 1020 | 0.0008 ms | 1.15 ms | 0.07 % |
 
 The test fails at 1 %. For comparison, a pass every tick cost 0.0107 ms on the rover (1.4 % of
 its tick), and the first version, which fetched each body's components one by one
@@ -253,8 +255,7 @@ as null, i.e. a value not stated.
 
 ## Copying
 
-`body.copy {entity, at | by, turn?, layer?}` makes a **loose copy of one part** (stage 5, ADR
-0009 §2): `gv_assets::scene::capture_entities` captures the part by NAME relative to its own
+`body.copy {entity, at | by, turn?, layer?}` makes a **loose copy of one part** (ADR 0009 §2): `gv_assets::scene::capture_entities` captures the part by NAME relative to its own
 pose and `spawn_resolved` puts that value where the call says.
 
 - **What the copy is**: every component of the original (`build.Part` with its kind and
@@ -350,23 +351,18 @@ default material, and its components stand as written.
   and remove systems sort by entity.
 - The write versions the tick system skips by are not state and differ from run to run; they
   decide only whether a pass that would write nothing is made.
-- Because the bodies and the table are in the state, **every workshop golden hash changed**
-  with this stage, and no behaviour did: with a temporary hook in `World::state_hash`, every
-  state hash any test of the game takes (594 of them) and four runs of the game binary were
-  digested before and after the change, in three parts: the motion columns
-  (`core.Transform2D`, `physics.Velocity`), the physics world, and everything else except
-  `body.*`. All were bit-equal. tests/kinds.rs keeps the per-kind proof: what every kind
-  spawns (components, sockets, 3 ticks later, dropped on the bench) and the whole room,
-  without the bodies, equal the recording of before (tests/data/kinds_v0.json), and each body
-  gives exactly the recorded mass and friction.
-- **Stage 2 changed the hashes again** and no behaviour: the materials name their effects,
-  `body.Body` got `impact_threshold`, and the colliders of dynamic bodies carry their
-  threshold (so `physics.Collider` and the bytes of `physics.World` differ). The same proof
-  was repeated on 12 094 state hashes and four binary runs (effect.md, "Determinism");
-  tests/kinds.rs now removes `body.Body` and the collider's `impact_threshold`, checks that
-  the threshold is exactly `max(3.5 × 9.81 × mass, 0.05)`, and compares the rest with
-  kinds_v0.json as before. tests/data/kinds_v1_hashes.json and registry_v1.txt were recorded
-  again (the registry text differs only by the materials' `effects`).
+- The bodies and the table are in the state, so they changed every workshop golden hash when
+  they came, and no behaviour: every state hash the game's tests took and four runs of the
+  game binary were digested before and after, in three parts (the motion columns
+  `core.Transform2D` and `physics.Velocity`, the physics world, everything else but `body.*`),
+  and all were bit-equal; the same was done when the materials came to name their effects and
+  every dynamic collider got its impact threshold (effect.md, "Determinism"; ADR 0009 §9).
+  tests/kinds.rs keeps the per-kind proof: what every kind spawns (components, sockets, 3
+  ticks later, dropped on the bench) and the whole room, without `body.Body` and the
+  collider's `impact_threshold`, equal the recording of the old catalog
+  (tests/data/kinds_v0.json); each body gives exactly the recorded mass and friction, and the
+  threshold is exactly `max(3.5 × 9.81 × mass, 0.05)`. tests/data/kinds_v1_hashes.json and
+  registry_v1.txt hold the hashes and the catalog as they are now.
 
 ## Tests (`apps/gravivarg/tests/body.rs`, natively and in wasm)
 
@@ -396,7 +392,7 @@ default material, and its components stand as written.
   not drift, applying what is applied writes nothing, a body with a volume weighs density ×
   volume whatever its `physics.MassProps` said; a snapshot keeps its table where the packages
   differ; hostile tables, hostile values by every door and edited images are refused or
-  leave a valid world; the rover's golden run moves bit for bit as before the stage.
+  leave a valid world; the rover's golden run moves bit for bit as it did before bodies.
   `apply_writes_the_impact_threshold` (3.5 weights at 9.81 m/s², the floor, a stated one,
   fixed bodies none, it follows the mass, a resting world is not written) and
   `every_part_of_the_workshop_reports_hits` (the kind files carry no threshold: the body
@@ -421,9 +417,10 @@ default material, and its components stand as written.
 ## Known limits
 
 - Restitution is 0 in every built-in material; no part bounces yet.
-- A material's `tags` and `props` are stored and listed but nothing reads them yet (the
-  tool and joint stages ask `tags`). Its `effects.impact` and `effects.destroy` are played
-  by the `effect` plugin; other events are stored for later features.
+- A material's `tags` are read by a tool's `needs` (the torch welds only `weldable`
+  materials: tool.md); its `props` are stored and listed but nothing reads them yet. Its
+  `effects.impact` and `effects.destroy` are played by the `effect` plugin; other events are
+  stored for later features.
 - Volume is stated, not derived from the collider: a kind file's author computes it
   (mass / density). A body without `volume` keeps the mass of its `physics.MassProps`.
 - In the browser, a scene that patches a built-in material in part (or only names another

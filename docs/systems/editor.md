@@ -85,14 +85,14 @@ their bodies, and the physics world is synced.
   then moved on to where the editor's check finds it clear too, so it can be moved and turned at
   once (`box_clear: false` when there was no such spot near). It becomes the selection.
 - `editor.duplicate {entity?}`: the same kind, turned the same, beside the original (a selected
-  machine: the whole machine, below). A part, a tool or an item only (a connector is refused: "is not a part, tool or item"); the inspector's
-  Duplicate button is on only when the selection is one (`ed.selected.what` is `part`, `tool`
-  or `item`: it was on for a selected weld and always refused, stage 4's review).
+  machine: the whole machine, below). A part, a tool or an item only (a connector is refused:
+  "is not a part, tool or item"); the inspector's Duplicate button is on only when the
+  selection is one (`ed.selected.what` is `part`, `tool` or `item`).
 - `editor.delete {entity?}`: a part with its pins and fasteners, or a connector of any kind (a
   slide or a spring to the board takes its board point along) (`build.delete`); clears the
   selection.
 - `editor.layer {entity?, delta: ±1}`: the part and what it **carries**, one layer back or
-  forward (`build.shift`; refused with `blocked_by` when the layer is taken there). Carried is
+  forward (as `build.snap` does it; refused with `blocked_by` when the layer is taken there). Carried is
   narrower than what a move takes: what is fastened to the part, the pins it hosts and the
   parts on those pins, but not the host of the pin the part itself turns on, and nothing over
   a rope. A chassis goes with its wheels; a wheel comes off its axle and goes alone. A part
@@ -133,7 +133,7 @@ machine `what: "machine"`, `kind` (its name, else its kind, else "machine"), `ma
 name, kind, bodies, scripts, members, connectors, pivot_body}`. A machine kind picked in the
 parts panel's "Machines" is spawned whole and selected as a machine.
 
-**Devices** (stage 6 C): the battery, electric motor, wire, button and lamp are rootless
+**Devices**: the battery, electric motor, wire, button and lamp are rootless
 machine kinds; the parts panel lists them among the parts (after the rope, before the tool items), and a double click
 spawns one whole in the middle of the view on the Layer slider's layer, selected as a machine
 (so `editor.move` and a drag move it whole: a wire's pivot is `plug_a`, and the cable and
@@ -145,8 +145,8 @@ The Motors panel lists a powered pin with its net's volts and speed (`< Off >  p
 
 ## Read-outs (the inspector)
 
-What a player reads about what stages 1 to 7 made: what holds a part, what strains, what is
-powered, why a tool refuses. Every read-out is a plugin's own reply, so an agent reads the same
+What a player reads about the core entities (bodies, connectors, machines, docks, watches,
+power, tools): what holds a part, what strains, what is powered, why a tool refuses. Every read-out is a plugin's own reply, so an agent reads the same
 by the same method; the inspector (`packages/core/ui/inspector.ui.json`) only says how it is
 shown. `editor.state {inspect: true}` gathers them for the selection (`editor/readout.rs`):
 
@@ -170,14 +170,14 @@ for it (`READS`); a method that refuses the entity gives no key.
 | A connector: what it joins, on which layers ("joins 57v0 and 58v0, layer 1") | `joint.info {joint}` (`a`, `b`, `layers`) |
 | A connector: what the tool that made it spent ("made with 1 weld_rod") | `entity.get` of its `tool.Spent` (`spent`) |
 | A connector (or the part it held): the last `joint_broke`, "weld 59v0 broke: a twist of 5.40 mN·m over its 2.70 mN·m" | `editor.state`'s `broke` (the signal's data, `tick`, the `limits` the inspector last showed) |
-| A battery: volts (emf), current, a charge bar | `power.info {entity}` (`power.source`, `emf`) |
-| A lamp: volts, current, rating, a brightness bar (volts over rated, 0 to 1) | `power.info` (`power.load`) |
-| An electric motor (its pin, or the housing's pin, or an axle's line): volts, current, speed, throttle | `power.info` (`power.motor`; the axle's line: `power.volts`, `resistance`, `k`, `rated`) |
-| A switch (the button's slide): open or closed, set by its watch, current | `power.info` (`power.switch`, `watched`) |
-| A wire or its plug: the devices its plugs join, current | `power.info` (`power.wire`, `plug_ports`) |
-| The net of any of them: volts, current, how many sources, loads, motors (once: a battery's terminal is on the battery's net, and it is said on the battery) | `power.info` (`power.net`) or `power.nets` |
-| A socket: the plug it holds, what it takes, its pull against its hold (a gauge) | `dock.info {entity}` (`dock.socket`: `plug`, `accepts`, `load`, `strength`) |
-| A plug: the socket and the device it is docked in | `dock.info {entity}` (`dock.plug`) |
+| A battery: volts (emf), current, a charge bar | `power.info {entity}` (`power`: `source`, `emf`) |
+| A lamp: volts, current, rating, a brightness bar (volts over rated, 0 to 1) | `power.info` (`load`) |
+| An electric motor (its pin, or the housing's pin, or an axle's line): volts, current, speed, throttle | `power.info` (`motor`: `volts`, `resistance`, `k`, `rated`, the throttle) |
+| A switch (the button's slide): open or closed, set by its watch, current | `power.info` (`switch`, `watched`) |
+| A wire or its plug: the devices its plugs join, current | `power.info` (`wire`, `plug_ports`) |
+| The net of any of them: volts, current, how many sources, loads, motors (once: a battery's terminal is on the battery's net, and it is said on the battery) | `power.info` (`net`) or `power.nets` |
+| A socket: the plug it holds, what it takes, its pull against its hold (a gauge) | `dock.info {entity}` (`dock`: `socket` with `plug`, `accepts`, `load`, `strength`) |
+| A plug: the socket and the device it is docked in | `dock.info {entity}` (`plug`) |
 | A tool: its verbs, what it holds against what it can hold (a bar per consumable), its work (a bar while it works), why it refuses (in the warning colour) | `tool.info {tool}` (`tool`: `verbs`, `loaded`, `holds`, `progress`, `ticks`, `note`) |
 | A watch: what it watches, its reading against its threshold, on or off | `sense.info {entity}` (`watch`) |
 | A machine: name, kind, members, pivot, bounds ("W × H mm, layers a to b", or "layer a"), each script with its last error (in the danger colour) | `machine.info`, `machine.bounds`, `machine.members {with: ["script.Script"]}` (`error`) |
@@ -197,9 +197,9 @@ live: shown while the world runs as in stasis, every frame (the weld's gauge ris
 is hung on it, the battery's charge falls). **Cost** (`perf_read_outs_and_hints_share_of_the_tick`
 in tests/perf.rs, debug with optimized dependencies): about half of the `editor.state` read the
 inspector makes every frame anyway, per entity read (0.48 to 0.55 of it, 0.035 to 0.05 ms each:
-a plugin's reply as JSON); the rover's rod and its two pins 0.11 ms a frame, 14 % of the
-running rover's tick; a welded beam and its weld 0.095 ms, 35 % of a tick of 63 welded beams
-at rest; the bound is 1.2 `editor.state` per entity. The panels' own `editor.state {}` reads
+a plugin's reply as JSON); the rover's rod and its two pins 0.098 ms a frame, 13 % of the
+running rover's 0.75 ms tick; a welded beam and its weld 0.089 ms, 34 % of a 0.26 ms tick of
+63 welded beams at rest (December 2026); the bound is 1.2 `editor.state` per entity. The panels' own `editor.state {}` reads
 (the status line, the toolbar, the menu, Parts, Motors and the hand's note) are one call a
 frame: gv_ui shares a frame's reads of the same method and params (ui.md).
 
@@ -218,7 +218,7 @@ dark part, and it costs sprites only for what is strained and on screen, without
 marks' materials. **The tool in the hand** says why it refuses by the hand (the `hand` panel
 writes `editor.state`'s `tool_note` at `tool_note_at`, on a band of the theme's `PopupBg`) and
 on the status line, after a `|` when the editor has a note of its own ("running | torch: no
-weld rod loaded"; stage 7's status line ran the two together).
+weld rod loaded").
 
 ## Edit modes
 
@@ -227,8 +227,8 @@ key). Each mode makes what the matching call makes (`build.axle`, `build.fix`, `
 `build.rope`: [workshop.md](workshop.md#building-by-pointing-axles-motors-fixings-ropes),
 [joint.md](joint.md#making-jointmake-kind-a-b-at-)), with that call's checks, at the point
 under the pointer on the plane of the topmost part there. Every kind of joint has a mode (and a
-hand action, [tool.md](tool.md)). Until stage 7 these were called the editor's *tools*
-(`editor.tool`); a tool is now what a hand holds and works (the torch, the screwdriver).
+hand action, [tool.md](tool.md)). A mode is not a *tool*: a tool is what a hand holds and works
+(the torch, the screwdriver).
 
 | Mode | Key | A click |
 |---|---|---|
@@ -263,8 +263,8 @@ hand action, [tool.md](tool.md)). Until stage 7 these were called the editor's *
 - A refused click changes nothing and the status line says why ("nothing there", "it is fixed
   to 9v0 (screw 12v0): it could not turn", joint.make's own refusals...); the first point of a
   slide or a spring stays laid for another try. That holds for `editor.mode {mode, strength,
-  click}` in one call too: refused, the mode and the strength are what they were (stage 7
-  review: they were switched, and the slide's first point dropped).
+  click}` in one call too: refused, the mode and the strength are what they were, and so is a
+  slide's first point.
 - Once made, the editor treats bolts, slides and springs as it treats a screw: a click picks
   pins, ropes and parts, not a fastener's mark (that is so for screws and welds too), so
   `editor.select {entity}` selects one; the inspector of a part says how it is held and to what
@@ -281,7 +281,7 @@ hand action, [tool.md](tool.md)). Until stage 7 these were called the editor's *
   click there would hit, the world point (`at`) and, with a mode on, what the mode would do
   there (`aim`); `editor.pick {pos, layer}` says what is at a world point and where it is on
   screen. Or call `build.*` and `joint.make` with world points.
-- `editor.tool` is gone (a clean rename, stage 7): calling it answers METHOD_NOT_FOUND with
+- `editor.tool` is the old name of `editor.mode` (retired): calling it answers METHOD_NOT_FOUND with
   `editor.mode` in `data.similar`, and `editor.state`'s `tool`, `tool_help` and `rope` are
   `edit_mode`, `edit_mode_help` and `points`.
 
@@ -348,7 +348,9 @@ Saves live in `.gravivarg/saves/` natively (or `$GV_DATA_DIR`), IndexedDB on the
 | `editor.settings {check?, layer?}` | mutates, no_rollback, host | The default check and the spawn layer |
 | `editor.mode {mode?, strength?, click? \| at? + layer?, shift}` | mutates, no_rollback, host | Read or pick the edit mode and the strength (N; 0: never breaks); `click: [sx, sy]` clicks with it at a normalized screen position, `at` + `layer` where that world point is drawn (stasis) → `{mode, how, strength, points, note, selected, clicked}` |
 | `editor.undo` / `editor.redo` | mutates, no_rollback, control_only | Undo and redo (above) |
-| `project.*` | see above | Projects |
+| `project.list` | host | The saved projects and the open one (Projects, above) |
+| `project.save {name?, label?}`, `project.rename {name, to}`, `project.delete {name}` | mutates, no_rollback, host | Save, rename, delete (above) |
+| `project.open {name}`, `project.new {name?}` | mutates, no_rollback, control_only | Open a saved project, or start one from the booted scene, in stasis (above) |
 
 ## Tests
 
@@ -387,7 +389,7 @@ order that a delete does not change, undo after deletes, and a part moved and tu
 with its slide and its spring. Also: mode clicks aimed with world
 points (`editor.mode {at, layer}`, `editor.pick`), the overlay's round outlines and the rope
 outline as drawn, a note going 180 ticks into a run, and a parked motor's part turned by a move
-in stasis holding its new angle when the run starts. From stage 7's review: hostile
+in stasis holding its new angle when the run starts. Hostile
 `editor.mode` calls (unknown modes and fields, strengths out of range, layers at the ends of
 i32, points and clicks far off the screen, refused clicks in another mode) refused with a hint,
 the world, the mode, the strength and a slide's first point as they were; a world point drawn
@@ -434,3 +436,8 @@ status line and the hand panel.
   after it is made (`joint.make` again, or `editor.mode {strength}` before the click).
 - A fastener's mark is not picked by a click (a screw's head, a slide's rail, a spring's band):
   select it by entity or remove it from its part's inspector.
+- ImGui fits a window to its contents one rendered frame late: the inspector reaches its new
+  size in the frame after the selection changed (a screenshot right after `editor.select`
+  needs a second frame).
+- The tool note (`tool_note`, "torch: nothing at the tip") is the tool's, not the editor's: in
+  stasis it stays on the status line until the tool is used again.

@@ -1,5 +1,7 @@
 # Physics (gv_physics)
 
+## Purpose
+
 rapier2d `=0.36.1` (`enhanced-determinism`, `serde-serialize`) driven by plain-data ECS
 components. Native and wasm produce bit-identical state; snapshots restore and continue
 byte-exactly. Crate: `crates/gv_physics` (plugin `PhysicsPlugin`, plugin name `physics`).
@@ -930,21 +932,14 @@ A trace (`-- --ignored --nocapture showcase_trace`, one sample every 30 ticks) s
 | `--mode=nogpu --ticks=N --print-hash` (the game's default scene, the workshop) | `ecd45cb717923e76` | `2e12ffaa00c6df55` |
 
 They change whenever the scene, the cooked parts, the scripts or the simulation change, and
-when state is added: the game's `body` plugin (a `body.Body` on every part, the
-`body.Materials` table; body.md) changed all four without changing a motion, and so did the
-impact thresholds of the bodies and the effect names of the materials (effect.md,
-"Determinism": the motion and collider digests of these four runs are bit-equal before and
-after). The workshop's two changed once more when `build.Fastener` got four more kinds
-(stage 4 of ADR 0009: its layout fingerprint is saved next to the column, and the start scene
-holds a rope part); with the old fingerprint put back into the saved bytes they are the
-`c332d937055045d3` and `9a383b3961539e48` of before, and the showcase, which holds no
-fastener, kept its two. They changed again in stage 7 (from `e088bc4fc1fcad92` and
-`10f10ee10536b841`): the start scene's shelf holds the core kit (the torch, the screwdriver,
-three rods, four screws, two bolts and two nuts) and the world took the `tool.Kit`; the
-showcase holds no tool and kept its two. Stage 7's review changed the workshop's two once more
-(from `0309e6f0a56ea230` and `f260422a4cbeaa87`): the kit's table, which the `tool.Kit` holds,
-gave the torch's load a point (its jaw) and the screwdriver's verbs an effect; no motion
-changed (body_state's rover digests). The workshop's are asserted by
+when state is added. The game's state since ADR 0009 changed them without changing a
+motion: a `body.Body` on every part and the `body.Materials` table (body.md), the bodies'
+impact thresholds and the materials' effect names (effect.md, "Determinism": the motion and
+collider digests of these runs are bit-equal before and after) changed all four; the seven
+kinds of `build.Fastener` (its layout fingerprint is saved next to the column, and the start
+scene holds a rope part; joint.md, "Determinism") and the core kit on the start scene's shelf
+with the world's `tool.Kit` (tool.md; body_state's rover digests held) changed the
+workshop's two (the showcase holds no fastener and no tool). The workshop's are asserted by
 `the_start_scene_runs_to_the_hashes_the_documents_print` (apps/gravivarg/tests/workshop.rs,
 natively and in wasm); the showcase's are recorded here only; the engine e2e goldens use no
 packages.

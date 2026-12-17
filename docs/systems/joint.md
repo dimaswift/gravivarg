@@ -7,9 +7,8 @@ kinds, made by one method (`joint.make`), read by one method (`joint.info`), and
 one function when something asks "what is joined to this?" (`build::connected_set`, read
 through `joint.connected`). A connector that is given limits **carries a load and breaks**
 (`joint.Stress`, below, "Stress"), and a weld, a screw or a bolt that is given a yield torque
-**bends before it breaks** ("Bending"). This is stage 4 of
-[ADR 0009](../adr/0009-core-entities.md) (§3): parts A (the vocabulary and the rule), B
-(stress and breaking) and C (bending).
+**bends before it breaks** ("Bending"). Designed in [ADR 0009](../adr/0009-core-entities.md)
+§3: the vocabulary and the rule, stress and breaking, bending.
 
 - `apps/gravivarg/src/joint.rs`: the `joint` plugin: the API group `joint`.
 - `apps/gravivarg/src/joint/stress.rs`: the plugin's two components, `joint.Stress` and
@@ -23,6 +22,24 @@ through `joint.connected`). A connector that is given limits **carries a load an
 Everything a connector is lives in components, so it is in every snapshot and the same
 natively and in wasm. Its looks (a head, a rail, a band of rings) are entities that
 `build.follow` places from that state.
+
+## API (`joint.*`)
+
+Six methods (`rpc.discover {"group": "joint"}`); results declared in
+`apps/gravivarg/src/results.rs`, checked by tests/api_results.rs.
+
+| Method | Flags | Params | Result | Where |
+|---|---|---|---|---|
+| `joint.make` | mutates | `{kind, a, b?, at, at_b?, via?, axis?, travel?, spring?, stiffness?, damping?, rest_length?, slack?, motor?, speed?, max_torque?, strength? \| stress?}` | `{connector, made, bodies, pos, note?, stress?}` | "Making", below |
+| `joint.info` | | `{joint}` | `{connector, kind, joint, physics, a, b, pos, layers, load, stress?}` | "Reading" |
+| `joint.list` | | `{entity?}` | `{connectors, count, max}` | "Reading" |
+| `joint.connected` | | `{entity, rule}` | `{rule, bodies, connectors, cut, max}` | "One connectivity rule" |
+| `joint.set` | mutates | `{joint, strength? \| stress?, reset_peak?, bent?}` | `{connector, kind, stress}` | "Stress", "API" |
+| `joint.break` | mutates | `{joint}` | `{connector, kind, over, hold}` | "Stress", "API" |
+
+The three that mutate are allowed in scripts and programs; called between ticks they write
+components and nothing else (ADR 0009 principle 5). Errors are structured with hints
+(`data.hint`; "Hostile input").
 
 ## Vocabulary
 
@@ -38,7 +55,7 @@ A connector is the entity a player or an agent addresses: the one `joint.info`, 
 | `slide` | a body sliding along an axis of another, or of the board, within a travel; **sprung** when it has a spring | the joint, `build.Fastener {kind: slide}` | prismatic with limits (and a position motor) | `joint.make`, the editor's Slide mode |
 | `spring` | a spring between a point on each of two bodies, or a body and the board | the joint, `build.Fastener {kind: spring}` | spring | `joint.make`, the editor's Spring mode |
 | `rope` | a rope of a fixed length between two points, over the points between | the rope joint, `build.Cable` | rope | `joint.make`, `build.rope`, the Rope mode |
-| `dock` | a plug in a socket: made by the `dock` plugin ([dock.md](dock.md)) when a plug comes within reach, with a `joint.Stress` of the socket's strength; `joint.make` refuses it with "sockets make docks" | the joint, `build.Fastener {kind: dock}` | fixed | the dock plugin (stage 6) |
+| `dock` | a plug in a socket: made by the `dock` plugin ([dock.md](dock.md)) when a plug comes within reach, with a `joint.Stress` of the socket's strength; `joint.make` refuses it with "sockets make docks" | the joint, `build.Fastener {kind: dock}` | fixed | the dock plugin |
 | `link` | a rope part's own joints between its segments: internal, never addressed | the joint, `build.Fastener {kind: link}` | revolute | `build.spawn {kind: "rope"}` |
 
 `joint.info` answers two more words for joints that are no connectors: `grip` (the joint
@@ -151,11 +168,9 @@ call joint.make {kind: "rope", a: "3v0", at: [0.10, 0.106], at_b: [0.10, 0.30], 
   `connect::axle_as`; `build.rope` and the rope share `connect::rope_as`. One difference is
   kept on purpose: `build.fix` screws a part to what lies behind it on **any** layer behind
   (through the layers between); `joint.make {kind: "screw"}` joins adjacent layers only and
-  says so. The screw item of before stage 7 did not until stage 4's review (it screwed a part
-  to the body it turns on, added a screw where a bolt or a weld already held, and put its
-  bodies the other way round); the screwdriver that took its place refuses what `joint.make`
-  refuses, its screw kept, and its screw is `joint.make`'s, `a` behind
-  (tests/fixing_tools.rs).
+  says so. The screwdriver refuses what `joint.make` refuses (a part on the body it turns
+  on, a screw where a bolt or a weld already holds), its screw kept, and its screw is
+  `joint.make`'s, `a` behind (tests/fixing_tools.rs).
 
 ## Reading
 
@@ -200,7 +215,7 @@ changes) and `editor::rigid_set` (moves in stasis), which are kept as oracles in
 |---|---|---|
 | `fastened` | welds, screws, bolts, links, slides, springs, docks | which pins may take a part (`lock_fits`); inside the others |
 | `carried` | fastened, and **one way** through pins: from a host (or from the pin) to the part that turns on it, never from a part to the host of its pin | layer changes: `build.snap`, `hand.hop`, `hand.snap`, `editor.layer` |
-| `bound` | fastened but docks, and hinges **both ways**; not ropes; **not through the ground** (a body that cannot move: the bench, a board point, a fixed body) | machines (stage 5, [machine.md](machine.md)) |
+| `bound` | fastened but docks, and hinges **both ways**; not ropes; **not through the ground** (a body that cannot move: the bench, a board point, a fixed body) | machines ([machine.md](machine.md)) |
 | `tied` | bound, and ropes (between bodies that can move), docks, and the hands that grip a member (the hand goes with what it holds, not the other way round) | moves in stasis: `editor.move` and the drag, the selection's outline, `editor.state`'s `set` |
 
 A picture in words (`machine()` in `tests/joint_sets.rs` builds it, and
@@ -235,18 +250,16 @@ A picture in words (`machine()` in `tests/joint_sets.rs` builds it, and
   at all; `editor::moving_set`.)
 - **What is gone is not followed**: a fastener one of whose bodies was despawned joins nothing
   (it goes at the next tick).
-- **Bound and the ground** (stage 5, part B). `bound` does not go through a body that cannot
-  move: two machines welded to the bench stay two machines, and the bench is no member of
-  either. Asked about the ground itself, `bound` answers the ground alone. The other three
-  rules are unchanged (a body that cannot move is still in their sets, and they go through it
-  as before). No system asks `bound` (the machine plugin keeps its own graph of the same
-  rule, `machine::Graph`), so no motion changed; the golden digest of `connected_set` against
-  the old functions changed on purpose (`CONNECTED_DIGEST` in tests/joint_state.rs, from
-  `a15dfa38d9439e9f` to `c5eef22607903357`, the same natively and in wasm), and a second
-  digest of the answers of `fastened`, `carried` and `tied` alone (`OTHER_RULES_DIGEST`,
-  `23e91773ba3d22e4`, computed on the commit before) shows that only `bound` changed
-  (`the_ground_joins_no_machines`: a bench welded to one block, screwed to another and hosting
-  the pin of a third binds none of them to another).
+- **Bound and the ground.** `bound` does not go through a body that cannot move: two
+  machines welded to the bench stay two machines, and the bench is no member of either.
+  Asked about the ground itself, `bound` answers the ground alone. The other three rules go
+  through it (a body that cannot move is still in their sets). No system asks `bound` (the
+  machine plugin keeps its own graph of the same rule, `machine::Graph`). The digest of
+  `connected_set` against the old grouping functions (`CONNECTED_DIGEST` in
+  tests/joint_state.rs, `c5eef22607903357`, the same natively and in wasm) and a digest of the
+  answers of `fastened`, `carried` and `tied` alone (`OTHER_RULES_DIGEST`,
+  `23e91773ba3d22e4`) pin both (`the_ground_joins_no_machines`: a bench welded to one block,
+  screwed to another and hosting the pin of a third binds none of them to another).
 - **The cap.** A set holds at most 2 048 bodies and 2 048 connectors (`MAX_SET`). Past it the
   walk stops and the answer says `cut: true`; nothing is cut silently: `build.snap`, the hop
   and `editor.move` refuse a cut set whole ("more than 2048 bodies or connectors are joined to
@@ -259,8 +272,8 @@ A picture in words (`machine()` in `tests/joint_sets.rs` builds it, and
 
 ### Layer changes take what a body carries
 
-The one change of behaviour of this stage. A layer change (`build.snap`, a hop with a held
-part, `editor.layer`) moves the `carried` set:
+A layer change (`build.snap`, a hop with a held part, `editor.layer`) moves the `carried`
+set:
 
 - **Holding a chassis and hopping takes its pins, its wheels and what is fastened to the
   wheels along**, each one layer further, the wheels still on their axles (the same locks). It
@@ -281,8 +294,8 @@ part, `editor.layer`) moves the `carried` set:
 - **The set also takes the hosts of its pins that hang on nothing else**: a body that can
   move, with no fastener and on no pin, whose pins hold members of the set or nothing (a
   cart whose chassis turns on pins of its rear wheels). Hopping such a cart by its chassis
-  or by a rear wheel took the front wheels along and left the rear ones behind, pulled off
-  (stage 4 review); it takes all four now
+  or by a rear wheel would otherwise take the front wheels along and leave the rear ones
+  behind, pulled off; it takes all four
   (`a_cart_hopped_by_its_chassis_or_a_rear_wheel_keeps_its_rear_wheels`, tests/joint_loads.rs).
   Not when the set is the root alone: a body that carries nothing comes off its pins (a
   wheel taken off its axle, as above).
@@ -314,8 +327,8 @@ Beside it, on a connector that is bending now: **`joint.Bending {still}`** (stat
 0..=29: the solved ticks since its last step). It is there from the tick a bend starts until
 half a second of solved ticks passed without a step, or the connector fell asleep, broke or
 lost its Stress ("Bending": it is what tells a bend that goes on from one that starts). It
-is a component of its own so that `joint.Stress` kept the layout of part B and a world
-without a bend has no column for it.
+is a component of its own so that `joint.Stress` keeps the layout it had before bending and
+a world without a bend has no column for it.
 
 Every field is checked whenever a Stress is read (`entity.spawn`, `entity.set`,
 `entity.patch`, a scene, a kind file, a snapshot): a limit of 0, a negative one, NaN,
@@ -502,10 +515,10 @@ order of preference: give it limits of more than twice its load (a `strength` is
 of the connector, not a tenth over today's load); or state `quiet` for as long as it settles
 (64 links with `quiet: 150` hang, workshop settings); or make it without limits and give
 them with `joint.set` once it hangs still (the gate's chain tests do that, with damping).
-This is open ("Known limits"): no rule was found that tells this load from a real one.
-Stage 4's review tried the mean of the load since the connector was made, and of any 30
-ticks, against the static load: they reach 1.2 to 1.27 and up to 1.86 of it in these chains,
-which is what a real overload of a tenth or more reads too.
+This is open ("Known limits"): no rule was found that tells this load from a real one. The
+mean of the load since the connector was made, and of any 30 ticks, against the static load
+reach 1.2 to 1.27 and up to 1.86 of it in these chains, which is what a real overload of a
+tenth or more reads too.
 
 ### A copy carries its load
 
@@ -578,7 +591,7 @@ analytic gate, `tests/joint_stress_rules.rs` the rest):
 | A hand pulls a part off (workshop settings) | a hand pulls with 5 N at most. It grips a rod welded with a strength of 2 N (gripping breaks nothing) and pulls along it: the weld breaks and the hand takes the rod away; a weld of 100 N keeps the rod where it is and reads the pull | pulled off in the tick the pull came on (tick 45), the signal carrying 5.00 N: 2.5 times the limit breaks at once; the strong one reads 5.00 N, its peak 5.00 N |
 | A motor turns against a weld | a rod on a motor (0.02 N·m) with its far end welded to a post: a gauge reads what the weld carries, and it is what the moments about the pin say (the weld's force × 105.5 mm − its torque = the motor's torque − the moment of the rod's weight, within 1 %); half of it as limits breaks and the rod turns, twice the peak holds and the motor stalls | the weld carries 0.2724 N and 0.00981 N·m (workshop), 0.1339 N and 0.00482 N·m (defaults) |
 | A weight dropped on a welded beam | below | |
-| A weld made with a weak torch | the torch's row of `tables/tools.json` states a Stress whose torque limit is 10 % under the rod's moment (until stage 7 the welder item's kind file did): the weld the torch makes breaks under the rod, with the effect the row names | within ticks 6 to 9 |
+| A weld made with a weak torch | the torch's row of `tables/tools.json` states a Stress whose torque limit is 10 % under the rod's moment : the weld the torch makes breaks under the rod, with the effect the row names | within ticks 6 to 9 |
 | A spring; a slide | a spring whose strength is half the weight on it breaks (by force); a slide by force and torque, with the effect `break` | spring: tick 6 at 0.97 of the weight (workshop), tick 5 at 1.24 (defaults); the swing of a spring that holds peaks at 1.43 and 1.35 of the weight |
 
 **What `hold: 2` does to blows.** A blow is over in one tick. A weight of 40 g dropped 5 cm on
@@ -671,11 +684,11 @@ tick**. The side is `b` and every body joined to it by a fixed joint, a hinge or
 other than this connector (ropes only pull and springs give: they are not part of it); when
 that reaches `a`, `a`'s side turns the other way; when it reaches both, **both sides are
 held** (a closed loop: a bridge, a frame) and the connector does not bend: it holds, as a
-weld without a yield torque does, and reads the load it carries. Before stage 4's review the
-step only moved the rest angle and the solver brought the bodies there by correcting their
-positions: a sagging block sank 6 mm into the post it was welded to, a weld bending in a
-closed loop read 105 times its load (the loop fought the new angle), `joint.set {bent}` in
-one read 313 times, and a weld between two moving rods snapped early
+weld without a yield torque does, and reads the load it carries. A step that only moved the
+rest angle and let the solver bring the bodies there by correcting their positions sank a
+sagging block 6 mm into the post it was welded to, made a weld bending in a closed loop read
+105 times its load (the loop fought the new angle) and `joint.set {bent}` in one 313 times,
+and snapped a weld between two moving rods early
 (`a_weld_that_bends_in_a_closed_loop_reads_the_load_it_carries`,
 `putting_a_bend_into_a_closed_loop_is_refused`,
 `a_weld_between_two_rods_sags_under_a_weight_before_it_snaps`, tests/joint_loads.rs). So:
@@ -690,12 +703,12 @@ one read 313 times, and a weld between two moving rods snapped early
   side keep in the world what they give under their load (the turn is of what they hold, not
   of how they sag under it, or each would spring back);
 - **a step goes down in energy: downhill, and up only as far as what pushes the side pays
-  for it** (`Bender::aim`, `Lift`; stage 7, part C). The bodies a step turns keep their
-  motion and the solver stops them as before, so a step that lifts them makes energy from
-  nowhere unless something pays for it: in stage 4's review a rod with a 40 g weight whose
-  weld yields at 0.3 % of their moment sagged a step past straight down, sprang back on the
-  solver's give and was lifted a step by it, over and over, 2.1e-4 J a tick at 5 rad/s; from
-  then until this part a load bent a connector downhill only. A step is made in two parts:
+  for it** (`Bender::aim`, `Lift`). The bodies a step turns keep their motion and the solver
+  stops them, so a step that lifts them makes energy from nowhere unless something pays for
+  it: a rod with a 40 g weight whose weld yields at 0.3 % of their moment, bent by a rule
+  that allowed any lift, sagged a step past straight down, sprang back on the solver's give
+  and was lifted a step by it, over and over, 2.1e-4 J a tick at 5 rad/s (the "pump case").
+  A step is made in two parts:
   - **the part the side's weight takes** (`to_the_bottom`): the way its centre of mass goes
     down, in the gravity of the moment, and no further than the bottom (the centre straight
     below the connector's point). Without gravity, or with the weight at the connector's
@@ -703,9 +716,9 @@ one read 313 times, and a weld between two moving rods snapped early
     gravity, when a spring or a hand acts on the side, this part too is made only as far as
     it does not raise Π (below; halved up to four times, else no bend this tick): a weight
     that goes down while it stretches a spring by more than its fall gives is held by the
-    spring (stage 7's review: a downhill bend stretched a 20 N/m spring for free, 9.4e-4 J
+    spring (without that check a downhill bend stretched a 20 N/m spring for free, 9.4e-4 J
     over a session in the workshop). With no spring and no hand on the side it is made
-    whole, as before;
+    whole;
   - **the rest** (a step that lifts the side, or the part past the bottom) only as far as
     the energy of what pushes the side falls, over the whole step, by at least the work of
     bending that rest: the yield torque times its angle. That energy is
@@ -733,19 +746,19 @@ one read 313 times, and a weld between two moving rods snapped early
   follow is out of `PRESS_GAP` within a step). The solver's give, the side's own swing, a
   blow, a motor that turns the side through the weld and a body that merely touches it do no
   work the rule can count, so they pay for nothing: a side that nothing but its weight
-  pushes is never lifted. The stage-4 pump case comes out of this rule as it came out of
-  stage 4's, bit for bit, and so does every scene without a spring or a hand on a bending
-  side, and every scene without gravity.
+  pushes is never lifted. The pump case comes out of this rule as it came out of the
+  downhill-only rule before it, bit for bit, and so does every scene without a spring or a
+  hand on a bending side, and every scene without gravity.
 
   Measured (`apps/gravivarg/tests/joint_work.rs`, the workshop's settings; the defaults,
   natively and in wasm): a solid hand under a `rod_11` welded to a post that yields at three
   times its moment, its cursor 6 cm above, bends it up 0.80 rad; 0.77 rad in four seconds
-  (stage 4's rule: 0; −0.033 rad, down, with the defaults: the hand's first blow). The rod's
+  (the downhill-only rule: 0; −0.033 rad, down, with the defaults: the hand's first blow). The rod's
   height rose by 8.5e-4 J; 8.2e-3 J, the hand's drive did 0.93 J; 0.62 J of work, and the
   rod, the hand and the weld's give never held more than at the start plus the drive's work
   (3.4e-2 J; 1.8e-2 J to spare at worst). A spring pulling the rod's end up with four times
   its weight (5 cm to a point of the board above it) bends a weld that yields at twice the
-  moment up 0.0997 rad; 0.0995 rad, where it rests (stage 4's rule: 0); height, motion, the
+  moment up 0.0997 rad; 0.0995 rad, where it rests (the downhill-only rule: 0); height, motion, the
   spring and the give fall from 5.35e-3 to 5.06e-3 J (ten times that with the defaults) and
   rise in a tick by 9.2e-11 J; 9.2e-10 J at most (1.7e-8 of it). A motor at 3 rad/s lifting a
   rod welded to the end of its hub bends the weld downhill as it lifts (−0.18 rad; −1.06 rad,
@@ -781,15 +794,15 @@ in `apps/gravivarg/tests/joint_series.rs`). When the side one bend turns holds o
 that turn in the same tick (a chain hanging on welds that all yield: the top weld's side is the
 whole chain, the next one's all but the top block, and so on), turning each side in turn moves
 the bottom block once for every weld above it: a chain of n blocks makes n(n+1)/2 moves a tick
-(stage 4: 0.75 ms a tick at 32 blocks, 10.4 ms at 128, 39 ms at 256, of a 42 ms tick). So the
+(turned so: 0.75 ms a tick at 32 blocks, 10.4 ms at 128, 39 ms at 256, of a 42 ms tick). So the
 bends a tick asks for are planned first:
 
 - **Alone.** Each bend's side is looked for as before (b's side if nothing in it is held,
   else a's, else it is held), and the search stops where it meets another bend asked for in
-  this tick. A bend whose side meets none is made alone with the side found, exactly as
-  before: every scene of the stage-4 tests has none in series, and none of their goldens
-  changed (GOLDEN_SAGS, GOLDEN_BREAKS, the session digests, `weld_bent_workshop.png`, natively
-  and in wasm).
+  this tick. A bend whose side meets none is made alone with the side found: the scenes of
+  tests/joint_bend.rs and joint_loads.rs have none in series, and their goldens (GOLDEN_SAGS,
+  GOLDEN_BREAKS, the session digests, `weld_bent_workshop.png`) are what bends made one by
+  one give, natively and in wasm.
 - **The others.** Every body joined to an asked bend by joints that are not asked to bend is
   in one piece with it (a piece that holds a body that does not move, or more than `MAX_SET`
   bodies, is the ground); the asked bends join the pieces. Where the pieces of a structure
@@ -840,8 +853,7 @@ height loses is gone, the work of bending the weld. The part of it that is ever 
 gave: 1.2e-4 and 1.3e-2 of it.) The break throws nothing: in its tick the bodies have what the
 sag gave them, and after it what a fall adds to that.
 
-**How fast it may bend: `MAX_BEND_RATE` = 5 rad/s** (stage 4's review: at the 30 rad/s that
-was the most, a rod with a weight on its end overshot its rest by 12° and the energy rose).
+**How fast it may bend: `MAX_BEND_RATE` = 5 rad/s** (at 30 rad/s, a rod with a weight on its end overshot its rest by 12° and the energy rose).
 A `rod_11` with a 40 g weight welded on its end, its root weld yielding at c of the moment of
 both, released level and run for 900 ticks; "rise" is the most the sum of height, motion and
 what the solver's give holds in the two welds (half the load times how far each joint is
@@ -901,13 +913,13 @@ looking at the workshop: a `rod_11` welded to a post with a 40 g weight screwed 
 | 2 N and more | under 49 % | does not move (by the rule and the gate; not looked at) |
 
 So a weld too weak for what hangs on it visibly gives for about a second and then lets go,
-which is what the stage asks for; the three numbers it started from were kept. Other rates
+which is what ADR 0009 §3 asks for; the three numbers it started from were kept. Other rates
 were tried on the 97 % weld: 1.15 s at 0.5 rad/s, 0.95 s at 0.6, 0.77 s at 0.75. What
 follows from the numbers: a weld made with `strength` carries a moment **without giving up
 to half its break torque**, sags and holds up to 0.57 of it (cos 0.5 rad = 0.878: the moment
 falls that much before `max_bend`), sags and snaps from there to the break torque, and
 breaks in two ticks over it. A beam alone whose weld's break torque is a tenth over its
-moment, which held in part B, now sags for 0.67 s and snaps
+moment, which holds without a yield torque, sags for 0.67 s and snaps
 (`strength_gives_a_weld_a_yield_torque_and_a_screw_none`).
 
 **A screw and a bolt get no yield torque from `strength`**: they hold or let go. A weld is
@@ -944,7 +956,7 @@ after every tick, without frames and without any audio, and after a restore
 are the ticks of `effect.recent`). The strength is 0.5 when it creeps and rises to 1 at the
 full `bend_rate`. At 1 rad/s that is a tick every third frame, twenty a second: a creak;
 a weld that creeps ticks now and then. The sounds are built from the `thud` synth
-([effect.md](effect.md#levels)): `bend_weld` 238 to 285 Hz, 0.05 s, `bend` 455 to 510 Hz,
+([effect.md](effect.md#content-packagescoretableseffectsjson), "Levels"): `bend_weld` 238 to 285 Hz, 0.05 s, `bend` 455 to 510 Hz,
 0.04 s; each 14 to 15 dB(A) under the weakest break at full strength, and told apart from each
 other, from the six breaks and from the six hits by their spectrum. No synth kind was
 added: `ratchet`, the other candidate, measured too bright for strained metal (centroid 4
@@ -1039,32 +1051,32 @@ frame's hints again without looking (`joint::hint::current`, `HintCache`;
 `a_frame_at_rest_draws_the_last_hints_without_looking_again`). Measured
 (`perf_read_outs_and_hints_share_of_the_tick`, tests/perf.rs, debug with optimized
 dependencies): 0.3 µs per connector with limits, 1.3 µs per hinted one; 63 welds near their
-limit, all hinted, 0.081 ms a frame while it runs (0.5 % of a 60 Hz frame; 0.47 % of the
-at-rest tick per hinted connector, bounded at 1 %), 0.003 ms a frame at rest in stasis (0.04
-of looking anew, bounded at 0.2).
+limit, all hinted, 0.080 ms a frame while it runs (0.5 % of a 60 Hz frame; 0.49 % of the
+at-rest tick per hinted connector, bounded at 1 %), 0.002 ms a frame at rest in stasis (0.03
+of looking anew, bounded at 0.2; December 2026).
 
 ### What the system costs
 
 By the engine's per-system clock in the test profile (the game's own code unoptimized), 500
 blocks hanging on 500 welds, the median of 60 frames, the best of three
-(`the_stress_system_costs_a_small_part_of_the_tick` prints it and holds the bounds):
+(`the_stress_system_costs_a_small_part_of_the_tick` prints it and holds the bounds). Native:
+measured again in December 2026 (ADR 0009 §10); wasm: the last measurement, with bends in
+series.
 
 | | `joint.stress`, native | in wasm (node) | the bound the test holds |
 |---|---|---|---|
-| no Stress in the world | 0.0005 ms | 0.0011 ms | 0.02 ms |
-| 500 stressed welds awake | 0.088 ms of a tick of 6.6 ms (1.3 %); with bends in series 0.123 ms of 6.4 ms | 0.097 ms of 7.9 ms (1.2 %); 0.136 ms of 7.6 ms | 1.0 ms and 15 % of the tick |
-| 500 stressed welds asleep | 0.048 ms of a tick of 4.3 ms; 0.050 ms of 4.3 ms | 0.048 ms of 3.7 ms; 0.053 ms of 3.6 ms | 0.6 ms |
+| no Stress in the world | 0.0003 ms | 0.0011 ms | 0.02 ms |
+| 500 stressed welds awake | 0.126 ms of a tick of 6.4 ms (2.0 %) | 0.136 ms of 7.6 ms | 1.0 ms and 15 % of the tick |
+| 500 stressed welds asleep | 0.049 ms of a tick of 4.1 ms | 0.053 ms of 3.6 ms | 0.6 ms |
 
-Awake it is 0.18 µs a connector: a lookup of its fastener and of its joint's load, a compare.
-(The second numbers of each cell were measured with bends in series, at machine load averages
-of 20 to 60. A tick does no more than before for them: the groups of welds that hold the same
-two bodies are kept between ticks instead of found from every fastener, and the joints by body
-are built only when a joint was written.)
-At rest it writes nothing (0 writes of the store in 180 ticks, awake and asleep: an
-unchanged load is not written). Asleep it still walks the store to find that each joint was
-not solved; skipping the clone of a Stress that will not change took it from 0.068 to
-0.048 ms. No budget was set for it; the bounds are ten times the measured values, so that a
-loaded machine passes and a system that walks the world for every Stress does not.
+Awake it is 0.25 µs a connector: a lookup of its fastener and of its joint's load, a compare;
+the groups of welds that hold the same two bodies are kept between ticks instead of found
+from every fastener, and the joints by body are built only when a joint was written. At rest
+it writes nothing (0 writes of the store in 179 ticks, awake and asleep: an unchanged load is
+not written). Asleep it still walks the store to find that each joint was not solved, without
+cloning a Stress that will not change. No budget was set for it; the bounds are about ten
+times the measured values, so that a loaded machine passes and a system that walks the world
+for every Stress does not.
 
 **Bending** is paid twice: in `joint.stress`, which steps the rest angles and turns what
 hangs on them, and in the physics, which takes the changed joints and poses over. 500 blocks
@@ -1074,41 +1086,35 @@ same way (`bending_costs_a_small_part_of_the_tick`):
 
 | | `joint.stress`, native | in wasm (node) | the whole tick, native; wasm | the bound the test holds |
 |---|---|---|---|---|
-| 500 welds held under their yield torque | 0.12 ms (stage 4: 0.227, 0.230) | 0.13 ms (0.268) | 6.7 ms; 7.5 ms | 1.0 ms |
-| 500 welds bending in every tick | 2.42 ms (stage 4: 2.33, 2.27) | 2.79 ms (2.64) | 9.0 ms; 10.3 ms | 12 ms (3.0 until stage 6) and 30 % of the tick; the tick under three times the held one plus 5 ms |
+| 500 welds held under their yield torque | 0.121 ms | 0.13 ms | 6.6 ms; 7.5 ms | 1.0 ms |
+| 500 welds bending in every tick | 2.41 ms | 2.79 ms | 8.8 ms; 10.3 ms | 12 ms and 30 % of the tick; the tick under three times the held one plus 5 ms |
 
-(The first numbers of each pair were measured with bends in series, on a machine at load
-averages of 20 to 60, those in brackets at stage 4: held is cheaper now, the joints by body and
-the boxes no longer being built every tick; bending costs what it did within what the load
-makes of it. A version of bends in series that found the groups of welds from every Stress in
-every tick took bending to 2.99 ms in wasm, at the bound; they are kept now.) The bound of
-`joint.stress` bending was 3.0 ms until stage 6: `cargo xtask check` failed it at load
-averages of 24 to 120 (3.87 and 4.34 ms native, 3.34 ms wasm) with `joint.stress` unchanged
-and its share of the tick at 27 % as on a quiet machine, so it is 12 ms now, about five times
-the measured values; the share (30 %) is the bound that does not move with the load
-(agent-friction #142).
-Part C's step cost 0.33 ms for the 500 (a write of the rest angle); a step now also finds
-the side that turns, keeps it out of the part it is welded to and out of everything else
-(`layers::Boxes`, a grid of the colliders' boxes built once a tick, so each step looks at a
-few cells), and writes the poses: 4.2 µs a bending weld, 26 to 27 % of that tick natively
-and in wasm, inside the bound but near it. A first version that asked every collider of the world for each step took 7.2 ms.
-No budget was set.
+(Native: December 2026; wasm: the last measurement.) The bound in milliseconds is about five
+times the measured values, so that `cargo xtask check` passes at load averages of 24 to 120,
+where this test measured 3.87 and 4.34 ms native and 3.34 ms wasm with its share of the tick
+at 27 % as on a quiet machine; the share (30 %) is the bound that does not move with the load
+(agent-friction #142). A step finds the side that turns, keeps it out of the part it is
+welded to and out of everything else (`layers::Boxes`, a grid of the colliders' boxes built
+once a tick, so each step looks at a few cells), and writes the poses: 4.8 µs a bending weld,
+27 % of that tick natively and in wasm, inside the bound but near it (a step that asked every
+collider of the world took 7.2 ms for the 500). No budget was set.
 
-**Bends paid by work** (stage 7, part C; `a_bend_paid_by_work_costs_a_small_part_of_the_tick`,
+**Bends paid by work** (`a_bend_paid_by_work_costs_a_small_part_of_the_tick`,
 the workshop's settings): 100 brackets pulled up by springs, every weld bending up in every
 tick (each step's energy worked out from the springs on its side, `Lift`), with a solid hand
 pushing a welded rod up among them (what it touches read once a tick, `layers::touching`):
-`joint.stress` 0.94 ms of a tick of 2.19 ms (43 %), against 0.82 ms of 1.71 ms (48 %) for the
-same 100 welds bending downhill with nothing pushing them: 1.2 times. The test holds the
+`joint.stress` 0.97 ms of a tick of 2.27 ms (43 %), against 0.83 ms of 1.74 ms (48 %) for the
+same 100 welds bending downhill with nothing pushing them: 1.2 times (December 2026). The test holds the
 share under 70 % and the paid bends under three times the downhill ones. A tick in which no
 weld asks to bend reads no hand.
 
 **Bends in series cost what they move, once** (tests/joint_series.rs; "Bends in series"
 above). A chain of n blocks on welds that yield at 1e-9 N·m, the gravity turned by π/4, every
 weld bending in every tick; `joint.stress` by the per-system clock in the test profile, the
-least of three medians of 60 running frames (machine load averages of 20 to 60 while measured):
+least of three medians of 60 running frames (machine load averages of 20 to 60 while measured;
+64 and 256 natively again in December 2026: 0.337 ms of a 1.65 ms tick, 1.495 ms of 4.73 ms):
 
-| Blocks | stage 4 (each side turned in turn) | `joint.stress`, native | a block | in wasm (node) | the tick, native |
+| Blocks | each side turned in turn | `joint.stress`, native | a block | in wasm (node) | the tick, native |
 |---|---|---|---|---|---|
 | 32 | 0.75 ms | 0.17 ms | 5.2 µs | 0.37 ms | 0.80 ms |
 | 64 | | 0.34 ms | 5.2 µs | 0.59 ms (0.47 in the test) | 1.5 ms |
@@ -1137,13 +1143,12 @@ same way (`one_sagging_weld_reads_its_side_not_the_world`, native and wasm):
 | | `joint.stress`, native | in wasm (node) | the bound the test holds |
 |---|---|---|---|
 | in an empty world | 0.016 ms | 0.040 ms | |
-| among 2 000 bodies at rest | 0.035 ms of a tick of 6.7 ms | 0.038 to 0.052 ms | 0.25 ms |
-| among 2 000 bodies, with the whole sync and the groups from every fastener of before (today's machine) | 0.51 ms | | |
+| among 2 000 bodies at rest | 0.029 ms of a tick of 6.6 ms; 0.064 ms with a solid hand pressing 5 m away | 0.038 to 0.052 ms | 0.25 ms |
+| among 2 000 bodies, with a whole sync and the groups found from every fastener | 0.51 ms | | |
 
-Before, it was the world's: after the bends the whole physics world was synced (0.26 ms
-here) and the groups of welds that hold the same two bodies were found from every fastener
-(0.24 ms), in every tick (and at stage 4 the joints by body and the boxes of the whole world
-were built again in every tick that bent, on top). Now the bends keep beside the state (`Bender`, a runtime resource,
+(Native: December 2026.) A whole sync of the physics world after the bends (0.26 ms here) and
+the groups of welds that hold the same two bodies found from every fastener (0.24 ms), in
+every tick, would make it the world's. The bends keep beside the state (`Bender`, a runtime resource,
 never saved, built again after a restore): the joints by body and those groups, built again
 only when a joint, a fastener or a body's kind was written by anything but a bend (the
 store versions; a bend writes the joints it bends, not which bodies they join); the boxes of
@@ -1152,9 +1157,8 @@ tick here, the rod the bend turned and the step then moved); and the physics wor
 only what the bends wrote (`sync_written`, physics.md "A sync of what was written"), which a
 whole sync after the tick confirms (`the_bends_bring_in_what_they_wrote_and_the_physics_world_agrees`).
 The test checks the 2 boxes, that the sync is never the whole world's, and the bound. A world
-at rest still costs what it did: the groups are not walked in a tick (with 500 stressed welds,
-0.123 ms awake and 0.050 ms asleep natively, 0.136 and 0.053 ms in wasm;
-`the_stress_system_costs_a_small_part_of_the_tick`), and nothing is written.
+at rest costs what the table above says: the groups are not walked in a tick, and nothing is
+written.
 
 ## Hostile input
 
@@ -1179,7 +1183,7 @@ Nothing panics and nothing that is not finite is stored (`tests/joint.rs`):
 | `joint.set` of limits whose `max_bend` is at or under how far the connector has bent already: a `stress {max_bend}` of 1.0 or 1.5 on a weld bent 1.5 rad, or a weld's `strength` (which gives 0.5 rad) | BAD_STATE: "has bent 1.5 rad and the max_bend asked for is 1: it would break", hint: take the bend out in the same call (`bent: 0`), state a larger `max_bend`, or `joint.break`; the state as it was. With `bent: 0` in the same call it is taken. (A Stress written as data with `bent` past its `max_bend` is taken as it is: it breaks at its next step, if a load over its yield torque makes one.) |
 | the fastest bend there is (`bend_rate` 5 rad/s, a twelfth of a radian a tick, with a `yield_torque` of 1e-9 N·m) | the beam bends a twelfth of a radian a tick to straight down (π/2 within 1e-5) and no further, and stays a beam: its two weld points meet within 0.1 mm in each of 240 ticks, both rigs. Put near a full turn it stops at one (`bent` = −2π exactly) and bends no further; with `max_bend` 2π it breaks there, `why: "bent"` |
 | `joint.set {bent}` on a weld in a closed loop (a bridge of two rods between two posts) | BAD_STATE "both of its sides are held", the state hash as it was; the bridge reads its weight as before (`putting_a_bend_into_a_closed_loop_is_refused`) |
-| a `build.BoardPoint` written as data on a part or on the bench (`entity.set`, a scene) | the part is kept: the component is taken off again at the next tick with a warning; a part a weld holds is kept when the weld breaks (it used to be deleted with the board point that was not one; `a_board_point_written_on_a_part_does_not_silently_delete_it`, tests/joint_state.rs) |
+| a `build.BoardPoint` written as data on a part or on the bench (`entity.set`, a scene) | the part is kept: the component is taken off again at the next tick with a warning; a part a weld holds is kept when the weld breaks, not deleted with the board point that was not one (`a_board_point_written_on_a_part_does_not_silently_delete_it`, tests/joint_state.rs) |
 | the smallest `max_bend` (1e-6 rad); the slowest rate (1e-6 rad/s) | breaks at its first step; adds up 236 steps of 1.7e-8 rad to 3.9e-6 rad |
 | a `joint.Bending` written as data: `still` 31, −1 or 1.5, an unknown field | INVALID_PARAMS, the state as it was |
 | a `joint.Bending` on a weld that is not bending; on a connector without a Stress, a part, a fixed body; with no Stress in the world | it counts its 30 ticks and goes (`joint.info` shows `bending: false` from the next tick); the others are taken away by the next tick. Nothing is said or heard |
@@ -1202,7 +1206,7 @@ inside the workshop over 120 ticks.
   after the call, from a slot, and in a fresh engine
   (`a_connector_made_between_ticks_is_state_and_nothing_else`; ADR 0009 principle 5).
   `joint.info`, `joint.list` and `joint.connected` change nothing.
-- **Since stage 4's review a bend also moves bodies** (the side that hangs on it, `bend.rs`):
+- **A bend also moves bodies** (the side that hangs on it, `bend.rs`):
   `Transform2D`s written in `joint.stress`, from the state alone (the joints, the colliders'
   poses, gravity), so it is state as the rest angle is. A long session in which connectors
   break by force, torque, bending, `joint.break` and a hand is the same with and without
@@ -1231,84 +1235,73 @@ inside the workshop over 120 ticks.
 - `joint.make {strength | stress}`, `joint.set` and `joint.break` called between two ticks
   write components and nothing else (`what_the_methods_write_between_ticks_is_state`:
   call, snapshot, step, hash; restore, step, the same hash and the same signals). The same
-  for what part C added, eight cases in tests/joint_bend.rs: `joint.make` with a yield
+  for bending, eight cases in tests/joint_bend.rs: `joint.make` with a yield
   torque and with a weld's `strength`, `joint.set` of a yield torque as the first limits
   and on a weld that holds, `joint.set {bent}` on a straight weld, on a sagging one and
   together with new limits, and `stress: null` on a sagging weld.
-- **The golden of part B** (`golden_breaks_of_a_workshop`, tests/joint_stress.rs): a
+- **The breaks of a workshop** (`golden_breaks_of_a_workshop`, tests/joint_stress.rs): a
   workshop where a weld, a screw, a hinge, a spring and a link of a chain break and a second
   weld holds; the state hash after 90 ticks and the digest of the `joint_broke` signals,
-  pinned for both rigs and the same natively and in wasm (workshop settings:
-  `518dea54eda23151`, signals `66c57748bada25e9`, 8 of them; defaults: `ba162ab7f95a4eb3`,
-  `4c2c1302e9f89b6b`, 7). **Part C keeps them** for the workshop whose two welds state their
-  limits (`stress {break_force, break_torque}`, the very numbers `strength` gave them in
-  part B) and for the signals without the two new keys `why` and `bent`: a weld without a
-  yield torque is the weld of part B, to the hash. **As the scene was written, with
-  `strength`, its hashes changed on purpose**, because a weld's `strength` now writes a
-  yield torque, a rate and a `max_bend` into its Stress, and the signals carry `why` and
-  `bent`: workshop settings `3969732169bc1b9a`, signals `6f7d5cb212b40c3b`; defaults
-  `8ac67c0d8dcd47f4`, `58395ca271546b8d`. **Stage 4's review changed the defaults' state
-  hash on purpose** to `1688fe8d60dc2602` (the dent below now turns the beam with its weld's
-  rest angle); the signals are the same. What breaks, when and under what load did not
-  change (the signals without the new keys have part B's digest in both rigs). With the
-  defaults one more thing is in the new hash: the links that fall off the chain land on the
-  beam in tick 46 with 2.4 times its weld's yield torque for one tick, and leave it one
-  step (a sixtieth of a radian) down; the test asserts it. Both pairs of constants are
-  asserted.
-- **A new golden** (`golden_sags_of_a_workshop`, tests/joint_bend.rs): a weld that sags to
-  37° and stays, one that sags and snaps at 0.3 rad, a screw that turns in its hole and a
-  bolt that holds; the state after 240 ticks and the digest of what was said (`joint_bent`,
-  `joint_broke`: 8 signals) and heard (the creaks, with their ticks and strengths): workshop
-  settings `0a3d65a7d2d2d781`, `820523dae9dfe847`, 38 creaks; defaults `672ee53e86a0c4b7`,
-  `6a53599393b82e6c`, 37 creaks; the same natively and in wasm. **Changed on purpose by
-  stage 4's review** (the side turns with the step): workshop settings `2d3a3903cefe8397`,
-  `0a6d4cff633331b0`; defaults `ea68c012f5164c28`, `82f6f7386d505b0b`; the same counts.
-- **A new golden picture** (`golden_a_weld_bent_under_its_load`, tests/joint_look.rs,
+  pinned for both rigs and the same natively and in wasm. Its welds as the scene writes them,
+  with `strength` (a yield torque, a rate and a `max_bend`; the signals with `why` and
+  `bent`): workshop settings `3969732169bc1b9a`, signals `6f7d5cb212b40c3b`; defaults
+  `1688fe8d60dc2602`, `58395ca271546b8d` (`GOLDEN_BREAKS`). The same workshop whose two welds
+  state only break limits (`stress {break_force, break_torque}`: welds that do not bend), and
+  its signals without `why` and `bent`: workshop settings `518dea54eda23151`,
+  `66c57748bada25e9`, 8 signals; defaults `ba162ab7f95a4eb3`, `4c2c1302e9f89b6b`, 7
+  (`GOLDEN_BREAKS_B`): bending changes what breaks, when and under what load in neither. With
+  the defaults the links that fall off the chain land on the beam in tick 46 with 2.4 times
+  its weld's yield torque for one tick and leave it one step (a sixtieth of a radian) down;
+  the test asserts it.
+- **The sags of a workshop** (`golden_sags_of_a_workshop`, tests/joint_bend.rs): a weld that
+  sags to 37° and stays, one that sags and snaps at 0.3 rad, a screw that turns in its hole
+  and a bolt that holds; the state after 240 ticks and the digest of what was said
+  (`joint_bent`, `joint_broke`: 8 signals) and heard (the creaks, with their ticks and
+  strengths): workshop settings `2d3a3903cefe8397`, `0a6d4cff633331b0`, 38 creaks; defaults
+  `ea68c012f5164c28`, `82f6f7386d505b0b`, 37 creaks; the same natively and in wasm.
+- **A golden picture** (`golden_a_weld_bent_under_its_load`, tests/joint_look.rs,
   `tests/golden/weld_bent_workshop.png`): a weld bent under its load at rest at the
   workshop's camera ("What was looked at").
-- **Every other golden is unchanged**: a world without a Stress has no `joint.Stress` and
+- **A world without a Stress hashes as it did before stress**: it has no `joint.Stress` and
   no `joint.Bending` column and the system returns at once.
 - `connected_set` returns sorted lists, and a set that is not cut does not depend on the order
   its connectors stand in their stores (the index is sorted by body).
-- **The golden hashes changed once, by the layout of one component.** `build.Fastener`'s
-  kinds went from three to seven, so its layout fingerprint, which every snapshot stores next
-  to the column, went from `c7b5a6615bb5e7b0` to `ef3a2f83423facdc`. Every golden state hash
-  of a world that holds a fastener (the workshop's start scene has a rope part: eleven links)
-  changed with it, and by nothing else: `oracle::hash_before_stage_4` puts the old fingerprint
-  back into the saved bytes and gets the hash from before the stage. The golden tests assert
-  it next to the new hash (the `*_BEFORE_STAGE_4` constants): the workshop scene, the
-  two-player session and the rover (`tests/workshop.rs`), the crane (`tests/connect.rs`), the
-  catalog's room (`tests/catalog.rs`), the seven legs of the effects session
-  (`tests/effect_bounds.rs`) and the stream session (`tests/effect_stream_rules.rs`). Worlds
-  without a fastener kept their hashes (the gear train: asserted both ways).
+- **The vocabulary changed the golden hashes by the layout of one component only.**
+  `build.Fastener`'s kinds went from three to seven, so its layout fingerprint, which every
+  snapshot stores next to the column, went from `c7b5a6615bb5e7b0` to `ef3a2f83423facdc`, and
+  every golden of a world that holds a fastener changed with it and by nothing else.
+  `oracle::hash_before_stage_4` puts the old fingerprint back into the saved bytes; the
+  goldens that still assert the hash it gives (`*_BEFORE_STAGE_4`) are the two-player session
+  (`tests/workshop.rs`) and the crane (`tests/connect.rs`), and the gear train, which holds
+  no fastener, asserts it is its own hash. The worlds of the start scene changed since by
+  their tool shelf ([tool.md](tool.md)), so theirs are no longer asserted.
 
 ## Cost
 
 Measured with the engine's per-system clock in the test profile
 (`cargo test -p gravivarg --test perf -- --ignored --nocapture --test-threads=1
-connected`), a chain of welded blocks:
+connected`), a chain of welded blocks, December 2026:
 
-| Blocks (welds) | `connected_set`, any rule | a member | `group_of` / `rigid_set` (what it replaced) | `joint.connected` | `build.snap` of the chain |
+| Blocks (welds) | `connected_set`, `tied` | a member | `group_of` / `rigid_set` (the old functions, kept as oracles) | `joint.connected` | `build.snap` of the chain |
 |---|---|---|---|---|---|
-| 128 (127) | 0.36 ms | 1.42 µs | 0.19 ms | 0.44 ms | 0.9 ms |
-| 256 (255) | 0.75 ms | 1.46 µs | 0.59 ms | 0.85 ms | 2.3 ms |
-| 512 (511) | 1.62 ms | 1.59 µs | 2.0 ms | 1.78 ms | 6.5 ms |
-| 1 024 (1 023) | 3.57 ms | 1.74 µs | 7.6 ms | 3.79 ms | 20 ms |
+| 128 (127) | 0.35 ms | 1.36 µs | 0.18 ms | 0.41 ms | 0.9 ms |
+| 256 (255) | 0.75 ms | 1.46 µs | 0.58 ms | 0.85 ms | 2.2 ms |
+| 512 (511) | 1.61 ms | 1.58 µs | 2.0 ms | 1.73 ms | 6.0 ms |
+| 1 024 (1 023) | 3.49 ms | 1.70 µs | 7.4 ms | 3.82 ms | 19 ms |
 
 - Medians of 200 calls (20 for the old functions, 50 for the API, 6 for the snap) in the test
   profile: the game's own code is not optimized there, its dependencies are. A member is a
-  body or a connector. Eight times the chain costs ten times as much (1.23 × per member: the
-  logarithm of the sorted index); the functions it replaced looked at every fastener for
-  every body and cost 41 times as much. Small sets cost more than before (the index covers
-  every connector of the world, whatever the set), large ones less.
-- The four rules cost the same on a chain (3.57 to 3.60 ms at 1 024).
+  body or a connector. Eight times the chain costs ten times as much (1.25 × per member: the
+  logarithm of the sorted index); the old functions looked at every fastener for every body
+  and cost 41 times as much at 128 than at 1 024 per member's share. Small sets cost more than
+  with them (the index covers every connector of the world, whatever the set), large ones
+  less.
+- The four rules cost about the same on a chain (3.49 to 3.81 ms at 1 024; `carried` the most).
 - `build.snap` of the whole chain is the set once and a room check for each of its members.
-- The tick with the 1 024 blocks awake (the chain falling): `build.prepare` 0.19 ms (3.0 % of
-  a 6.4 ms tick; `tidy` looks at every fastener once) and `build.follow` 1.14 ms (17.8 %:
-  every part's depth and every weld's mark). `build.follow` costs what it did before the
-  stage: with the loop of before the stage put back it measured 1.10 and 1.13 ms, with this
-  one 1.14 and 1.12 ms. Its share of this scene is large because the scene is nothing but
-  parts and marks; it is an old cost worth taking down (open, not part of this stage).
+- The tick with the 1 024 blocks awake (the chain falling): `build.prepare` 0.20 ms (3.1 % of
+  a 6.3 ms tick; `tidy` looks at every fastener once) and `build.follow` 1.14 ms (18.2 %:
+  every part's depth and every weld's mark). Its share of this scene is large because the
+  scene is nothing but parts and marks; it is open (Known limits).
 
 ## Tests
 
@@ -1331,8 +1324,8 @@ connected`), a chain of welded blocks:
   layers; a hinge by force, keeping its pin; a parked motor holds any torque; the arm of each
   kind; of a chain of 64 welds the links over their limit break, the top one first; only the
   links whose limit is under what hangs on them break; a break is the same after a restore
-  at any of its ticks; the golden (part B's, and the one of the scene as written).
-- `apps/gravivarg/tests/joint_bend.rs` (21, native and wasm; part C, each with the
+  at any of its ticks; the goldens (welds that only break, and the scene as written).
+- `apps/gravivarg/tests/joint_bend.rs` (21, native and wasm; each with the
   workshop's settings and with the defaults unless it says so): a beam welded at its left
   end sags down (four arrangements); **the analytic gate**: it rests where its moment is its
   yield torque, a yield torque over its moment never moves it, with a `max_bend` under that
@@ -1348,7 +1341,7 @@ connected`), a chain of welded blocks:
 - `apps/gravivarg/tests/joint_series.rs` (9, native and wasm; and two `--ignored` that print the
   numbers of "What the system costs"): bends in series cost what they move (64 against 256
   blocks); one sagging weld among 2 000 bodies at rest reads its side, and costs its side
-  with a solid hand pressing on something 5 m away too (stage 7's review); a chain on welds that
+  with a solid hand pressing on something 5 m away too; a chain on welds that
   yield comes to hang along the gravity (the statics, the same as one by one); bends asked for
   from the bottom up are made in series too; a series that would push into a wall is made one
   by one and stays clear of it, the same after a restore; bends in series are the same after a
@@ -1357,8 +1350,8 @@ connected`), a chain of welded blocks:
 - `apps/gravivarg/tests/joint_look.rs` (1, headless Metal, macOS only):
   `golden_a_weld_bent_under_its_load`, the picture of a weld bent under its load at rest
   ("What was looked at").
-- `apps/gravivarg/tests/joint_loads.rs` (19, native and wasm; stage 4's review, against
-  statics computed there, both rigs): every kind reads its statics and breaks between 90 and
+- `apps/gravivarg/tests/joint_loads.rs` (19, native and wasm; against statics computed
+  there, both rigs): every kind reads its statics and breaks between 90 and
   110 %; 200 connectors made every way with limits a tenth over hold; welds that hold one
   body share its load (a beam welded at both ends, two welds, a bridge with `strength`, two
   yielding side by side); a bend turns a part on the edge it presses on; beams sag to their
@@ -1367,14 +1360,13 @@ connected`), a chain of welded blocks:
   and is heard; a cart hopped keeps its rear wheels; under its yield a weld never moves and
   loaded the other way it bends back; closed loops (a bend reads its load, `joint.set {bent}`
   refused) and a weld between two rods.
-- `apps/gravivarg/tests/joint_state.rs` (15, native and wasm; stage 4's review): the long
+- `apps/gravivarg/tests/joint_state.rs` (15, native and wasm): the long
   session the same with and without frames, sound and effects (golden digest) and after a
   restore at every tick; every new method between ticks is state; a world at rest writes
   nothing; old images refused or read; hostile parameters, data, kind and scene files; a
   board point written on a part; 1 024 breaks in a tick; `connected_set` against the old
   functions on 200 random assemblies (golden digest) and on every scene; the cost.
-- `apps/gravivarg/tests/fixing_tools.rs` (4, native and wasm; `fixing_items.rs` until stage
-  7, when the screw item went): the screwdriver refuses what `joint.make` refuses (a part on
+- `apps/gravivarg/tests/fixing_tools.rs` (4, native and wasm): the screwdriver refuses what `joint.make` refuses (a part on
   the body it turns on, a second fixing where one holds), its screw kept, and makes its screw
   with the bodies in `joint.make`'s order; `build.catalog`'s `max_connectors` names what it
   counts.
@@ -1386,19 +1378,18 @@ connected`), a chain of welded blocks:
   a rope takes no limits and shows its tension; principle 5 for every method; a Stress out
   of its ranges; what the methods refuse; a script on a body counts `joint_broke`; a script
   breaks a connector from inside a tick; the cost.
-- `apps/gravivarg/tests/joint_copy.rs` (1, native and wasm; stage 5): chains of 16, 32 and
+- `apps/gravivarg/tests/joint_copy.rs` (1, native and wasm): chains of 16, 32 and
   64 welds at rest, captured and spawned beside themselves, read within 2 % of their static
   load from the first tick and break nothing in 600 ticks, both rigs; the same value in the
   made poses breaks ("A copy carries its load").
-- `apps/gravivarg/tests/joint_work.rs` (9, native and wasm; stage 7 part C, both rigs): a
+- `apps/gravivarg/tests/joint_work.rs` (9, native and wasm; both rigs): a
   hand that pushes a welded rod up bends it up and its drive pays for the height; a spring
   that pulls a bracket up bends its weld and the energy falls; a motor lifting an arm through
   a weld bends it, and nothing gains more than the motor can give; nothing but a weight
-  lifts nothing (the stage-4 pump case over 600 ticks, a welded L thrown spinning) and
-  without gravity all is as before (those two and a hand and a spring without gravity end
-  with the state hashes stage 4's rule gave them, recorded with it); a bend paid by work
-  replays after a restore; at rest it writes nothing; the cost; and from stage 7's review, a
-  downhill bend does not stretch a spring for free (a spring along the rod, k 20 and 2 N/m:
+  lifts nothing (the pump case over 600 ticks, a welded L thrown spinning) and
+  without gravity nothing is paid (those two and a hand and a spring without gravity end
+  with the state hashes the downhill-only rule gave them, recorded with it); a bend paid by
+  work replays after a restore; at rest it writes nothing; the cost; a downhill bend does not stretch a spring for free (a spring along the rod, k 20 and 2 N/m:
   no bend step raises height plus springs, and the weld comes to rest), and no bend lifts
   anything for free in six scenes (a rod on a stop, a closed frame of welds, a chain pushed
   by a hand, an L on a spring, an arm on a motor that flips, two hands against each other:
@@ -1421,19 +1412,24 @@ connected`), a chain of welded blocks:
 - `apps/gravivarg/tests/api_results.rs`: the declared results of the `joint` group.
 - `apps/gravivarg/tests/perf.rs` (`--ignored`): the cost above.
 
-## What is left (later stages)
+## Built on it
 
-- **Machines** (stage 5) are the `bound` sets: part B built them ([machine.md](machine.md));
-  part C moves, copies, deletes and saves them as a whole.
-- **Docks** (stage 6, [dock.md](dock.md)): sockets and plugs make `dock` connectors, which
-  break by these rules (`break_dock`); `joint.make` goes on refusing them.
-- **The editor has no mode for bolts, slides and springs yet** (stage 7 brings the tools):
-  until then `joint.make` is the way to make them. The editor selects, describes, moves and
-  deletes them like the other fasteners (editor.md).
-- A slide's and a spring's parameters (axis, travel, stiffness) cannot be changed after
-  making (delete and make again); `joint.set` changes the limits only.
+- **Machines** are the `bound` sets ([machine.md](machine.md)), moved, copied, deleted and
+  saved as a whole.
+- **Docks** ([dock.md](dock.md)): sockets and plugs make `dock` connectors, which break by
+  these rules (`break_dock`); `joint.make` refuses them.
+- **The editor** makes bolts, slides and springs in its Bolt, Slide and Spring modes
+  (`editor.mode`, through `joint.make`), and selects, describes, moves and deletes them like
+  the other fasteners (editor.md); the screwdriver and the torch make screws, bolts and welds
+  ([tool.md](tool.md)).
 
 ## Known limits
+
+- A slide's and a spring's parameters (axis, travel, stiffness) cannot be changed after
+  making (delete and make again); `joint.set` changes the limits only.
+- `build.follow` looks at every part's depth and every connector's mark in every tick (it
+  writes only what changed): 18 % of the tick of a falling chain of 1 024 welded blocks
+  ("Cost"), because that scene is nothing but parts and marks (agent-friction.md 118).
 
 - **A copy's contacts start cold** ("A copy carries its load"): with gv's default settings a
   copy of a loaded machine standing on wheels on a floor breaks welds whose limits are a tenth
@@ -1458,8 +1454,7 @@ connected`), a chain of welded blocks:
   rest is not made in one go and carries its load from its first tick, "A copy carries its
   load"): more than sixteen
   connectors in series with the workshop's settings, more than four with the defaults. The
-  quiet ticks do not cover it and nothing else does. Stage 4's review looked for a rule in
-  the load itself and found none: the mean of a link's load since it was made (from its
+  quiet ticks do not cover it and nothing else does. No rule in the load itself was found: the mean of a link's load since it was made (from its
   fifth tick) reaches 1.004, 1.134 and 1.198 of what hangs on it for chains of 16, 32 and 64
   with the workshop's settings and 1.220, 1.245 and 1.268 with the defaults; the mean of any
   30 ticks reaches 1.017 to 1.086, and 1.855 for 64 links with the defaults (a slow swing).
@@ -1478,7 +1473,7 @@ connected`), a chain of welded blocks:
 - **A break is told to the two bodies, not to the connector** (a fastener is gone by then),
   and a body that was deleted in the same tick is not told.
 - **Bends that close a loop, or two that would turn the same piece, are made alone**, at the
-  cost of stage 4 (the sum of their sides): a ring of yielding welds costs the square of its
+  cost of the sum of their sides: a ring of yielding welds costs the square of its
   size in the ticks it bends ("Bends in series").
 - **The bends' sync trusts the order of the tick**: `sync_written` brings in the poses the
   bends wrote and checks that nothing else a sync reads was written since the write-back, but
@@ -1498,8 +1493,8 @@ connected`), a chain of welded blocks:
 - **The arms `strength` goes by are those of the drawn marks**, not of a material: every
   weld has the arm of a bead across an 11 mm strip, whatever was welded.
 - **A weld made with `strength` gives at half its break torque** ("The short form"): a
-  scene of part B whose weld carried between half and all of its break torque now sags, and
-  from 0.57 of it snaps. State `stress {break_force, break_torque}` for a weld that is to
+  weld that carries between half and all of its break torque sags, and from 0.57 of it
+  snaps. State `stress {break_force, break_torque}` for a weld that is to
   hold up to its limit and not bend.
 - **The parts are rigid: a bend is a hinge at the connector.** A rod does not bow; it turns
   about its weld. A screw or a bolt with a yield torque turns in its hole the same way;
@@ -1544,8 +1539,7 @@ connected`), a chain of welded blocks:
   given between two ticks dents nothing there, a body that lands does.
 - **`bend_rate` ends at 5 rad/s** (`MAX_BEND_RATE`, a twelfth of a radian a tick). Faster, a
   step moves a weight on the beam further than its weld's give follows in a tick, and the
-  energy rises ("How fast it may bend": 3.1e-6 of it at 7 rad/s, 3.6e-4 at 30, which was the
-  most before stage 4's review).
+  energy rises ("How fast it may bend": 3.1e-6 of it at 7 rad/s, 3.6e-4 at 30).
 - **`joint_bent` is said once for a bend, where a bend ends after half a second without a
   step** (30 solved ticks), not after one tick without one ("Said"). A weld that is hit
   twice within half a second says it once.

@@ -1,5 +1,7 @@
 # Agent programs ("code mode"): `gv_script::agent`
 
+## Purpose
+
 An agent sends one Luau program and gets back its result, its `print` output, the screenshots it
 took and the ticks it ran, in one reply. Without code mode, building a machine took hundreds of
 round trips (`call`, `step`, `call`, ...). The engine's API is the same from MCP, from Rust tests
@@ -229,7 +231,7 @@ Failures are `SCRIPT_ERROR` (1004):
 
 ## Building the five use cases
 
-What an agent sent, cold, to build ADR 0009's five use cases in the workshop (stage 8; the
+What an agent sent, cold, to build ADR 0009's five use cases in the workshop (the
 same steps, fixed, are `tools/agent/workshop_e2e.py`). Each use case is one `run` from the
 workshop as it boots (`snapshot.save {slot: "start"}` once, `snapshot.load` first in each).
 Positions are metres, the bench top is y = 0, layer 0 holds the kit and the shelf. Helpers
