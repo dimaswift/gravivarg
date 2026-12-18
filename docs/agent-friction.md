@@ -1131,7 +1131,7 @@ in agent.md, "Building the five use cases". What it cost: about 70 tool calls (m
     picture test of the rod-to-board contrast at several heights and layers; it changes the
     workshop's look and its world goldens (tests/golden/weld_bent_workshop.png,
     effects_seen_workshop.png), so it is a design change of its own.
-184. [open] **`perf_effect_systems_share_of_the_tick` is over its bound** (effect, found running
+184. [settled: within its bound on a quiet machine] **`perf_effect_systems_share_of_the_tick` was over its bound** (effect, found running
     the perf tests for stage 8's review fixes): on the rover scene the five effect systems take a
     median 1.76 to 1.86 % of the tick in four runs (the bound is 1.5 %), the rope scene 0.48 to
     0.50 % (effect.md "Cost": 1.24 % and 0.23 % medians). Against effect.md's table the
@@ -1143,3 +1143,55 @@ in agent.md, "Building the five use cases". What it cost: about 70 tool calls (m
     throughout; whether the machine or stages 5 to 8 moved it takes a run of an older commit on
     a quiet machine. Then: find what slowed `effect.motion` with no body awake (1.2 to 3 µs),
     or measure again and say why the bound moves.
+    Settled: on the same commit (c478944) with the machine quiet, all eleven perf tests pass
+    (`cargo test -p gravivarg --test perf -- --ignored --test-threads=1`, 84 s), this one
+    included: the busy machine moved it.
+
+## A QWOP ragdoll through gv-mcp (December 2026)
+
+An agent built a side-view ragdoll robot (ten parts on layers 2 to 6: feet, calves, thighs,
+torso, gear head, arms on free axles; motors at hips and knees) in two `run`s, drove it with
+keys through a machine script, tuned it (rod_7 feet, 1.5 rad/s, 0.02 N·m: alternating A/D
+shuffles it forward), saved it with `machine.save` and as a project (`tools/agent/ragdoll/`). Every joint went in on
+the first try; `machine.save` kept names, tints, motor torques and the script with its vars. What got
+in the way:
+
+185. [fixed 24ccddd: `machine.write_script {entity, code}`] **An agent with only gv-mcp could not give a machine a script of its own**:
+    `machine.script {src}` takes a script file in a package, and no method writes one
+    (`assets.*` read only). The controller (`motor_keys.lua`) had to be written with file tools.
+    Proposal: `machine.script {code}` stores the source in the boot package beside what
+    `machine.save` writes (`<package>/scripts/<machine>_<name>.lua`, refused in a browser
+    bundle as saves are), or an `assets.write {path, text}` for folder packages.
+186. [open] **A hinge's `a` and `b` swap between making and reading it**: `joint.make {kind:
+    "hinge", a}` takes `a` as the part that turns; `joint.info` and `joint.list` give `a` as what
+    it turns on and `b` as the part. A script finding a motor's direction has to know this.
+    Proposal: hinge replies name them `part` and `host` (as `build.axle`'s reply does), keeping
+    `a`/`b` for the vocabulary's other kinds.
+187. [open] **`editor.spawn` (the Parts window) drops a tall machine kind out of the world**: the
+    kind's first body goes to the view's centre, so a robot whose first body is its foot puts its
+    head into the ceiling; the spot search then walks outward and accepts x 0.374, past the
+    bench, where it falls (y -3.8 m after two seconds). `build.spawn`'s refusal also names the
+    first body's box ("needs its 70.0 x 10.0 mm box clear") for a machine 0.19 m tall.
+    Proposal: put a machine kind's box centre at the view's centre (resting it on what is below,
+    as a part dropped there would), refuse spots where any of its bodies is outside the room,
+    and name the machine's box in the refusal. A test: spawn a tall machine kind through
+    `editor.spawn` in the workshop and assert all its bodies are above the bench and inside the
+    walls.
+188. [open] **The Motors panel names motors by kind and id** ("rod_5 63v0" four times): a
+    ragdoll's hips and knees cannot be told apart. Proposal: show the part's `core.Name` when it
+    is not its kind ("thigh_r"), and the machine's name.
+189. [open] **A script's vars travel with `machine.save` and `machine.copy`, cached ids
+    included**, and a kind spawned in a fresh world can get the same entity ids as the original
+    (the ragdoll's root was 82v0 in both): a script that caches pins by root silently drives
+    the wrong entities unless it clears its cache in `on_spawn`. Proposal: machine.md
+    "Scripts" says so (ids in vars are stale after a save, a copy or a spawn; resolve by role
+    in `on_spawn`), or the save drops vars a script marks as runtime.
+190. [open] **No way to ask which keys are free for a machine's script**: the hand uses e q x z f
+    t r, Delete, Backspace and Space (`hand::RESERVED_KEYS`), the kinds' spawn keys take 0-8 b m n
+    o s u w (`build.catalog`'s `key`), the editor more in stasis; QWOP's own keys are all taken.
+    Proposal: `hand.state` (or a `input.bindings`) lists the keys in use while running and in
+    stasis.
+191. [open, docs] **editor.md says projects live in `.gravivarg/saves/` natively**: that is debug
+    builds; a release build keeps them in `~/Library/Application Support/gravivarg/saves`
+    (gv_persist `storage.rs`), so a project saved by a debug engine is not seen by a release one.
+

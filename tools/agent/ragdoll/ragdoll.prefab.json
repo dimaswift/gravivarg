@@ -1,0 +1,2023 @@
+{
+  "doc": "A machine saved in the workshop: 10 bodies, 9 connectors, 1 scripts",
+  "entities": [
+    {
+      "components": {
+        "body.Body": {
+          "friction": null,
+          "impact_threshold": null,
+          "look": null,
+          "material": "steel",
+          "restitution": null,
+          "volume": 1.7446767515139072e-6
+        },
+        "build.Part": {
+          "kind": "rod_7",
+          "sockets": [
+            [
+              -0.029999999329447746,
+              0.0
+            ],
+            [
+              -0.019999999552965164,
+              0.0
+            ],
+            [
+              -0.009999999776482582,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.009999999776482582,
+              0.0
+            ],
+            [
+              0.019999999552965164,
+              0.0
+            ],
+            [
+              0.029999999329447746,
+              0.0
+            ]
+          ]
+        },
+        "core.Transform2D": {
+          "pos": [
+            0.0,
+            0.0
+          ],
+          "rot": 0.0
+        },
+        "machine.Member": {
+          "machine": "@machine",
+          "turned_on": []
+        },
+        "physics.Collider": {
+          "density": 1.0,
+          "friction": 0.5,
+          "impact_signal": false,
+          "impact_threshold": 0.47024232149124146,
+          "layer": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "restitution": 0.0,
+          "rotation": 0.0,
+          "sensor": false,
+          "shape": {
+            "asset": {
+              "path": "core:/colliders/perforated_beam.gvcol",
+              "solid": true
+            }
+          },
+          "signals": true
+        },
+        "physics.DepthLayer": {
+          "index": 0
+        },
+        "physics.MassProps": {
+          "center": [
+            0.0,
+            0.0
+          ],
+          "inertia": 5.358581802283879e-6,
+          "mass": 0.013695712201297283,
+          "mode": "replace"
+        },
+        "physics.RigidBody": {
+          "angular_damping": 0.0,
+          "can_sleep": true,
+          "ccd": false,
+          "gravity_scale": 1.0,
+          "kind": "dynamic",
+          "linear_damping": 0.0,
+          "lock_rotation": false,
+          "soft_ccd": 0.08500000089406967
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "",
+          "mesh": "core:/meshes/perforated_beam.gvmesh",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            0.2800000011920929,
+            0.3400000035762787,
+            0.5,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.0
+        }
+      },
+      "name": "foot_l"
+    },
+    {
+      "components": {
+        "body.Body": {
+          "friction": null,
+          "impact_threshold": null,
+          "look": null,
+          "material": "steel",
+          "restitution": null,
+          "volume": 1.2278030681045493e-6
+        },
+        "build.Part": {
+          "kind": "rod_5",
+          "sockets": [
+            [
+              -0.019999999552965164,
+              0.0
+            ],
+            [
+              -0.009999999776482582,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.009999999776482582,
+              0.0
+            ],
+            [
+              0.019999999552965164,
+              0.0
+            ]
+          ]
+        },
+        "core.Transform2D": {
+          "pos": [
+            6.0693923845112074e-12,
+            0.031996797770261765
+          ],
+          "rot": 1.5707963705062866
+        },
+        "machine.Member": {
+          "machine": "@machine",
+          "turned_on": []
+        },
+        "physics.Collider": {
+          "density": 1.0,
+          "friction": 0.5,
+          "impact_signal": false,
+          "impact_threshold": 0.3309294879436493,
+          "layer": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "restitution": 0.0,
+          "rotation": 0.0,
+          "sensor": false,
+          "shape": {
+            "asset": {
+              "path": "core:/colliders/perforated_beam_5.gvcol",
+              "solid": true
+            }
+          },
+          "signals": true
+        },
+        "physics.DepthLayer": {
+          "index": 0
+        },
+        "physics.MassProps": {
+          "center": [
+            0.0,
+            0.0
+          ],
+          "inertia": 1.9236501884734025e-6,
+          "mass": 0.009638254530727863,
+          "mode": "replace"
+        },
+        "physics.RigidBody": {
+          "angular_damping": 0.0,
+          "can_sleep": true,
+          "ccd": false,
+          "gravity_scale": 1.0,
+          "kind": "dynamic",
+          "linear_damping": 0.0,
+          "lock_rotation": false,
+          "soft_ccd": 0.08500000089406967
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "",
+          "mesh": "core:/meshes/perforated_beam_5.gvmesh",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            0.2800000011920929,
+            0.3400000035762787,
+            0.5,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.0
+        }
+      },
+      "name": "calf_l"
+    },
+    {
+      "components": {
+        "body.Body": {
+          "friction": null,
+          "impact_threshold": null,
+          "look": null,
+          "material": "steel",
+          "restitution": null,
+          "volume": 1.2278030681045493e-6
+        },
+        "build.Part": {
+          "kind": "rod_5",
+          "sockets": [
+            [
+              -0.019999999552965164,
+              0.0
+            ],
+            [
+              -0.009999999776482582,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.009999999776482582,
+              0.0
+            ],
+            [
+              0.019999999552965164,
+              0.0
+            ]
+          ]
+        },
+        "core.Transform2D": {
+          "pos": [
+            1.365689245719226e-11,
+            0.07199680060148239
+          ],
+          "rot": 1.5707963705062866
+        },
+        "machine.Member": {
+          "machine": "@machine",
+          "turned_on": []
+        },
+        "physics.Collider": {
+          "density": 1.0,
+          "friction": 0.5,
+          "impact_signal": false,
+          "impact_threshold": 0.3309294879436493,
+          "layer": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "restitution": 0.0,
+          "rotation": 0.0,
+          "sensor": false,
+          "shape": {
+            "asset": {
+              "path": "core:/colliders/perforated_beam_5.gvcol",
+              "solid": true
+            }
+          },
+          "signals": true
+        },
+        "physics.DepthLayer": {
+          "index": 1
+        },
+        "physics.MassProps": {
+          "center": [
+            0.0,
+            0.0
+          ],
+          "inertia": 1.9236501884734025e-6,
+          "mass": 0.009638254530727863,
+          "mode": "replace"
+        },
+        "physics.RigidBody": {
+          "angular_damping": 0.0,
+          "can_sleep": true,
+          "ccd": false,
+          "gravity_scale": 1.0,
+          "kind": "dynamic",
+          "linear_damping": 0.0,
+          "lock_rotation": false,
+          "soft_ccd": 0.08500000089406967
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "",
+          "mesh": "core:/meshes/perforated_beam_5.gvmesh",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            0.2800000011920929,
+            0.3400000035762787,
+            0.5,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.00800000037997961
+        }
+      },
+      "name": "thigh_l"
+    },
+    {
+      "components": {
+        "body.Body": {
+          "friction": null,
+          "impact_threshold": null,
+          "look": null,
+          "material": "steel",
+          "restitution": null,
+          "volume": 1.2278030681045493e-6
+        },
+        "build.Part": {
+          "kind": "rod_5",
+          "sockets": [
+            [
+              -0.019999999552965164,
+              0.0
+            ],
+            [
+              -0.009999999776482582,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.009999999776482582,
+              0.0
+            ],
+            [
+              0.019999999552965164,
+              0.0
+            ]
+          ]
+        },
+        "core.Transform2D": {
+          "pos": [
+            2.5037890163948084e-11,
+            0.13199548423290253
+          ],
+          "rot": 1.5707963705062866
+        },
+        "machine.Member": {
+          "machine": "@machine",
+          "turned_on": []
+        },
+        "physics.Collider": {
+          "density": 1.0,
+          "friction": 0.5,
+          "impact_signal": false,
+          "impact_threshold": 0.3309294879436493,
+          "layer": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "restitution": 0.0,
+          "rotation": 0.0,
+          "sensor": false,
+          "shape": {
+            "asset": {
+              "path": "core:/colliders/perforated_beam_5.gvcol",
+              "solid": true
+            }
+          },
+          "signals": true
+        },
+        "physics.DepthLayer": {
+          "index": 1
+        },
+        "physics.MassProps": {
+          "center": [
+            0.0,
+            0.0
+          ],
+          "inertia": 1.9236501884734025e-6,
+          "mass": 0.009638254530727863,
+          "mode": "replace"
+        },
+        "physics.RigidBody": {
+          "angular_damping": 0.0,
+          "can_sleep": true,
+          "ccd": false,
+          "gravity_scale": 1.0,
+          "kind": "dynamic",
+          "linear_damping": 0.0,
+          "lock_rotation": false,
+          "soft_ccd": 0.08500000089406967
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "",
+          "mesh": "core:/meshes/perforated_beam_5.gvmesh",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            0.2800000011920929,
+            0.3400000035762787,
+            0.5,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.00800000037997961
+        }
+      },
+      "name": "arm_l"
+    },
+    {
+      "components": {
+        "body.Body": {
+          "friction": null,
+          "impact_threshold": null,
+          "look": null,
+          "material": "steel",
+          "restitution": null,
+          "volume": 1.7446767515139072e-6
+        },
+        "build.Part": {
+          "kind": "rod_7",
+          "sockets": [
+            [
+              -0.029999999329447746,
+              0.0
+            ],
+            [
+              -0.019999999552965164,
+              0.0
+            ],
+            [
+              -0.009999999776482582,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.009999999776482582,
+              0.0
+            ],
+            [
+              0.019999999552965164,
+              0.0
+            ],
+            [
+              0.029999999329447746,
+              0.0
+            ]
+          ]
+        },
+        "core.Transform2D": {
+          "pos": [
+            2.3140918001263167e-11,
+            0.12199496477842331
+          ],
+          "rot": 1.5707963705062866
+        },
+        "machine.Member": {
+          "machine": "@machine",
+          "turned_on": []
+        },
+        "physics.Collider": {
+          "density": 1.0,
+          "friction": 0.5,
+          "impact_signal": false,
+          "impact_threshold": 0.47024232149124146,
+          "layer": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "restitution": 0.0,
+          "rotation": 0.0,
+          "sensor": false,
+          "shape": {
+            "asset": {
+              "path": "core:/colliders/perforated_beam.gvcol",
+              "solid": true
+            }
+          },
+          "signals": true
+        },
+        "physics.DepthLayer": {
+          "index": 2
+        },
+        "physics.MassProps": {
+          "center": [
+            0.0,
+            0.0
+          ],
+          "inertia": 5.358581802283879e-6,
+          "mass": 0.013695712201297283,
+          "mode": "replace"
+        },
+        "physics.RigidBody": {
+          "angular_damping": 0.0,
+          "can_sleep": true,
+          "ccd": false,
+          "gravity_scale": 1.0,
+          "kind": "dynamic",
+          "linear_damping": 0.0,
+          "lock_rotation": false,
+          "soft_ccd": 0.08500000089406967
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "",
+          "mesh": "core:/meshes/perforated_beam.gvmesh",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            1.0,
+            0.550000011920929,
+            0.20000000298023224,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.01600000075995922
+        }
+      },
+      "name": "torso"
+    },
+    {
+      "components": {
+        "body.Body": {
+          "friction": 0.5,
+          "impact_threshold": null,
+          "look": null,
+          "material": "pom",
+          "restitution": null,
+          "volume": 2.2937756511964835e-6
+        },
+        "build.Part": {
+          "kind": "gear_12",
+          "sockets": [
+            [
+              0.0,
+              0.0
+            ]
+          ]
+        },
+        "core.Transform2D": {
+          "pos": [
+            3.281479254990671e-11,
+            0.1729939877986908
+          ],
+          "rot": 2.1131654759365404e-10
+        },
+        "machine.Member": {
+          "machine": "@machine",
+          "turned_on": []
+        },
+        "physics.Collider": {
+          "density": 1.0,
+          "friction": 0.5,
+          "impact_signal": false,
+          "impact_threshold": 0.11104708164930344,
+          "layer": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "restitution": 0.0,
+          "rotation": 0.0,
+          "sensor": false,
+          "shape": {
+            "asset": {
+              "path": "core:/colliders/spur_gear_z12.gvcol",
+              "solid": true
+            }
+          },
+          "signals": true
+        },
+        "physics.DepthLayer": {
+          "index": 2
+        },
+        "physics.MassProps": {
+          "center": [
+            0.0,
+            0.0
+          ],
+          "inertia": 2.7525075552148337e-7,
+          "mass": 0.003234223695471883,
+          "mode": "replace"
+        },
+        "physics.RigidBody": {
+          "angular_damping": 0.0,
+          "can_sleep": true,
+          "ccd": false,
+          "gravity_scale": 1.0,
+          "kind": "dynamic",
+          "linear_damping": 0.0,
+          "lock_rotation": false,
+          "soft_ccd": 0.08500000089406967
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "",
+          "mesh": "core:/meshes/spur_gear_z12.gvmesh",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            1.0,
+            0.75,
+            0.30000001192092896,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.01600000075995922
+        }
+      },
+      "name": "head"
+    },
+    {
+      "components": {
+        "body.Body": {
+          "friction": null,
+          "impact_threshold": null,
+          "look": null,
+          "material": "steel",
+          "restitution": null,
+          "volume": 1.2278030681045493e-6
+        },
+        "build.Part": {
+          "kind": "rod_5",
+          "sockets": [
+            [
+              -0.019999999552965164,
+              0.0
+            ],
+            [
+              -0.009999999776482582,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.009999999776482582,
+              0.0
+            ],
+            [
+              0.019999999552965164,
+              0.0
+            ]
+          ]
+        },
+        "core.Transform2D": {
+          "pos": [
+            1.3656717250121186e-11,
+            0.07199587672948837
+          ],
+          "rot": 1.5707963705062866
+        },
+        "machine.Member": {
+          "machine": "@machine",
+          "turned_on": []
+        },
+        "physics.Collider": {
+          "density": 1.0,
+          "friction": 0.5,
+          "impact_signal": false,
+          "impact_threshold": 0.3309294879436493,
+          "layer": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "restitution": 0.0,
+          "rotation": 0.0,
+          "sensor": false,
+          "shape": {
+            "asset": {
+              "path": "core:/colliders/perforated_beam_5.gvcol",
+              "solid": true
+            }
+          },
+          "signals": true
+        },
+        "physics.DepthLayer": {
+          "index": 3
+        },
+        "physics.MassProps": {
+          "center": [
+            0.0,
+            0.0
+          ],
+          "inertia": 1.9236501884734025e-6,
+          "mass": 0.009638254530727863,
+          "mode": "replace"
+        },
+        "physics.RigidBody": {
+          "angular_damping": 0.0,
+          "can_sleep": true,
+          "ccd": false,
+          "gravity_scale": 1.0,
+          "kind": "dynamic",
+          "linear_damping": 0.0,
+          "lock_rotation": false,
+          "soft_ccd": 0.08500000089406967
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "",
+          "mesh": "core:/meshes/perforated_beam_5.gvmesh",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            0.44999998807907104,
+            0.5799999833106995,
+            0.8999999761581421,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.024000000208616257
+        }
+      },
+      "name": "thigh_r"
+    },
+    {
+      "components": {
+        "body.Body": {
+          "friction": null,
+          "impact_threshold": null,
+          "look": null,
+          "material": "steel",
+          "restitution": null,
+          "volume": 1.2278030681045493e-6
+        },
+        "build.Part": {
+          "kind": "rod_5",
+          "sockets": [
+            [
+              -0.019999999552965164,
+              0.0
+            ],
+            [
+              -0.009999999776482582,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.009999999776482582,
+              0.0
+            ],
+            [
+              0.019999999552965164,
+              0.0
+            ]
+          ]
+        },
+        "core.Transform2D": {
+          "pos": [
+            2.5037791284709954e-11,
+            0.13199496269226074
+          ],
+          "rot": 1.5707963705062866
+        },
+        "machine.Member": {
+          "machine": "@machine",
+          "turned_on": []
+        },
+        "physics.Collider": {
+          "density": 1.0,
+          "friction": 0.5,
+          "impact_signal": false,
+          "impact_threshold": 0.3309294879436493,
+          "layer": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "restitution": 0.0,
+          "rotation": 0.0,
+          "sensor": false,
+          "shape": {
+            "asset": {
+              "path": "core:/colliders/perforated_beam_5.gvcol",
+              "solid": true
+            }
+          },
+          "signals": true
+        },
+        "physics.DepthLayer": {
+          "index": 3
+        },
+        "physics.MassProps": {
+          "center": [
+            0.0,
+            0.0
+          ],
+          "inertia": 1.9236501884734025e-6,
+          "mass": 0.009638254530727863,
+          "mode": "replace"
+        },
+        "physics.RigidBody": {
+          "angular_damping": 0.0,
+          "can_sleep": true,
+          "ccd": false,
+          "gravity_scale": 1.0,
+          "kind": "dynamic",
+          "linear_damping": 0.0,
+          "lock_rotation": false,
+          "soft_ccd": 0.08500000089406967
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "",
+          "mesh": "core:/meshes/perforated_beam_5.gvmesh",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            0.44999998807907104,
+            0.5799999833106995,
+            0.8999999761581421,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.024000000208616257
+        }
+      },
+      "name": "arm_r"
+    },
+    {
+      "components": {
+        "body.Body": {
+          "friction": null,
+          "impact_threshold": null,
+          "look": null,
+          "material": "steel",
+          "restitution": null,
+          "volume": 1.2278030681045493e-6
+        },
+        "build.Part": {
+          "kind": "rod_5",
+          "sockets": [
+            [
+              -0.019999999552965164,
+              0.0
+            ],
+            [
+              -0.009999999776482582,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.009999999776482582,
+              0.0
+            ],
+            [
+              0.019999999552965164,
+              0.0
+            ]
+          ]
+        },
+        "core.Transform2D": {
+          "pos": [
+            6.069443992534618e-12,
+            0.03199706971645355
+          ],
+          "rot": 1.5707963705062866
+        },
+        "machine.Member": {
+          "machine": "@machine",
+          "turned_on": []
+        },
+        "physics.Collider": {
+          "density": 1.0,
+          "friction": 0.5,
+          "impact_signal": false,
+          "impact_threshold": 0.3309294879436493,
+          "layer": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "restitution": 0.0,
+          "rotation": 0.0,
+          "sensor": false,
+          "shape": {
+            "asset": {
+              "path": "core:/colliders/perforated_beam_5.gvcol",
+              "solid": true
+            }
+          },
+          "signals": true
+        },
+        "physics.DepthLayer": {
+          "index": 4
+        },
+        "physics.MassProps": {
+          "center": [
+            0.0,
+            0.0
+          ],
+          "inertia": 1.9236501884734025e-6,
+          "mass": 0.009638254530727863,
+          "mode": "replace"
+        },
+        "physics.RigidBody": {
+          "angular_damping": 0.0,
+          "can_sleep": true,
+          "ccd": false,
+          "gravity_scale": 1.0,
+          "kind": "dynamic",
+          "linear_damping": 0.0,
+          "lock_rotation": false,
+          "soft_ccd": 0.08500000089406967
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "",
+          "mesh": "core:/meshes/perforated_beam_5.gvmesh",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            0.44999998807907104,
+            0.5799999833106995,
+            0.8999999761581421,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.03200000151991844
+        }
+      },
+      "name": "calf_r"
+    },
+    {
+      "components": {
+        "body.Body": {
+          "friction": null,
+          "impact_threshold": null,
+          "look": null,
+          "material": "steel",
+          "restitution": null,
+          "volume": 1.7446767515139072e-6
+        },
+        "build.Part": {
+          "kind": "rod_7",
+          "sockets": [
+            [
+              -0.029999999329447746,
+              0.0
+            ],
+            [
+              -0.019999999552965164,
+              0.0
+            ],
+            [
+              -0.009999999776482582,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.009999999776482582,
+              0.0
+            ],
+            [
+              0.019999999552965164,
+              0.0
+            ],
+            [
+              0.029999999329447746,
+              0.0
+            ]
+          ]
+        },
+        "core.Transform2D": {
+          "pos": [
+            2.914893902359795e-18,
+            1.5366822481155396e-8
+          ],
+          "rot": 3.856076569164202e-10
+        },
+        "machine.Member": {
+          "machine": "@machine",
+          "turned_on": []
+        },
+        "physics.Collider": {
+          "density": 1.0,
+          "friction": 0.5,
+          "impact_signal": false,
+          "impact_threshold": 0.47024232149124146,
+          "layer": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "restitution": 0.0,
+          "rotation": 0.0,
+          "sensor": false,
+          "shape": {
+            "asset": {
+              "path": "core:/colliders/perforated_beam.gvcol",
+              "solid": true
+            }
+          },
+          "signals": true
+        },
+        "physics.DepthLayer": {
+          "index": 4
+        },
+        "physics.MassProps": {
+          "center": [
+            0.0,
+            0.0
+          ],
+          "inertia": 5.358581802283879e-6,
+          "mass": 0.013695712201297283,
+          "mode": "replace"
+        },
+        "physics.RigidBody": {
+          "angular_damping": 0.0,
+          "can_sleep": true,
+          "ccd": false,
+          "gravity_scale": 1.0,
+          "kind": "dynamic",
+          "linear_damping": 0.0,
+          "lock_rotation": false,
+          "soft_ccd": 0.08500000089406967
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "",
+          "mesh": "core:/meshes/perforated_beam.gvmesh",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            0.44999998807907104,
+            0.5799999833106995,
+            0.8999999761581421,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.03200000151991844
+        }
+      },
+      "name": "foot_r"
+    },
+    {
+      "components": {
+        "build.Fastener": {
+          "kind": "weld"
+        },
+        "core.Name": "weld",
+        "core.Transform2D": {
+          "pos": [
+            1.0907030487117275e-12,
+            0.005750000011175871
+          ],
+          "rot": -1.896874879392385e-10
+        },
+        "physics.Joint": {
+          "a": "@foot_l",
+          "b": "@calf_l",
+          "contacts_enabled": false,
+          "kind": {
+            "fixed": {
+              "anchor_a": [
+                0.0,
+                0.005749999545514584
+              ],
+              "anchor_b": [
+                -0.026249999180436134,
+                1.1474239336450864e-9
+              ],
+              "angle": 1.5707963705062866
+            }
+          }
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "pm/copper",
+          "mesh": "builtin:/prim/sphere?r=0.002&seg=12",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.01900000125169754
+        }
+      },
+      "name": "weld_10"
+    },
+    {
+      "components": {
+        "build.Fastener": {
+          "kind": "weld"
+        },
+        "core.Name": "weld",
+        "core.Transform2D": {
+          "pos": [
+            1.090705867637376e-12,
+            0.005750014912337065
+          ],
+          "rot": -1.896874879392385e-10
+        },
+        "physics.Joint": {
+          "a": "@foot_r",
+          "b": "@calf_r",
+          "contacts_enabled": false,
+          "kind": {
+            "fixed": {
+              "anchor_a": [
+                0.0,
+                0.005749999545514584
+              ],
+              "anchor_b": [
+                -0.026249999180436134,
+                1.1474239336450864e-9
+              ],
+              "angle": 1.5707963705062866
+            }
+          }
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "pm/copper",
+          "mesh": "builtin:/prim/sphere?r=0.002&seg=12",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.050999999046325684
+        }
+      },
+      "name": "weld_11"
+    },
+    {
+      "components": {
+        "build.Fastener": {
+          "kind": "weld"
+        },
+        "core.Name": "weld",
+        "core.Transform2D": {
+          "pos": [
+            3.0016902158314096e-11,
+            0.15824398398399353
+          ],
+          "rot": -1.896874879392385e-10
+        },
+        "physics.Joint": {
+          "a": "@head",
+          "b": "@torso",
+          "contacts_enabled": false,
+          "kind": {
+            "fixed": {
+              "anchor_a": [
+                0.0,
+                -0.014750003814697266
+              ],
+              "anchor_b": [
+                0.03624999523162842,
+                -1.5845376122314292e-9
+              ],
+              "angle": 1.5707963705062866
+            }
+          }
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "pm/copper",
+          "mesh": "builtin:/prim/sphere?r=0.002&seg=12",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.03500000014901161
+        }
+      },
+      "name": "weld_12"
+    },
+    {
+      "components": {
+        "build.Anchor": {
+          "host": "@thigh_l",
+          "layer": 2,
+          "local": [
+            0.020000003278255463,
+            -8.742279122841978e-10
+          ],
+          "lock": {
+            "joint": "@lock_14",
+            "part": "@torso",
+            "socket": [
+              -0.030000001192092896,
+              1.311341701892843e-9
+            ]
+          },
+          "motor": {
+            "max_torque": 0.019999999552965164,
+            "on": true,
+            "speed": 0.0
+          }
+        },
+        "core.Name": "motor",
+        "core.Transform2D": {
+          "pos": [
+            1.7450643360894524e-11,
+            0.09199680387973785
+          ],
+          "rot": -1.896874879392385e-10
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "pm/steel_painted?tint=#d0731a",
+          "mesh": "builtin:/prim/cylinder?r=0.0035&h=0.012&seg=24&bevel=0.0004",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.030000001192092896
+        }
+      },
+      "name": "motor_13"
+    },
+    {
+      "components": {
+        "core.Name": "lock",
+        "physics.Joint": {
+          "a": "@thigh_l",
+          "b": "@torso",
+          "contacts_enabled": false,
+          "kind": {
+            "fixed": {
+              "anchor_a": [
+                0.020000003278255463,
+                -8.742279122841978e-10
+              ],
+              "anchor_b": [
+                -0.030000001192092896,
+                1.311341701892843e-9
+              ],
+              "angle": 0.0
+            }
+          }
+        }
+      },
+      "name": "lock_14"
+    },
+    {
+      "components": {
+        "build.Anchor": {
+          "host": "@torso",
+          "layer": 3,
+          "local": [
+            -0.030000001192092896,
+            1.311341701892843e-9
+          ],
+          "lock": {
+            "joint": "@lock_16",
+            "part": "@thigh_r",
+            "socket": [
+              0.020000003278255463,
+              -8.742279122841978e-10
+            ]
+          },
+          "motor": {
+            "max_torque": 0.019999999552965164,
+            "on": true,
+            "speed": 0.0
+          }
+        },
+        "core.Name": "motor",
+        "core.Transform2D": {
+          "pos": [
+            1.7450292946752377e-11,
+            0.09199496358633041
+          ],
+          "rot": -1.896874879392385e-10
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "pm/steel_painted?tint=#d0731a",
+          "mesh": "builtin:/prim/cylinder?r=0.0035&h=0.012&seg=24&bevel=0.0004",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.03800000250339508
+        }
+      },
+      "name": "motor_15"
+    },
+    {
+      "components": {
+        "core.Name": "lock",
+        "physics.Joint": {
+          "a": "@torso",
+          "b": "@thigh_r",
+          "contacts_enabled": false,
+          "kind": {
+            "fixed": {
+              "anchor_a": [
+                -0.030000001192092896,
+                1.311341701892843e-9
+              ],
+              "anchor_b": [
+                0.020000003278255463,
+                -8.742279122841978e-10
+              ],
+              "angle": 0.0
+            }
+          }
+        }
+      },
+      "name": "lock_16"
+    },
+    {
+      "components": {
+        "build.Anchor": {
+          "host": "@calf_l",
+          "layer": 1,
+          "local": [
+            0.020000003278255463,
+            -8.742279122841978e-10
+          ],
+          "lock": {
+            "joint": "@lock_18",
+            "part": "@thigh_l",
+            "socket": [
+              -0.019999999552965164,
+              8.742277457507441e-10
+            ]
+          },
+          "motor": {
+            "max_torque": 0.019999999552965164,
+            "on": true,
+            "speed": 0.0
+          }
+        },
+        "core.Name": "motor",
+        "core.Transform2D": {
+          "pos": [
+            9.863142420851734e-12,
+            0.05199680104851723
+          ],
+          "rot": -1.896874879392385e-10
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "pm/steel_painted?tint=#d0731a",
+          "mesh": "builtin:/prim/cylinder?r=0.0035&h=0.012&seg=24&bevel=0.0004",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.02199999988079071
+        }
+      },
+      "name": "motor_17"
+    },
+    {
+      "components": {
+        "core.Name": "lock",
+        "physics.Joint": {
+          "a": "@calf_l",
+          "b": "@thigh_l",
+          "contacts_enabled": false,
+          "kind": {
+            "fixed": {
+              "anchor_a": [
+                0.020000003278255463,
+                -8.742279122841978e-10
+              ],
+              "anchor_b": [
+                -0.019999999552965164,
+                8.742277457507441e-10
+              ],
+              "angle": 0.0
+            }
+          }
+        }
+      },
+      "name": "lock_18"
+    },
+    {
+      "components": {
+        "build.Anchor": {
+          "host": "@thigh_r",
+          "layer": 4,
+          "local": [
+            -0.020000003278255463,
+            8.742279122841978e-10
+          ],
+          "lock": {
+            "joint": "@lock_20",
+            "part": "@calf_r",
+            "socket": [
+              0.019999999552965164,
+              -8.742277457507441e-10
+            ]
+          },
+          "motor": {
+            "max_torque": 0.019999999552965164,
+            "on": true,
+            "speed": 0.0
+          }
+        },
+        "core.Name": "motor",
+        "core.Transform2D": {
+          "pos": [
+            9.86296721378066e-12,
+            0.05199587345123291
+          ],
+          "rot": -1.896874879392385e-10
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "pm/steel_painted?tint=#d0731a",
+          "mesh": "builtin:/prim/cylinder?r=0.0035&h=0.012&seg=24&bevel=0.0004",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.04600000008940697
+        }
+      },
+      "name": "motor_19"
+    },
+    {
+      "components": {
+        "core.Name": "lock",
+        "physics.Joint": {
+          "a": "@thigh_r",
+          "b": "@calf_r",
+          "contacts_enabled": false,
+          "kind": {
+            "fixed": {
+              "anchor_a": [
+                -0.020000003278255463,
+                8.742279122841978e-10
+              ],
+              "anchor_b": [
+                0.019999999552965164,
+                -8.742277457507441e-10
+              ],
+              "angle": 0.0
+            }
+          }
+        }
+      },
+      "name": "lock_20"
+    },
+    {
+      "components": {
+        "build.Anchor": {
+          "host": "@arm_l",
+          "layer": 2,
+          "local": [
+            0.02000001072883606,
+            -8.742282453511052e-10
+          ],
+          "lock": {
+            "joint": "@lock_22",
+            "part": "@torso",
+            "socket": [
+              0.030000001192092896,
+              -1.311341701892843e-9
+            ]
+          },
+          "motor": null
+        },
+        "core.Name": "anchor",
+        "core.Transform2D": {
+          "pos": [
+            2.8831641935012087e-11,
+            0.1519954949617386
+          ],
+          "rot": -1.896874879392385e-10
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "pm/brass",
+          "mesh": "builtin:/prim/cylinder?r=0.0035&h=0.012&seg=24&bevel=0.0004",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.030000001192092896
+        }
+      },
+      "name": "anchor_21"
+    },
+    {
+      "components": {
+        "core.Name": "lock",
+        "physics.Joint": {
+          "a": "@arm_l",
+          "b": "@torso",
+          "contacts_enabled": false,
+          "kind": {
+            "revolute": {
+              "anchor_a": [
+                0.02000001072883606,
+                -8.742282453511052e-10
+              ],
+              "anchor_b": [
+                0.030000001192092896,
+                -1.311341701892843e-9
+              ],
+              "limits": null,
+              "motor": null
+            }
+          }
+        }
+      },
+      "name": "lock_22"
+    },
+    {
+      "components": {
+        "build.Anchor": {
+          "host": "@torso",
+          "layer": 3,
+          "local": [
+            0.0299999862909317,
+            -1.3113410357590283e-9
+          ],
+          "lock": {
+            "joint": "@lock_24",
+            "part": "@arm_r",
+            "socket": [
+              0.019999995827674866,
+              -8.742275792172904e-10
+            ]
+          },
+          "motor": null
+        },
+        "core.Name": "anchor",
+        "core.Transform2D": {
+          "pos": [
+            2.883154132105048e-11,
+            0.1519949585199356
+          ],
+          "rot": -1.896874879392385e-10
+        },
+        "render.Visual": {
+          "euler": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "layer": 0,
+          "material": "pm/brass",
+          "mesh": "builtin:/prim/cylinder?r=0.0035&h=0.012&seg=24&bevel=0.0004",
+          "offset": [
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "tint": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "visible": true,
+          "z": 0.03800000250339508
+        }
+      },
+      "name": "anchor_23"
+    },
+    {
+      "components": {
+        "core.Name": "lock",
+        "physics.Joint": {
+          "a": "@torso",
+          "b": "@arm_r",
+          "contacts_enabled": false,
+          "kind": {
+            "revolute": {
+              "anchor_a": [
+                0.0299999862909317,
+                -1.3113410357590283e-9
+              ],
+              "anchor_b": [
+                0.019999995827674866,
+                -8.742275792172904e-10
+              ],
+              "limits": null,
+              "motor": null
+            }
+          }
+        }
+      },
+      "name": "lock_24"
+    },
+    {
+      "components": {
+        "core.Transform2D": {
+          "pos": [
+            0.0,
+            0.0
+          ],
+          "rot": 0.0
+        },
+        "machine.Machine": {
+          "kind": "ragdoll",
+          "listen": [],
+          "name": "ragdoll",
+          "pivot": {
+            "body": "@foot_l",
+            "local": [
+              0.0,
+              0.0
+            ]
+          }
+        }
+      },
+      "name": "machine"
+    },
+    {
+      "components": {
+        "machine.Member": {
+          "machine": "@machine",
+          "turned_on": []
+        },
+        "script.Script": {
+          "enabled": true,
+          "error": null,
+          "src": "core:/scripts/motor_keys.lua",
+          "started": false,
+          "vars": {
+            "found": {
+              "pins": {
+                "hip_l": {
+                  "child": "59v0",
+                  "parent": "61v0",
+                  "pin": "70v0",
+                  "sign": -1
+                },
+                "hip_r": {
+                  "child": "63v0",
+                  "parent": "61v0",
+                  "pin": "72v0",
+                  "sign": 1
+                },
+                "knee_l": {
+                  "child": "58v0",
+                  "parent": "59v0",
+                  "pin": "74v0",
+                  "sign": -1
+                },
+                "knee_r": {
+                  "child": "65v0",
+                  "parent": "63v0",
+                  "pin": "76v0",
+                  "sign": 1
+                }
+              },
+              "root": "82v0"
+            },
+            "idle": "hold",
+            "joints": {
+              "hip_l": {
+                "child": "thigh_l",
+                "max": 1.7,
+                "min": -1.7,
+                "parent": "torso"
+              },
+              "hip_r": {
+                "child": "thigh_r",
+                "max": 1.7,
+                "min": -1.7,
+                "parent": "torso"
+              },
+              "knee_l": {
+                "child": "calf_l",
+                "max": 0.05,
+                "min": -2.4,
+                "parent": "thigh_l"
+              },
+              "knee_r": {
+                "child": "calf_r",
+                "max": 0.05,
+                "min": -2.4,
+                "parent": "thigh_r"
+              }
+            },
+            "keys": {
+              "a": {
+                "hip_l": 1,
+                "hip_r": -1
+              },
+              "d": {
+                "hip_l": -1,
+                "hip_r": 1
+              },
+              "j": {
+                "knee_l": -1,
+                "knee_r": 1
+              },
+              "l": {
+                "knee_l": 1,
+                "knee_r": -1
+              }
+            },
+            "last": {
+              "hip_l": "true:0",
+              "hip_r": "true:0",
+              "knee_l": "true:0",
+              "knee_r": "true:0"
+            },
+            "speed": 1.5,
+            "torque": 0.02
+          }
+        }
+      },
+      "name": "controller"
+    }
+  ]
+}
