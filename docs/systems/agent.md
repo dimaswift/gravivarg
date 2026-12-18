@@ -335,12 +335,13 @@ sagging rod's end (push near the weld); a part spawned resting exactly on the be
 and is refused (0.5 mm above); a part spawned over a pin does not go on it, `build.axle {at:
 pin, part}` puts it there; `power.wire` refuses a socket a body covers (`blocked_by`).
 
-**A machine's own script, written as code** (agent-friction 185; machine.md "A script of its
-own, from code"). An agent with only gv-mcp has no file to give `machine.script {src}`:
-`machine.write_script` checks the code (a syntax error comes back with `data.line`, nothing
-written), writes it into a folder package and attaches it. The same call again under its name
-replaces the code; give `package` (a folder of `--packages`) rather than write into the boot
-package:
+## A machine's own script, written as code
+
+An agent with only gv-mcp has no file to give `machine.script {entity, src}`
+(agent-friction 185; machine.md "A script of its own, from code"): `machine.write_script`
+checks the code (a syntax error comes back with `data.line`, nothing written), writes it into
+a folder package and attaches it. The same call again under its name replaces the code; give
+`package` (a folder of `--packages`, here `mygame`) rather than write into the boot package:
 
 ```lua
 local chassis = build.spawn{kind = "rod_11", pos = {0.0, 0.1}, layer = 1}.entity
@@ -363,8 +364,8 @@ return w.src                                            -- "mygame:/scripts/mach
 ```
 
 The script finds its pins through its machine, not by ids in `vars`, so `machine.save {entity,
-name: "cart", package: "mygame"}` (the kind names the file) and `build.spawn {kind: "cart"}`
-give a machine that drives its own motor, in a later session too.
+name: "cart", package: "mygame"}` (the kind names the file) and `build.spawn {kind: "cart",
+pos}` give a machine that drives its own motor, in a later session too.
 
 ## Tests
 
@@ -412,6 +413,11 @@ give a machine that drives its own motor, in a later session too.
   hash after every use case on all three, and one picture each on headless (not blank, not the
   start; kept in `target/workshop-e2e-shots/`). About 1 s on nogpu, 2 s under node, 6 s on
   headless with its pictures (launches included).
+- `apps/gravivarg/tests/tool_agent.rs` (native and `cargo wtest`) runs this document's code
+  blocks as written in the workshop: the helpers and use case 1 (the crank turns at 6 rad/s),
+  and "A machine's own script, written as code" with `mygame` a folder of `--packages` (the file
+  lands there, the motor runs at 3 rad/s); every inline `group.verb {...}` of both sections
+  names the fields its method requires.
 
 ## Known limits
 

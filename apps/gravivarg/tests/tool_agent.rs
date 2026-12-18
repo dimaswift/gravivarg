@@ -2,8 +2,9 @@
 //! does: the quick start works in the game's world, the examples name what the game has, the
 //! docs describe the kit as it is, every method they name is one the engine has, every link
 //! between them lands on a file and a heading, ARCHITECTURE.md's table of systems is what the
-//! engine registers, "tool" means one thing, agent.md's worked example runs as written, and the
-//! docs' API tables name the fields the methods declare. Natively and as wasm under node
+//! engine registers, "tool" means one thing, agent.md's worked example and its section on a
+//! machine's own script run as written, and the docs' API tables name the fields the methods
+//! declare. Natively and as wasm under node
 //! (`cargo wtest -p gravivarg --test tool_agent`).
 mod stress;
 mod tooling;
@@ -16,7 +17,13 @@ use tooling::*;
 
 /// The workshop start scene as the game boots it (the kit on its shelf), paused and loaded.
 fn shop() -> Engine {
-    let args: Vec<String> = ["--mode=nogpu", "--audio=off", "--paused", "--log=warn", &format!("--packages={}", packages().display())]
+    shop_with(&[])
+}
+
+/// [`shop`] with more package folders on `--packages` after the game's own.
+fn shop_with(more: &[std::path::PathBuf]) -> Engine {
+    let folders: Vec<String> = std::iter::once(packages()).chain(more.iter().cloned()).map(|p| p.display().to_string()).collect();
+    let args: Vec<String> = ["--mode=nogpu", "--audio=off", "--paused", "--log=warn", &format!("--packages={}", folders.join(","))]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -587,11 +594,29 @@ fn run(e: &mut Engine, code: &str) -> Result<Value, gv_core::ApiError> {
 
 /// docs/systems/agent.md from "## Building the five use cases" to the next "## ".
 fn worked_example() -> String {
+    section("Building the five use cases")
+}
+
+/// docs/systems/agent.md from "## {heading}" to the next "## ".
+fn section(heading: &str) -> String {
     let text = doc("systems/agent.md");
-    let from = text.find("## Building the five use cases").expect("agent.md has the worked example");
-    let rest = &text[from + 3..];
+    let from = text.find(&format!("\n## {heading}\n")).unwrap_or_else(|| panic!("agent.md has a section \"{heading}\""));
+    let rest = &text[from + 4..];
     let to = rest.find("\n## ").map(|i| i + 1).unwrap_or(rest.len());
     rest[..to].to_string()
+}
+
+/// The ```` ```lua ```` blocks of `section`, each as `run` gets it (lines left-trimmed).
+fn lua_blocks(section: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut rest = section;
+    while let Some(start) = rest.find("```lua") {
+        let body = &rest[start + "```lua".len()..];
+        let end = body.find("```").expect("the block ends");
+        blocks.push(body[..end].lines().map(|l| l.trim_start()).collect::<Vec<_>>().join("\n"));
+        rest = &body[end + 3..];
+    }
+    blocks
 }
 
 /// agent.md's worked example is code an agent pastes into `run`, block by block, on the
@@ -601,15 +626,7 @@ fn worked_example() -> String {
 /// described: "attempt to call a nil value" at its last line.
 #[test]
 fn the_worked_examples_code_blocks_run_as_written() {
-    let section = worked_example();
-    let mut blocks = Vec::new();
-    let mut rest = section.as_str();
-    while let Some(start) = rest.find("```lua") {
-        let body = &rest[start + "```lua".len()..];
-        let end = body.find("```").expect("the block ends");
-        blocks.push(body[..end].lines().map(|l| l.trim_start()).collect::<Vec<_>>().join("\n"));
-        rest = &body[end + 3..];
-    }
+    let blocks = lua_blocks(&worked_example());
     assert_eq!(blocks.len(), 2, "the helpers and use case 1: {blocks:#?}");
     assert!(blocks[0].contains("function spin") && blocks[1].contains("build.spawn"), "{blocks:#?}");
     let mut e = shop();
@@ -627,17 +644,12 @@ fn the_worked_examples_code_blocks_run_as_written() {
     assert!((spin - 6.0).abs() < 0.1, "the crank turns at 9 V / 1.5: {spin} rad/s ({last})");
 }
 
-/// Every inline call agent.md's worked example writes as `group.verb {k: v, ...}` names every
-/// field its method requires (a bare `{entity, name}` names `entity` and `name`). Stage 8's
-/// review: `build.spawn {kind: "agent_crank_stand", layer: 3}` was refused ("missing field
-/// `pos`") and `tool.load {kind: "weld_rod"}` missed its `tool` (the cold agent sent them).
-#[test]
-fn every_call_the_worked_example_writes_names_its_required_fields() {
-    let section = worked_example();
-    let mut e = shop();
+/// The inline calls `group.verb {k: v, ...}` of `section` (a bare `{entity, name}` names
+/// `entity` and `name`): how many there are, and one line for each required field one leaves out.
+fn calls_missing_fields(app: &mut App, section: &str) -> (usize, Vec<String>) {
     let mut missing = Vec::new();
     let mut checked = 0;
-    let mut rest = section.as_str();
+    let mut rest = section;
     while let Some(i) = rest.find('`') {
         let after = &rest[i + 1..];
         let Some(j) = after.find('`') else { break };
@@ -650,7 +662,7 @@ fn every_call_the_worked_example_writes_names_its_required_fields() {
         if !is_method || !args.ends_with('}') {
             continue;
         }
-        let d = call(&mut e.app, "rpc.discover", json!({"method": method}));
+        let d = call(app, "rpc.discover", json!({"method": method}));
         let Some(schema) = d["methods"].as_array().and_then(|m| m.first()).map(|m| m["params"].clone()) else { continue };
         // Top-level keys of `{k: v, k2, k3: [a, b]}`.
         let inner = &args[..args.len() - 1];
@@ -676,8 +688,59 @@ fn every_call_the_worked_example_writes_names_its_required_fields() {
             }
         }
     }
+    (checked, missing)
+}
+
+/// Every inline call agent.md's worked example writes as `group.verb {k: v, ...}` names every
+/// field its method requires (a bare `{entity, name}` names `entity` and `name`). Stage 8's
+/// review: `build.spawn {kind: "agent_crank_stand", layer: 3}` was refused ("missing field
+/// `pos`") and `tool.load {kind: "weld_rod"}` missed its `tool` (the cold agent sent them).
+#[test]
+fn every_call_the_worked_example_writes_names_its_required_fields() {
+    let mut e = shop();
+    let (checked, missing) = calls_missing_fields(&mut e.app, &worked_example());
     assert!(checked >= 8, "the worked example's inline calls were found ({checked})");
     assert!(missing.is_empty(), "calls in agent.md's worked example miss required fields:\n{}", missing.join("\n"));
+}
+
+/// agent.md's "A machine's own script, written as code" runs as written in the workshop as it
+/// boots, with `mygame` a folder of `--packages` (the example writes there): the script it gives
+/// `machine.write_script` lands in that package and turns the cart's motor on at 3 rad/s, and the
+/// calls its prose writes name their required fields. `machine.write_script`'s check: the
+/// example sat in "Building the five use cases", a third block the two tests above hold to two,
+/// and its prose wrote `machine.script {src}` and `build.spawn {kind: "cart"}`.
+#[test]
+fn the_written_script_example_runs_as_written() {
+    let section = section("A machine's own script, written as code");
+    let blocks = lua_blocks(&section);
+    assert_eq!(blocks.len(), 1, "one program: {blocks:#?}");
+    let root = tmp("agent_md_mygame");
+    package(&root, "mygame", &[]);
+    let mut e = shop_with(std::slice::from_ref(&root));
+    let last = run(&mut e, &blocks[0]).unwrap_or_else(|err| {
+        panic!(
+            "agent.md's code block does not run as written: {} (line {}: {})\n{}",
+            err.message, err.data["line"], err.data["source_lines"], blocks[0]
+        )
+    });
+    assert_eq!(last["result"], "mygame:/scripts/machines/cart_drive.lua", "{last}");
+    assert_eq!(last["ticks_run"], 30, "{last}");
+    let file = std::fs::read_to_string(root.join("mygame/scripts/machines/cart_drive.lua")).expect("the script is a file of mygame");
+    assert!(file.contains("function on_tick(self, dt)") && file.contains("build.motor"), "{file}");
+    let rows = call(&mut e.app, "world.query", json!({"with": ["build.Anchor"], "include": ["build.Anchor"], "limit": 100_000}));
+    let driven: Vec<_> = rows["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["components"]["build.Anchor"]["motor"].as_object())
+        .filter(|m| m["on"] == true)
+        .collect();
+    assert_eq!(driven.len(), 1, "the cart's one motor pin runs: {rows}");
+    assert_eq!(driven[0]["speed"].as_f64(), Some(3.0), "at vars.speed: {rows}");
+
+    let (checked, missing) = calls_missing_fields(&mut e.app, &section);
+    assert!(checked >= 3, "the section's inline calls were found ({checked})");
+    assert!(missing.is_empty(), "calls in agent.md's written-script section miss required fields:\n{}", missing.join("\n"));
 }
 
 /// The cells of a docs table that state a method's params or result (`{a, b?, ...}`) name the
