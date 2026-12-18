@@ -3,9 +3,9 @@
 //! in a running simulation, refused with what is in the way or what holds it), `machine.shift`
 //! (all layers or nothing), `machine.copy` (connectors, root and scripts; the ground made again
 //! on the board; refused whole; a loaded chain's copy holds), `machine.delete` (signals as
-//! `body.destroy` gives them), `machine.save` and machine kinds in the catalog, the hop, the
-//! example script, the editor's machine selection, every method between ticks, and the session
-//! restored at every tick. Natively and as wasm under node
+//! `body.destroy` gives them), `machine.save` and machine kinds in the catalog, scripts an agent
+//! writes as code (`machine.write_script`), the hop, the example script, the editor's machine
+//! selection, every method between ticks, and the session restored at every tick. Natively and as wasm under node
 //! (`cargo wtest -p gravivarg --test machine_whole`).
 use gravivarg::build::{self, Anchor, Fastener, FastenerKind, Part};
 use gravivarg::machine::{Machine, Member};
@@ -791,6 +791,233 @@ fn a_save_replaces_a_machine_kind_only_when_asked() {
     assert_eq!(r["replaced"], json!("core:/prefabs/kinds/battery.prefab.json"), "{r}");
     assert!(written("battery").exists());
     assert_eq!(std::fs::read_to_string(&shipped).unwrap(), before_file, "the core package's battery is untouched");
+}
+
+// ------------------------------------------------------------------------------------ written scripts
+
+/// The controller the tests write, as an agent with only gv-mcp would: every motor pin of its
+/// machine runs at `vars.speed`, and `vars.ticks` counts its ticks. It finds the pins through
+/// its machine, never by ids kept in vars, so a copy or a spawned kind drives its own.
+const DRIVE: &str = r#"-- drive: every motor pin of the machine at vars.speed (rad/s)
+function on_tick(self, dt)
+	local root = gv.get(self.entity, "machine.Member").machine
+	for _, c in ipairs(gv.call("machine.info", { entity = root }).connectors) do
+		if gv.has(c, "build.Anchor") and gv.get(c, "build.Anchor").motor then
+			gv.call("build.motor", { anchor = c, on = true, speed = self.vars.speed })
+		end
+	end
+	self.vars.ticks = (self.vars.ticks or 0) + 1
+end
+"#;
+
+/// A chassis (`rod_11`) on `layer` with a wheel on a motor pin in the layer in front, rooted and
+/// named `name`: (chassis, wheel, pin).
+fn motor_cart(app: &mut App, at: [f32; 2], layer: i32, name: &str) -> (Entity, Entity, Entity) {
+    let chassis = spawn(app, "rod_11", at, layer);
+    let wheel = spawn(app, "wheel", [at[0] - 0.04, at[1]], layer + 1);
+    let r = call(app, "build.axle", json!({"at": pos(app, wheel), "motor": true}));
+    assert_eq!((ent(&r["part"]), ent(&r["host"])), (wheel, chassis), "{r}");
+    call(app, "machine.root", json!({"entity": chassis, "name": name, "pivot": chassis}));
+    (chassis, wheel, ent(&r["pin"]))
+}
+
+/// The speed a motor pin runs at (null: off).
+fn motor_speed(app: &mut App, pin: Entity) -> Value {
+    let m = component(app, pin, "build.Anchor")["motor"].clone();
+    if m["on"] == json!(true) { m["speed"].clone() } else { Value::Null }
+}
+
+/// Agent-friction #185: an agent with only gv-mcp gives a machine a script of its own.
+/// `machine.write_script {entity, name, code, package}` checks the code, writes it into the
+/// package (`scripts/machines/<machine>_<name>.lua`) and attaches it; its `on_tick` drives the
+/// motor from the next tick, and a restore after the write runs as the uninterrupted run. Written
+/// again under the same name, it replaces the code that script entity runs (no second one).
+/// Another machine's file is written over only with `replace: true` (both run the new code), and
+/// a script of that name that runs a package's own file is refused.
+#[test]
+fn an_agent_writes_a_machine_script_that_drives_its_motor() {
+    let root = tmp("machine_write_script");
+    package(&root, "mtest", &[]);
+    let mut e = space_over(&[&root]);
+    let app = &mut e.app;
+    let (chassis, wheel, pin) = motor_cart(app, [0.0, 0.1], 1, "cart");
+    step(app, 1);
+    let w = call(
+        app,
+        "machine.write_script",
+        json!({"entity": wheel, "name": "drive", "code": DRIVE, "vars": {"speed": 3.0}, "package": "mtest"}),
+    );
+    let src = "mtest:/scripts/machines/cart_drive.lua";
+    assert_eq!(
+        (&w["src"], &w["name"], &w["written"], &w["replaced"], &w["added"], &w["rooted"], &w["hooks"], &w["others"]),
+        (&json!(src), &json!("drive"), &json!(true), &json!(false), &json!(true), &json!(false), &json!(["on_tick"]), &json!([])),
+        "{w}"
+    );
+    let file = root.join("mtest/scripts/machines/cart_drive.lua");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), DRIVE, "the file is the code");
+    let script = ent(&w["script"]);
+    let members = call(app, "machine.members", json!({"entity": chassis, "name": "drive"}));
+    assert_eq!(
+        (&members["count"], &members["members"][0]["entity"], &members["members"][0]["script"]),
+        (&json!(1), &w["script"], &json!(src)),
+        "{members}"
+    );
+    // It runs: the motor at its speed, the wheel turning on the chassis.
+    let turn = |app: &App| tf(app, wheel).rot - tf(app, chassis).rot;
+    let (turn0, image) = (turn(app), app.snapshot().unwrap());
+    step(app, 30);
+    assert_eq!(motor_speed(app, pin), json!(3.0));
+    let sc = component(app, script, "script.Script");
+    assert!(sc["error"].is_null() && sc["vars"]["ticks"] == 30, "{sc}");
+    assert!((turn(app) - turn0).abs() > 0.2, "the wheel turned {} rad on the chassis", turn(app) - turn0);
+    let hash = app.state_hash_hex();
+    app.restore(&image).unwrap();
+    step(app, 30);
+    assert_eq!(app.state_hash_hex(), hash, "a restore after the write runs as the uninterrupted run");
+    // Written again under its name: the same script entity runs the new code, its vars kept.
+    let back = DRIVE.replace("speed = self.vars.speed", "speed = -self.vars.speed");
+    let w = call(app, "machine.write_script", json!({"entity": chassis, "name": "drive", "code": back, "package": "mtest"}));
+    assert_eq!((ent(&w["script"]), &w["added"], &w["replaced"], &w["src"]), (script, &json!(false), &json!(true), &json!(src)), "{w}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), back);
+    step(app, 2);
+    assert_eq!(motor_speed(app, pin), json!(-3.0), "the new code runs");
+    assert_eq!(component(app, script, "script.Script")["vars"]["ticks"], json!(32), "with the vars it had");
+    let scripts = call(app, "machine.members", json!({"entity": chassis, "with": ["script.Script"]}));
+    assert_eq!(scripts["count"], json!(1), "{scripts}");
+    // Another machine of the same name: its file is the first one's, refused unless replace.
+    let (other, _, other_pin) = motor_cart(app, [0.0, -0.2], 1, "cart");
+    step(app, 1);
+    let p = json!({"entity": other, "name": "drive", "code": DRIVE, "vars": {"speed": 1.5}, "package": "mtest"});
+    let err = refused(app, "machine.write_script", p.clone(), codes::BAD_STATE);
+    assert_eq!((&err.data["src"], ents(&err.data["running"])), (&json!(src), vec![script]), "{err:?}");
+    assert!(err.hint_text().is_some_and(|h| h.contains("replace: true") && h.contains("machine.name")), "{err:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), back, "nothing written");
+    let mut p = p;
+    p["replace"] = json!(true);
+    let w = call(app, "machine.write_script", p);
+    assert_eq!((&w["added"], &w["replaced"], ents(&w["others"])), (&json!(true), &json!(true), vec![script]), "{w}");
+    step(app, 2);
+    assert_eq!((motor_speed(app, pin), motor_speed(app, other_pin)), (json!(3.0), json!(1.5)), "both run the new code, each with its vars");
+    // A script of that name running a package's own file is not written over.
+    call(app, "machine.script", json!({"entity": chassis, "src": "core:/scripts/machine_impacts.lua", "name": "ear"}));
+    let err = refused(
+        app,
+        "machine.write_script",
+        json!({"entity": chassis, "name": "ear", "code": DRIVE, "package": "mtest"}),
+        codes::BAD_STATE,
+    );
+    assert!(err.message.contains("core:/scripts/machine_impacts.lua"), "{err:?}");
+}
+
+/// Code that does not load is refused before anything is written, with the line: a syntax
+/// error, top-level code that reads the world. So are a name that is no file name, code past the
+/// limit, a package that is not loaded, a bundle (the browser's only place to write), and no
+/// package at all (no scene booted); each hint says what to give. `dry_run` checks the code and
+/// answers the file it would write, changing nothing.
+#[test]
+fn a_machine_script_that_does_not_load_is_refused_with_its_line() {
+    let root = tmp("machine_write_script_refused");
+    package(&root, "mtest", &[]);
+    let mut e = space_over(&[&root]);
+    let app = &mut e.app;
+    let (chassis, _, _) = motor_cart(app, [0.0, 0.1], 1, "cart");
+    step(app, 1);
+    let write = |code: &str| json!({"entity": chassis, "name": "drive", "code": code, "package": "mtest"});
+    let err = refused(
+        app,
+        "machine.write_script",
+        write("function on_tick(self, dt)\n\tlocal speed = 3\n\tspeed = = 4\nend\n"),
+        codes::SCRIPT_ERROR,
+    );
+    assert_eq!((&err.data["kind"], &err.data["line"]), (&json!("syntax"), &json!(3)), "{err:?}");
+    assert!(err.message.contains("cart_drive.lua:3:"), "{err:?}");
+    assert!(err.hint_text().is_some_and(|h| h.contains("line 3") && h.contains("nothing was written")), "{err:?}");
+    let err = refused(
+        app,
+        "machine.write_script",
+        write("-- reads the world while it loads\nlocal n = gv.call(\"world.stats\", {})\n"),
+        codes::SCRIPT_ERROR,
+    );
+    assert_eq!((&err.data["kind"], &err.data["line"]), (&json!("runtime"), &json!(2)), "{err:?}");
+    let file = root.join("mtest/scripts/machines/cart_drive.lua");
+    assert!(!file.exists(), "nothing written");
+    assert_eq!(call(app, "machine.members", json!({"entity": chassis, "with": ["script.Script"]}))["count"], json!(0));
+    // What it is given.
+    for (p, code, says) in [
+        (json!({"entity": chassis, "name": "Drive", "code": DRIVE, "package": "mtest"}), codes::INVALID_PARAMS, "lower-case"),
+        (json!({"entity": chassis, "name": "", "code": DRIVE, "package": "mtest"}), codes::INVALID_PARAMS, "lower-case"),
+        (json!({"entity": chassis, "code": "-- x\n".repeat(20_000), "package": "mtest"}), codes::INVALID_PARAMS, "65536"),
+        (json!({"entity": chassis, "code": DRIVE, "package": "nopkg"}), codes::INVALID_PARAMS, "assets.packages"),
+        (json!({"entity": chassis, "code": DRIVE, "package": "mtest:/scripts"}), codes::INVALID_PARAMS, "package id"),
+        (json!({"entity": chassis, "code": DRIVE}), codes::INVALID_PARAMS, "--packages"),
+    ] {
+        let err = refused(app, "machine.write_script", p.clone(), code);
+        let said = format!("{} {}", err.message, err.hint_text().unwrap_or(""));
+        assert!(said.contains(says), "{p}: {err:?}");
+    }
+    call(app, "bundle.new", json!({"id": "wsbundle", "dependencies": {"core": ">=0.1"}}));
+    let err = refused(app, "machine.write_script", json!({"entity": chassis, "code": DRIVE, "package": "wsbundle"}), codes::BAD_STATE);
+    assert!(err.hint_text().is_some_and(|h| h.contains("folder package") && h.contains("--packages")), "{err:?}");
+    // dry_run: the code checked, the file it would write, nothing changed.
+    let before = app.state_hash_hex();
+    let d =
+        call(app, "machine.write_script", json!({"entity": chassis, "name": "drive", "code": DRIVE, "package": "mtest", "dry_run": true}));
+    assert_eq!(
+        (&d["written"], &d["script"], &d["src"], &d["hooks"]),
+        (&json!(false), &Value::Null, &json!("mtest:/scripts/machines/cart_drive.lua"), &json!(["on_tick"])),
+        "{d}"
+    );
+    assert_eq!(app.state_hash_hex(), before, "a dry run changes nothing");
+    assert!(!file.exists());
+    let err = refused(
+        app,
+        "machine.write_script",
+        json!({"entity": chassis, "code": "x = = 1", "package": "mtest", "dry_run": true}),
+        codes::SCRIPT_ERROR,
+    );
+    assert_eq!(err.data["line"], json!(1), "{err:?}");
+}
+
+/// A machine saved after its script was written names the file in its kind, so the kind spawns
+/// with it and it runs, in another engine too (a later session): the saved vars and all.
+#[test]
+fn a_machine_saved_with_its_written_script_spawns_again_with_it() {
+    let root = tmp("machine_write_script_save");
+    package(&root, "mtest", &[]);
+    let src = {
+        let mut e = space_over(&[&root]);
+        let app = &mut e.app;
+        let (chassis, _, pin) = motor_cart(app, [0.0, 0.1], 1, "walker");
+        let w = call(
+            app,
+            "machine.write_script",
+            json!({"entity": chassis, "name": "drive", "code": DRIVE, "vars": {"speed": -4.0}, "package": "mtest"}),
+        );
+        step(app, 2);
+        assert_eq!(motor_speed(app, pin), json!(-4.0));
+        let s = call(app, "machine.save", json!({"entity": chassis, "name": "walker", "package": "mtest"}));
+        let scripts: Vec<Value> =
+            s["file"]["entities"].as_array().unwrap().iter().filter_map(|e| e["components"].get("script.Script").cloned()).collect();
+        assert_eq!(scripts.len(), 1, "{s}");
+        assert_eq!((&scripts[0]["src"], &scripts[0]["vars"]["ticks"]), (&w["src"], &json!(2)), "the kind names the written file: {s}");
+        w["src"].clone()
+    };
+    // Another engine over the same packages: the kind spawns with its script, which runs.
+    let mut e = space_over(&[&root]);
+    let app = &mut e.app;
+    let r = call(app, "build.spawn", json!({"kind": "walker", "pos": [0.0, 0.1], "layer": 1}));
+    let made = ent(&r["root"]);
+    let m = call(app, "machine.members", json!({"entity": made, "with": ["script.Script"]}));
+    assert_eq!((&m["count"], &m["members"][0]["script"], &m["members"][0]["name"]), (&json!(1), &src, &json!("drive")), "{m}");
+    let script = ent(&m["members"][0]["entity"]);
+    let info = call(app, "machine.info", json!({"entity": made}));
+    let pin = ents(&info["connectors"]).into_iter().find(|c| app.world.has::<Anchor>(*c)).unwrap_or_else(|| panic!("{info}"));
+    // The motor was saved running at -4: the script, not the kind, makes it run at 2.5.
+    call(app, "entity.patch", json!({"entity": script, "component": "script.Script", "pointer": "/vars/speed", "value": 2.5}));
+    step(app, 10);
+    assert_eq!(motor_speed(app, pin), json!(2.5), "the script runs the spawned machine's own motor");
+    let sc = component(app, script, "script.Script");
+    assert!(sc["error"].is_null() && sc["vars"]["ticks"] == 12, "{sc}");
 }
 
 // ------------------------------------------------------------------------------------ the script

@@ -1035,7 +1035,7 @@ fn kind_name(method: &str, name: &str) -> Result<(), ApiError> {
 }
 
 /// The package of the scene the game booted ("core:/scenes/workshop.scene.json" → "core").
-fn default_package(app: &App) -> Option<String> {
+pub(super) fn default_package(app: &App) -> Option<String> {
     let projects = app.world.runtime::<crate::project::Projects>()?;
     let scene = projects.scene.as_deref()?;
     scene.split_once(":/").map(|(p, _)| p.to_string()).filter(|p| !p.is_empty())

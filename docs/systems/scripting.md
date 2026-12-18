@@ -222,6 +222,18 @@ is the game shell's job (`save.write` is host): signal it instead.
 
 Script errors and kills are also logged (`log.tail {target: "script"}`).
 
+**Code an agent gives as text** (a game method that writes a script file, such as
+`machine.write_script`, machine.md): `gv_script::check_entity_code(app, what, src, code)`
+compiles the code as the entity script `src` would compile and runs its top-level code in the
+package's environment under the hook budget, keeping nothing; it answers the hooks the code
+defines, or a `SCRIPT_ERROR` with `data {kind, message, line, traceback, hint}` (`line`: the
+one `<src>:<line>:` names, else null). It changes no simulation state and records no
+`script.errors` (nothing in the world failed). After the file is written (and read:
+`Assets::load_now` where it is new), `gv_script::reload_entity_script(app, src)` compiles it
+now: every entity running it runs the new code from its next hook with its vars, as after
+`script.reload {src}`. While a script runs (the VM is in use) the check is refused and the
+reload does nothing (it answers false).
+
 ## Systems
 
 | Stage | Order | System |

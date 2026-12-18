@@ -24,7 +24,8 @@
 //! - **Relay:** [`set_relay`] lets a game name extra receivers of a signal sent to an entity
 //!   (they hear it with `member`, after the target's own script).
 //! - **API:** `script.eval`, `script.signal`, `script.reload`, `script.list`, `script.errors`,
-//!   `script.stats`, `script.load_mod`, `script.unload_mod`.
+//!   `script.stats`, `script.load_mod`, `script.unload_mod`; [`check_entity_code`] and
+//!   [`reload_entity_script`] for a game method that writes a script file an agent gave as code.
 //! - **Agent programs** (module `agent`, docs/systems/agent.md): `agent.run {code}` runs a Luau
 //!   program against the whole API in a VM of its own; engines call [`agent_pump`] every frame.
 //!
@@ -39,6 +40,7 @@ mod relay;
 mod runtime;
 mod vm;
 
+pub use api::{check_entity_code, reload_entity_script};
 pub use component::{MAX_HOOK_BUDGET, MAX_SIGNAL_ROUNDS, MAX_VARS_DEPTH, ModState, Mods, Script, Settings, Vars};
 pub use diag::{ChunkInfo, ErrorKind, HookStat, ScriptError};
 pub use math::{FloatParity, pow};

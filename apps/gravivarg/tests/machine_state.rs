@@ -135,6 +135,7 @@ fn extreme_numbers_in_whole_machine_methods_are_refused_without_a_panic() {
 
 /// `machine.save {package}` takes a package id: a value that is a path ("pkg:/folder",
 /// "../x", absolute, empty, a megabyte) is refused with a hint and writes nothing anywhere.
+/// So does `machine.write_script`, and its names that are paths.
 #[test]
 fn machine_save_takes_only_a_package_id() {
     let root = tmp("machine_state_save_package");
@@ -169,10 +170,18 @@ fn machine_save_takes_only_a_package_id() {
             Ok(v) => wrote.push(format!("package {:?} -> path {} written {}", &pk[..pk.len().min(40)], v["path"], v["written"])),
             Err(e) => assert!(e.code == codes::INVALID_PARAMS || e.code == codes::BAD_STATE, "{pk:.40}: {e}"),
         }
+        let r = no_panic(app, "machine.write_script", json!({"entity": b[0], "code": "function on_tick(self, dt) end", "package": pk}));
+        match r {
+            Ok(v) => wrote.push(format!("script package {:?} -> {} written {}", &pk[..pk.len().min(40)], v["src"], v["written"])),
+            Err(e) => assert!(e.code == codes::INVALID_PARAMS || e.code == codes::BAD_STATE, "{pk:.40}: {e}"),
+        }
     }
     // Names that are paths: refused before anything else.
     for name in ["../x", "/abs", "", "a/b", "x:y", big.as_str()] {
         let e = no_panic(app, "machine.save", json!({"entity": b[0], "name": name, "package": "rvpkg"})).expect_err("a bad name");
+        assert_eq!(e.code, codes::INVALID_PARAMS, "{name:.40}: {e:.200}");
+        let p = json!({"entity": b[0], "name": name, "code": "function on_tick(self, dt) end", "package": "rvpkg"});
+        let e = no_panic(app, "machine.write_script", p).expect_err("a bad script name");
         assert_eq!(e.code, codes::INVALID_PARAMS, "{name:.40}: {e:.200}");
     }
     let after = files(&root);
@@ -254,6 +263,7 @@ fn machine_methods_given_any_entity_never_panic() {
             ("machine.shift", json!({"entity": x, "delta": 1})),
             ("machine.copy", json!({"entity": x, "by": [0.0, 0.5]})),
             ("machine.save", json!({"entity": x, "name": "rv_any", "dry_run": true})),
+            ("machine.write_script", json!({"entity": x, "code": "function on_tick(self, dt) end", "package": "core", "dry_run": true})),
             ("machine.delete", json!({"entity": x})),
             ("body.copy", json!({"entity": x, "by": [0.0, 0.5]})),
         ];

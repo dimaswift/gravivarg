@@ -154,6 +154,42 @@ fn check_src(src: &str) -> Result<String, ApiError> {
         .map_err(|e| ApiError::invalid(e).hint("script assets are '<package>:/<path>', e.g. 'core:/scripts/spinner.lua'"))
 }
 
+// ------------------------------------------------------------------------------------------ code written by agents
+
+/// The line a message about the script `src` names ("<src>:<line>: ..."): a syntax error, or an
+/// error of its top-level code.
+fn line_of(src: &str, message: &str) -> Option<u32> {
+    let rest = message.strip_prefix(src)?.strip_prefix(':')?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Check `code` as the entity script `src` (`<package>:/<path>`) before it is written: compiled
+/// and its top-level code run as that file's would be (in its package's environment, under the
+/// hook budget), and nothing kept. Ok: the hooks it defines (`on_tick`, `on_<signal>`...).
+/// Err: a `SCRIPT_ERROR` "`what`: <message>" whose data has `kind`, `message`, `line` (the one
+/// the message names, else null), `traceback` and a hint. Changes no simulation state (top-level
+/// code cannot touch the world); the entities that run `src` keep the code they have until
+/// [`reload_entity_script`]. Refused while a script runs (the VM is in use).
+pub fn check_entity_code(app: &mut App, what: &str, src: &str, code: &str) -> Result<Vec<String>, ApiError> {
+    let package = check_src(src)?;
+    let budget = app.world.resource::<crate::component::Settings>().budget();
+    let r = with_vm(app, |app, vm| vm.compile_entity_script(app, src, &package, 0, code.as_bytes(), budget)).ok_or_else(vm_busy)?;
+    match r {
+        Ok(chunk) => Ok(chunk.hook_names()),
+        Err(f) => Err(failure_error(what, &f, None).with("line", json!(line_of(src, &f.message)))),
+    }
+}
+
+/// Compile the entity script `src` from its asset now, after its file was written (call
+/// `Assets::load_now` first where it is new): every entity that runs it runs the new code from
+/// its next hook with the vars it has (`on_spawn` does not run again, as after `script.reload`),
+/// and those the engine disabled after an error are enabled again. Answers whether it compiled
+/// (a failure is recorded in `script.errors`, and the entities running it are disabled with it).
+pub fn reload_entity_script(app: &mut App, src: &str) -> bool {
+    with_vm(app, |app, vm| runtime::refresh(app, vm, Some(src), false)).is_some_and(|ok| ok.iter().any(|s| s == src))
+}
+
 /// Lua value → JSON for eval results; values JSON cannot hold (functions, threads, userdata,
 /// tables containing them) become `"<function>"` etc.
 fn result_json(lua: &mlua::Lua, v: Lua) -> Value {

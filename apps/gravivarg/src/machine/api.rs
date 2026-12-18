@@ -116,7 +116,8 @@ struct NameParams {
 struct ScriptParams {
     /// Any entity of the machine (one without a root gets one).
     entity: Entity,
-    /// The script asset, e.g. "core:/scripts/machine_impacts.lua".
+    /// The script asset, e.g. "core:/scripts/machine_impacts.lua" (`script.list` lists the
+    /// loaded ones). No file yet? `machine.write_script` writes one from code and attaches it.
     src: String,
     /// Its initial `self.vars` (a JSON object; default {}).
     #[serde(default)]
@@ -129,6 +130,44 @@ struct ScriptParams {
     /// "impact", "contact".
     #[serde(default)]
     listen: Vec<Listen>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WriteScriptParams {
+    /// Any entity of the machine (one without a root gets one).
+    entity: Entity,
+    /// The script, Luau source (65 536 bytes at most): hooks such as `on_tick(self, dt)`,
+    /// `on_spawn(self)`, `on_<signal>(self, data)`; its top-level code may only define functions
+    /// and constants (docs/systems/scripting.md). Checked before anything is written.
+    code: String,
+    /// The script entity's role (`core.Name`, default "script") and the end of its file's name:
+    /// lower-case letters, digits and underscores, 32 at most. Under the name of a script the
+    /// machine has from such a file already, the code replaces that script's.
+    #[serde(default)]
+    name: Option<String>,
+    /// Its initial `self.vars` (a JSON object; default {}). For a script the machine has
+    /// already: its vars from now on (left out, it keeps the ones it has).
+    #[serde(default)]
+    vars: Option<Value>,
+    /// Signals the script needs that cost something to make, added to the machine's `listen`:
+    /// "impact", "contact".
+    #[serde(default)]
+    listen: Vec<Listen>,
+    /// The id of the folder package the file goes into, as `scripts/machines/<machine>_<name>.lua`
+    /// (default: the package of the scene the game booted, where `machine.save` writes kinds;
+    /// `assets.packages` lists them). A script the machine has already stays in its package.
+    #[serde(default)]
+    package: Option<String>,
+    /// Write over a file of that name that is not this machine's script of that name (another
+    /// machine's, or one a saved kind names): every script that runs it runs the new code.
+    /// Without it such a file is refused, so a write never changes another machine by chance.
+    #[serde(default)]
+    replace: bool,
+    /// Check the code and answer what would be written, writing and changing nothing (works
+    /// everywhere, the browser too).
+    #[serde(default)]
+    dry_run: bool,
 }
 
 // ------------------------------------------------------------------------------------ resolving
@@ -550,8 +589,9 @@ fn script(app: &mut App, p: ScriptParams) -> Result<results::MachineScript, ApiE
         return Err(ApiError::invalid(format!("{M}: name must not be empty")).hint("leave it out for \"script\""));
     }
     if p.src.is_empty() || p.src.len() > 256 || !p.src.contains(":/") {
-        return Err(ApiError::invalid(format!("{M}: src '{}' is no script asset path", p.src))
-            .hint("e.g. \"core:/scripts/machine_impacts.lua\" (script.list lists the loaded ones)"));
+        return Err(ApiError::invalid(format!("{M}: src '{}' is no script asset path", p.src)).hint(
+            "e.g. \"core:/scripts/machine_impacts.lua\" (script.list lists the loaded ones); machine.write_script makes one from code",
+        ));
     }
     let vars = p.vars.unwrap_or_else(|| json!({}));
     if !vars.is_object() {
@@ -579,6 +619,237 @@ fn script(app: &mut App, p: ScriptParams) -> Result<results::MachineScript, ApiE
         m.listen.clone()
     };
     Ok(results::MachineScript { root: r, rooted, script: s, src: p.src, name, listen })
+}
+
+// ------------------------------------------------------------------------------------ written scripts
+
+/// The most code `machine.write_script` takes, bytes.
+pub(crate) const MAX_CODE: usize = 64 * 1024;
+/// Where `machine.write_script` writes in a package: `<package>:/scripts/machines/<file>.lua`.
+pub(crate) const SCRIPTS_DIR: &str = "/scripts/machines/";
+
+/// A file `machine.write_script` writes: `<package>:/scripts/machines/<file>.lua`.
+fn written_file(src: &str) -> bool {
+    src.split_once(':').is_some_and(|(_, path)| path.starts_with(SCRIPTS_DIR) && path.ends_with(".lua"))
+}
+
+/// The machine's part of a written script's file name: its name, else its kind, else
+/// "machine", in lower-case letters, digits and underscores (48 at most).
+fn file_stem(m: Option<&Machine>) -> String {
+    let from = m.and_then(|m| m.name.as_deref().or(m.kind.as_deref())).unwrap_or("");
+    let mut s = String::new();
+    for c in from.chars().map(|c| c.to_ascii_lowercase()) {
+        if s.len() >= 48 {
+            break;
+        }
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            s.push(c);
+        } else if !s.is_empty() && !s.ends_with('_') {
+            s.push('_');
+        }
+    }
+    let s = s.trim_end_matches('_');
+    if s.is_empty() { "machine".into() } else { s.to_string() }
+}
+
+/// The folder package a machine's script is written into: refused where `machine.save` refuses
+/// a kind (no package, a bundle, an archive, a build that cannot write files).
+fn script_package(app: &App, method: &str, package: Option<String>, dry_run: bool) -> Result<String, ApiError> {
+    const GIVE: &str = "give package: the id of a folder package (assets.packages lists them; natively, --packages=<folders> mounts more), where machine.save writes kinds too";
+    let Some(package) = package.or_else(|| super::whole::default_package(app)) else {
+        return Err(ApiError::invalid(format!("{method}: no package to write into (the game booted no scene of a package)")).hint(GIVE));
+    };
+    let shown: String = package.chars().take(64).collect();
+    if gv_assets::package::validate_id(&package).is_err() {
+        return Err(ApiError::invalid(format!("{method}: package '{shown}' is not a package id"))
+            .hint("give the id of a folder package, e.g. \"core\" ([a-z][a-z0-9_]*, 64 at most; assets.packages lists them): the file goes to its scripts/machines/"));
+    }
+    let Some(assets) = app.world.runtime::<gv_assets::Assets>() else {
+        return Err(
+            ApiError::bad_state(format!("{method}: no packages are mounted")).hint("dry_run: true checks the code without writing it")
+        );
+    };
+    let elsewhere = format!("{GIVE}; dry_run: true checks the code anywhere");
+    match assets.vfs().mount(&package) {
+        None => Err(ApiError::invalid(format!("{method}: package '{package}' is not loaded")).hint(GIVE)),
+        Some(m) if m.is_bundle() && !dry_run => Err(ApiError::bad_state(format!(
+            "{method}: '{package}' is a bundle: a machine's script goes into a folder package, beside the kinds machine.save writes (a bundle adds none)"
+        ))
+        .hint(elsewhere)),
+        Some(m) if !m.is_dir() && !m.is_bundle() && !dry_run => {
+            Err(ApiError::bad_state(format!("{method}: '{package}' is an archive, which is read-only")).hint(elsewhere))
+        }
+        Some(_) if !dry_run && !assets.has_sync_io() => Err(ApiError::bad_state(format!("{method}: this build cannot write files (the browser)"))
+            .hint("dry_run: true checks the code; natively, write into a folder package (the engine's --packages=<folders>)")),
+        Some(_) => Ok(package),
+    }
+}
+
+/// The script entities that run `src`, sorted.
+fn running(world: &World, src: &str) -> Vec<Entity> {
+    let mut v: Vec<Entity> = world.store::<gv_script::Script>().iter().filter(|(_, s)| s.src == src).map(|(e, _)| e).collect();
+    v.sort_unstable();
+    v
+}
+
+fn write_script(app: &mut App, p: WriteScriptParams) -> Result<results::MachineScriptWritten, ApiError> {
+    const M: &str = "machine.write_script";
+    let name = p.name.unwrap_or_else(|| "script".into());
+    if name.is_empty() || name.len() > 32 || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        let shown: String = name.chars().take(64).collect();
+        return Err(ApiError::invalid(format!("{M}: '{shown}' is no script name: lower-case letters, digits and underscores, 32 at most"))
+            .hint("e.g. \"name\": \"drive\": the script's role and the end of its file's name (left out: \"script\")"));
+    }
+    if p.code.len() > MAX_CODE {
+        return Err(ApiError::invalid(format!("{M}: code is {} bytes, {MAX_CODE} at most", p.code.len()))
+            .hint("split it: a machine takes several scripts (each its own name), and they hear the same signals"));
+    }
+    if p.vars.as_ref().is_some_and(|v| !v.is_object()) {
+        return Err(ApiError::invalid(format!("{M}: vars must be a JSON object")).hint("e.g. {\"vars\": {\"speed\": 3}}"));
+    }
+    let plan = plan(app, M, p.entity)?;
+    let root = match &plan {
+        Plan::Rooted(r) => Some(*r),
+        Plan::New(_) => None,
+    };
+    let machine = root.and_then(|r| app.world.get::<Machine>(r).map(|m| m.clone()));
+    // The machine's script of that name: one from a written file first.
+    let mine: Option<(Entity, String)> = {
+        let w = &app.world;
+        let named: Vec<(Entity, String)> = root
+            .map(|r| members(w, r).1)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| w.get::<Name>(*s).is_some_and(|n| n.0 == name))
+            .filter_map(|s| w.get::<gv_script::Script>(s).map(|sc| (s, sc.src.clone())))
+            .collect();
+        named.iter().find(|(_, src)| written_file(src)).or(named.first()).cloned()
+    };
+    let (package, src, exists) = match &mine {
+        Some((s, src)) if !written_file(src) => {
+            return Err(ApiError::bad_state(format!("{M}: its script '{name}' ({s}) runs {src}, a file of a package's own"))
+                .hint("give this script another name (machine.members {entity, with: [\"script.Script\"]} lists its scripts)")
+                .with("script", json!(s))
+                .with("src", json!(src)));
+        }
+        Some((_, src)) => {
+            let own = src.split_once(':').map(|(pk, _)| pk.to_string()).unwrap_or_default();
+            if let Some(pk) = p.package.as_ref().filter(|pk| **pk != own) {
+                let shown: String = pk.chars().take(64).collect();
+                return Err(ApiError::invalid(format!("{M}: its script '{name}' is {src}, in package '{own}', not '{shown}'"))
+                    .hint(format!("leave package out (or give \"{own}\") to change its code, or give the script another name")));
+            }
+            (script_package(app, M, Some(own), p.dry_run)?, src.clone(), true)
+        }
+        None => {
+            let package = script_package(app, M, p.package, p.dry_run)?;
+            let path = format!("{SCRIPTS_DIR}{}_{name}.lua", file_stem(machine.as_ref()));
+            let exists = app
+                .world
+                .runtime::<gv_assets::Assets>()
+                .is_some_and(|a| a.vfs().mount(&package).is_some_and(|m| m.files.contains_key(&path)));
+            let src = format!("{package}:{path}");
+            if exists && !p.replace {
+                return Err(ApiError::bad_state(format!("{M}: {src} exists already: another machine's script, or one a saved kind names"))
+                    .hint("give the machine a name of its own (machine.name) or the script another name; replace: true writes over it, and every script running it runs the new code")
+                    .with("src", json!(src))
+                    .with("running", json!(running(&app.world, &src))));
+            }
+            (package, src, exists)
+        }
+    };
+    let vars = p.vars.clone().unwrap_or_else(|| json!({}));
+    app.world
+        .check_json("script.Script", json!({"src": src, "vars": vars}))
+        .map_err(|e| ApiError::invalid(format!("{M}: {e}")).hint("vars: a JSON object of plain data"))?;
+    let hooks = gv_script::check_entity_code(app, M, &src, &p.code).map_err(|e| {
+        let fix = match e.data.get("line").and_then(Value::as_u64) {
+            Some(l) => format!("fix line {l} and call {M} again: nothing was written"),
+            None => format!("fix the code and call {M} again: nothing was written"),
+        };
+        let hint = match e.data.get("kind").and_then(Value::as_str) {
+            Some("syntax") => fix,
+            Some("runtime") => format!(
+                "{fix}. Its top-level code may only define functions and constants: it reads the world in its hooks (on_spawn, on_tick)"
+            ),
+            _ => format!("{fix}. {}", e.hint_text().unwrap_or("")),
+        };
+        e.with("src", json!(src)).hint(hint)
+    })?;
+    let mut listen = machine.as_ref().map(|m| m.listen.clone()).unwrap_or_default();
+    listen.extend(p.listen.iter().copied());
+    listen.sort_unstable();
+    listen.dedup();
+    let others = |w: &World, s: Option<Entity>| -> Vec<Entity> { running(w, &src).into_iter().filter(|e| Some(*e) != s).collect() };
+    if p.dry_run {
+        return Ok(results::MachineScriptWritten {
+            root,
+            rooted: false,
+            script: None,
+            added: mine.is_none(),
+            others: others(&app.world, mine.as_ref().map(|m| m.0)),
+            src,
+            package,
+            name,
+            listen,
+            written: false,
+            replaced: exists,
+            hooks,
+        });
+    }
+    {
+        let mut assets = app.world.runtime_mut::<gv_assets::Assets>().ok_or_else(|| {
+            ApiError::bad_state(format!("{M}: no packages are mounted")).hint("dry_run: true checks the code without writing it")
+        })?;
+        assets.write_file(&src, p.code.as_bytes()).map_err(|e| {
+            ApiError::bad_state(format!("{M}: {}", e.message))
+                .hint("dry_run: true checks the code without writing it; natively, write into a folder package")
+                .with("why", json!(e.hint))
+        })?;
+        // Read now, so its first tick does not wait for it (the loading gate).
+        assets
+            .load_now(&src)
+            .map_err(|e| ApiError::bad_state(format!("{M}: {src} was written but does not read: {}", e.message)).hint(e.hint))?;
+    }
+    let (r, rooted) = commit(app, plan);
+    let (s, added) = match &mine {
+        Some((s, _)) => {
+            if let (Some(Value::Object(v)), Some(mut sc)) = (p.vars, app.world.get_mut::<gv_script::Script>(*s)) {
+                sc.vars = gv_script::Vars(v);
+            }
+            (*s, false)
+        }
+        None => {
+            let s = app.world.spawn();
+            app.world.insert(s, Name(name.clone()));
+            app.world.insert(s, Member { machine: r, turned_on: Vec::new() });
+            app.world
+                .set_json(s, "script.Script", json!({"src": src, "vars": vars}))
+                .map_err(|e| ApiError::invalid(format!("{M}: {e}")))?;
+            (s, true)
+        }
+    };
+    if app.world.get::<Machine>(r).is_some_and(|m| m.listen != listen)
+        && let Some(mut m) = app.world.get_mut::<Machine>(r)
+    {
+        m.listen = listen.clone();
+    }
+    // Every entity that runs the file runs the new code from its next hook.
+    gv_script::reload_entity_script(app, &src);
+    Ok(results::MachineScriptWritten {
+        root: Some(r),
+        rooted,
+        script: Some(s),
+        added,
+        others: others(&app.world, Some(s)),
+        src,
+        package,
+        name,
+        listen,
+        written: true,
+        replaced: exists,
+        hooks,
+    })
 }
 
 // ------------------------------------------------------------------------------------ register
@@ -647,11 +918,24 @@ pub(crate) fn register(app: &mut App) {
         "machine.script",
         spec(
             "machine",
-            "Add a script entity to a machine: it hears what is sent to any member (with member in the data); listen adds costly signals",
+            "Add a script entity running a script file to a machine: it hears what is sent to any member (with member in the data); listen adds costly signals",
         )
         .mutates()
         .returns::<results::MachineScript>()
         .example(json!({"entity": "3v0", "src": "core:/scripts/machine_impacts.lua", "listen": ["impact"]})),
         script,
+    );
+    api.add(
+        "machine.write_script",
+        spec(
+            "machine",
+            "Give a machine a script of its own from Luau code: checked (refused with the line), written into a folder package and attached; again under its name, it replaces the code",
+        )
+        .mutates()
+        .host()
+        .no_rollback()
+        .returns::<results::MachineScriptWritten>()
+        .example(json!({"entity": "3v0", "name": "drive", "code": "function on_tick(self, dt)\nend\n", "package": "core", "dry_run": true})),
+        write_script,
     );
 }

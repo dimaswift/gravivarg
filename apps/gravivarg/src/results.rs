@@ -1313,6 +1313,39 @@ pub struct MachineScript {
     pub listen: Vec<crate::machine::Listen>,
 }
 
+/// `machine.write_script`.
+#[derive(Serialize, JsonSchema)]
+pub struct MachineScriptWritten {
+    /// The machine's root (null: a dry run of a machine that has none yet).
+    pub root: Option<Entity>,
+    /// The machine had no root and got one.
+    pub rooted: bool,
+    /// The script entity that runs the code (a member of the machine, no body); null on a dry
+    /// run.
+    pub script: Option<Entity>,
+    /// A new script entity (its `on_spawn` runs next tick); false: the machine's script of that
+    /// name runs the new code from its next hook, with its vars (`on_spawn` does not run again).
+    pub added: bool,
+    /// The file, `<package>:/scripts/machines/<machine>_<name>.lua`: its `script.Script` src,
+    /// which `machine.save` writes into the kind.
+    pub src: String,
+    /// The package it is in.
+    pub package: String,
+    /// The script's name (`core.Name`).
+    pub name: String,
+    /// The machine's listen now.
+    pub listen: Vec<crate::machine::Listen>,
+    /// The file was written (false: dry_run).
+    pub written: bool,
+    /// A file was there and the code replaced it (on a dry run: would replace).
+    pub replaced: bool,
+    /// The hooks the code defines (`on_tick`, `on_<signal>`...).
+    pub hooks: Vec<String>,
+    /// The other script entities that run the file (copies, spawned kinds, `replace`d
+    /// machines): they run the new code too.
+    pub others: Vec<Entity>,
+}
+
 /// `machine.move`.
 #[derive(Serialize, JsonSchema)]
 pub struct MachineMoved {

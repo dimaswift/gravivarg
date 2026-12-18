@@ -335,6 +335,37 @@ sagging rod's end (push near the weld); a part spawned resting exactly on the be
 and is refused (0.5 mm above); a part spawned over a pin does not go on it, `build.axle {at:
 pin, part}` puts it there; `power.wire` refuses a socket a body covers (`blocked_by`).
 
+**A machine's own script, written as code** (agent-friction 185; machine.md "A script of its
+own, from code"). An agent with only gv-mcp has no file to give `machine.script {src}`:
+`machine.write_script` checks the code (a syntax error comes back with `data.line`, nothing
+written), writes it into a folder package and attaches it. The same call again under its name
+replaces the code; give `package` (a folder of `--packages`) rather than write into the boot
+package:
+
+```lua
+local chassis = build.spawn{kind = "rod_11", pos = {0.0, 0.1}, layer = 1}.entity
+build.spawn{kind = "wheel", pos = {-0.04, 0.1}, layer = 2}
+build.axle{at = {-0.04, 0.1}, motor = true}            -- the wheel on a motor pin in the rod
+machine.root{entity = chassis, name = "cart"}
+local w = machine.write_script{entity = chassis, name = "drive", package = "mygame",
+  vars = {speed = 3}, code = [[
+function on_tick(self, dt)
+  local root = gv.get(self.entity, "machine.Member").machine
+  for _, c in ipairs(gv.call("machine.info", {entity = root}).connectors) do
+    if gv.has(c, "build.Anchor") and gv.get(c, "build.Anchor").motor then
+      gv.call("build.motor", {anchor = c, on = true, speed = self.vars.speed})
+    end
+  end
+end
+]]}
+gv.step(30)                                             -- the motor runs at 3 rad/s
+return w.src                                            -- "mygame:/scripts/machines/cart_drive.lua"
+```
+
+The script finds its pins through its machine, not by ids in `vars`, so `machine.save {entity,
+name: "cart", package: "mygame"}` (the kind names the file) and `build.spawn {kind: "cart"}`
+give a machine that drives its own motor, in a later session too.
+
 ## Tests
 
 - `crates/gv_script/tests/agent.rs` (native and `cargo wtest`) covers:

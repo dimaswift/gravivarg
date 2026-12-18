@@ -174,6 +174,58 @@ Two examples in `packages/core/scripts/`, each with a test:
                        vars: {from: "button", signal: "contact_begin", lamp: "lamp"}}
   ```
 
+### A script of its own, from code
+
+An agent that has only the API (gv-mcp, no file tools) gives a machine a behaviour of its own
+with **`machine.write_script {entity, code, name?, vars?, listen?, package?, replace?,
+dry_run?}`** (agent-friction 185). `code` is Luau source, 64 KiB at most. In order:
+
+1. **Checked**: compiled and its top-level code run as the file's would be (in the package's
+   environment, under the hook budget), keeping nothing (`gv_script::check_entity_code`). Code
+   that does not load is refused with `SCRIPT_ERROR` and nothing is written: `data.kind`
+   (`syntax`, `runtime`...), `data.message`, **`data.line`**, `data.src`, and a hint "fix line
+   N and call machine.write_script again".
+2. **Written** into a folder package as **`<package>:/scripts/machines/<machine>_<name>.lua`**:
+   `<machine>` is the machine's name (else its kind, else `machine`) in lower-case letters,
+   digits and underscores; `name` (default `script`, the same characters, 32 at most) is the
+   script entity's role. `package` defaults to the booted scene's package, where `machine.save`
+   writes kinds, and is refused as a save is: not a package id, not loaded, a bundle (the
+   browser's only place to write) or an archive, a build that cannot write files, no package
+   at all; each hint names `package` and `--packages`. The file is read at once, so its first
+   tick does not wait for loading.
+3. **Attached**: a script entity as `machine.script` makes (`core.Name` its name,
+   `machine.Member`, `script.Script {src, vars}`; a machine without a root gets one), compiled
+   now (`gv_script::reload_entity_script`).
+
+**Again under its name, the code is replaced**: when the machine has a script of that name
+from such a file, the file is written over (in its own package) and that same script entity
+runs the new code from its next hook, with its vars (or `vars` given) and without running
+`on_spawn` again, as after `script.reload`; no second entity. Every other script running the
+file (a copy, a spawned kind: `others` in the reply) runs the new code too. A script of that
+name running a package's own file (`core:/scripts/...`) is refused: give another name.
+**Another machine's file is not written by chance**: a file that exists and is not this
+machine's script of that name (two machines both named `cart`, a kind saved in an earlier
+session) is refused with `data.src` and `data.running` (the scripts running it), unless
+`replace: true`. `dry_run: true` checks the code and answers what would be written, changing
+nothing (the browser too).
+
+The reply: `{root, rooted, script, added, src, package, name, listen, written, replaced, hooks,
+others}`. The method is `host` (it writes a file: the control plane and agent programs call
+it, script hooks cannot, and inside `script.eval` the script VM is in use, so it is refused
+there) and `no_rollback` (refused in an atomic `rpc.batch`). That is why it is a method of
+its own: `machine.script {src}` stays a plain state change that scripts call inside ticks
+(`machine_state.rs`'s maker script does).
+
+**It travels as a file**: `machine.save` writes the script entity's `src` into the kind, so
+`build.spawn` of the kind, in this engine or a later one over the same packages, runs it
+(`a_machine_saved_with_its_written_script_spawns_again_with_it`); `machine.copy` shares it.
+
+```
+call machine.write_script {entity: "3v0", name: "drive", package: "mygame", vars: {speed: 3},
+     code: "function on_tick(self, dt)\n  ...\nend\n"}
+  → {src: "mygame:/scripts/machines/cart_drive.lua", script: "41v0", added: true, hooks: ["on_tick"], ...}
+```
+
 ## API
 
 All take `entity`: any entity of the machine. A body bound since the last tick to a rooted
@@ -192,13 +244,15 @@ machine are refused with what to give instead.
 | `machine.pivot` | `entity`, `body?` (default the entity when it is a body of it, else the pivot's body), `local?` \| `at?` | `{root, rooted, pivot}`; the root moves there at once |
 | `machine.name` | `entity`, `name?`, `kind?` (one at least; `""` takes it away) | `{root, rooted, name, kind}` |
 | `machine.script` | `entity`, `src`, `vars?` (an object), `name?`, `listen?` | `{root, rooted, script, src, name, listen}` |
+| `machine.write_script` (host) | `entity`, `code` (Luau), `name?`, `vars?`, `listen?`, `package?`, `replace?`, `dry_run?` | `{root, rooted, script, added, src, package, name, listen, written, replaced, hooks, others}`: "A script of its own, from code", above |
 
 `machine.move`, `machine.shift`, `machine.copy`, `machine.delete` and `machine.save` take a
 machine as a whole: "A machine as a whole", below.
 
 `rooted: true`: the machine had no root and got one (pivot: its lowest body's origin). The
 four that change a machine mutate and are allowed in scripts and programs; the reads change
-nothing (`every_machine_method_between_ticks_is_state` checks both).
+nothing (`every_machine_method_between_ticks_is_state` checks both). `machine.write_script`
+writes a file: host, above.
 
 ```
 call machine.root   {entity: "3v0", name: "crane", kind: "crane", listen: ["impact"]}
@@ -448,6 +502,11 @@ the board, or it reaches farther than a kind may.
   while they run under gravity gives the uninterrupted run's hashes when restored at every
   tick (`a_session_of_whole_machine_edits_is_the_same_after_a_restore_at_every_tick`), natively
   and in wasm.
+- **A written script is a file, not state**: `machine.write_script` writes the script entity
+  (state, as `machine.script` does) and the file; the compiled code is the VM's cache, which a
+  restore drops and compiles again from the file. A restore after a write runs as the
+  uninterrupted run (`an_agent_writes_a_machine_script_that_drives_its_motor`). A refused
+  write, and its check of the code (top-level code cannot touch the world), change no hash.
 - **A world without machines hashes as it did before the plugin**: a snapshot skips empty
   columns. The `bound` rule does not go through the ground, which the digest of
   `connected_set` against the old grouping functions records (`CONNECTED_DIGEST`, joint.md);
@@ -516,7 +575,7 @@ measured again in December 2026, wasm the last measurement). "The five": `machin
   machine in a scene file, 2 049 bodies, every method between ticks, what the methods answer
   and refuse, the relay, the two example scripts, a bending weld, a world at rest, the cost,
   the member index, the pinned hash.
-- `apps/gravivarg/tests/machine_whole.rs` (17, native and wasm): a move rigid about the pivot
+- `apps/gravivarg/tests/machine_whole.rs` (21, native and wasm): a move rigid about the pivot
   with its pins of the board, refused with what is in the way (and sliding, out of the
   workshop, held to a post), velocities turned in a running simulation, a hand holding a member,
   the hop from the pivot body and from another, a shift all or nothing, a copy (by, turned, on
@@ -525,7 +584,11 @@ measured again in December 2026, wasm the last measurement). "The five": `machin
   both rigs, a delete with the signals of `body.destroy`, a saved cart spawned whole and refused
   whole, the `machine_spare.lua` script, every method between ticks, a session of moves,
   copies, shifts and deletes restored at every tick, the editor's machine selection (clicks,
-  drag, buttons, Escape) and the saved cart in the parts panel, the cost.
+  drag, buttons, Escape) and the saved cart in the parts panel, the cost; a script written
+  from code that drives its motor (the same after a restore; written again under its name,
+  another machine's file only with `replace`), code that does not load refused with its line
+  (and the hostile params, a bundle, no package, `dry_run`), and a machine saved with its
+  written script spawned in another engine, running it.
 - `apps/gravivarg/tests/machine_play.rs` (18, native and wasm; a player and a builder): a crane whose stay rope holds its boom up, copied, saved, shifted and
   moved with it; its load on a rope carried by a whole-machine drag as by a part drag; a kind
   spawned at the edge refused whole; a saved cart refused where it does not fit; a copy of a
@@ -546,8 +609,9 @@ measured again in December 2026, wasm the last measurement). "The five": `machin
   21 m away refused.
 - `apps/gravivarg/tests/machine_state.rs` (17, native and wasm): extreme numbers, any entity
   and raw data refused or repaired without a panic (and the same after a restore at every
-  tick); `machine.save` takes only a package id; a kind with a connector pointing outside it
-  skipped; 2 049 bodies; a long session of everything machines do, the same with and without
+  tick; `machine.write_script`'s dry run too); `machine.save` and `machine.write_script` take
+  only a package id (and a script name that is no path), writing nothing; a kind with a
+  connector pointing outside it skipped; 2 049 bodies; a long session of everything machines do, the same with and without
   frames (`golden_machine_session_is_the_same_with_and_without_frames`, digest pinned), after a
   restore at every tick and through `project.save` / `project.open`; 100 machines asleep write
   nothing a world without machines does not, and that world writes only `core.Transform2D`;
@@ -578,6 +642,10 @@ measured again in December 2026, wasm the last measurement). "The five": `machin
   and not saved as a kind; it is copied (the hold made again on the board) and deleted.
 - **A machine kind is saved into a folder package** natively; a draft bundle (the browser) adds
   no kinds to the catalog, so there `dry_run` returns the file to keep.
+- **A written script is a file of a folder package** (`machine.write_script`), as a saved kind
+  is: in the browser (a draft bundle is the only place it can write) only `dry_run` checks the
+  code. The file stays when its machine is deleted, and a later write to its name needs
+  `replace: true`; nothing removes a written script but the file system.
 - **The editor's Delete of a machine sends no signals** (stasis runs no tick, as for a part);
   `machine.delete` between ticks does.
 - **A copy's contacts start cold** (joint.md, "A copy carries its load"): with gv's default
